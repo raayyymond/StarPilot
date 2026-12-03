@@ -1449,11 +1449,21 @@ class SelfdriveD:
         self.aol_publication_retained_intent = intent
         return
     pause = getattr(self, 'aol_availability_pause', None)
+    # A brake already held in lateral-only is not a new disable: the missed sample pauses as it does without it.
+    # The same step may expire the source twice; the second time the decision is the pause the first one left.
+    paused = bool(getattr(self, 'aol_fault_reason', 'none') == 'availabilityPause' and
+      previous.desired_lateral and previous.native_acknowledged)
+    held_brake = bool(honda_held_brake_renews_lateral(self.CP) and not was_enabled and not self.active and
+      (previous.lateral_active or paused) and not previous.longitudinal_active and not previous.desired_longitudinal and
+      CS.brakePressed and self.CS_prev.brakePressed and not CS.gasPressed and not CS.buttonEvents and
+      EventName.pedalPressed in self.events_prev)
+    user_disable = any(event.userDisable and not (held_brake and event.name == EventName.pedalPressed)
+                       for event in self.events.to_msg())
     if (healthy_expiry and pause is not None and intent is not None and
         getattr(self, 'aol_fault_reason', 'none') in ('none', 'availabilityPause') and
         not self.aol_authority_lost and not self.events.contains(ET.IMMEDIATE_DISABLE) and
         (not self.events.contains(ET.SOFT_DISABLE) or availability_only(self.events.to_msg())) and
-        not self.events.contains(ET.USER_DISABLE)):
+        not user_disable):
       self.events.add(EventName.commIssue)
       native = current_native(self.sm, self.CP, now_ns=now_ns, axis_session_id=self.aol_session_id)
       from openpilot.starpilot.aol.transport_pause import _healthy_transport_native
