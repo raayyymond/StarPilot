@@ -537,9 +537,10 @@ class Car:
     # Update carState from CAN
     observe_controller_can(self.CI, can_list)
     CS = self.CI.update(can_list)
-    if getattr(self, "xcp_radar_logger", None) is not None:
+    # Array B is radar work: in the production loop it waits with the radar batch, after carState and controls.
+    if not defer_radar and getattr(self, "xcp_radar_logger", None) is not None:
       self.xcp_radar_logger.observe_can(can_list, time.monotonic_ns(), v_ego=float(CS.vEgo))
-    self.RI.v_ego = CS.vEgo   # the Honda Bosch-A decoder bounds a reversing coast with it
+    self.RI.v_ego = CS.vEgo  # the Honda Bosch-A decoder bounds a reversing coast with it
     from openpilot.starpilot.car.gm.aol import f1_conventional_lateral_owner
     cancel_boot_ns = (time.clock_gettime_ns(time.CLOCK_BOOTTIME)
                       if (getattr(self.CI.CS, 'ev6_aol_source_healthy', False) or
@@ -2004,6 +2005,8 @@ class Car:
     radar_can = self._deferred_radar_can
     self._deferred_radar_can = None
     self.radar_publish(self.radar_update(radar_can))
+    if radar_can is not None and getattr(self, "xcp_radar_logger", None) is not None:
+      self.xcp_radar_logger.observe_can(radar_can, time.monotonic_ns(), v_ego=float(CS.vEgo))
     self.initialized_prev = initialized
     self.CS_prev = CS
 
