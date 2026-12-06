@@ -15,6 +15,7 @@ class Session:
     self.unacked = 0
     self.requests = 0
     self.grant_on = grant_on  # the car grants focus on this re-request (0: never)
+    self.mode = None  # no negotiated video mode: the picture stats skip brightness
 
   def pump(self, timeout):
     time.sleep(0.002)

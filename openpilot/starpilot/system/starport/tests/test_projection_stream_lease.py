@@ -47,6 +47,7 @@ class SendingSession:
 
   def __init__(self, focused):
     self.focused, self.focus_epoch = focused, 1
+    self.mode = None
     self.touch_events: list = []
     self.unacked = 0
     self.needs_keyframe = False

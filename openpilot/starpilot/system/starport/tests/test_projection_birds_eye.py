@@ -69,6 +69,7 @@ class TestProjectionBirdsEye(unittest.TestCase):
     camera_state = self.state()
     camera_state.appearance = SimpleNamespace(camera_view=None, show_lead_indicator=False, lead_info_mode=0, lead_info_metric=None)
     camera_state.reverse_driver_camera = False
+    camera_state.lead_indicator_source_fresh, camera_state.lateral_active, camera_state.force_stop = False, False, False
     view.camera.stream_type = 'road'
     view._camera_layer(content, camera_state)
     self.assertIn('camera_render', events, 'the camera still draws under a panel')
