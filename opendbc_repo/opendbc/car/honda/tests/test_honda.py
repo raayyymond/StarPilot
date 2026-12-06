@@ -22,9 +22,9 @@ class TestHondaFingerprint(unittest.TestCase):
 
 def test_accord_brake_mode_arms_at_its_floor_and_releases_to_a_coast():
   # route bb (2026-10-21): brake mode delivers -0.3..-0.4 for any request above -0.25, so a request there is a coast
-  on, release = bosch_brake_force_thresholds(CAR.HONDA_ACCORD)
+  on, release = bosch_brake_force_thresholds(CAR.HONDA_ACCORD, 20.0)
   assert (on, release) == (-0.45, -0.20)
-  assert bosch_brake_force_thresholds(CAR.HONDA_CIVIC_BOSCH) == (BOSCH_BRAKE_FORCE_ON, BOSCH_BRAKE_FORCE_RELEASE)
+  assert bosch_brake_force_thresholds(CAR.HONDA_CIVIC_BOSCH, 20.0) == (BOSCH_BRAKE_FORCE_ON, BOSCH_BRAKE_FORCE_RELEASE)
   assert (BOSCH_BRAKE_FORCE_ON, BOSCH_BRAKE_FORCE_RELEASE) == (-0.12, -0.02)
 
   # the forces that armed the brake 21 times in 5 min on route bb (-0.12..-0.23) now coast

@@ -4,12 +4,16 @@ from types import SimpleNamespace
 
 import pytest
 
-from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, gen_empty_fingerprint, structs
-from opendbc.car.honda.bosch_longitudinal import (ACCORD_BRAKE_RATIO_V, ACCORD_GAS_FACTOR_BP, ACCORD_GAS_FACTOR_V,
+from opendbc.can import CANPacker
+from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, Bus, gen_empty_fingerprint, structs
+from opendbc.car.honda import hondacan
+from opendbc.car.honda.bosch_longitudinal import (ACCORD_BRAKE_RATIO_V, ACCORD_COAST_BAND_BP, ACCORD_GAS_FACTOR_BP,
+                                                 ACCORD_GAS_FACTOR_V, BOSCH_BRAKE_FORCE_ON, BOSCH_BRAKE_FORCE_RELEASE,
                                                  BRAKE_RATIO_LIMITS, GAS_FACTOR_LIMITS, STEADY_FRAMES, TABLE_PRIOR_WEIGHT,
-                                                 BoschLongitudinal, SpeedTable, brake_command, qualified)
+                                                 BoschLongitudinal, SpeedTable, bosch_brake_force_thresholds, brake_command,
+                                                 get_honda_bosch_wind_brake_mps2, qualified)
 from opendbc.car.honda.interface import CarInterface
-from opendbc.car.honda.values import CAR, CarControllerParams
+from opendbc.car.honda.values import CAR, DBC, CarControllerParams
 
 
 def owner(identity=CAR.HONDA_ACCORD):
@@ -135,14 +139,56 @@ def test_actual_configure_loads_typed_factors_without_startup_rewrite():
 
 
 def test_accord_brake_mode_arms_at_its_floor_in_the_owner():
-  # route bb (2026-10-21): the request band that armed the brake (-0.12..-0.23) now coasts on the Accord
+  # route bb (2026-10-21): the request band that armed the brake (-0.12..-0.23) now coasts on the Accord at cruise
   controller = owner()
-  cc, cs = inputs(state="off")
-  assert not controller.update(cc, cs, -0.13)[3]
-  assert not controller.update(cc, cs, -0.44)[3]
-  assert controller.update(cc, cs, -0.46)[3]
-  assert controller.update(cc, cs, -0.21)[3]
-  assert not controller.update(cc, cs, -0.19)[3]
+  cc, cs = inputs(speed=20.0, state="off")
+  wind = get_honda_bosch_wind_brake_mps2(20.0)  # the latch reads request + aero drag
+  assert not controller.update(cc, cs, -0.13 - wind)[3]
+  assert not controller.update(cc, cs, -0.44 - wind)[3]
+  assert controller.update(cc, cs, -0.46 - wind)[3]
+  assert controller.update(cc, cs, -0.21 - wind)[3]
+  assert not controller.update(cc, cs, -0.19 - wind)[3]
+
+
+def test_accord_coast_band_closes_to_the_shared_thresholds_at_a_crawl():
+  # idle creep: no gas holds or gains speed below 2 m/s, a coast decelerates like cruise from 3 m/s (logged corpus)
+  lo, hi = ACCORD_COAST_BAND_BP
+  shared = (BOSCH_BRAKE_FORCE_ON, BOSCH_BRAKE_FORCE_RELEASE)
+  for v in (0.0, 0.3, 1.0, lo):
+    assert bosch_brake_force_thresholds(CAR.HONDA_ACCORD, v) == pytest.approx(shared)
+  for v in (hi, 5.0, 30.0):
+    assert bosch_brake_force_thresholds(CAR.HONDA_ACCORD, v) == pytest.approx((-0.45, -0.20))
+  speeds = [lo + i * (hi - lo) / 20 for i in range(21)]
+  ons, releases = zip(*(bosch_brake_force_thresholds(CAR.HONDA_ACCORD, v) for v in speeds), strict=True)
+  assert all(a >= b for a, b in zip(ons, ons[1:])) and all(a >= b for a, b in zip(releases, releases[1:]))
+  assert all(on < release for on, release in zip(ons, releases, strict=True))
+  for identity in (CAR.HONDA_CIVIC_BOSCH, CAR.HONDA_CRV_5G, CAR.ACURA_RDX_3G, CAR.HONDA_INSIGHT):
+    for v in (0.0, 1.0, 2.5, 3.0, 20.0):
+      assert bosch_brake_force_thresholds(identity, v) == shared
+
+
+def test_accord_holds_the_brake_and_sends_no_gas_creeping_up_a_slight_grade_behind_a_stopped_car():
+  # route 98 t=138-141.5: braking at a crawl, uphill 0.015 rad, requests -0.21..-0.30; the latch let go at 138.18,
+  # gas went out 138.18-139.76 and the car crept 0.33 -> 0.97 m/s into a stopped car
+  controller = owner()
+  packer = CANPacker(DBC[CAR.HONDA_ACCORD][Bus.pt])
+  controller.observe_orientation((0.0, 0.015, 0.0))
+  cc, cs = inputs(speed=0.6, measured=-0.4)
+  assert controller.update(cc, cs, -0.6)[3]
+  for speed, request in ((0.33, -0.30), (0.5, -0.25), (0.7, -0.21), (0.9, -0.28), (1.0, -0.21), (0.97, -0.33)):
+    cs.out.vEgo = speed
+    command, gas, force, braking = controller.update(cc, cs, request)
+    assert braking and force < 0.0
+    sent = hondacan.create_acc_commands(packer, hondacan.CanBus(controller.CP), True, True, command, gas, 0,
+                                        controller.CP, gas_force=force, braking=braking)
+    dat = next(m[1] for m in sent if m[0] == 0x1DF)  # ACC_CONTROL
+    assert (dat[4] >> 2) & 1 == 1, 'BRAKE_REQUEST'
+    assert int.from_bytes(dat[0:2], 'big', signed=True) == -30000, 'GAS_COMMAND off'
+  # at cruise the same requests coast, as route bb needs
+  cruise = owner()
+  cc, cs = inputs(speed=15.0)
+  assert cruise.update(cc, cs, -0.6)[3]
+  assert not cruise.update(cc, cs, -0.15)[3]
 
 
 def test_gas_learner_frozen_while_the_last_gas_sat_on_the_rail():

@@ -42,7 +42,12 @@ HONDA_BOSCH_RADARLESS = frozenset((
   CAR.ACURA_ADX,
 ))
 
-def bosch_brake_force_thresholds(fingerprint) -> tuple[float, float]:
+# Below 2 m/s the Accord's idle creep holds or gains speed with no gas (flat ground, driver off both pedals, 1,426
+# logged segments: +0.30 m/s^2 at 0.5-1 m/s, ~0 at 1-2 m/s); a coast only decelerates like cruise (-0.27) from 3 m/s.
+ACCORD_COAST_BAND_BP = [2.0, 3.0]
+
+
+def bosch_brake_force_thresholds(fingerprint, v_ego: float) -> tuple[float, float]:
   """(brake-mode ON, RELEASE) force thresholds in m/s^2, per car."""
   if fingerprint == CAR.HONDA_ACCORD:
     # Brake mode on this car has a FLOOR: a request between 0 and -0.25 m/s^2 is delivered at -0.3 to -0.4 with a
@@ -50,7 +55,10 @@ def bosch_brake_force_thresholds(fingerprint) -> tuple[float, float]:
     # period = the "ping-pong").  With gas reaching zero at force -0.2 and the brake arming at -0.12 the car never
     # coasted at all.  Arm the brake only once the request is at the floor, where it cannot overdeliver, and let it
     # go as soon as the request rises back to what a coast gives, so the band in between is a coast (gas 0, no brake).
-    return -0.45, -0.20
+    # At a crawl that coast is a creep: route 98 rolled 0.33 -> 0.97 m/s into a stopped car with requests of
+    # -0.2..-0.6 unbraked (and gas sent above -0.2), so the band closes to the shared thresholds below 2 m/s.
+    return (float(np.interp(v_ego, ACCORD_COAST_BAND_BP, [BOSCH_BRAKE_FORCE_ON, -0.45])),
+            float(np.interp(v_ego, ACCORD_COAST_BAND_BP, [BOSCH_BRAKE_FORCE_RELEASE, -0.20])))
   return BOSCH_BRAKE_FORCE_ON, BOSCH_BRAKE_FORCE_RELEASE
 
 
@@ -289,7 +297,7 @@ class BoschLongitudinal:
     self.gas = min(self.gas, max(60.0, self.bosch_last_gas + 60.0))
     self.bosch_last_gas = self.gas
     stopping = actuators.longControlState == LongCtrlState.stopping
-    brake_on, brake_release = bosch_brake_force_thresholds(self.CP.carFingerprint)
+    brake_on, brake_release = bosch_brake_force_thresholds(self.CP.carFingerprint, v_ego)
     self.bosch_braking = update_honda_bosch_braking(self.bosch_braking, gas_pedal_force, stopping, CC.longActive,
                                                     brake_on, brake_release)
     self.command_accel = self.accel

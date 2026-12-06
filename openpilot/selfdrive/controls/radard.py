@@ -174,10 +174,12 @@ def get_RadarState_from_vision(lead_msg: capnp._DynamicStructReader, v_ego: floa
 
 
 def get_lead(v_ego: float, ready: bool, tracks: dict[int, Track], lead_msg: capnp._DynamicStructReader,
-             model_v_ego: float, lead_prob: float, low_speed_override: bool = True) -> dict[str, Any]:
+             model_v_ego: float, lead_prob: float, low_speed_override: bool = True,
+             match=match_vision_to_track) -> dict[str, Any]:
   # Determine leads, this is where the essential logic happens
+  # match: a car's lead policy may narrow the vision match (radar_array_b.py); the default is openpilot's
   if len(tracks) > 0 and ready and lead_prob > .5:
-    track = match_vision_to_track(v_ego, lead_msg, tracks)
+    track = match(v_ego, lead_msg, tracks)
   else:
     track = None
 

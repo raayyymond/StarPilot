@@ -198,7 +198,7 @@ class RadardLeads:
       return None
     leads = (msg.radarState.leadOne, msg.radarState.leadTwo)
     return tuple(int(lead.radarTrackId) - self.first for lead in leads
-                 if lead.status and lead.radar and int(lead.radarTrackId) >= self.first)
+                 if lead.present and lead.radar and int(lead.radarTrackId) >= self.first)
 
   def close(self) -> None:
     self.sock = None
@@ -264,6 +264,7 @@ class ArrayBRecorder:
 
   def __init__(self, make_logger, bases: tuple[int, ...], lead_source=None, how=None, can_tracks=True, radard_leads=None):
     self.radard_leads = radard_leads # () -> the slots radard's leads stand on, or None when nothing new
+    self.radard_leads_failed = False # it raised and was dropped: logged in the slot table (xcp_array_b_slots)
     self.can_tracks = can_tracks     # False where radard's lead is vision and Array B alone (radar_array_b.py)
     self.make_logger = make_logger   # base -> a started logger
     self.bases = bases
@@ -310,8 +311,9 @@ class ArrayBRecorder:
         chosen = self.radard_leads()
       except Exception:
         cloudlog.exception("array_b_recorder: radard's leads failed")    # the order goes on from vision and the path
-        self.radard_leads = None
+        self.radard_leads, self.radard_leads_failed = None, True
     with self.logger._lock:
+      self.order.radard_leads_failed = self.radard_leads_failed
       self.order.observe(lead, now_ns)
       self.order.observe_chosen(chosen, now_ns)
 

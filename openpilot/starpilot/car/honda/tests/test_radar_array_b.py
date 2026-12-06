@@ -33,7 +33,7 @@ class Drive:
     self.radar = RadarD(honda_bosch_a_radar=True, honda_bosch_a_range_only=True, honda_bosch_a_xcp_assist=True)
     self.policy = self.radar.honda_bosch_a
     self.policy._xcp_path = None
-    self.tick, self.speed, self.seen, self.lead_speed, self.sure = 0, speed, seen, lead_speed, 0.99
+    self.tick, self.speed, self.seen, self.lead_speed, self.sure, self.lateral = 0, speed, seen, lead_speed, 0.99, 0.0
 
   def step(self, slots, can=None, cycles=1):
     """Run radard cycles with these slots in the snapshot, each read anew, and this CAN object. Returns leadOne."""
@@ -42,7 +42,7 @@ class Drive:
       listed = None if slots is None else [dict(s, kin_updated_ns=stamp - 20_000_000) for s in slots]
       self.policy.set_xcp_snapshot(None if listed is None else {"mono_ns": stamp, "targets": listed})
       source_tick(self.sm, self.tick, can if can is not None else structs.RadarData(), speed=self.speed, probability=self.sure,
-                  distance=self.seen, standstill=self.speed == 0.0, lead_speed=self.lead_speed)
+                  distance=self.seen, standstill=self.speed == 0.0, lead_speed=self.lead_speed, lateral=self.lateral)
       self.radar.update(self.sm, self.sm['radarTracks'])
       self.tick += 1
     return self.radar.radar_state.leadOne
@@ -81,13 +81,13 @@ def test_the_lead_carries_the_slots_range_and_doppler_speed():
 
 def test_a_nearer_slot_is_taken_at_once_and_a_further_one_only_when_the_nearer_went_unseen():
   drive = Drive()
-  assert drive.step([slot(SECOND, 5.8)], cycles=10).dRel == pytest.approx(5.8, abs=0.01)
-  assert drive.step([slot(REAR, 4.2, age=3), slot(SECOND, 5.8)]).dRel == pytest.approx(5.8, abs=0.01)   # too young a track
+  assert drive.step([slot(SECOND, 5.8)], cycles=10).radarTrackId == TRACK_ID + SECOND
+  assert drive.step([slot(REAR, 4.2, age=3), slot(SECOND, 5.8)]).radarTrackId == TRACK_ID + SECOND   # too young a track
   assert drive.step([slot(REAR, 4.2), slot(SECOND, 5.8)], cycles=3).dRel == pytest.approx(4.2, abs=0.01)
   held = int(radar_array_b.COAST_S / DT_MDL)
   for _ in range(held):                                         # the rear's read goes stale: it is not listed
     assert drive.step([slot(SECOND, 5.8)]).dRel == pytest.approx(4.2, abs=0.01)
-  assert drive.step([slot(SECOND, 5.8)], cycles=2).dRel == pytest.approx(5.8, abs=0.01)
+  assert drive.step([slot(SECOND, 5.8)], cycles=2).radarTrackId == TRACK_ID + SECOND
 
 
 def test_an_unread_slot_coasts_at_its_last_speed():
@@ -158,3 +158,57 @@ def test_stopped_behind_a_car_the_lead_is_not_left_for_the_car_beyond_when_visio
     assert lead.radar and lead.radarTrackId == TRACK_ID + 7 and lead.dRel == pytest.approx(7.4, abs=0.01)
   lead = drive.step([slot(39, 11.4, y=0.3)], cycles=int(radar_array_b.COAST_S / DT_MDL) + 3)   # the near car left
   assert lead.radarTrackId == TRACK_ID + 39
+
+
+def r97_turn():
+  """Route 00000097 at 801.5 s: in a turn, a stopped return 11.6 m out in our path; vision's lead 15 m out, 7.6 m aside."""
+  drive = Drive(speed=7.0, seen=16.7 - 1.52, lead_speed=8.1)
+  drive.lateral = -7.6
+  return drive, [slot(31, 11.6, v_rel=-7.0, y=-0.9)]
+
+
+def test_vision_is_not_matched_to_a_track_off_to_its_side():
+  drive, stopped = r97_turn()
+  lead = drive.step(stopped, cycles=10)
+  assert lead.present and not lead.radar and lead.dRel == pytest.approx(drive.seen, abs=0.01)
+  assert not drive.radar.radar_state.leadTwo.radar
+
+
+def test_radards_own_match_still_takes_it():
+  from openpilot.selfdrive.controls import radard
+  drive, stopped = r97_turn()
+  drive.step(stopped, cycles=10)
+  vision = drive.sm['modelV2'].leadsV3[0]
+  tracks = drive.policy.array_tracks
+  stock = radard.get_lead(7.0, True, tracks, vision, 7.0, 0.99)
+  assert stock['radar'] and stock['radarTrackId'] == TRACK_ID + 31
+  assert stock == radard.get_lead(7.0, True, tracks, vision, 7.0, 0.99, match=radard.match_vision_to_track)
+  assert radard.get_lead(7.0, True, tracks, vision, 7.0, 0.99, match=radar_array_b.match_beside)['radar'] is False
+
+
+def test_far_out_a_track_aside_by_more_than_keep_dy_still_matches():
+  drive = Drive(speed=25.0, seen=80.0)
+  drive.lateral = -0.3
+  lead = drive.step([slot(33, 80.0, y=3.2)], cycles=10)        # 2.9 m aside, inside 5% of 80 m
+  assert lead.radar and lead.radarTrackId == TRACK_ID + 33
+
+
+def test_close_in_the_radar_lead_reads_no_further_than_vision_allows():
+  drive = Drive(seen=4.0)
+  lead = drive.step([slot(REAR, 7.0)], cycles=10)               # 3 m beyond the rear bumper
+  assert lead.radar and lead.radarTrackId == TRACK_ID + REAR and lead.dRel == pytest.approx(4.5, abs=0.01)
+  assert lead.vRel == pytest.approx(0.0) and lead.vLead == pytest.approx(0.0)
+
+
+def test_the_bound_meets_radards_gate_at_20_m():
+  drive = Drive(speed=10.0, seen=14.0, lead_speed=10.0)
+  assert drive.step([slot(33, 18.0)], cycles=10).dRel == pytest.approx(14.0 + 2.75, abs=0.01)   # 0.5 + 4.5 * 6/12
+  drive = Drive(speed=10.0, seen=22.0, lead_speed=10.0)
+  assert drive.step([slot(33, 25.0)], cycles=10).dRel == pytest.approx(25.0, abs=0.01)
+
+
+def test_unsure_vision_does_not_bound_the_radar_lead():
+  drive = Drive(seen=4.0)
+  drive.sure = 0.4
+  lead = drive.step([slot(REAR, 7.0)], cycles=10)               # radard's low-speed lead: no vision to bound it by
+  assert lead.radar and lead.dRel == pytest.approx(7.0, abs=0.01)

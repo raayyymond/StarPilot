@@ -13,13 +13,20 @@ replayed on these tracks over the four drives of that day (56 min) it left 133 s
 flipped radar/vision 316 times, openpilot's 57 s and 239, and openpilot's with the `kept` rule below 36 s and 85
 (range jumps over 3 m: 127, 181, 105; standstill upward steps: 43, 38, 20).
 
-Two rules make the slots tracks, and one keeps the lead on its track:
+Two rules make the slots tracks, one keeps the lead on its track, and two hold it to vision:
 
   unread   A slot missing from the snapshot (its read is over 200 ms old) stays for COAST_S at its last speed.
   stepped  A range that is not where the last read and its speed put it (another class of the same object reads
            5.8 m further on until its flags are read, array_b_object_class.py) is not taken for STEP_S.
   kept     The lead's track stays the lead while it is still a track and vision agreed with it within KEEP_S, unless
            the new choice is a nearer track. openpilot chooses afresh each frame, and hopped between two returns.
+  beside   Vision matches only a track beside it: within KEEP_DY_M, or 5% of the range, of where vision puts it
+           sideways. radard's match has no sideways term: route 00000097 at 801.5 s (2026-12-06), in a turn, it put a
+           vision lead 15 m out on a stopped return 11.6 m out and 7.6 m to the side, and the planner warned and braked.
+  bounded  Under 20 m a radar lead is never further than vision's range plus 0.5 m (8 m) to 5 m (20 m), where
+           radard's own 5 m gate takes over. Stopped behind a car on routes 97 and 98 the radar's track read 3-4 m
+           beyond the rear bumper while vision was within 0.1 m of it, and radard's gates all took it; in 98 the car
+           crept to 1.7 m. Only the range is bounded: the track and its Doppler speed stay.
 
 The CAN tracks are still kept, as the feed gives them, for the adjacent-lane labels (radard reads them from
 RadarD.tracks); nothing that reaches long control reads them.
@@ -30,6 +37,8 @@ from __future__ import annotations
 
 import math
 import time
+
+import numpy as np
 
 from openpilot.common.realtime import DT_MDL
 from openpilot.starpilot.car.honda.array_b_read_order import TRACK_ID   # radarTrackId of slot 0; CAN objects use 0-63
@@ -43,6 +52,9 @@ STEP_M = 3.0
 STEP_S = 0.5
 KEEP_S = 1.0
 KEEP_DY_M = 2.0
+BESIDE_FRACTION = 0.05
+BOUND_SEEN_M = (8.0, 20.0)       # vision's range ...
+BOUND_BEYOND_M = (0.5, 5.0)      # ... and how far beyond it a radar lead may read
 REFUSED = 0x1020     # low confidence (not a class on a firmware array_b_object_class knows) or ghost
 
 
@@ -56,6 +68,22 @@ def usable(target: dict) -> bool:
                 and math.isfinite(float(target["vRel_mps"])))
   except (KeyError, TypeError, ValueError):
     return False
+
+
+def match_beside(v_ego: float, lead, tracks: dict[int, Track]):
+  """radard's match among the tracks beside the vision lead (radar y is minus model y)."""
+  from openpilot.selfdrive.controls.radard import match_vision_to_track
+  gate = max(KEEP_DY_M, BESIDE_FRACTION * (float(lead.x[0]) - RADAR_TO_CAMERA))
+  beside = {k: t for k, t in tracks.items() if abs(t.yRel + float(lead.y[0])) < gate}
+  return match_vision_to_track(v_ego, lead, beside) if beside else None
+
+
+def bounded(lead: dict, model_lead, probability: float) -> dict:
+  """The radar lead's range, no further than vision's under 20 m allows. Its track and speed are left as they are."""
+  seen = float(model_lead.x[0]) - RADAR_TO_CAMERA
+  if lead.get('radar', False) and probability > .5 and seen < BOUND_SEEN_M[1]:
+    lead['dRel'] = min(lead['dRel'], seen + float(np.interp(seen, BOUND_SEEN_M, BOUND_BEYOND_M)))
+  return lead
 
 
 class ArrayBLeadPolicy(BoschALeadPolicy):
@@ -148,7 +176,7 @@ class ArrayBLeadPolicy(BoschALeadPolicy):
     for index in range(2):
       probability = float(radar.lead_prob_filters[index].x)
       lead = get_lead(radar.v_ego, radar.ready, self.array_tracks, model_leads[index], model_v_ego, probability,
-                      low_speed_override=index == 0)
+                      low_speed_override=index == 0, match=match_beside)
       chosen = int(lead['radarTrackId']) if lead.get('present', False) and lead.get('radar', False) else -1
       held = self.array_tracks.get(self.kept[index])
       if held is not None:
@@ -159,5 +187,5 @@ class ArrayBLeadPolicy(BoschALeadPolicy):
           lead, chosen = held.get_RadarState(probability), held.identifier
       if chosen != self.kept[index]:
         self.kept[index], self.unagreed[index] = chosen, 0
-      output.append(lead)
+      output.append(bounded(lead, model_leads[index], probability))
     return tuple(output)

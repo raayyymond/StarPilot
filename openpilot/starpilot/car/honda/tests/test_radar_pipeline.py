@@ -14,7 +14,7 @@ from openpilot.cereal import messaging
 from openpilot.selfdrive.controls.radard import RadarD
 
 
-def source_tick(sm, tick, rr=None, speed=0.0, probability=0.0, distance=10.0, standstill=False, distances=None, lead_speed=None):
+def source_tick(sm, tick, rr=None, speed=0.0, probability=0.0, distance=10.0, standstill=False, distances=None, lead_speed=None, lateral=0.0):
   stamp = 1_000_000_000 + tick * 50_000_000
   model_event = messaging.new_message('modelV2', valid=True)
   model_event.logMonoTime = stamp
@@ -23,7 +23,7 @@ def source_tick(sm, tick, rr=None, speed=0.0, probability=0.0, distance=10.0, st
   leads = model.init('leadsV3', 2)
   for index, lead in enumerate(leads):
     lead.x = [(distances[index] if distances else distance) + 1.52]
-    lead.y = [0.0]
+    lead.y = [lateral]
     lead.v = [speed if lead_speed is None else lead_speed]
     lead.a = [0.0]
     lead.xStd = lead.yStd = lead.vStd = [1.0]

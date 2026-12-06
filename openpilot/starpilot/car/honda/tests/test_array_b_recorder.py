@@ -458,12 +458,12 @@ def test_of_two_tracks_on_the_lead_the_nearer_takes_the_match():
   assert order_mod.match({5: rec(35.0)}.items(), can, NOW) is None
 
 
-def _answer(built, radar, start, reads):
+def _answer(built, radar, start, reads, v_ego=20.0):
   """Ask `reads` times and answer each from `radar` ({slot: dict(x, v, y, flags)}). Returns [(time, slot, offset)]."""
   logger, asked = built.logger, []
   for i in range(reads):
     now = start + i * STEP
-    built.observe_can([], now, v_ego=20.0)
+    built.observe_can([], now, v_ego=v_ego)
     slot, offset, size = logger._next_read_task_locked(now)
     asked.append((now, slot, offset))
     car = radar.get(slot)
@@ -686,11 +686,110 @@ def test_with_no_vision_lead_the_accords_path_is_read_out_to_the_radars_range(mo
     built.close()
 
 
+def _radar_state(one: dict, two: dict):
+  """A radarState as cereal builds it, so a field the reader names that LeadData lacks fails here as on the car."""
+  from openpilot.cereal import log
+  msg = log.Event.new_message()
+  state = msg.init("radarState")
+  for lead, fields in ((state.leadOne, one), (state.leadTwo, two)):
+    for name, value in fields.items():
+      setattr(lead, name, value)
+  return msg.as_reader()
+
+
 def test_radards_leads_are_its_array_b_tracks_only():
-  lead = lambda **kw: SimpleNamespace(**dict(dict(status=True, radar=True, radarTrackId=-1), **kw))
   source = recorder.RadardLeads.__new__(recorder.RadardLeads)
   source.first, source.sock = order_mod.TRACK_ID, None
-  msgs = [None, SimpleNamespace(radarState=SimpleNamespace(leadOne=lead(radarTrackId=112), leadTwo=lead(radar=False))),
-          SimpleNamespace(radarState=SimpleNamespace(leadOne=lead(radarTrackId=30), leadTwo=lead(radarTrackId=139, status=False)))]
+  lead = lambda **kw: dict(dict(present=True, radar=True, radarTrackId=-1), **kw)
+  msgs = [None, _radar_state(lead(radarTrackId=112), lead(radar=False)),
+          _radar_state(lead(radarTrackId=30), lead(radarTrackId=139, present=False))]
   source.recv = lambda sock: msgs.pop(0)
   assert source() is None and source() == (12,) and source() == ()
+
+
+def test_a_failing_radard_reader_is_dropped_and_says_so_in_the_slot_table(monkeypatch):
+  built = _on_accord(monkeypatch, [None], [None])
+  try:
+    seen = _slot_events(monkeypatch)
+    built.logger.state = "READY"
+    built.observe_can([], NOW, v_ego=0.0)
+    assert [kw for name, kw in seen if name == "xcp_array_b_slots"][-1]["radard_leads_failed"] is False
+    built.radard_leads = lambda: 1 / 0
+    built.observe_can([], NOW + recorder.SLOT_TABLE_NS, v_ego=0.0)
+    assert built.radard_leads is None and not built.order.failed and not built.stopped
+    assert [kw for name, kw in seen if name == "xcp_array_b_slots"][-1]["radard_leads_failed"] is True
+  finally:
+    built.close()
+
+
+FAR_CLASS, NEAR_CLASS = 0xE240, 0xF040    # TVA-A170: 0x0200 gives its range 5.8 m on; 0x1000 at the bumper
+
+
+def test_stopping_behind_a_lead_no_fresh_slot_answers_to_searches_the_free_slots(monkeypatch):
+  lead = [(4.0, 0.0, 0.0, 0.95)]                                    # vision: the car ahead's bumper 4 m on
+  built = _on_accord(monkeypatch, lead, [None])
+  try:
+    logger, order = built.logger, built.order
+    built.observe_can([], NOW, v_ego=0.5)
+    _car(logger, 3, NOW, x_m=13.0, v_rel=0.0)                        # the radar's old slot on it, far class: 7.2 m
+    _flags(logger, 3, NOW, FAR_CLASS)
+    logger._select_priority_slots_locked()
+    assert order.searching and order.leads == [3] and order.state()["searching"] is True
+    cache = logger.slot_cache
+    assert order.periods(3, cache[3], 200.0) is order_mod.AHEAD     # the lead at the ahead period
+    assert order.periods(9, cache[9], 200.0) is order_mod.SEARCH_EMPTY
+    logger.active_slots[9] = cache[9]                                # freed by the radar, still listed: a birth site too
+    assert order.periods(9, cache[9], 200.0) is order_mod.SEARCH_FREED
+    logger.active_slots.pop(9)
+    order.ahead = 9
+    assert order.periods(9, cache[9], 200.0) is order_mod.SEARCH_EMPTY   # no slot is read as the next ahead
+
+    _car(logger, 20, NOW, x_m=4.2, v_rel=0.0)                        # a slot read at the bumper ends it
+    built.observe_can([], NOW, v_ego=0.5)
+    logger._select_priority_slots_locked()
+    assert not order.searching and order.periods(9, cache[9], 200.0) is order_mod.EMPTY
+    assert order.periods(order.leads[0], cache[order.leads[0]], 200.0) is order_mod.LEAD
+
+    later = NOW + order_mod.SEARCH_FRESH_NS + 1_000_000                # a read too old to say the car is there
+    built.observe_can([], later, v_ego=0.5)
+    logger._select_priority_slots_locked()
+    assert order.searching
+    sure, quiet = (4.0, 0.0, 0.0, 0.95), later + order_mod.VISION_MAX_AGE_NS + 1
+    for v_ego, vision, now in ((5.0, sure, later), (0.5, (25.0, 0.0, 0.0, 0.95), later), (0.5, (4.0, 0.0, 0.0, 0.3), later),
+                               (0.5, sure, later), (0.5, None, quiet)):
+      lead[0] = vision
+      built.observe_can([], now, v_ego=v_ego)
+      logger._select_priority_slots_locked()
+      assert order.searching is ((v_ego, vision, now) == (0.5, sure, later))   # moving, too far, unsure, quiet: off
+  finally:
+    built.close()
+
+
+def test_a_car_with_can_tracks_never_searches(monkeypatch):
+  built = _led_recorder(monkeypatch, [(4.0, 0.0, 0.0, 0.95)])
+  try:
+    built.order.can_tracks = True                                    # radard's lead stands on the CAN tracks there
+    built.observe_can([], NOW, v_ego=0.5)
+    built.logger._select_priority_slots_locked()
+    assert not built.order.searching
+  finally:
+    built.close()
+
+
+def test_at_a_stop_a_new_slot_at_the_bumper_is_read_within_a_second_and_a_half(monkeypatch):
+  built = _on_accord(monkeypatch, [(4.0, 0.0, 0.0, 0.95)], [None])
+  try:
+    radar = {3: dict(x=13.0, v=0.0, y=0.0, flags=FAR_CLASS)}
+    radar.update({s: dict(x=30.0 + s, v=0.0, y=8.0, flags=0xE040) for s in range(21, 39)})   # roadside: 20 slots stay free
+    _answer(built, radar, NOW, 150, v_ego=0.3)
+    assert built.order.searching and built.order.leads == [3]
+    born = NOW + 150 * STEP
+    radar[20] = dict(x=4.2, v=0.0, y=0.0, flags=NEAR_CLASS)
+    asked = _answer(built, radar, born, 150, v_ego=0.3)
+    first = next(t for t, slot, off in asked if slot == 20 and off == xcp_mod.KIN_OFFSET)
+    assert first - born < 1_500_000_000                                # was 3.2-3.5 s on routes 97/98
+    lead_kin = [t for t, slot, off in asked if slot == 3 and off == xcp_mod.KIN_OFFSET and t <= first]
+    assert max(b - a for a, b in zip(lead_kin, lead_kin[1:])) < recorder.MAX_COASTED_READ_NS   # still fresh for radard
+    assert not built.order.searching
+  finally:
+    built.close()

@@ -32,6 +32,13 @@ some object classes give their range from a point 5.8 m further on (array_b_obje
 range its class stands for, so such a lead is read as often as any. What looked like a second track on the same car
 4-9 m further on (71/72) was this: one track, changing class. Against vision the nearer slot still costs less.
 
+Searching: at a stop the radar starts a new slot at the lead's real rear bumper while the slot it held sits metres
+further on, and with the leads taking most reads a free slot was read every 3 s: the new one was first read 3.2-3.5 s
+after birth (routes 00000097/98, 2026-12-06). Below walking pace, with a confident vision lead under 20 m that no
+freshly read slot answers to, free and freed slots have their range read every second, the leads at the `ahead`
+period and no `ahead` slot is kept. A lead's range still comes before everything once due, so it is read every
+120-170 ms, inside the logger's 200 ms ceiling for a measured track. Undriven.
+
 A slot's flags are read five times less often than its range. When a range steps further than its speed allows, the
 slot holds another object or the object changed class, and its flags are asked for at once: until they are read the
 range is on the wrong reference and neither this order nor radard takes the slot for the lead.
@@ -59,7 +66,9 @@ AHEAD = (120 * MS, 500 * MS, 1000 * MS, 600 * MS, 4000 * MS)
 NEAR = (300 * MS, 800 * MS, 2000 * MS, 1500 * MS, 4000 * MS)
 FAR = (3000 * MS, 6000 * MS, 6000 * MS, 4000 * MS, 0)
 EMPTY = (3000 * MS, 0, 0, 0, 0)
+SEARCH_EMPTY = (1000 * MS, 0, 0, 0, 0)
 FREED = (3000 * MS, 0, 0, 3000 * MS, 0)
+SEARCH_FREED = (1000 * MS, 0, 0, 3000 * MS, 0)
 UNANSWERED_NS = 200 * MS      # a field asked for this long ago and still unread is asked for again
 
 VISION_MIN_PROB = 0.5
@@ -86,6 +95,10 @@ LOOSE = (5.0, 0.20, 5.0, 2.0)       # against vision
 IN_PATH_DY_M = 1.5
 RANGE_STEP_M = 3.0            # a range this far from where its speed put it: another object, or another class
 RANGE_STEP_MAX_S = 1.0        # between two reads no further apart than this
+SEARCH_MAX_V_EGO = 4.0        # searching: below this speed,
+SEARCH_REACH_M = 20.0         # a vision lead nearer than this,
+SEARCH_FOUND_M = 2.0          # and no slot read within SEARCH_FRESH_NS this close to where vision puts it
+SEARCH_FRESH_NS = 300 * MS
 
 
 def can_track(tracks, lead: tuple[float, float, float]) -> tuple[float, float, float] | None:
@@ -120,6 +133,19 @@ def stepped(seen: tuple[int, int, int], rec) -> bool:
     return False
   expected = x_then / 128.0 + 0.5 * (v_then + rec["Vx_raw"]) / 256.0 * elapsed
   return abs(rec["X_raw"] / 128.0 - expected) > RANGE_STEP_M
+
+
+def answered(slots, lead: tuple[float, float, float], now_ns: int, how=None) -> bool:
+  """A freshly read slot stands where vision puts its lead (d, y, v_rel)."""
+  d, y, _ = lead
+  for _, rec in slots:
+    if rec["X_raw"] <= 0 or not 0 <= now_ns - rec["kin_updated_ns"] <= SEARCH_FRESH_NS:
+      continue
+    flags = rec["flags"] if rec["flags_updated_ns"] > 0 else None
+    x = rec["X_raw"] / 128.0 - range_ahead_m(how, flags)
+    if abs(x - (d - CAMERA_AHEAD_M + ARRAY_B_AHEAD_M)) <= SEARCH_FOUND_M and (rec["lat_updated_ns"] <= 0 or abs(rec["Y_raw"] / 128.0 - y) <= LOOSE[3]):
+      return True
+  return False
 
 
 def match(slots, ref: tuple[float, float, float, bool], now_ns: int, held=(), taken=(), how=None) -> int | None:
@@ -189,6 +215,8 @@ class ReadOrder:
     self.ahead: int | None = None       # the next slot in the path beyond the leads
     self.unanswered = 0           # references no slot answers to
     self.lead_first = False       # the last read was a lead's range and speed
+    self.searching = False        # stopping behind a vision lead no fresh slot answers to: free slots read every second
+    self.radard_leads_failed = False   # radarState could not be read: radard_slots stays empty
     self.failed = False
     self.own_priority = logger._select_priority_slots_locked
     self.own_task = logger._next_read_task_locked
@@ -249,6 +277,8 @@ class ReadOrder:
       if slot is not None:
         leads.append(slot)
     unanswered = len(refs) - len(leads)
+    self.searching = (not self.can_tracks and lead is not None and lead[0] < SEARCH_REACH_M
+                      and float(logger.last_v_ego) < SEARCH_MAX_V_EGO and not answered(slots, lead, self.now_ns, self.how))
     reach = NO_LEAD_REACH_M if not refs else refs[-1][0] + max(SECOND_TRACK_M, LOOSE[1] * refs[-1][0])
     self.ahead = None
     if not self.can_tracks:
@@ -277,11 +307,13 @@ class ReadOrder:
 
   def periods(self, slot: int, rec, reach: float) -> tuple[int, int, int, int, int]:
     if slot in self.leads:
-      return LEAD
-    if slot == self.ahead:
+      return AHEAD if self.searching else LEAD
+    if slot == self.ahead and not self.searching:
       return AHEAD
     if rec["X_raw"] == 0 and rec["Vx_raw"] == 0:
-      return FREED if slot in self.logger.active_slots else EMPTY
+      if slot in self.logger.active_slots:
+        return SEARCH_FREED if self.searching else FREED
+      return SEARCH_EMPTY if self.searching else EMPTY
     half = BESIDE_HALF_M if self.logger._is_moving_target_locked(rec) else LANE_HALF_M
     if 0 < rec["X_raw"] / 128.0 <= reach and (rec["lat_updated_ns"] <= 0 or abs(rec["Y_raw"] / 128.0) < half):
       return NEAR
@@ -306,10 +338,11 @@ class ReadOrder:
         if stepped(self.kin[slot], rec):
           asked[FLAGS] = 0                    # as if never asked: read next, after a lead's range and speed
         self.kin[slot] = (rec["kin_updated_ns"], rec["X_raw"], rec["Vx_raw"])
+      lead_kin = slot in self.leads
       for field, period in enumerate(periods):
         if not period:
           continue
-        if periods is LEAD and field == KIN and self.lead_first:
+        if lead_kin and field == KIN and self.lead_first:
           continue                            # never twice running: the rest of the list gets every other read
         waited = now_ns - asked[field]
         if field != KIN and rec[STAMP[field]] == 0 and waited > UNANSWERED_NS:
@@ -318,7 +351,7 @@ class ReadOrder:
           due = 1e5
         else:
           due = waited / period
-          if periods is LEAD and field == KIN and due >= 1.0:
+          if lead_kin and field == KIN and due >= 1.0:
             due += 1e9                        # the lead's range and speed come before everything
         if due > best[0]:
           best = (due, slot, field)
@@ -330,4 +363,5 @@ class ReadOrder:
   def state(self) -> dict:
     age = -1 if not self.vision_ns else int((self.now_ns - self.vision_ns) // MS)
     return dict(vision=None if self.vision is None else [round(v, 2) for v in self.vision], vision_age_ms=age,
-                lead_slots=list(self.leads), radard_slots=list(self.chosen), ahead_slot=self.ahead, unanswered=self.unanswered, order_failed=self.failed)
+                lead_slots=list(self.leads), radard_slots=list(self.chosen), ahead_slot=self.ahead, unanswered=self.unanswered, order_failed=self.failed,
+                searching=self.searching, radard_leads_failed=self.radard_leads_failed)
