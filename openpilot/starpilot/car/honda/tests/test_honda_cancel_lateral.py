@@ -117,7 +117,9 @@ def test_cancel_exception_never_invents_intent_or_permission(failure):
   assert not physical_cancel_lateral_allowed(cp, cs, intent, native, **context)
 
 
-STOCK_CLASSIC_LONG = 2083  # what the Accord really runs (route 0000002d carParams), with alternativeExperience 32
+# What the Accord really runs with alternativeExperience 32: 2083 (route 0000002d carParams) plus the ACCORD_ANGLE
+# bit the angle EPS firmware adds since upstream's panda angle check.
+STOCK_CLASSIC_LONG = 2083 | 4096
 
 
 def stock_proof(identity=CAR.HONDA_ACCORD):

@@ -12,7 +12,7 @@ from openpilot.selfdrive.car.card import Car
 
 def card_with_recorder(order, batch):
   card = Car.__new__(Car)
-  card.CP = SimpleNamespace(passive=False)
+  card.CP = SimpleNamespace(passive=False, brand='honda')
   card.vehicle_startup = SimpleNamespace(owner=None)
   card.ci_initialized = True
   card.ioniq6_startup_keepalive = Mock(return_value=False)

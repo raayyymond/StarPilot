@@ -60,6 +60,10 @@ def policy_for(CP) -> AolVehiclePolicy:
 
 
 def native_profile_supported(model: int, param: int) -> bool:
+  # The Accord's angle EPS firmware adds ACCORD_ANGLE to its word; the panda strips it before choosing the profile
+  # (honda.h), so the word under it is what names the profile here too.
+  if model == int(car.CarParams.SafetyModel.hondaBosch):
+    param &= ~int(HondaSafetyFlags.ACCORD_ANGLE)
   return ((model == int(car.CarParams.SafetyModel.hondaBosch) and param in BOSCH_WORDS | {34, 35, 163}) or
           (model == int(car.CarParams.SafetyModel.hondaNidec) and param in NIDEC_WORDS))
 
