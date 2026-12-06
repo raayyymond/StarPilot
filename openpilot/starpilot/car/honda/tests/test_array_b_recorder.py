@@ -592,3 +592,49 @@ def test_the_table_carries_the_vision_lead_and_the_connect_reply_is_logged_once(
     assert table["lead_slots"] == [] and table["unanswered"] == 1 and table["order_failed"] is False
   finally:
     built.close()
+
+
+def _flags(logger, slot, now, flags):
+  logger._handle_f4_reply_locked(slot, 106, 2, b"\xff" + flags.to_bytes(2, "big"), now, now)
+
+
+def test_the_accord_gives_the_logger_no_can_tracks_and_its_lead_slots_are_the_nearest_in_the_path(monkeypatch):
+  lead = [None]
+  built = _led_recorder(monkeypatch, lead)
+  try:
+    logger = built.logger
+    built.observe_radar_tracks(SimpleNamespace(points=[SimpleNamespace(trackId=30, dRel=7.94, yRel=-0.4, vRel=0.0)]), NOW)
+    assert not built.can_tracks and logger._op_tracks == []          # radard's lead reads none either (radar_array_b.py)
+    built.observe_can([], NOW, v_ego=0.0)
+    for slot, x_m, y_m, flags in ((8, 4.2, 0.0, 0xE040), (15, 5.8, -0.3, 0xA040), (10, 13.9, -0.4, 0xE0D0),
+                                  (21, 3.0, 3.2, 0xE040), (22, 2.0, 0.1, 0xE060), (23, 1.5, 0.0, 0x6040)):
+      _car(logger, slot, NOW, x_m=x_m, y_m=y_m, v_rel=0.0)
+      _flags(logger, slot, NOW, flags)
+    logger._select_priority_slots_locked()
+    assert built.order.leads == [8, 15]                              # not the one beside the lane, the ghost, the newborn
+    lead[0] = (15.4, 0.4, 0.0, 0.95)                                 # vision's lead is the car ahead of that one
+    built.observe_can([], NOW, v_ego=0.0)
+    logger._select_priority_slots_locked()
+    assert built.order.leads == [10, 8]                              # its slot, and the nearest in the path short of it
+  finally:
+    built.close()
+
+
+def test_a_car_with_can_tracks_keeps_the_loggers_choice_when_there_is_none():
+  made = SimpleNamespace(enabled=True, close=lambda: None, _lock=None)
+  rec = recorder.ArrayBRecorder(lambda base: made, (1,))
+  assert rec.can_tracks and (rec.order is None or rec.order.can_tracks)
+
+
+def test_on_the_accord_a_track_the_radar_coasts_is_listed_while_its_read_is_fresh(monkeypatch):
+  built = _led_recorder(monkeypatch, [None])
+  try:
+    logger = built.logger
+    for slot, flags in ((8, 0xA040), (9, 0xE040), (10, 0x6040)):
+      _car(logger, slot, NOW, x_m=4.0 + slot, y_m=0.0, v_rel=0.0)
+      _flags(logger, slot, NOW, flags)
+    listed = lambda now: sorted(t["slot"] for t in logger._build_assist_payload(now, logger._collect_targets_locked(now)[1])["targets"])
+    assert listed(NOW + 50_000_000) == [8, 9]                        # coasted and measured; not the newborn
+    assert listed(NOW + recorder.MAX_COASTED_READ_NS + 1_000_000) == []
+  finally:
+    built.close()

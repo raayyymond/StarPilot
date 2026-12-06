@@ -207,7 +207,9 @@ class RadarD:
     self.tracks: dict[int, Track] = {}
     self.honda_bosch_a = None
     if honda_bosch_a_radar:
-      if honda_bosch_a_range_only:
+      if honda_bosch_a_range_only and honda_bosch_a_xcp_assist:
+        from openpilot.starpilot.car.honda.radar_array_b import ArrayBLeadPolicy as BoschALeadPolicy
+      elif honda_bosch_a_range_only:
         from openpilot.starpilot.car.honda.radar_range_only import RangeOnlyLeadPolicy as BoschALeadPolicy
       else:
         from openpilot.starpilot.car.honda.radar import BoschALeadPolicy

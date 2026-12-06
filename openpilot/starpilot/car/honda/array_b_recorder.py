@@ -183,13 +183,13 @@ class ModelLead:
     self.sock = None
 
 
-def read_order(logger, how=None):
+def read_order(logger, how=None, can_tracks=True):
   """The reading order for a logger that keeps a slot table, or None (the logger then reads in its own order)."""
   try:
     if not hasattr(logger, "slot_cache"):
       return None
     from openpilot.starpilot.car.honda import array_b_read_order, xcp_radar_logger
-    return array_b_read_order.ReadOrder(logger, xcp_radar_logger, how)
+    return array_b_read_order.ReadOrder(logger, xcp_radar_logger, how, can_tracks)
   except Exception:
     cloudlog.exception("array_b_recorder: no read order")
     return None
@@ -213,10 +213,36 @@ def log_connect_reply(logger) -> None:
   logger._process_dto_locked = process
 
 
+MAX_COASTED_READ_NS = 200_000_000         # the logger's own ceiling for a measured track's read
+
+
+def radar_coasted(logger) -> None:
+  """List the tracks the radar itself is coasting in the snapshot radard reads, as its own tracks.
+
+  The logger lists measured tracks only. The radar coasts a stopped car for seconds at a time (route
+  00000091--6e8bf2537b, 2026-12-05: the lead's slot at the stoplight, 2.7 s), and where radard's lead stands on these
+  slots alone (radar_array_b.py) that is a lead lost at standstill. Their read must be as fresh as a measured one.
+  """
+  if not hasattr(logger, "_build_assist_payload"):
+    return
+  inner = logger._build_assist_payload
+
+  def payload(now_ns: int, targets: list[dict]) -> dict:
+    try:
+      targets = [dict(t, stage="measured") if t.get("stage") == "coasting" and
+                 0 < now_ns - int(t.get("kin_updated_ns") or 0) <= MAX_COASTED_READ_NS else t for t in targets]
+    except Exception:
+      cloudlog.exception("array_b_recorder: coasted tracks left out")
+      logger._build_assist_payload = inner
+    return inner(now_ns, targets)
+  logger._build_assist_payload = payload
+
+
 class ArrayBRecorder:
   """The logger's card-facing surface, plus the candidate rotation and the give-up rule."""
 
-  def __init__(self, make_logger, bases: tuple[int, ...], lead_source=None, how=None):
+  def __init__(self, make_logger, bases: tuple[int, ...], lead_source=None, how=None, can_tracks=True):
+    self.can_tracks = can_tracks     # False where radard's lead is vision and Array B alone (radar_array_b.py)
     self.make_logger = make_logger   # base -> a started logger
     self.bases = bases
     self.lead_source = lead_source   # () -> (d, y, v, prob) of the vision lead, or None when nothing new
@@ -233,12 +259,14 @@ class ArrayBRecorder:
 
   def _dress(self) -> None:
     self.slot_table = slot_table(self.logger)
-    self.order = read_order(self.logger, self.how)
+    self.order = read_order(self.logger, self.how, self.can_tracks)
     try:
       log_connect_reply(self.logger)
     except Exception:
       cloudlog.exception("array_b_recorder: no connect log")
     try:
+      if not self.can_tracks:
+        radar_coasted(self.logger)
       from openpilot.starpilot.car.honda import array_b_object_class
       array_b_object_class.dress(self.logger, self.how)
     except Exception:
@@ -316,7 +344,7 @@ class ArrayBRecorder:
     return self.logger.next_can_sends(now_ns)
 
   def observe_radar_tracks(self, RD, now_ns: int) -> None:
-    if not self.stopped:
+    if not self.stopped and self.can_tracks:
       self.logger.observe_radar_tracks(RD, now_ns)
 
   def close(self) -> None:
@@ -366,7 +394,9 @@ def build(CP, *, send_lock, pm, params) -> ArrayBRecorder | None:
       cloudlog.exception("array_b_recorder: no model lead")
       lead_source = None
     from openpilot.starpilot.car.honda import array_b_object_class
-    recorder = ArrayBRecorder(make_logger, bases, lead_source, array_b_object_class.reading(firmware))
+    from opendbc.car.honda.bosch_a_radar import BOSCH_A_RANGE_ONLY_CARS
+    recorder = ArrayBRecorder(make_logger, bases, lead_source, array_b_object_class.reading(firmware),
+                              can_tracks=CP.carFingerprint not in BOSCH_A_RANGE_ONLY_CARS)
     if not recorder.logger.enabled:
       recorder.close()
       return None

@@ -19,6 +19,9 @@ What radard may take as its lead: the CAN track that answers to the vision lead,
 of it, and the vision lead itself while no CAN track answers to it. A slot is matched to a CAN track as tightly as
 radard pairs them, to vision loosely. With neither, the logger's own first choice is the lead.
 
+Where radard's lead is vision and Array B alone (radar_array_b.py, the Accord) the logger is given no CAN tracks: the
+lead slots are the one that answers to the vision lead and the nearest measured or coasting slots in the path.
+
 Array B ranges read about 1.5 m longer than the CAN track of the same car (1.3-1.7 m on 71/72). On the Accord's radar
 some object classes give their range from a point 5.8 m further on (array_b_object_class.py); a slot is matched by the
 range its class stands for, so such a lead is read as often as any. What looked like a second track on the same car
@@ -142,10 +145,26 @@ def match(slots, ref: tuple[float, float, float, bool], now_ns: int, held=(), ta
   return None if best is None else best[1]
 
 
+def in_path(slots, reach: float, now_ns: int, taken=(), how=None) -> list[int]:
+  """The slots nearest ahead in the path, short of `reach`: what radard takes for its lead where it reads no CAN track."""
+  found = []
+  for slot, rec in slots:
+    if slot in taken or rec["kin_updated_ns"] <= 0 or rec["X_raw"] <= 0 or rec["lat_updated_ns"] <= 0 or rec["flags_updated_ns"] <= 0:
+      continue
+    age = (now_ns - rec["kin_updated_ns"]) / 1e9
+    if age > MAX_KIN_AGE_S or gate_flags(how, rec["flags"]) & 0xB020 != 0xA000:    # measured or coasting, no ghost
+      continue
+    x = rec["X_raw"] / 128.0 + rec["Vx_raw"] / 256.0 * age - range_ahead_m(how, rec["flags"])
+    if 0.0 < x < reach and abs(rec["Y_raw"] / 128.0) < IN_PATH_DY_M:
+      found.append((x, slot))
+  return [slot for _, slot in sorted(found)]
+
+
 class ReadOrder:
   """Wraps one logger's read order and priority choice. Every method the logger calls runs under its lock."""
 
-  def __init__(self, logger, layout, how=None):
+  def __init__(self, logger, layout, how=None, can_tracks=True):
+    self.can_tracks = can_tracks  # False: the logger is given none, and the slots say what is nearest in the path
     self.logger = logger
     self.layout = layout          # the module that carries KIN_OFFSET / LAT_OFFSET / NUM_SLOTS
     self.how = how                # array_b_object_class.Reading for this firmware, or None
@@ -199,9 +218,6 @@ class ReadOrder:
     lead = self.wanted()
     tracks = logger._op_tracks if self.now_ns - logger._op_tracks_ns <= CAN_MAX_AGE_NS else ()
     refs = references(tracks, lead)
-    if not refs:
-      self.leads, self.unanswered = own[:1], 0
-      return own
     cache = logger.slot_cache
     slots = [(s, cache[s]) for s in range(self.layout.NUM_SLOTS)]
     leads: list[int] = []
@@ -209,8 +225,14 @@ class ReadOrder:
       slot = match(slots, ref, self.now_ns, self.leads, leads, self.how)
       if slot is not None:
         leads.append(slot)
-    self.leads, self.unanswered = leads, len(refs) - len(leads)
-    reach = refs[-1][0] + max(SECOND_TRACK_M, LOOSE[1] * refs[-1][0])
+    unanswered = len(refs) - len(leads)
+    reach = NO_LEAD_REACH_M if not refs else refs[-1][0] + max(SECOND_TRACK_M, LOOSE[1] * refs[-1][0])
+    if not self.can_tracks:
+      leads += in_path(slots, reach, self.now_ns, leads, self.how)[:LEAD_COUNT - len(leads)]
+    if not leads and not refs:
+      self.leads, self.unanswered = own[:1], 0
+      return own
+    self.leads, self.unanswered = leads, unanswered
     rest = [s for s in own if s not in leads and 0 < cache[s]["X_raw"] / 128.0 <= reach
             and (cache[s]["lat_updated_ns"] <= 0 or abs(cache[s]["Y_raw"] / 128.0) < LANE_HALF_M)]
     return (leads + rest)[:max(self.layout.LEAD_PRIORITY_COUNT, len(leads))]
