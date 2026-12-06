@@ -110,15 +110,34 @@ def test_a_range_that_steps_is_not_taken_until_it_stays():
   assert lead.radar and lead.dRel == pytest.approx(35.8, abs=0.01)
 
 
-def test_a_slot_well_beyond_the_vision_lead_is_not_that_lead():
-  drive = Drive()
-  lead = drive.step([slot(AHEAD, 7.9)], cycles=10)              # 3.95 m further than vision sees the car
-  assert lead.present and not lead.radar and lead.dRel == pytest.approx(SEEN, abs=0.01)
-  lead = drive.step([slot(AHEAD, 6.3)], cycles=10)              # 2.35 m: vision reads short this close (4.65 for 6.30 m)
-  assert lead.radar and lead.dRel == pytest.approx(6.3, abs=0.01)
-  drive.sure = 0.5                                              # an unsure vision lead does not overrule the radar
-  lead = drive.step([slot(AHEAD, 7.9)], cycles=40)
-  assert lead.radar and lead.dRel == pytest.approx(7.9, abs=0.01)
+def test_a_slot_outside_radards_bounds_of_the_vision_lead_is_not_that_lead():
+  drive = Drive(speed=20.0, seen=30.0)
+  lead = drive.step([slot(AHEAD, 45.0)], cycles=10)             # 15 m beyond: more than a quarter of the range
+  assert lead.present and not lead.radar and lead.dRel == pytest.approx(30.0, abs=0.01)
+  lead = drive.step([slot(REAR, 34.0)], cycles=10)
+  assert lead.radar and lead.dRel == pytest.approx(34.0, abs=0.01)
+
+
+def test_the_leads_track_is_kept_for_a_while_after_vision_stops_agreeing_with_it():
+  drive = Drive(speed=20.0, seen=40.0)
+  assert drive.step([slot(33, 40.0)], cycles=20).radarTrackId == TRACK_ID + 33
+  drive.seen = 80.0                                             # vision goes to something far beyond; no slot there
+  for _ in range(int(radar_array_b.KEEP_S / DT_MDL)):
+    lead = drive.step([slot(33, 40.0)])
+    assert lead.radar and lead.radarTrackId == TRACK_ID + 33 and lead.dRel == pytest.approx(40.0, abs=0.01)
+  lead = drive.step([slot(33, 40.0)], cycles=3)
+  assert lead.present and not lead.radar and lead.dRel == pytest.approx(80.0, abs=0.01)
+
+
+def test_the_lead_does_not_hop_to_a_further_return_but_takes_a_nearer_track_at_once():
+  drive = Drive(speed=20.0, seen=40.0)
+  assert drive.step([slot(33, 40.0)], cycles=20).radarTrackId == TRACK_ID + 33
+  drive.seen = 43.5                                             # vision now fits the second return better
+  for _ in range(60):
+    assert drive.step([slot(33, 40.0), slot(34, 43.0)]).radarTrackId == TRACK_ID + 33
+  drive.seen = 36.0                                             # a car cuts in
+  lead = drive.step([slot(33, 40.0), slot(34, 43.0), slot(35, 36.0)], cycles=1)
+  assert lead.radarTrackId == TRACK_ID + 35 and lead.dRel == pytest.approx(36.0, abs=0.01)
 
 
 @pytest.mark.parametrize("refused", [dict(stage="coasting"), dict(ghost=True), dict(flags=0xF040), dict(flags=0xE060),

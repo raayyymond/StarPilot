@@ -6,26 +6,25 @@ track sat at 6.30 m, and later the feed held no object on the car (radar 4.2 m, 
 birth to one at 7.6-8.1 m for 0.3-0.9 s. Each was the lead from its first frame; each released the stop hold; the car
 crept from 6.3 m to 3.3 m.
 
-Here every radar track of the lead policy is an Array B slot from the logger's snapshot, at its range and Doppler
-speed, and the parent's association, keep, witness and low-speed rules run on those. With no slot on the vision lead
-the lead is the vision lead's. Three rules stand where the CAN track used to be the reference:
+Here every radar track of the lead is an Array B slot from the logger's snapshot, at its range and Doppler speed,
+and the lead is chosen as openpilot chooses it on any radar car (radard.get_lead): the track that best fits the vision
+lead, the vision lead with none, the nearest in-path track below 4 m/s. The Honda policy's own selection is not used:
+replayed on these tracks over the four drives of that day (56 min) it left 133 s moving without a radar lead and
+flipped radar/vision 316 times, openpilot's 57 s and 239, and openpilot's with the `kept` rule below 36 s and 85
+(range jumps over 3 m: 127, 181, 105; standstill upward steps: 43, 38, 20).
 
-  unread   A slot missing from the snapshot (its read is over 200 ms old) stays for COAST_S at its last speed. So a
-           nearer reading is taken at once, and a further one only when the nearer has gone unseen that long.
-  held     Below 4 m/s the lead's own track, while it is still there in the path, is not left for a further one. The
-           parent leaves it as soon as the vision lead moves to the car beyond (same route, 264 s: stopped 7.4 m
-           behind one car, vision went to the next at 12.6 m and back, three times in 5 s).
+Two rules make the slots tracks, and one keeps the lead on its track:
+
+  unread   A slot missing from the snapshot (its read is over 200 ms old) stays for COAST_S at its last speed.
   stepped  A range that is not where the last read and its speed put it (another class of the same object reads
            5.8 m further on until its flags are read, array_b_object_class.py) is not taken for STEP_S.
-  beyond   A track further than a sure vision lead (BEYOND_PROB) by more than BEYOND_M (or a quarter of its range)
-           is not that lead. The parent takes anything within 5 m, which at 4 m is twice the range. Sure, because
-           vision at the stoplight was at 1.0, and at 0.2-0.5 it read 6 m for the one car the radar had at 9.3 m
-           (same route, 255-262 s).
+  kept     The lead's track stays the lead while it is still a track and vision agreed with it within KEEP_S, unless
+           the new choice is a nearer track. openpilot chooses afresh each frame, and hopped between two returns.
 
 The CAN tracks are still kept, as the feed gives them, for the adjacent-lane labels (radard reads them from
 RadarD.tracks); nothing that reaches long control reads them.
 
-Replayed, undriven: see the commit.
+Replayed on logged reads, undriven.
 """
 from __future__ import annotations
 
@@ -34,17 +33,16 @@ import time
 
 from openpilot.common.realtime import DT_MDL
 from openpilot.starpilot.car.honda.array_b_read_order import TRACK_ID   # radarTrackId of slot 0; CAN objects use 0-63
-from openpilot.starpilot.car.honda.radar import (HONDA_BOSCH_A_LOW_SPEED_MIN_COUNT, XCP_ASSIST_KF_MAX_DT_S, XCP_ASSIST_KF_MIN_DT_S, XCP_ASSIST_MAX_STEP_DECEL_MPS2,
+from openpilot.starpilot.car.honda.radar import (XCP_ASSIST_KF_MAX_DT_S, XCP_ASSIST_KF_MIN_DT_S, XCP_ASSIST_MAX_STEP_DECEL_MPS2,
                                                  XCP_ASSIST_MAX_STEP_DV_CAP_MPS, XCP_ASSIST_MAX_STEP_DV_MPS, XCP_ASSIST_MIN_AGE,
-                                                 BoschALeadPolicy, Track, get_RadarState_from_vision)
+                                                 BoschALeadPolicy, Track)
 from openpilot.starpilot.car.honda.radar_camera_witness import RADAR_TO_CAMERA
 
 COAST_S = 1.0
 STEP_M = 3.0
 STEP_S = 0.5
-BEYOND_M = 3.0
-BEYOND_SHARE = 0.25
-BEYOND_PROB = 0.7
+KEEP_S = 1.0
+KEEP_DY_M = 2.0
 REFUSED = 0x1020     # low confidence (not a class on a firmware array_b_object_class knows) or ghost
 
 
@@ -64,7 +62,8 @@ class ArrayBLeadPolicy(BoschALeadPolicy):
   def __init__(self, **kwargs):
     super().__init__(**kwargs)
     self.array_tracks: dict[int, Track] = {}
-    self.vision_states = [type(self.vision_state)(prev_aLeadK=0.0) for _ in range(2)]
+    self.kept = [-1, -1]             # the track under each lead
+    self.unagreed = [0, 0]           # cycles since vision last agreed with it
 
   def _snapshot(self, sm) -> tuple[dict | None, float]:
     """The logger's snapshot and its age in seconds, on the clock the parent reads it with."""
@@ -134,26 +133,31 @@ class ArrayBLeadPolicy(BoschALeadPolicy):
       track.direct = False
       track.direct_age += 1
 
+  @staticmethod
+  def agrees(track: Track, lead, v_ego: float) -> bool:
+    """The vision lead could be this track: radard's own bounds, and no further sideways than KEEP_DY_M."""
+    seen = float(lead.x[0]) - RADAR_TO_CAMERA
+    return (abs(track.dRel - seen) < max(0.25 * seen, 5.0) and abs(track.yRel + float(lead.y[0])) < KEEP_DY_M
+            and (abs(track.vRel + v_ego - float(lead.v[0])) < 10 or v_ego + track.vRel > 3))
+
   def leads(self, sm, radar, model_v_ego):
-    held = self.array_tracks.get(self.prev_lead_track_ids[0])
+    from openpilot.selfdrive.controls.radard import get_lead
     self.tracks = self.array_tracks            # update_tracks points it at the CAN tracks again next cycle
-    output = super().leads(sm, radar, model_v_ego)
     model_leads = sm['modelV2'].leadsV3
-    threshold = float(getattr(self.starpilot_toggles, 'lead_detection_probability', 0.35))
-    for index, lead in enumerate(output):
+    output = []
+    for index in range(2):
       probability = float(radar.lead_prob_filters[index].x)
-      if not (lead.get('present', False) and lead.get('radar', False)) or probability <= max(threshold, BEYOND_PROB):
-        continue
-      seen_at = float(model_leads[index].x[0]) - RADAR_TO_CAMERA
-      if float(lead['dRel']) - seen_at > max(BEYOND_M, BEYOND_SHARE * seen_at):
-        output[index] = get_RadarState_from_vision(model_leads[index], self.v_ego, model_v_ego, probability,
-                                                   self.vision_states[index])
-        self.prev_lead_track_ids[index] = -1
-        self._reset_preferred_stale_evidence(index)
-    lead = output[0]
-    if (held is not None and held.cnt >= HONDA_BOSCH_A_LOW_SPEED_MIN_COUNT and held.potential_low_speed_lead(self.v_ego)
-        and lead.get('radarTrackId', -1) != held.identifier and (not lead.get('present', False) or held.dRel < lead['dRel'])):
-      output[0] = held.get_RadarState(float(radar.lead_prob_filters[0].x))
-      self.prev_lead_track_ids[0] = held.identifier
-      self._reset_preferred_stale_evidence(0, held.identifier)
-    return output
+      lead = get_lead(radar.v_ego, radar.ready, self.array_tracks, model_leads[index], model_v_ego, probability,
+                      low_speed_override=index == 0)
+      chosen = int(lead['radarTrackId']) if lead.get('present', False) and lead.get('radar', False) else -1
+      held = self.array_tracks.get(self.kept[index])
+      if held is not None:
+        agreed = probability > .5 and self.agrees(held, model_leads[index], radar.v_ego)
+        self.unagreed[index] = 0 if agreed else self.unagreed[index] + 1
+        nearer = chosen >= 0 and lead['dRel'] < held.dRel
+        if chosen != held.identifier and not nearer and radar.ready and self.unagreed[index] * DT_MDL <= KEEP_S:
+          lead, chosen = held.get_RadarState(probability), held.identifier
+      if chosen != self.kept[index]:
+        self.kept[index], self.unagreed[index] = chosen, 0
+      output.append(lead)
+    return tuple(output)
