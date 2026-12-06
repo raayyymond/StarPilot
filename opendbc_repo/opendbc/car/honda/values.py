@@ -46,7 +46,8 @@ class CarControllerParams:
 
   # ---- Accord on the angle-loop EPS firmware (HondaFlags.EPS_ANGLE_LOOP_FW).  0xE4 STEER_TORQUE carries an angle
   # setpoint, raw = round(-10 * deg) in carState.steeringAngleDeg's frame, and the EPS closes a 1 kHz angle loop on it.
-  # The panda bounds nothing on 0xE4 beyond "bytes 0-1 zero while not allowed", so every limit below is ours.
+  # The panda checks every such frame (STEER_CONTROL_ARM == 2) against the same lateral accel and jerk limits with
+  # the same vehicle model (honda.h, HONDA_ACCORD_ANGLE_PARAMS), and blocks one that exceeds them.
   ANGLE_LIMITS: AngleSteeringLimitsVM = AngleSteeringLimitsVM(
     400,  # deg; the EPS clamps its setpoint at raw +-4096
     MAX_LATERAL_ACCEL=MAX_LATERAL_ACCEL,  # 3.589 m/s^2
@@ -115,6 +116,7 @@ class HondaSafetyFlags(IntFlag):
   RADARLESS = 8
   BOSCH_CANFD = 16
   BOSCH_CANFD_MVL = 64
+  ACCORD_ANGLE = 4096
   CLASSIC_LONG_AOL = 2048  # Exact marked DEBUG classic Bosch alpha owner.
   ALT_RADAR_AOL = 1024  # Exact marked DEBUG alpha owner; physical EPS/gear token.
   NIDEC_PEDAL_AOL = 512  # Model1 only; distinct from model20 STOCK_TJA.

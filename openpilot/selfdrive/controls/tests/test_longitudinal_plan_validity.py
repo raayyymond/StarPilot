@@ -56,9 +56,13 @@ class LongitudinalPlanValidityTest(unittest.TestCase):
                    side_effect=lambda service, plan=plan, new_message=new_message: (
                      plan if service == 'longitudinalPlan' else new_message(service))):
           planner.publish(sources, published)
+        assert published.message is not None
         self.assertEqual(published.message.longitudinalPlan.modelMonoTime, sources.logMonoTime['modelV2'])
+        assert published.message is not None
         self.assertAlmostEqual(published.message.longitudinalPlan.processingDelay, delay_ns / 1e9, places=8)
+        assert published.companion is not None
         self.assertEqual(published.companion.logMonoTime, plan.logMonoTime)
+        assert published.companion is not None
         self.assertEqual(published.companion.starpilotLongitudinalPlan.sourcePlanMonoTime, plan.logMonoTime)
 
   def test_companion_carries_the_cruise_accel_limits(self):
@@ -83,13 +87,16 @@ class LongitudinalPlanValidityTest(unittest.TestCase):
 
     published = Capture()
     planner.publish(sources, published)
+    assert published.message is not None
     self.assertTrue(published.message.valid)
+    assert published.message is not None
     self.assertEqual(published.message.which(), 'longitudinalPlan')
 
     for required in NATIVE_PLAN_INPUTS:
       with self.subTest(required=required):
         sources.valid[required] = False
         planner.publish(sources, published)
+        assert published.message is not None
         self.assertFalse(published.message.valid)
         sources.valid[required] = True
 

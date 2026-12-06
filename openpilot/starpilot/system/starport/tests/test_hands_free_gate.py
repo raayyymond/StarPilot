@@ -824,7 +824,8 @@ def test_events_between_sessions_go_to_a_rolling_daemon_log(tmp_path, monkeypatc
   assert [json.loads(line)["event"] for line in daemon.read_text().splitlines()] == ["auto_connect_gate"]
   session = next(path for path in tmp_path.glob("session-*.jsonl"))
   assert [json.loads(line)["event"] for line in session.read_text().splitlines()] == ["session_start"]
-  monkeypatch.setattr(supervisor, "DAEMON_LOG_BYTES", 1)
+  from openpilot.starpilot.system.starport import event_log
+  monkeypatch.setattr(event_log, "DAEMON_LOG_BYTES", 1)
   log("wifi_radio_waiting")
   assert [json.loads(line)["event"] for line in (tmp_path / "daemon.1.jsonl").read_text().splitlines()] == ["auto_connect_gate"]
   assert [json.loads(line)["event"] for line in daemon.read_text().splitlines()] == ["wifi_radio_waiting"]

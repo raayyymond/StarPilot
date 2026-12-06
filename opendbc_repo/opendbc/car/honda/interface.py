@@ -132,6 +132,7 @@ class CarInterface(CarInterfaceBase):
       if eps_angle_loop_fw:
         # angle-loop EPS firmware: the EPS closes the angle loop, openpilot sends the setpoint
         ret.flags |= HondaFlags.EPS_ANGLE_LOOP_FW.value
+        ret.safetyConfigs[-1].safetyParam |= HondaSafetyFlags.ACCORD_ANGLE.value
         ret.steerControlType = structs.CarParams.SteerControlType.angle
         ret.steerActuatorDelay = CarControllerParams.ANGLE_STEER_ACTUATOR_DELAY
         # The torque fit's MAX_LAT_ACCEL_MEASURED (0.32 m/s^2) means nothing to an angle setpoint; the onroad torque

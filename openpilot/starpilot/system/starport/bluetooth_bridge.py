@@ -37,6 +37,10 @@ def _carries_audio(objects: dict, device_path: str) -> bool:
   return False
 
 
+class BluetoothAdapterBusy(BluetoothRejected):
+  pass
+
+
 class BluetoothAdmissionError(RuntimeError):
   pass
 
@@ -197,9 +201,12 @@ class SharedBluetoothOwner(BluetoothOwner):
     stream = os.fdopen(fd, 'r+')
     try:
       fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+      stream.close()
+      raise BluetoothAdapterBusy('Bluetooth adapter is busy in another process') from None
     except BaseException:
       stream.close()
-      raise BluetoothRejected('Bluetooth adapter is busy in another process') from None
+      raise
     return stream
 
   def _journal(self, path: str, sender: str, pairable: bool, discoverable: bool) -> None:
@@ -226,7 +233,13 @@ class SharedBluetoothOwner(BluetoothOwner):
   def recover_phone_role(self) -> bool:
     """Restore a crashed holder's visibility only on the same BlueZ instance."""
     with self.lock:
-      with self._process_lock():
+      if not self.journal_path.exists():
+        return False
+      try:
+        process_lock = self._process_lock()
+      except BluetoothAdapterBusy:
+        return False
+      with process_lock:
         if not self.journal_path.exists():
           return False
         data = self._read_journal()
@@ -380,6 +393,7 @@ class SharedBluetoothOwner(BluetoothOwner):
   def maintain_phone_role(self) -> None:
     lease = self.phone_lease
     if lease is None:
+      self.recover_phone_role()
       return
     if lease.session is not None:
       try:
@@ -829,8 +843,11 @@ class SharedBluetoothOwner(BluetoothOwner):
         threading.Thread(target=self._accept_worker, args=(window, lambda *_: None, lambda: None), daemon=True).start()
         threading.Thread(target=self._watch_pair, args=(window,), daemon=True).start()
       elif operation == 'cancel_pair':
+        if window is None:
+          raise BluetoothRejected('Pairing prompt changed')
         window.cancel()
-      elif operation == 'pairing_response' and (prompt_id is None or type(accepted) is not bool or not window.respond(session, prompt_id, accepted, value)):
+      elif operation == 'pairing_response' and (window is None or prompt_id is None or type(accepted) is not bool or
+                                                not window.respond(session, prompt_id, accepted, value)):
         raise BluetoothRejected('Pairing prompt changed')
       result = self.snapshot(session=session)
       result['windowPaired'] = self.window_paired
@@ -918,6 +935,10 @@ class LeaseAwarePhone:
   def connect_device(self, address):
     self._require_lease()
     self.phone.connect_device(address)
+
+  def connect_handsfree(self, address):
+    self._require_lease()
+    self.phone.connect_handsfree(address)
 
   def disconnect_stray_link(self):
     self._require_lease()

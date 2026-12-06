@@ -12,10 +12,10 @@ from opendbc.car.honda.carcontroller import CarController
 from opendbc.car.honda.carstate import CarState
 from opendbc.car.honda.hondacan import CanBus, create_steering_control
 from opendbc.car.honda.interface import CarInterface
-from opendbc.car.honda.values import CAR, DBC, CarControllerParams, HondaFlags, is_accord_eps_angle_loop_fw, \
+from opendbc.car.honda.values import CAR, DBC, CarControllerParams, HondaFlags, HondaSafetyFlags, is_accord_eps_angle_loop_fw, \
                                      accord_angle_steer_ratio, ACCORD_ANGLE_SR_BP, ACCORD_ANGLE_SR_V
 from opendbc.car.interfaces import get_torque_params
-from opendbc.car.lateral import MAX_LATERAL_ACCEL, apply_steer_angle_limits_vm
+from opendbc.car.lateral import MAX_LATERAL_ACCEL, apply_steer_angle_limits_vm, get_max_angle_delta_vm, get_max_angle_vm
 from opendbc.car.toyota.interface import CarInterface as ToyotaInterface
 from opendbc.car.toyota.values import CAR as TOYOTA
 from opendbc.car.structs import CarParams
@@ -53,6 +53,7 @@ def test_angle_fw_selects_angle_control(fw):
   CP = accord_cp(fw)
   assert CP.steerControlType == CarParams.SteerControlType.angle
   assert CP.flags & HondaFlags.EPS_ANGLE_LOOP_FW
+  assert CP.safetyConfigs[0].safetyParam & HondaSafetyFlags.ACCORD_ANGLE
   assert CP.steerActuatorDelay == pytest.approx(P.ANGLE_STEER_ACTUATOR_DELAY)
   # the angle fw carries a ',' but is not a torque-modified EPS: it must not hit the MODIFIED_EPS_FW dashcam fallback
   assert not CP.dashcamOnly
@@ -66,6 +67,7 @@ def test_angle_fw_on_another_honda_is_not_angle_control():
                                False, False, False)
   assert CP.steerControlType == CarParams.SteerControlType.torque
   assert not CP.flags & HondaFlags.EPS_ANGLE_LOOP_FW
+  assert not CP.safetyConfigs[0].safetyParam & HondaSafetyFlags.ACCORD_ANGLE
 
 
 def test_mixed_eps_read_is_not_angle_control():
@@ -73,6 +75,7 @@ def test_mixed_eps_read_is_not_angle_control():
   CP = CarInterface.get_params(CAR.HONDA_ACCORD, gen_empty_fingerprint(), car_fw, False, False, False)
   assert CP.steerControlType == CarParams.SteerControlType.torque
   assert not CP.flags & HondaFlags.EPS_ANGLE_LOOP_FW
+  assert not CP.safetyConfigs[0].safetyParam & HondaSafetyFlags.ACCORD_ANGLE
   assert CP.dashcamOnly  # upstream: a ',' EPS outside MODIFIED_EPS_FW
 
 
@@ -93,6 +96,7 @@ def test_other_fw_keeps_torque_control(fw):
   CP = accord_cp(fw)
   assert CP.steerControlType == CarParams.SteerControlType.torque
   assert not CP.flags & HondaFlags.EPS_ANGLE_LOOP_FW
+  assert not CP.safetyConfigs[0].safetyParam & HondaSafetyFlags.ACCORD_ANGLE
   assert not CarController({Bus.pt: DBC[CAR.HONDA_ACCORD][Bus.pt]}, CP).angle_mode
 
 
@@ -191,44 +195,99 @@ def _cc_cs(desired, measured, v, lat_active, enabled=True, main_on=True):
   return CC, CS
 
 
-def test_rate_limit_then_error_clip():
+def test_error_clip_then_the_accel_and_jerk_limits():
+  # the error clip shapes the request, the accel/jerk limiter runs last on it, and what is sent is the limiter's output
   cc = _controller()
   assert cc.angle_mode
   v, measured = 20.0, 0.0
   err = float(np.interp(v, P.ANGLE_ERROR_MAX_BP, P.ANGLE_ERROR_MAX_V))
   state = measured
-  for _ in range(200):
-    CC, CS = _cc_cs(90.0, measured, v, True)
-    state = apply_steer_angle_limits_vm(90.0, state, v, measured, True, cc.params, cc.VM)
-    apply_angle, raw = cc._update_angle(CC, CS)
-    assert cc.apply_angle_last == state  # the limiter keeps its own output
-    assert apply_angle == pytest.approx(float(np.clip(state, measured - err, measured + err)))  # the clip bounds the send
+  for _ in range(400):
+    state = apply_steer_angle_limits_vm(min(90.0, measured + err), state, v, measured, True, cc.params, cc.VM)
+    apply_angle, raw = cc._update_angle(*_cc_cs(90.0, measured, v, True))
+    assert apply_angle == cc.apply_angle_last == state
     assert raw == math.floor(-10.0 * apply_angle + 0.5)
-  assert apply_angle == pytest.approx(measured + err)  # the wheel never moved: the clip holds the send at +err
-  assert state > measured + err                       # while the limiter state ran on
+  assert apply_angle == pytest.approx(measured + err)  # the wheel never moved: the send settles on the clip
 
 
-def test_wheel_motion_does_not_feed_the_limiter_state():
-  # same command, different wheel paths: while lateral is active the limiter state must not depend on the wheel
+@pytest.mark.parametrize("v", [1.0, 5.0, 10.0, 17.5, 26.9, 35.0])
+def test_what_is_sent_never_exceeds_the_accel_and_jerk_limits(v):
+  # whatever the wheel does (a driver holding it far past the limit, or yanking it), every frame sent stays inside
+  # the 3.589 lateral accel angle and steps no further than the 3.589 jerk limit from the previous frame sent
+  rng = np.random.default_rng(int(v * 10))
+  cc = _controller()
+  max_angle = get_max_angle_vm(v, cc.VM, cc.params)
+  max_delta = min(get_max_angle_delta_vm(v, cc.VM, cc.params), P.ANGLE_LIMITS.MAX_ANGLE_RATE)
+  err = float(np.interp(v, P.ANGLE_ERROR_MAX_BP, P.ANGLE_ERROR_MAX_V))
+  wheel = min(max_angle + err + 10.0, 390.0)  # held past the limit: the case the old order got wrong
+  prev, _ = cc._update_angle(*_cc_cs(0.0, 0.0, v, True))
+  for i in range(600):
+    if i > 200:
+      wheel = float(np.clip(wheel + rng.normal(0.0, 3.0), -390.0, 390.0))  # then moving up to several hundred deg/s
+    sent, raw = cc._update_angle(*_cc_cs(float(rng.uniform(-400.0, 400.0)), wheel, v, True))
+    assert abs(sent) <= min(max_angle, P.ANGLE_LIMITS.STEER_ANGLE_MAX) + 1e-9
+    assert abs(sent - prev) <= max_delta + 1e-9
+    assert raw == math.floor(-10.0 * sent + 0.5)
+    prev = sent
+
+
+def test_wheel_motion_inside_the_error_clip_does_not_feed_the_setpoint():
+  # same command, different wheel paths that stay inside the clip: the setpoint must not depend on the wheel
   rng = np.random.default_rng(0)
   a, b = _controller(), _controller()
   a.apply_angle_last = b.apply_angle_last = 0.0
+  err = float(np.interp(12.0, P.ANGLE_ERROR_MAX_BP, P.ANGLE_ERROR_MAX_V))
   for i in range(300):
-    desired = 60.0 * math.sin(i / 20.0)
+    desired = 20.0 * math.sin(i / 20.0)
+    wheel = float(np.clip(rng.normal(0.0, 10.0), -(err - 21.0), err - 21.0))
     a._update_angle(*_cc_cs(desired, 0.0, 12.0, True))
-    b._update_angle(*_cc_cs(desired, float(rng.normal(0.0, 15.0)), 12.0, True))
+    b._update_angle(*_cc_cs(desired, wheel, 12.0, True))
     assert a.apply_angle_last == b.apply_angle_last
 
 
-def test_wheel_moving_under_a_held_setpoint_does_not_move_the_limiter_state():
+def test_setpoint_returns_to_the_request_at_the_jerk_limit_after_the_clip_releases():
+  # wheel pushed away (clip binds), then let go: the setpoint walks back, it does not jump
   cc = _controller()
-  cc.apply_angle_last = 20.0
-  for i in range(100):
-    wheel = 20.0 + 15.0 * math.sin(i / 5.0)  # the wheel moves (clip binds at the peaks); the command holds at 20 deg
-    sent, _ = cc._update_angle(*_cc_cs(20.0, wheel, 20.0, True))
-    assert cc.apply_angle_last == 20.0
-    err = float(np.interp(20.0, P.ANGLE_ERROR_MAX_BP, P.ANGLE_ERROR_MAX_V))
-    assert sent == pytest.approx(float(np.clip(20.0, wheel - err, wheel + err)))
+  v = 20.0
+  err = float(np.interp(v, P.ANGLE_ERROR_MAX_BP, P.ANGLE_ERROR_MAX_V))
+  max_delta = get_max_angle_delta_vm(v, cc.VM, cc.params)
+  cc.apply_angle_last = 0.0
+  for _ in range(300):
+    pushed, _ = cc._update_angle(*_cc_cs(0.0, err + 5.0, v, True))
+  assert pushed == pytest.approx(5.0)  # held at the clip edge, wheel - err
+  back, _ = cc._update_angle(*_cc_cs(0.0, 0.0, v, True))
+  assert back == pytest.approx(5.0 - max_delta)
+
+
+def test_request_waits_at_the_wheel_while_the_wheel_is_past_the_accel_limit():
+  # lateral goes active with the wheel past the accel-limit angle: the limit is more than one jerk step away, so no
+  # setpoint is legal.  The frame holds the wheel with the request off, and the request starts once the wheel is inside.
+  cc = _controller()
+  v = 26.9
+  max_angle = get_max_angle_vm(v, cc.VM, cc.params)
+  max_delta = get_max_angle_delta_vm(v, cc.VM, cc.params)
+  for wheel in (max_angle + 20.0, max_angle + 5.0, max_angle + max_delta + 0.1):
+    sent, raw = cc._update_angle(*_cc_cs(0.0, wheel, v, True))
+    assert not cc.angle_steer_req
+    assert sent == wheel and raw == math.floor(-10.0 * wheel + 0.5)
+  wheel = max_angle + 0.5 * max_delta
+  cc._update_angle(*_cc_cs(0.0, wheel, v, True))  # the last value sent was the wheel further out: one more frame waits
+  assert not cc.angle_steer_req
+  sent, raw = cc._update_angle(*_cc_cs(0.0, wheel, v, True))
+  assert cc.angle_steer_req
+  assert sent == pytest.approx(wheel - max_delta)  # one jerk step in from the wheel, inside the accel limit
+  for _ in range(50):  # and it stays on from there
+    prev = sent
+    sent, _ = cc._update_angle(*_cc_cs(0.0, wheel, v, True))
+    assert cc.angle_steer_req and abs(sent - prev) <= max_delta + 1e-9 and abs(sent) <= max_angle + 1e-9
+
+
+def test_request_bit_follows_lat_active_otherwise():
+  cc = _controller()
+  cc._update_angle(*_cc_cs(3.0, 1.0, 20.0, True))
+  assert cc.angle_steer_req
+  cc._update_angle(*_cc_cs(3.0, 1.0, 20.0, False))
+  assert not cc.angle_steer_req
 
 
 def test_each_step_is_bounded_by_the_rate_limit():

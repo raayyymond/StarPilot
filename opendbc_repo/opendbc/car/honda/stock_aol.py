@@ -105,6 +105,8 @@ def qualified(cp, *, marked_only=False):
             safety.safetyModel == _HONDA_NIDEC and safety.safetyParam == expected)
   if fingerprint in CLASSIC_BOSCH and flags & _BOSCH and not flags & _BOSCH_RADARLESS:
     expected = int(bool(flags & _BOSCH_ALT_BRAKE))
+    if fingerprint == CAR.HONDA_ACCORD and flags & int(HondaFlags.EPS_ANGLE_LOOP_FW):
+      expected |= int(HondaSafetyFlags.ACCORD_ANGLE)
     if cp.openpilotLongitudinalControl:
       expected |= int(HondaSafetyFlags.BOSCH_LONG)
       if fingerprint == CAR.ACURA_RDX_3G:
