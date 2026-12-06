@@ -731,6 +731,22 @@ class TransportPauseFeedback:
       self.honda_cause_wait_ns = 0
     return native
 
+  @staticmethod
+  def _honda_health_ahead_of_mask(sm, cp, native):
+    """The 10 Hz health already says controls_allowed fell; the mask read after it in the same pandad cycle is not here yet.
+
+    Route 00000090 t=243.360, brake at 12.4 m/s: card read the new pandaStates with the previous cycle's
+    mask, still granting longitudinal, called the transport unhealthy and cleared the latch. The mask with
+    longitudinal dropped and the brake pedal both arrived within 10 ms. This is the same drop, so it gets the same wait.
+    """
+    from openpilot.starpilot.car.honda.aol import long_mask_proves_controls_denied
+    try:
+      return bool(long_mask_proves_controls_denied(cp) and native.requestedLongitudinal and
+                  0 < native.sourcePandaStatesMonoTime < int(sm.logMonoTime['pandaStates']) and
+                  not sm['pandaStates'][0].controlsAllowed)
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+      return False
+
   def _honda_cause_wait_lateral_current(self, sm, cp, cs, axis, now_ns, *, latched):
     """Hold lateral for one axis age while the cause of the panda's longitudinal drop is still on its way.
 
@@ -764,7 +780,7 @@ class TransportPauseFeedback:
       latched=latched, source_ns=source_ns, started=False, require_long_request=False)
     if native is None:
       return None
-    if native.longitudinalAllowed:
+    if native.longitudinalAllowed and not self._honda_health_ahead_of_mask(sm, cp, native):
       self.honda_cause_wait_ns = 0
       return None
     if opening and self.honda_cause_wait_ns:
