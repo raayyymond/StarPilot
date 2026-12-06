@@ -20,7 +20,12 @@ of it, and the vision lead itself while no CAN track answers to it. A slot is ma
 radard pairs them, to vision loosely. With neither, the logger's own first choice is the lead.
 
 Where radard's lead is vision and Array B alone (radar_array_b.py, the Accord) the logger is given no CAN tracks: the
-lead slots are the one that answers to the vision lead and the nearest measured or coasting slots in the path.
+lead slots are the one radard has as its lead (radarState's radarTrackId, TRACK_ID + slot), the one that answers to
+the vision lead, and the nearest measured or coasting slots in the path. Radard's own comes first: vision at range
+wavers, and a lead whose slot stops answering to it fell to the near period, went stale in the snapshot and was lost
+(four drives of 2026-12-05 replayed on their logged reads: 133 s moving without a radar lead). The next slot in the
+path beyond the leads is read at the `ahead` period, so what becomes the lead next is already a track in radard, and
+with no vision lead the path is read out to the radar's range instead of 120 m. Undriven.
 
 Array B ranges read about 1.5 m longer than the CAN track of the same car (1.3-1.7 m on 71/72). On the Accord's radar
 some object classes give their range from a point 5.8 m further on (array_b_object_class.py); a slot is matched by the
@@ -50,6 +55,7 @@ STAMP = ("kin_updated_ns", "lat_updated_ns", "age_updated_ns", "flags_updated_ns
 MS = 1_000_000
 #        range/speed  lateral  age    flags  quality      ms between reads, 0 = not read
 LEAD = (60 * MS, 250 * MS, 500 * MS, 300 * MS, 2000 * MS)
+AHEAD = (120 * MS, 500 * MS, 1000 * MS, 600 * MS, 4000 * MS)
 NEAR = (300 * MS, 800 * MS, 2000 * MS, 1500 * MS, 4000 * MS)
 FAR = (3000 * MS, 6000 * MS, 6000 * MS, 4000 * MS, 0)
 EMPTY = (3000 * MS, 0, 0, 0, 0)
@@ -69,6 +75,9 @@ UNFIT_COST = 4.0              # a track radard would refuse (not measured, or fl
 LANE_HALF_M = 2.5
 BESIDE_HALF_M = 4.5
 NO_LEAD_REACH_M = 120.0
+RADAR_REACH_M = 200.0         # no vision lead and no CAN tracks: the whole of what the radar lists
+TRACK_ID = 100                # radard's radarTrackId for slot 0 where its lead tracks are the slots (radar_array_b.py)
+CHOSEN_MAX_AGE_NS = 300 * MS
 LEAD_COUNT = 2
 GHOST = 0x0020
 #               range gate (m, share of range)   speed   lateral
@@ -175,6 +184,9 @@ class ReadOrder:
     self.vision_ns = 0
     self.now_ns = 0
     self.leads: list[int] = []    # the slots that answer to radard's lead, nearest first
+    self.chosen: tuple[int, ...] = ()   # the slots radard has as leadOne, leadTwo
+    self.chosen_ns = 0
+    self.ahead: int | None = None       # the next slot in the path beyond the leads
     self.unanswered = 0           # references no slot answers to
     self.lead_first = False       # the last read was a lead's range and speed
     self.failed = False
@@ -188,7 +200,7 @@ class ReadOrder:
     if not self.failed:
       cloudlog.exception("array_b_read_order: handed back to the logger")
     self.failed = True
-    self.leads = []
+    self.leads, self.ahead = [], None
     self.logger._select_priority_slots_locked = self.own_priority
     self.logger._next_read_task_locked = self.own_task
 
@@ -196,6 +208,17 @@ class ReadOrder:
     self.now_ns = max(self.now_ns, int(now_ns))
     if lead is not None:
       self.vision, self.vision_ns = lead, int(now_ns)
+
+  def observe_chosen(self, slots: tuple[int, ...] | None, now_ns: int) -> None:
+    """The slots radard's leads stand on, as radarState gave them; None when no new radarState came."""
+    if slots is not None:
+      self.chosen, self.chosen_ns = tuple(slots), int(now_ns)
+
+  def held_by_radard(self, cache) -> list[int]:
+    if self.now_ns - self.chosen_ns > CHOSEN_MAX_AGE_NS:
+      return []
+    return [s for s in self.chosen if 0 <= s < self.layout.NUM_SLOTS and cache[s]["X_raw"] > 0
+            and 0 < self.now_ns - cache[s]["kin_updated_ns"] <= MAX_KIN_AGE_S * 1e9]
 
   def wanted(self) -> tuple[float, float, float] | None:
     """The vision lead as (d, y, v_rel), while it is fresh and confident."""
@@ -227,8 +250,15 @@ class ReadOrder:
         leads.append(slot)
     unanswered = len(refs) - len(leads)
     reach = NO_LEAD_REACH_M if not refs else refs[-1][0] + max(SECOND_TRACK_M, LOOSE[1] * refs[-1][0])
+    self.ahead = None
     if not self.can_tracks:
-      leads += in_path(slots, reach, self.now_ns, leads, self.how)[:LEAD_COUNT - len(leads)]
+      if not refs:
+        reach = RADAR_REACH_M
+      held = self.held_by_radard(cache)
+      path = in_path(slots, RADAR_REACH_M, self.now_ns, (), self.how)
+      wanted = list(dict.fromkeys(held[:1] + leads + held[1:] + [s for s in path if cache[s]["X_raw"] / 128.0 < reach]))
+      leads = wanted[:LEAD_COUNT]
+      self.ahead = next((s for s in wanted[LEAD_COUNT:] + path if s not in leads), None)
     if not leads and not refs:
       self.leads, self.unanswered = own[:1], 0
       return own
@@ -248,6 +278,8 @@ class ReadOrder:
   def periods(self, slot: int, rec, reach: float) -> tuple[int, int, int, int, int]:
     if slot in self.leads:
       return LEAD
+    if slot == self.ahead:
+      return AHEAD
     if rec["X_raw"] == 0 and rec["Vx_raw"] == 0:
       return FREED if slot in self.logger.active_slots else EMPTY
     half = BESIDE_HALF_M if self.logger._is_moving_target_locked(rec) else LANE_HALF_M
@@ -263,7 +295,8 @@ class ReadOrder:
     logger._init_queued.clear()
     self.choose(self.own_priority())
     lead = self.wanted()
-    reach = NO_LEAD_REACH_M if lead is None else lead[0] + max(SECOND_TRACK_M, LOOSE[1] * lead[0])
+    no_lead_reach = NO_LEAD_REACH_M if self.can_tracks else RADAR_REACH_M
+    reach = no_lead_reach if lead is None else lead[0] + max(SECOND_TRACK_M, LOOSE[1] * lead[0])
     best = (-1.0, 0, KIN)
     for slot in range(self.layout.NUM_SLOTS):
       rec = logger.slot_cache[slot]
@@ -297,4 +330,4 @@ class ReadOrder:
   def state(self) -> dict:
     age = -1 if not self.vision_ns else int((self.now_ns - self.vision_ns) // MS)
     return dict(vision=None if self.vision is None else [round(v, 2) for v in self.vision], vision_age_ms=age,
-                lead_slots=list(self.leads), unanswered=self.unanswered, order_failed=self.failed)
+                lead_slots=list(self.leads), radard_slots=list(self.chosen), ahead_slot=self.ahead, unanswered=self.unanswered, order_failed=self.failed)

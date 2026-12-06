@@ -183,6 +183,27 @@ class ModelLead:
     self.sock = None
 
 
+class RadardLeads:
+  """The slots radard's two leads stand on, from radarState; None when no new one came. Reads only."""
+
+  def __init__(self):
+    import openpilot.cereal.messaging as messaging
+    from openpilot.starpilot.car.honda.array_b_read_order import TRACK_ID
+    self.recv, self.first = messaging.recv_one_or_none, TRACK_ID
+    self.sock = messaging.sub_sock("radarState", conflate=True)
+
+  def __call__(self) -> tuple[int, ...] | None:
+    msg = self.recv(self.sock)
+    if msg is None:
+      return None
+    leads = (msg.radarState.leadOne, msg.radarState.leadTwo)
+    return tuple(int(lead.radarTrackId) - self.first for lead in leads
+                 if lead.status and lead.radar and int(lead.radarTrackId) >= self.first)
+
+  def close(self) -> None:
+    self.sock = None
+
+
 def read_order(logger, how=None, can_tracks=True):
   """The reading order for a logger that keeps a slot table, or None (the logger then reads in its own order)."""
   try:
@@ -241,7 +262,8 @@ def radar_coasted(logger) -> None:
 class ArrayBRecorder:
   """The logger's card-facing surface, plus the candidate rotation and the give-up rule."""
 
-  def __init__(self, make_logger, bases: tuple[int, ...], lead_source=None, how=None, can_tracks=True):
+  def __init__(self, make_logger, bases: tuple[int, ...], lead_source=None, how=None, can_tracks=True, radard_leads=None):
+    self.radard_leads = radard_leads # () -> the slots radard's leads stand on, or None when nothing new
     self.can_tracks = can_tracks     # False where radard's lead is vision and Array B alone (radar_array_b.py)
     self.make_logger = make_logger   # base -> a started logger
     self.bases = bases
@@ -282,8 +304,16 @@ class ArrayBRecorder:
       except Exception:
         cloudlog.exception("array_b_recorder: vision lead failed")       # the order goes on from the CAN tracks alone
         self.lead_source = None
+    chosen = None
+    if self.radard_leads is not None:
+      try:
+        chosen = self.radard_leads()
+      except Exception:
+        cloudlog.exception("array_b_recorder: radard's leads failed")    # the order goes on from vision and the path
+        self.radard_leads = None
     with self.logger._lock:
       self.order.observe(lead, now_ns)
+      self.order.observe_chosen(chosen, now_ns)
 
   def _stop(self, reason: str) -> None:
     self.stopped = True
@@ -349,8 +379,9 @@ class ArrayBRecorder:
 
   def close(self) -> None:
     self.logger.close()
-    if hasattr(self.lead_source, "close"):
-      self.lead_source.close()
+    for source in (self.lead_source, self.radard_leads):
+      if hasattr(source, "close"):
+        source.close()
 
 
 def log_layout(layout: int | RawWindow, now_ns: int) -> None:
@@ -395,8 +426,15 @@ def build(CP, *, send_lock, pm, params) -> ArrayBRecorder | None:
       lead_source = None
     from openpilot.starpilot.car.honda import array_b_object_class
     from opendbc.car.honda.bosch_a_radar import BOSCH_A_RANGE_ONLY_CARS
+    can_tracks = CP.carFingerprint not in BOSCH_A_RANGE_ONLY_CARS
+    radard_leads = None
+    if not can_tracks:               # radard's lead tracks are the slots (radar_array_b.py): read the ones it holds
+      try:
+        radard_leads = RadardLeads()
+      except Exception:
+        cloudlog.exception("array_b_recorder: no radard leads")
     recorder = ArrayBRecorder(make_logger, bases, lead_source, array_b_object_class.reading(firmware),
-                              can_tracks=CP.carFingerprint not in BOSCH_A_RANGE_ONLY_CARS)
+                              can_tracks=can_tracks, radard_leads=radard_leads)
     if not recorder.logger.enabled:
       recorder.close()
       return None

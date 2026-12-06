@@ -638,3 +638,59 @@ def test_on_the_accord_a_track_the_radar_coasts_is_listed_while_its_read_is_fres
     assert listed(NOW + recorder.MAX_COASTED_READ_NS + 1_000_000) == []
   finally:
     built.close()
+
+
+def _on_accord(monkeypatch, lead, held):
+  built = _led_recorder(monkeypatch, lead)
+  built.radard_leads = lambda: held[0]
+  return built
+
+
+def test_the_slot_radard_holds_as_its_lead_stays_a_lead_slot_when_vision_stops_answering_to_it(monkeypatch):
+  lead, held = [(121.5, 0.0, 18.0, 0.95)], [None]
+  built = _on_accord(monkeypatch, lead, held)
+  try:
+    logger = built.logger
+    built.observe_can([], NOW, v_ego=20.0)
+    for slot, x_m in ((12, 120.0), (5, 150.0), (30, 185.0)):
+      _car(logger, slot, NOW, x_m=x_m, v_rel=-2.0)
+      _flags(logger, slot, NOW, 0xE040)
+    logger._select_priority_slots_locked()
+    assert built.order.leads == [12] and built.order.ahead == 5      # vision's car; the next one beyond it is kept read
+    held[0] = (12,)                                                  # radarState: leadOne is on slot 12
+    lead[0] = (150.0, 0.0, 10.0, 0.3)                                # vision wavers: unsure, and 8 m/s off
+    built.observe_can([], NOW, v_ego=20.0)
+    logger._select_priority_slots_locked()
+    assert built.order.leads[0] == 12 and built.order.periods(12, logger.slot_cache[12], 200.0) is order_mod.LEAD
+    assert built.order.periods(built.order.ahead, logger.slot_cache[built.order.ahead], 200.0) is order_mod.AHEAD
+    state = built.order.state()
+    assert state["radard_slots"] == [12] and state["ahead_slot"] == built.order.ahead
+    held[0] = None                                                   # radard stops publishing
+    later = NOW + order_mod.CHOSEN_MAX_AGE_NS + 1_000_000
+    built.observe_can([], later, v_ego=20.0)
+    assert built.order.held_by_radard(logger.slot_cache) == []       # an old radarState holds nothing
+  finally:
+    built.close()
+
+
+def test_with_no_vision_lead_the_accords_path_is_read_out_to_the_radars_range(monkeypatch):
+  built = _on_accord(monkeypatch, [None], [None])
+  try:
+    logger = built.logger
+    built.observe_can([], NOW, v_ego=30.0)
+    _car(logger, 7, NOW, x_m=170.0, v_rel=-3.0)                      # beyond the 120 m a car with CAN tracks reads to
+    _flags(logger, 7, NOW, 0xE040)
+    logger._select_priority_slots_locked()
+    assert built.order.leads == [7]
+  finally:
+    built.close()
+
+
+def test_radards_leads_are_its_array_b_tracks_only():
+  lead = lambda **kw: SimpleNamespace(**dict(dict(status=True, radar=True, radarTrackId=-1), **kw))
+  source = recorder.RadardLeads.__new__(recorder.RadardLeads)
+  source.first, source.sock = order_mod.TRACK_ID, None
+  msgs = [None, SimpleNamespace(radarState=SimpleNamespace(leadOne=lead(radarTrackId=112), leadTwo=lead(radar=False))),
+          SimpleNamespace(radarState=SimpleNamespace(leadOne=lead(radarTrackId=30), leadTwo=lead(radarTrackId=139, status=False)))]
+  source.recv = lambda sock: msgs.pop(0)
+  assert source() is None and source() == (12,) and source() == ()

@@ -33,12 +33,12 @@ import math
 import time
 
 from openpilot.common.realtime import DT_MDL
+from openpilot.starpilot.car.honda.array_b_read_order import TRACK_ID   # radarTrackId of slot 0; CAN objects use 0-63
 from openpilot.starpilot.car.honda.radar import (HONDA_BOSCH_A_LOW_SPEED_MIN_COUNT, XCP_ASSIST_KF_MAX_DT_S, XCP_ASSIST_KF_MIN_DT_S, XCP_ASSIST_MAX_STEP_DECEL_MPS2,
                                                  XCP_ASSIST_MAX_STEP_DV_CAP_MPS, XCP_ASSIST_MAX_STEP_DV_MPS, XCP_ASSIST_MIN_AGE,
                                                  BoschALeadPolicy, Track, get_RadarState_from_vision)
 from openpilot.starpilot.car.honda.radar_camera_witness import RADAR_TO_CAMERA
 
-TRACK_ID = 100       # radarTrackId of slot 0; the CAN objects use 0-63
 COAST_S = 1.0
 STEP_M = 3.0
 STEP_S = 0.5
