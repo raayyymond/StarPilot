@@ -13,7 +13,8 @@ replayed on these tracks over the four drives of that day (56 min) it left 133 s
 flipped radar/vision 316 times, openpilot's 57 s and 239, and openpilot's with the `kept` rule below 36 s and 85
 (range jumps over 3 m: 127, 181, 105; standstill upward steps: 43, 38, 20).
 
-Two rules make the slots tracks, one keeps the lead on its track, and two hold it to vision:
+Two rules make the slots tracks, one keeps the lead on its track, three hold it to vision, and one keeps far-class
+slots from standing in for it:
 
   unread   A slot missing from the snapshot (its read is over 200 ms old) stays for COAST_S at its last speed.
   stepped  A range that is not where the last read and its speed put it (another class of the same object reads
@@ -27,6 +28,14 @@ Two rules make the slots tracks, one keeps the lead on its track, and two hold i
            radard's own 5 m gate takes over. Stopped behind a car on routes 97 and 98 the radar's track read 3-4 m
            beyond the rear bumper while vision was within 0.1 m of it, and radard's gates all took it; in 98 the car
            crept to 1.7 m. Only the range is bounded: the track and its Doppler speed stay.
+  floored  Under 20 m, with vision sure of its lead, a radar lead that vision never vouched for (never within the
+           margin below), or one no longer read, is never nearer than vision's nearest range of the last 0.5 s less
+           max(2 m, 20%), unless its track came in from the side or vision itself came nearer: the cut-ins. On routes
+           97-9c a slot born far but sitting on the car, and a slot coasting on a stale speed, read 3-6 m short with
+           vision right; every reading that vision later came down to was exempt. A track vision agreed with keeps its
+           range when vision moves on to the car beyond (route 00000091 at 264 s, `kept`).
+  far      A slot in a far class (array_b_object_class) is no low-speed lead without vision: on routes 97-9c 27 of
+           the 29 such leads were returns the car later drove through, one braking at -1.75 m/s^2 with long on.
 
 The CAN tracks are still kept, as the feed gives them, for the adjacent-lane labels (radard reads them from
 RadarD.tracks); nothing that reaches long control reads them.
@@ -37,6 +46,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections import deque
 
 import numpy as np
 
@@ -56,6 +66,15 @@ BESIDE_FRACTION = 0.05
 BOUND_SEEN_M = (8.0, 20.0)       # vision's range ...
 BOUND_BEYOND_M = (0.5, 5.0)      # ... and how far beyond it a radar lead may read
 REFUSED = 0x1020     # low confidence (not a class on a firmware array_b_object_class knows) or ghost
+FAR_CLASSES = 0x0300           # TVA-A170 classes that give range from further on (array_b_object_class)
+FLOOR_SEEN_M = 20.0            # the floor holds under this vision range, as `bounded` does
+FLOOR_PROB = 0.9               # and only with the model this sure of its lead
+FLOOR_SHORT_M = 2.0            # a radar lead may read this much ...
+FLOOR_SHORT_FRACTION = 0.20    # ... or this share of the range nearer than vision (radar sits ~1.5 m short of it)
+FLOOR_LOW_S = 0.5              # vision's nearest range over this long: a vision range jumping out is never followed
+CUT_IN_S = 1.0                 # how far back a cut-in is looked for
+CUT_IN_DY_M = 1.5              # a track this far aside within CUT_IN_S came in from the side
+CUT_IN_SEEN_M = 3.0            # vision's own range falling this much within CUT_IN_S: it sees the nearer car too
 
 
 def usable(target: dict) -> bool:
@@ -78,6 +97,35 @@ def match_beside(v_ego: float, lead, tracks: dict[int, Track]):
   return match_vision_to_track(v_ego, lead, beside) if beside else None
 
 
+class ArrayTrack(Track):
+  """A slot's track: its class and where it stood sideways over the last CUT_IN_S."""
+
+  def __init__(self, *args):
+    super().__init__(*args)
+    self.far_class = False
+    self.vouched = False           # vision, sure and under FLOOR_SEEN_M, once put it within the floor's margin
+    self.sideways: deque[float] = deque(maxlen=round(CUT_IN_S / DT_MDL))
+
+  def potential_low_speed_lead(self, v_ego: float):
+    return not self.far_class and super().potential_low_speed_lead(v_ego)
+
+
+def floor_margin(seen: float) -> float:
+  return max(FLOOR_SHORT_M, FLOOR_SHORT_FRACTION * seen)
+
+
+def floored(lead: dict, model_lead, nearest_seen: float, track: ArrayTrack | None, cut_in: bool) -> dict:
+  """The radar lead's range, no nearer than vision's under 20 m allows. Its track and speed are left as they are."""
+  if not (lead.get('radar', False) and float(model_lead.prob) > FLOOR_PROB and nearest_seen < FLOOR_SEEN_M):
+    return lead
+  if track is not None and abs(track.dRel - (float(model_lead.x[0]) - RADAR_TO_CAMERA)) <= floor_margin(nearest_seen):
+    track.vouched = True
+  trusted = track is not None and track.vouched and track.direct
+  if not cut_in and not trusted:
+    lead['dRel'] = max(lead['dRel'], nearest_seen - floor_margin(nearest_seen))
+  return lead
+
+
 def bounded(lead: dict, model_lead, probability: float) -> dict:
   """The radar lead's range, no further than vision's under 20 m allows. Its track and speed are left as they are."""
   seen = float(model_lead.x[0]) - RADAR_TO_CAMERA
@@ -92,6 +140,7 @@ class ArrayBLeadPolicy(BoschALeadPolicy):
     self.array_tracks: dict[int, Track] = {}
     self.kept = [-1, -1]             # the track under each lead
     self.unagreed = [0, 0]           # cycles since vision last agreed with it
+    self.seen: deque[float | None] = deque(maxlen=round(CUT_IN_S / DT_MDL))   # vision's lead range, None when unsure
 
   def _snapshot(self, sm) -> tuple[dict | None, float]:
     """The logger's snapshot and its age in seconds, on the clock the parent reads it with."""
@@ -133,7 +182,7 @@ class ArrayBLeadPolicy(BoschALeadPolicy):
           continue                   # left unseen: it coasts where its speed puts it
         track = None                 # it stayed there: this is where the object is
       if track is None or track.xcp_slot_key != key:
-        track = self.array_tracks[identifier] = Track(identifier, v_lead, radar.kalman_params)
+        track = self.array_tracks[identifier] = ArrayTrack(identifier, v_lead, radar.kalman_params)
         track.xcp_slot_key, track.xcp_active, track.step_cycles = key, True, 0
         track.update(d, float(target["yRel_m"]), v_rel, v_lead, True, True)
       elif read_ns != track.xcp_last_kin_ts_ns:
@@ -149,6 +198,7 @@ class ArrayBLeadPolicy(BoschALeadPolicy):
         track.xcp_last_kin_ts_ns, track.xcp_v_lead = read_ns, v_lead
       track.step_cycles = track.xcp_hold_frames = track.direct_age = 0
       track.direct, track.last_direct_vrel = True, v_rel
+      track.far_class = bool(int(target.get("flags", 0)) & FAR_CLASSES)
       seen.add(identifier)
     for identifier, track in list(self.array_tracks.items()):
       if identifier in seen:
@@ -160,6 +210,8 @@ class ArrayBLeadPolicy(BoschALeadPolicy):
       track.update(track.dRel + track.vRel * DT_MDL, track.yRel, track.xcp_v_lead - ego, track.xcp_v_lead, False, False)
       track.direct = False
       track.direct_age += 1
+    for track in self.array_tracks.values():
+      track.sideways.append(track.yRel)
 
   @staticmethod
   def agrees(track: Track, lead, v_ego: float) -> bool:
@@ -188,4 +240,12 @@ class ArrayBLeadPolicy(BoschALeadPolicy):
       if chosen != self.kept[index]:
         self.kept[index], self.unagreed[index] = chosen, 0
       output.append(bounded(lead, model_leads[index], probability))
+    vision = model_leads[0]
+    seen = float(vision.x[0]) - RADAR_TO_CAMERA
+    self.seen.append(seen if float(vision.prob) > .5 else None)
+    nearest = min([s for s in list(self.seen)[-round(FLOOR_LOW_S / DT_MDL):] if s is not None] + [seen])
+    track = self.array_tracks.get(int(output[0].get('radarTrackId', -1)))
+    cut_in = (max((s for s in self.seen if s is not None), default=seen) - seen > CUT_IN_SEEN_M
+              or (track is not None and any(abs(y) > CUT_IN_DY_M for y in track.sideways)))
+    output[0] = floored(output[0], vision, nearest, track, cut_in)
     return tuple(output)

@@ -212,3 +212,40 @@ def test_unsure_vision_does_not_bound_the_radar_lead():
   drive.sure = 0.4
   lead = drive.step([slot(REAR, 7.0)], cycles=10)               # radard's low-speed lead: no vision to bound it by
   assert lead.radar and lead.dRel == pytest.approx(7.0, abs=0.01)
+
+
+def test_a_short_read_vision_never_vouched_for_is_floored():
+  drive = Drive(speed=2.0, seen=6.9, lead_speed=0.1)            # route 0000009b at 142.10 s: radar 1.8 m, vision 6.9 m
+  lead = drive.step([slot(15, 1.8)], cycles=10)
+  assert lead.radar and lead.radarTrackId == TRACK_ID + 15 and lead.dRel == pytest.approx(6.9 - 2.0, abs=0.01)
+  assert lead.vRel == pytest.approx(0.0)                        # the track and its speed stay
+
+
+def test_a_track_from_the_side_is_not_floored_until_it_has_been_in_the_path_a_while():
+  drive = Drive(speed=2.0, seen=6.9)
+  assert not drive.step([slot(15, 1.8, y=3.0)], cycles=10).radar
+  assert drive.step([slot(15, 1.8)]).dRel == pytest.approx(1.8, abs=0.01)                  # cutting in: as read
+  assert drive.step([slot(15, 1.8)], cycles=int(radar_array_b.CUT_IN_S / DT_MDL)).dRel == pytest.approx(4.9, abs=0.01)
+
+
+def test_a_track_is_not_floored_while_vision_itself_comes_nearer():
+  drive = Drive(speed=2.0, seen=12.0)
+  drive.step([], cycles=10)
+  drive.seen = 6.9                                              # vision finds the nearer car too
+  assert drive.step([slot(15, 3.0)]).dRel == pytest.approx(3.0, abs=0.01)
+  assert drive.step([slot(15, 3.0)], cycles=int(radar_array_b.CUT_IN_S / DT_MDL)).dRel == pytest.approx(4.9, abs=0.01)
+
+
+def test_a_vouched_track_is_floored_once_it_is_only_coasting():
+  drive = Drive(speed=3.0, seen=7.0, lead_speed=0.0)
+  assert drive.step([slot(15, 6.0, v_rel=-3.0)], cycles=2).dRel == pytest.approx(6.0, abs=0.2)
+  lead = drive.step([], cycles=15)                              # unread: it coasts on toward 3.7 m
+  assert lead.radar and lead.dRel == pytest.approx(5.0, abs=0.01)
+
+
+def test_no_vision_no_far_class_low_speed_lead():
+  drive = Drive(speed=2.0)
+  drive.sure = 0.3
+  assert not drive.step([slot(12, 4.0, flags=0xE240)], cycles=10).present   # route 0000009b at 865 s: driven through
+  lead = drive.step([slot(13, 4.0)], cycles=10)
+  assert lead.radar and lead.radarTrackId == TRACK_ID + 13 and lead.dRel == pytest.approx(4.0, abs=0.01)

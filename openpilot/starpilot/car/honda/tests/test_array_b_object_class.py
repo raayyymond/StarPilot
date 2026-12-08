@@ -67,7 +67,7 @@ def test_a_failing_translation_hands_the_targets_back_as_read(monkeypatch):
   built = helpers._accord_recorder(monkeypatch)
   try:
     logger = built.logger
-    monkeypatch.setattr(object_class, "translate", lambda how, target: 1 / 0)
+    monkeypatch.setattr(object_class, "translate", lambda *args: 1 / 0)
     _object(logger, 9, NOW, x_m=26.25, flags=LONG)
     helpers._can(logger, NOW, (20.0, 0.0, -1.0))
     for _ in range(2):
@@ -123,3 +123,59 @@ def test_a_steady_range_draws_no_extra_flag_reads():
   assert order_mod.stepped(seen, rec(34.1, 0.06))
   assert not order_mod.stepped(seen, rec(45.7, 1.5))                      # too long ago to say
   assert not order_mod.stepped((0, 0, 0), rec(45.7, 0.06)) and not order_mod.stepped(seen, rec(0.0, 0.06))
+
+
+def _read(t_s, rng, flags, v=0.0, rtid=7, age=111, slot=15):
+  return dict(slot=slot, radar_track_id=rtid, age=age, flags=flags, dRel_m=rng, vRel_mps=v, kin_updated_ns=int(t_s * 1e9))
+
+
+def _ahead(reads):
+  reference = object_class.FarReference(ACCORD)
+  return [reference.ahead(r) for r in reads]
+
+
+def test_a_class_change_with_the_range_running_on_keeps_the_slot_on_the_car():
+  # route 0000009b at 141.25-143.0 s (2026-12-07): slot 15 on the stopping car, raw range and our speed; the class
+  # turns long at 141.60 with the range unbroken. Moved back 5.8 m it read 0.5 m at 142.80 (vision 5.5) and the
+  # planner warned at 142.72.
+  trace = [(141.25, 10.3, 3.1, CAR), (141.45, 9.8, 2.9, CAR), (141.60, 8.8, 2.7, 0xE200), (141.75, 8.8, 2.4, 0xE200),
+           (141.95, 8.2, 2.2, 0xE200), (142.10, 7.9, 2.0, 0xE200), (142.30, 7.3, 1.7, 0xE200), (142.50, 6.8, 1.4, 0xE200),
+           (142.65, 6.4, 1.1, 0xE200), (142.80, 6.0, 0.7, 0xE200), (143.00, 5.3, 0.5, 0xE200)]
+  assert _ahead([_read(t, rng, flags, v=0.1 - ego) for t, rng, ego, flags in trace]) == [0.0] * len(trace)
+  assert object_class.range_ahead_m(ACCORD, 0xE200) == 5.8                 # the class alone would have moved it
+
+
+def test_a_slot_born_in_a_far_class_or_stepping_into_one_is_beyond():
+  assert _ahead([_read(10.0, 26.0, LONG), _read(10.06, 26.0, LONG)]) == [5.8, 5.8]
+  assert _ahead([_read(10.0, 20.0, CAR), _read(10.06, 25.8, LONG)]) == [0.0, 5.8]
+  # the flags come after the range: the step is read with the old class, the class a read later
+  assert _ahead([_read(10.0, 20.0, CAR), _read(10.06, 25.8, CAR), _read(10.36, 25.8, LONG)]) == [0.0, 0.0, 5.8]
+  late = [_read(10.06 + 0.1 * i, 25.8, CAR) for i in range(17)] + [_read(11.76, 25.8, LONG)]
+  assert _ahead([_read(10.0, 20.0, CAR)] + late)[-1] == 0.0                # the class turned too long after the step
+
+
+def test_a_step_back_or_a_near_class_puts_it_on_the_car():
+  assert _ahead([_read(10.0, 26.0, LONG), _read(10.06, 20.2, LONG)]) == [5.8, 0.0]
+  assert _ahead([_read(10.0, 26.0, LONG), _read(10.06, 26.0, CAR), _read(10.12, 26.0, LONG)]) == [5.8, 0.0, 0.0]
+
+
+def test_a_new_object_in_the_slot_starts_afresh():
+  assert _ahead([_read(10.0, 10.0, CAR), _read(10.06, 16.0, LONG, rtid=8)]) == [0.0, 5.8]          # new radar track id
+  assert _ahead([_read(10.0, 10.0, CAR, age=200), _read(10.06, 16.0, LONG, age=3)]) == [0.0, 5.8]  # its age went back
+  assert _ahead([_read(10.0, 10.0, CAR), _read(11.5, 16.0, LONG)]) == [0.0, 5.8]                   # unread for 1.5 s
+  assert _ahead([_read(10.0, 10.0, CAR, slot=3), _read(10.0, 16.0, LONG, slot=4)]) == [0.0, 5.8]  # each slot its own
+
+
+def test_the_logger_keeps_a_slot_on_the_car_through_a_class_change(monkeypatch):
+  built = helpers._accord_recorder(monkeypatch)
+  try:
+    logger = built.logger
+    _object(logger, 4, NOW, x_m=12.0, flags=CAR, v_rel=0.0)
+    with logger._lock:
+      logger._collect_targets_locked(NOW)
+    _object(logger, 4, NOW + 60_000_000, x_m=12.0, flags=LONG, v_rel=0.0)
+    with logger._lock:
+      _, _, targets, _ = logger._collect_targets_locked(NOW + 60_000_000)
+    assert targets[0]["dRel_m"] == 12.0 and targets[0]["range_ahead_m"] == 0.0 and targets[0]["flags_wire"] == LONG
+  finally:
+    built.close()
