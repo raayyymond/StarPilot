@@ -15,8 +15,8 @@ import math
 import pytest
 
 from openpilot.common.realtime import DT_MDL
-from openpilot.starpilot.longitudinal.force_stop import ForceStop, StopFrame, StopTune
-from openpilot.starpilot.longitudinal.force_stop_braking import STOP_RESERVE_M, distance_target, eligible
+from openpilot.starpilot.longitudinal.enhanced_stop import EnhancedStop, StopFrame, StopTune
+from openpilot.starpilot.longitudinal.enhanced_stop_braking import STOP_RESERVE_M, distance_target, eligible
 
 DELAY = .5
 LAG = .3
@@ -29,7 +29,7 @@ def cruise_floor(v):
 
 def rest_short_of_the_models_point(tune, entry_speed, *, start_m=150., receding=0.):
   """Metres between the car at rest and the point the model's path ended on when the car had 6 m left."""
-  stop, x, v, a, now = ForceStop(), 0., entry_speed, 0., 1_000_000_000
+  stop, x, v, a, now = EnhancedStop(), 0., entry_speed, 0., 1_000_000_000
   command, native, forced = 0., None, False
   point = start_m
   for _ in range(int(60 / DT_MDL)):

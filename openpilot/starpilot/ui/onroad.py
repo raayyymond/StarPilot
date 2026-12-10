@@ -142,6 +142,21 @@ def compact_edge_state(state: OnroadState) -> OnroadState:
   return state
 
 
+def render_large_half_borders(state: OnroadState, time_s: float, content: rl.Rectangle, frame_height: int, stroke: int = 30) -> None:
+  """The drive render's edge: tint each half like the C4 half borders. Upstream's camera composition moved its halves
+  into StatusEdge (7.1, 8dc8731698) and dropped this helper from onroad_border; the drive render keeps its plain edge."""
+  left, right = half_colors(state, time_s)
+  middle = int(content.x + content.width / 2)
+  for x, width, color in ((0, middle, left), (middle, int(content.x * 2 + content.width) - middle, right)):
+    if color is None:
+      continue
+    clip.begin_scissor_mode(x, 0, width, frame_height)
+    try:
+      rl.draw_rectangle_rounded_lines_ex(content, 0.12, 10, stroke, color)
+    finally:
+      clip.end_scissor_mode()
+
+
 class JetlinkRenderLayer(Protocol):
 
 

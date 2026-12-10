@@ -110,7 +110,7 @@ def run_stream(monkeypatch, session, lease):
   timer = threading.Timer(0.2, sup._stop.set)
   timer.start()
   try:
-    sup._stream(session, encoder, CarSource(), NS(lost=None, wifi_dbm=None, lease=None), 1 / 30)
+    sup._stream(session, encoder, CarSource(), NS(lost=None, wifi_dbm=None, wifi_signal=None, lease=None), 1 / 30)
   finally:
     sup._stop.set()
     timer.cancel()

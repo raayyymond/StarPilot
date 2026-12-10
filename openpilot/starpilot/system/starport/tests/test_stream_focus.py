@@ -60,6 +60,7 @@ class Source:
 class Watch:
   lost = None
   wifi_dbm = None
+  wifi_signal = None
   lease = None
 
 
