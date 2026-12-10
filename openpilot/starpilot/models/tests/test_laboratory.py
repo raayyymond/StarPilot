@@ -22,7 +22,7 @@ class LaboratoryTest(unittest.TestCase):
     self.parked = True
     self.gpu = False
     self.manifest = json.loads(CATALOG_PATH.read_text())
-    self.manifest['manifest_version'] = MANIFEST_VERSION
+    self.manifest["manifest_version"] = MANIFEST_VERSION
     self.payloads = {}
     for mid in ('gwm8223', 'sc23'):
       row = next(row for row in self.manifest['models'] if row['id'] == mid)

@@ -223,10 +223,14 @@ struct StarPilotCarState @0xf35cc4560bbf6ec2 {
   steeringLimitInfo @39 :StarPilotCarControl.SteeringLimitInfo;
   toyotaCruise @38 :ToyotaCruise;
   gmRegenGear @40 :Bool;
+  toyotaDashGap @41 :UInt8;  # 0 unavailable, 1 far, 2 medium, 3 close
+  toyotaRadarBrakeHold @42 :Bool;  # paired carState is in the brake-only Prius radar hold
   # Honda Bosch-A: the F0 STATUS nibble of each point of one radarTracks message (7 confirmed; 9 on route 34's
   # phantom lead). car.capnp's RadarPoint is upstream-owned, so card carries it here. Empty for other radars.
-  radarPointStatus @41 :List(RadarPointStatus);  # @39 and @40 are upstream's
-  radarTracksMonoTime @42 :UInt64;  # logMonoTime of that radarTracks message; 0 = no radar point status
+  # Fork fields. They were @41/@42 before upstream took those ordinals (2026-12-09 7.1 merge): logs recorded
+  # before it decode them as toyotaDashGap/toyotaRadarBrakeHold garbage.
+  radarPointStatus @43 :List(RadarPointStatus);  # @39 to @42 are upstream's
+  radarTracksMonoTime @44 :UInt64;  # logMonoTime of that radarTracks message; 0 = no radar point status
 
   struct RadarPointStatus {
     trackId @0 :UInt64;
@@ -291,10 +295,11 @@ struct StarPilotLongitudinalPlan @0xda96579883444c35 {
   forceStopEpisodeMonoTime @6 :UInt64;
   departureAlertKind @7 :UInt8; # 0: none, 1: green-light advisory, 2: lead departing
   departureAlertMonoTime @8 :UInt64; # Original advisory model-source timestamp, ns
-  # Fork fields. They were @5/@6 before upstream took those ordinals (2026-11-21 merge): logs recorded before it
-  # decode these two as forceStopBraking/forceStopEpisodeMonoTime garbage.
-  accelLimitMin @9 :Float32;  # m/s^2, the cruise accel floor in force this cycle (post profile/toggle overrides)
-  accelLimitMax @10 :Float32;  # m/s^2, the cruise accel ceiling in force this cycle
+  extraBoostMps2 @9 :Float32;
+  # Fork fields. They were @5/@6 before the 2026-11-21 merge and @9/@10 before the 2026-12-09 7.1 merge, when
+  # upstream took those ordinals: logs recorded before either decode them as upstream fields.
+  accelLimitMin @10 :Float32;  # m/s^2, the cruise accel floor in force this cycle (post profile/toggle overrides)
+  accelLimitMax @11 :Float32;  # m/s^2, the cruise accel ceiling in force this cycle
 }
 
 struct SlcState @0xa1680744031fdb2d {

@@ -20,6 +20,8 @@ DEFAULTS = {
   "dhcp_patience_s": 0.0,
   "own_handsfree": False,       # the comma keeps its own hands-free link to the adapter (AAWireless)
   "static_ip": False,           # join on a made-up address beside the adapter's own before asking its DHCP server
+  "ack_timeout_s": 0.0,
+  "phone_focus": False,
 }
 
 FINGERPRINT_KEYS = ("head_unit_make", "head_unit_model", "car_make", "car_model", "car_year")
@@ -52,7 +54,9 @@ RULES: list[dict] = [
    "tuning": {"phone_services": True, "reuse_wifi_join": True, "tcp_stops_with_rfcomm": True, "hfp_gate": True,
               "recycle_silent_link": True, "remember_wifi_channel": True, "remember_wifi_address": True,
               "setup_restarts": 2, "max_window": 30}},
-  {"id": "unofficial", "label": "Unofficial dongle", "match": {}, "tuning": {"bootstrap_experiments": True, "dhcp_patience_s": 6.0}},
+  {"id": "unofficial", "label": "Unofficial dongle", "match": {}, "tuning": {"bootstrap_experiments": True, "stay_while_projecting": True,
+                                                                     "dhcp_patience_s": 6.0, "ack_timeout_s": 6.0,
+                                                                     "phone_focus": True}},
 ]
 
 

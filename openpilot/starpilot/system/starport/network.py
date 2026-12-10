@@ -40,6 +40,7 @@ NM_SETTINGS_CONNECTION_IFACE = "org.freedesktop.NetworkManager.Settings.Connecti
 NM_IP4_CONFIG_IFACE = "org.freedesktop.NetworkManager.IP4Config"
 NM_WIRELESS_IFACE = "org.freedesktop.NetworkManager.Device.Wireless"
 NM_AP_IFACE = "org.freedesktop.NetworkManager.AccessPoint"
+NM_POWERSAVE_DISABLE = 2
 DEVICE_TYPE_WIFI = 2
 DEVICE_STATE_DISCONNECTED = 30
 DEVICE_STATE_PREPARE = 40
@@ -277,6 +278,7 @@ def connection_settings(credentials: WifiCredentials, interface: str, frequency:
     "ssid": ("ay", credentials.ssid.encode("utf-8")),
     "mode": ("s", "infrastructure"),
     "hidden": ("b", hidden or not credentials.bssid),  # projection networks are often hidden; harmless when broadcast
+    "powersave": ("u", NM_POWERSAVE_DISABLE),  # an idle link in power save misses the car's beacons and drops
   }
   if credentials.bssid:
     wireless["bssid"] = ("ay", bytes.fromhex(credentials.bssid.replace(":", "")))
@@ -734,15 +736,21 @@ class NetworkLease:
     except NetworkError as error:
       self.log("wifi_scan_request_failed", error=str(error))
 
-  def _frequency(self, path: str) -> int:
+  def _access_point(self, path: str) -> str:
     access_point = self._get(path, NM_WIRELESS_IFACE, "ActiveAccessPoint")
-    return int(self._get(access_point, NM_AP_IFACE, "Frequency")) if access_point and access_point != "/" else 0
+    return access_point if access_point and access_point != "/" else ""
+
+  def _frequency(self, path: str) -> int:
+    access_point = self._access_point(path)
+    return int(self._get(access_point, NM_AP_IFACE, "Frequency")) if access_point else 0
 
   def _radio(self) -> dict:
     """Channels at join time; a car and home Wi-Fi on different channels share the radio's airtime."""
     radio = {}
     try:
       radio["freq"] = self._frequency(self.device_path)
+      if access_point := self._access_point(self.device_path):
+        radio["signal"] = int(self._get(access_point, NM_AP_IFACE, "Strength"))
       if self.dedicated:
         for path, name in self._wifi_devices():
           if name == "wlan0":
@@ -1045,6 +1053,14 @@ class NetworkLease:
           self.log("wifi_stale_profile_removed")
       except NetworkError:
         continue
+
+  def signal(self) -> int | None:
+    """Signal strength (0-100) of the joined network as NetworkManager last saw it."""
+    with self._lock:
+      if not self.device_path:
+        return None
+      access_point = self._access_point(self.device_path)
+      return int(self._get(access_point, NM_AP_IFACE, "Strength")) if access_point else None
 
   def still_connected(self) -> bool:
     with self._lock:

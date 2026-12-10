@@ -66,6 +66,11 @@ def test_ottocast_tuning_applies_only_when_chosen():
             tuning["hfp_gate"], tuning["remember_wifi_channel"], tuning["setup_restarts"]) == (0.0, 0, False, False, False, False, 0)
 
 
+def test_only_unofficial_dongles_get_phone_focus():
+  assert car_profiles.tuning(config(car_profile_override="unofficial"))["phone_focus"]
+  assert not car_profiles.tuning(config(car_profile_override="default"))["phone_focus"]
+
+
 def test_leaving_the_adapter_setup_clears_the_adapter_model(sup):
   sup.config["car_type"] = "adapter"
   sup.config.update(receiver_address=ADAPTER, receiver_name="AAWireless", companion_address="car",
@@ -329,6 +334,12 @@ def test_unofficial_dongle_turns_on_the_handshake_experiments_only_when_chosen()
     assert car_profiles.tuning(other)["bootstrap_experiments"] is False
 
 
+def test_only_the_unofficial_dongle_waits_longer_for_video_acks():
+  assert car_profiles.tuning(config(car_profile_override="unofficial"))["ack_timeout_s"] == 6.0
+  for other in (config(), config(car_profile_override="default"), config(car_profile_override="aawireless")):
+    assert car_profiles.tuning(other)["ack_timeout_s"] == 0.0
+
+
 @pytest.mark.parametrize("profile, expected", [("aawireless", "Waiting for the adapter to finish starting up"),
                                                ("default", "Connect your paired car in Galaxy Bluetooth first")])
 def test_an_adapter_without_hands_free_yet_waits_or_asks_for_the_car(sup, profile, expected):
@@ -341,3 +352,8 @@ def test_an_adapter_without_hands_free_yet_waits_or_asks_for_the_car(sup, profil
   with pytest.raises(RuntimeError, match=expected):
     sup._attempt(None)
   bluez.connect_device.assert_not_called()
+
+
+def test_unofficial_dongle_keeps_projecting_after_the_drive():
+  # These dongles drop hands-free after Wi-Fi setup; without this the session is cut every 60 s offroad.
+  assert car_profiles.tuning(config(car_profile_override="unofficial"))["stay_while_projecting"] is True
