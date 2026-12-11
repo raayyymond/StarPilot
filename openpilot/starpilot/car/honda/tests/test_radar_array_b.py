@@ -249,3 +249,73 @@ def test_no_vision_no_far_class_low_speed_lead():
   assert not drive.step([slot(12, 4.0, flags=0xE240)], cycles=10).present   # route 0000009b at 865 s: driven through
   lead = drive.step([slot(13, 4.0)], cycles=10)
   assert lead.radar and lead.radarTrackId == TRACK_ID + 13 and lead.dRel == pytest.approx(4.0, abs=0.01)
+
+
+def pulling_away(drive, rear_v_rel, second, cycles):
+  """Route 000000a3 at 68783 s: the car ahead pulls away from the stop; its rear slot opens, a second return stays."""
+  lead = None
+  for _ in range(cycles):
+    drive.seen += (drive.lead_speed - drive.speed) * DT_MDL
+    lead = drive.step([slot(REAR, drive.seen, v_rel=rear_v_rel), second])
+  return lead
+
+
+def test_a_coasting_stopped_return_vision_says_is_moving_does_not_take_the_low_speed_lead():
+  drive = Drive()
+  drive.step([slot(REAR, SEEN), slot(SECOND, 4.9)], cycles=20)   # stopped behind it: both returns read 0 m/s
+  drive.speed, drive.lead_speed = 0.5, 1.8
+  lead = pulling_away(drive, 1.3, slot(SECOND, 4.9, v_rel=-0.5, coasted=True), cycles=30)   # the rear opens past it
+  assert drive.seen > 4.9 + 0.5
+  assert lead.radar and lead.radarTrackId == TRACK_ID + REAR and lead.vLead == pytest.approx(1.8, abs=0.1)
+  assert TRACK_ID + SECOND in drive.policy.array_tracks, 'hidden from the choice, still a track'
+
+
+def test_a_measured_stopped_return_keeps_radards_low_speed_override():
+  drive = Drive()
+  drive.step([slot(REAR, SEEN), slot(SECOND, 4.9)], cycles=20)
+  drive.speed, drive.lead_speed = 0.5, 1.8
+  lead = pulling_away(drive, 1.3, slot(SECOND, 4.9, v_rel=-0.5), cycles=30)   # its Doppler is measured: it stands
+  assert lead.radarTrackId == TRACK_ID + SECOND and lead.modelProb == 0.0
+
+
+def test_unsure_vision_leaves_radards_low_speed_override_as_it_was():
+  drive = Drive()
+  drive.step([slot(REAR, SEEN), slot(SECOND, 4.9)], cycles=20)
+  drive.sure, drive.speed, drive.lead_speed = 0.8, 0.5, 1.8
+  lead = pulling_away(drive, 1.3, slot(SECOND, 4.9, v_rel=-0.5, coasted=True), cycles=30)
+  assert lead.radarTrackId == TRACK_ID + SECOND and lead.modelProb == 0.0
+
+
+def test_a_coasting_track_stays_the_lead_when_vision_jumps_to_the_car_beyond():
+  # Route 000000a3 at 68019 s: creeping behind a car at 6 m, vision jumped from 7.5 to 17 m (to the car beyond).
+  drive = Drive(speed=0.7, seen=6.6, lead_speed=0.7)
+  assert drive.step([slot(REAR, 6.6)], cycles=20).radarTrackId == TRACK_ID + REAR
+  drive.lead_speed = 1.7
+  for seen in (12.7, 16.7):                                   # 6-10 m out, in 0.15 s each
+    drive.seen = seen
+    lead = drive.step([slot(REAR, 6.6, v_rel=-0.7, coasted=True)], cycles=3)
+    assert lead.radar and lead.radarTrackId == TRACK_ID + REAR
+
+
+def test_a_stopped_track_nearer_than_vision_still_takes_the_low_speed_lead():
+  drive = Drive(speed=3.0, seen=12.0, lead_speed=3.0)
+  lead = drive.step([slot(AHEAD, 12.0), slot(SECOND, 5.0, v_rel=-3.0, coasted=True)], cycles=10)   # 7 m nearer: another car
+  assert lead.radar and lead.radarTrackId == TRACK_ID + SECOND and lead.vLead == pytest.approx(0.0, abs=0.05)
+
+
+def test_a_coasted_lead_slot_vision_says_is_pulling_away_is_left_for_vision():
+  # Route 000000a3 at 68706 s: the lead's slot coasted at -0.1 m/s and closed to 3.4 m; vision had it at 7 m, 2-3.8 m/s.
+  drive = Drive(speed=3.0, seen=6.0, lead_speed=3.0)
+  assert drive.step([slot(REAR, 6.0)], cycles=10).radarTrackId == TRACK_ID + REAR
+  drive.lead_speed = 2.5
+  lead = drive.step([slot(REAR, 6.0, v_rel=-3.1, coasted=True)], cycles=5)
+  assert lead.present and not lead.radar and lead.vLead == pytest.approx(2.5, abs=0.05)
+  drive.lead_speed = 3.0
+  lead = drive.step([slot(REAR, 6.0)], cycles=2)                # measured again, and vision agrees
+  assert lead.radar and lead.radarTrackId == TRACK_ID + REAR
+
+
+def test_at_speed_a_measured_track_off_visions_speed_stays_the_lead():
+  drive = Drive(speed=9.3, seen=7.0, lead_speed=9.9)            # route a3 at 68202 s: Doppler 8.6 m/s, vision 9.9
+  lead = drive.step([slot(REAR, 7.0, v_rel=-0.7)], cycles=10)
+  assert lead.radar and lead.radarTrackId == TRACK_ID + REAR and lead.vLead == pytest.approx(8.6, abs=0.05)

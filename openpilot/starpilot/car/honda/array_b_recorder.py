@@ -243,6 +243,9 @@ def radar_coasted(logger) -> None:
   The logger lists measured tracks only. The radar coasts a stopped car for seconds at a time (route
   00000091--6e8bf2537b, 2026-12-05: the lead's slot at the stoplight, 2.7 s), and where radard's lead stands on these
   slots alone (radar_array_b.py) that is a lead lost at standstill. Their read must be as fresh as a measured one.
+  They stay marked `coasted`: the radar holds their speed and moves their range by it (route 000000a3, 2026-12-10: the
+  lead's slot coasted at the speed it last had while the car ahead pulled away), so radar_array_b knows it is not
+  a measured speed.
   """
   if not hasattr(logger, "_build_assist_payload"):
     return
@@ -250,7 +253,7 @@ def radar_coasted(logger) -> None:
 
   def payload(now_ns: int, targets: list[dict]) -> dict:
     try:
-      targets = [dict(t, stage="measured") if t.get("stage") == "coasting" and
+      targets = [dict(t, stage="measured", coasted=True) if t.get("stage") == "coasting" and
                  0 < now_ns - int(t.get("kin_updated_ns") or 0) <= MAX_COASTED_READ_NS else t for t in targets]
     except Exception:
       cloudlog.exception("array_b_recorder: coasted tracks left out")

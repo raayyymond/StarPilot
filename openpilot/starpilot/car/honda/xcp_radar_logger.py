@@ -1234,6 +1234,7 @@ class XcpRadarLogger:
           "lat_valid": True,
           "trust_accel": t["trust_accel"],
           "op_track_id": t.get("op_track_id"),
+          "coasted": bool(t.get("coasted", False)),  # array_b_recorder.radar_coasted: the radar holds its speed
         }
         shm_targets.append(entry)
         op_tid = t.get("op_track_id")

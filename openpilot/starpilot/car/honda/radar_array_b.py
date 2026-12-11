@@ -13,7 +13,7 @@ replayed on these tracks over the four drives of that day (56 min) it left 133 s
 flipped radar/vision 316 times, openpilot's 57 s and 239, and openpilot's with the `kept` rule below 36 s and 85
 (range jumps over 3 m: 127, 181, 105; standstill upward steps: 43, 38, 20).
 
-Two rules make the slots tracks, one keeps the lead on its track, three hold it to vision, and one keeps far-class
+Two rules make the slots tracks, one keeps the lead on its track, four hold it to vision, and one keeps far-class
 slots from standing in for it:
 
   unread   A slot missing from the snapshot (its read is over 200 ms old) stays for COAST_S at its last speed.
@@ -36,6 +36,15 @@ slots from standing in for it:
            range when vision moves on to the car beyond (route 00000091 at 264 s, `kept`).
   far      A slot in a far class (array_b_object_class) is no low-speed lead without vision: on routes 97-9c 27 of
            the 29 such leads were returns the car later drove through, one braking at -1.75 m/s^2 with long on.
+  speed    Under SPEED_V_EGO_MPS, with vision sure of its lead, steady (its range within SPEED_STEADY_M over
+           FLOOR_LOW_S) and under 20 m, a track the radar is not measuring (it coasts it, array_b_recorder.
+           radar_coasted, or it is unread) whose speed is more than SPEED_DV_MPS from vision's lead and whose range
+           is within SPEED_NEAR_M of vision's is not chosen for the lead, nor kept. On route 000000a3 (2026-12-10)
+           a car pulling away from a stop braked the Accord twice: the lead's slot coasted at the speed it last had
+           and closed to 3.4 m (-2.27 m/s^2), and a second return off the same car, coasting stopped, took the
+           low-speed override at 4.8 m (-0.60). Vision read 1.4-3.8 m/s. A measured Doppler speed, a jumping
+           vision range (route a3 at 68019 s: 7.5 to 17 m past a car at 6 m) or speed above SPEED_V_EGO_MPS leave
+           radard's rules as they were.
 
 The CAN tracks are still kept, as the feed gives them, for the adjacent-lane labels (radard reads them from
 RadarD.tracks); nothing that reaches long control reads them.
@@ -75,6 +84,10 @@ FLOOR_LOW_S = 0.5              # vision's nearest range over this long: a vision
 CUT_IN_S = 1.0                 # how far back a cut-in is looked for
 CUT_IN_DY_M = 1.5              # a track this far aside within CUT_IN_S came in from the side
 CUT_IN_SEEN_M = 3.0            # vision's own range falling this much within CUT_IN_S: it sees the nearer car too
+SPEED_DV_MPS = 1.0             # a track this far off vision's lead speed is not that lead (route a3: 1.3-3.9 m/s)
+SPEED_V_EGO_MPS = 4.0          # radard's V_EGO_STATIONARY: where its low-speed override takes a stopped track
+SPEED_STEADY_M = 2.0           # vision's range spread over FLOOR_LOW_S: more and it moved to another car
+SPEED_NEAR_M = 3.0             # a coasting track this much nearer than vision is another car (route a3: 2.7 m at most)
 
 
 def usable(target: dict) -> bool:
@@ -103,6 +116,7 @@ class ArrayTrack(Track):
   def __init__(self, *args):
     super().__init__(*args)
     self.far_class = False
+    self.coasted = False           # the radar is holding this slot's speed (array_b_recorder.radar_coasted)
     self.vouched = False           # vision, sure and under FLOOR_SEEN_M, once put it within the floor's margin
     self.sideways: deque[float] = deque(maxlen=round(CUT_IN_S / DT_MDL))
 
@@ -199,6 +213,7 @@ class ArrayBLeadPolicy(BoschALeadPolicy):
       track.step_cycles = track.xcp_hold_frames = track.direct_age = 0
       track.direct, track.last_direct_vrel = True, v_rel
       track.far_class = bool(int(target.get("flags", 0)) & FAR_CLASSES)
+      track.coasted = bool(target.get("coasted", False))
       seen.add(identifier)
     for identifier, track in list(self.array_tracks.items()):
       if identifier in seen:
@@ -220,17 +235,32 @@ class ArrayBLeadPolicy(BoschALeadPolicy):
     return (abs(track.dRel - seen) < max(0.25 * seen, 5.0) and abs(track.yRel + float(lead.y[0])) < KEEP_DY_M
             and (abs(track.vRel + v_ego - float(lead.v[0])) < 10 or v_ego + track.vRel > 3))
 
+  def contradicted(self, vision, v_ego: float, model_v_ego: float) -> set[int]:
+    """The `speed` rule: tracks vision, sure and near, says are not its lead by their speed."""
+    seen = float(vision.x[0]) - RADAR_TO_CAMERA
+    if not (v_ego < SPEED_V_EGO_MPS and float(vision.prob) > FLOOR_PROB and seen < FLOOR_SEEN_M):
+      return set()
+    recent = list(self.seen)[-round(FLOOR_LOW_S / DT_MDL):] + [seen]
+    if None in recent or max(recent) - min(recent) > SPEED_STEADY_M:
+      return set()
+    vision_v = v_ego + float(vision.v[0]) - model_v_ego
+    return {identifier for identifier, track in self.array_tracks.items()
+            if (track.coasted or not track.direct) and abs(track.vLead - vision_v) > SPEED_DV_MPS and
+            abs(track.dRel - seen) <= SPEED_NEAR_M}
+
   def leads(self, sm, radar, model_v_ego):
     from openpilot.selfdrive.controls.radard import get_lead
     self.tracks = self.array_tracks            # update_tracks points it at the CAN tracks again next cycle
     model_leads = sm['modelV2'].leadsV3
+    hidden = self.contradicted(model_leads[0], radar.v_ego, model_v_ego)
     output = []
     for index in range(2):
       probability = float(radar.lead_prob_filters[index].x)
-      lead = get_lead(radar.v_ego, radar.ready, self.array_tracks, model_leads[index], model_v_ego, probability,
+      tracks = {k: t for k, t in self.array_tracks.items() if k not in hidden} if index == 0 and hidden else self.array_tracks
+      lead = get_lead(radar.v_ego, radar.ready, tracks, model_leads[index], model_v_ego, probability,
                       low_speed_override=index == 0, match=match_beside)
       chosen = int(lead['radarTrackId']) if lead.get('present', False) and lead.get('radar', False) else -1
-      held = self.array_tracks.get(self.kept[index])
+      held = tracks.get(self.kept[index])
       if held is not None:
         agreed = probability > .5 and self.agrees(held, model_leads[index], radar.v_ego)
         self.unagreed[index] = 0 if agreed else self.unagreed[index] + 1
