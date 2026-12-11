@@ -5,8 +5,10 @@ blinking turn-signal arrows at the side edges, a speed / set-speed readout at th
 Acceleration bar: a vertical track hugging the left edge, zero at its middle, accelerating up, braking down. Only while
 carControl.longActive is it coloured: the fill is the planner's target (longitudinalPlan.aTarget; the 100 Hz
 carControl.actuators.accel adds the long PID on measured aEgo and jitters, so it is only the fallback while the plan is
-unseen or older than PLAN_MAX_AGE_NS), green accelerating, neutral below zero, red while braking (target below
-BRAKE_ACCEL, or the brake pedal). The scale is fixed: +/-ACCEL_RANGE at the bar's ends, engaged or not, with a line
+unseen or older than PLAN_MAX_AGE_NS), green accelerating, neutral below zero, red while braking: the brake pedal, or
+on a car that publishes its controller's brake decision (Honda Bosch longitudinal: starpilotCarState.brakeLights, the
+ACC_CONTROL brake request) that decision, else a target below BRAKE_ACCEL. The Accord coasts down to -0.45 m/s^2 at
+speed before it brakes, so there the target's sign is not the brake. The scale is fixed: +/-ACCEL_RANGE at the bar's ends, engaged or not, with a line
 at zero and no other graduations. While
 longActive a tick marks each of the planner's published cruise limits (starpilotLongitudinalPlan.accelLimitMin/Max,
 the floor and ceiling the StarPilot profile toggles and overrides leave in force) and moves along the bar as they
@@ -131,6 +133,7 @@ class AccelReading:
   actual: float | None
   long_active: bool
   brake_pressed: bool
+  brake_applied: bool | None = None   # the controller's brake decision; None where the car does not publish one
 
 
 @dataclass(frozen=True)
@@ -245,11 +248,23 @@ def _current(sm, name: str, now_ns: int | None, max_age_ns: int):
   return sm[name]
 
 
-def read_accel(sm, now_ns: int | None = None) -> AccelReading | None:
+def publishes_brake_decision(car_params) -> bool:
+  """The car's controller publishes its brake decision in starpilotCarState.brakeLights (card.bosch_brake_lights)."""
+  if car_params is None:
+    return False
+  try:
+    from opendbc.car.honda.bosch_longitudinal import qualified
+    return bool(qualified(car_params))
+  except Exception:
+    return False
+
+
+def read_accel(sm, now_ns: int | None = None, car_params=None) -> AccelReading | None:
   """The planner's target and measured accel from the SubMaster; None before carState has been seen.
 
   The setpoint is longitudinalPlan.aTarget while longActive (carControl.actuators.accel while the plan is unseen or
-  stale) and 0.0 otherwise: the plan's accel is not shown while openpilot is not commanding.
+  stale) and 0.0 otherwise: the plan's accel is not shown while openpilot is not commanding. brake_applied is the
+  controller's brake decision while longActive on a car that publishes it, None otherwise or while it is stale.
   """
   seen = sm.seen
   if not seen['carState']:
@@ -266,7 +281,15 @@ def read_accel(sm, now_ns: int | None = None) -> AccelReading | None:
       except (AttributeError, KeyError, TypeError):
         target = None
       desired = target if target is not None else _finite(control.actuators.accel)
-  return AccelReading(desired, _finite(car_state.aEgo), long_active, bool(car_state.brakePressed))
+  brake_applied = None
+  if long_active and publishes_brake_decision(car_params):
+    try:
+      companion = _current(sm, 'starpilotCarState', now_ns, PLAN_MAX_AGE_NS)
+    except (AttributeError, KeyError, TypeError):
+      companion = None
+    if companion is not None:
+      brake_applied = bool(getattr(companion, 'brakeLights', False))
+  return AccelReading(desired, _finite(car_state.aEgo), long_active, bool(car_state.brakePressed), brake_applied)
 
 
 def read_limits(sm, now_ns: int | None = None) -> AccelLimits | None:
@@ -446,7 +469,11 @@ def braking(reading: AccelReading | None, was_braking: bool = False) -> bool:
     return False
   if reading.brake_pressed:
     return True
-  if not reading.long_active or reading.desired is None:
+  if not reading.long_active:
+    return False
+  if reading.brake_applied is not None:
+    return reading.brake_applied
+  if reading.desired is None:
     return False
   return reading.desired < (BRAKE_RELEASE if was_braking else BRAKE_ACCEL)
 
@@ -546,7 +573,7 @@ class BirdsEyeHud:
     sm, car_params = self.source()
     geometry = self.geometry(height)
     now_ns = time.monotonic_ns()
-    self._draw_accel(geometry, read_accel(sm, now_ns), read_limits(sm, now_ns), height)
+    self._draw_accel(geometry, read_accel(sm, now_ns, car_params), read_limits(sm, now_ns), height)
     self._draw_torque(sm, car_params, width, height)
     self._draw_signals(sm, width, height, geometry.strip)
     self._draw_readout(sm, width, height, geometry.strip)

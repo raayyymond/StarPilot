@@ -63,7 +63,7 @@ class FakeSM:
 
 
 def sm(*, desired=0.0, actual=0.0, long_active=True, brake=False, plan=None, limits=None, left=False, right=False,
-       v_ego=None, v_cruise=255.0, cruise=True):
+       v_ego=None, v_cruise=255.0, cruise=True, brake_lights=None):
   """plan=None: no longitudinalPlan, so the bar falls back to the actuators' accel (`desired`)."""
   car_state = SimpleNamespace(aEgo=actual, brakePressed=brake, leftBlinker=left, rightBlinker=right,
                               vCruise=v_cruise, vCruiseCluster=v_cruise,
@@ -76,6 +76,8 @@ def sm(*, desired=0.0, actual=0.0, long_active=True, brake=False, plan=None, lim
     messages['longitudinalPlan'] = SimpleNamespace(accels=[plan], aTarget=plan)
   if limits is not None:
     messages['starpilotLongitudinalPlan'] = SimpleNamespace(accelLimitMin=limits[0], accelLimitMax=limits[1])
+  if brake_lights is not None:
+    messages['starpilotCarState'] = SimpleNamespace(brakeLights=brake_lights, trafficModeEnabled=False)
   return FakeSM(**messages)
 
 
@@ -148,6 +150,61 @@ def test_braking(reading, expected):
 def test_braking_hysteresis():
   assert braking(AccelReading(-0.18, 0, True, False), was_braking=True)
   assert not braking(AccelReading(-0.18, 0, True, False), was_braking=False)
+
+
+def accord_params():
+  from opendbc.car.honda.values import CAR, HondaFlags
+  return SimpleNamespace(brand='honda', carFingerprint=CAR.HONDA_ACCORD, flags=int(HondaFlags.BOSCH),
+                         openpilotLongitudinalControl=True, passive=False, dashcamOnly=False, notCar=False)
+
+
+def test_publishes_brake_decision_only_on_honda_bosch_longitudinal():
+  assert hud_module.publishes_brake_decision(accord_params())
+  stock_long = accord_params()
+  stock_long.openpilotLongitudinalControl = False
+  assert not hud_module.publishes_brake_decision(stock_long)
+  assert not hud_module.publishes_brake_decision(SimpleNamespace(brand='toyota'))
+  assert not hud_module.publishes_brake_decision(None)
+
+
+@pytest.mark.parametrize('brake_lights', [True, False])
+def test_reading_carries_the_controllers_brake_decision(brake_lights):
+  reading = read_accel(sm(plan=-0.3, brake_lights=brake_lights), car_params=accord_params())
+  assert reading.brake_applied is brake_lights
+  assert read_accel(sm(plan=-0.3, brake_lights=brake_lights)).brake_applied is None, 'no CarParams: not trusted'
+  assert read_accel(sm(plan=-0.3, brake_lights=brake_lights, long_active=False),
+                    car_params=accord_params()).brake_applied is None, 'not commanding'
+
+
+def test_stale_brake_decision_falls_back_to_the_target():
+  messages = sm(plan=-0.3, brake_lights=False)
+  messages.recv_time = {'starpilotCarState': 10.0}
+  assert read_accel(messages, now_ns=int(10.5e9), car_params=accord_params()).brake_applied is False
+  assert read_accel(messages, now_ns=int(11.2e9), car_params=accord_params()).brake_applied is None, 'older than 1 s'
+
+
+@pytest.mark.parametrize('desired, applied, expected', [
+  (-0.3, False, False),   # the Accord's coast band: the plan decelerates, the car does not brake
+  (-0.1, True, True),     # the controller braking (stopping, crawl thresholds) shows even on a small target
+  (0.5, False, False),
+])
+def test_braking_is_the_controllers_decision_where_published(desired, applied, expected):
+  assert braking(AccelReading(desired, 0.0, True, False, applied)) is expected
+  assert braking(AccelReading(desired, 0.0, True, False, applied), was_braking=True) is expected, 'no target hysteresis'
+  assert braking(AccelReading(desired, 0.0, True, True, applied)), 'the pedal always is'
+
+
+def test_accord_coast_is_not_red_on_screen():
+  g = accel_geometry(LOGICAL_720P[1])
+  view, rl, _ = hud(lambda: (sm(plan=-0.3, brake_lights=False), accord_params()))
+  view.render(*LOGICAL_720P)
+  assert accel_fills(rl, g)[0][-1][:3] == hud_module.NEUTRAL
+  view, rl, _ = hud(lambda: (sm(plan=-0.3, brake_lights=True), accord_params()))
+  view.render(*LOGICAL_720P)
+  assert accel_fills(rl, g)[0][-1][:3] == RED
+  view, rl, _ = hud(lambda: (sm(plan=-0.3), None))
+  view.render(*LOGICAL_720P)
+  assert accel_fills(rl, g)[0][-1][:3] == RED, 'a car that does not publish keeps the target rule'
 
 
 def test_fill_is_coloured_only_while_engaged():

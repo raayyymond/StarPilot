@@ -101,6 +101,17 @@ def alpha_long_requested(params, *, is_release: bool, openpilot_enabled: bool = 
   return openpilot_enabled and not is_release and params.get_bool("AlphaLongitudinalEnabled")
 
 
+def bosch_brake_lights(owner) -> bool | None:
+  """The Honda Bosch controller's last brake decision (ACC_CONTROL BRAKE_REQUEST / BRAKE_LIGHTS), None elsewhere.
+
+  The car brakes on its own thresholds (bosch_brake_force_thresholds: a coast band down to -0.45 m/s^2 at speed), so
+  the plan's sign does not say whether it brakes. Every starpilotCarState card sends carries it, so the latest is right."""
+  if getattr(getattr(owner, 'CP', None), 'brand', None) != 'honda':
+    return None
+  bosch = getattr(getattr(getattr(owner, 'CI', None), 'CC', None), 'bosch_longitudinal', None)
+  return None if bosch is None else bool(bosch.bosch_braking)
+
+
 class Car:
   CI: CarInterfaceBase
   RI: RadarInterfaceBase
@@ -1253,6 +1264,10 @@ class Car:
         companion = feedback_companion
       except Exception:
         self.learning_feedback_publication = None
+    if bosch_brake_lights(self) is not None:
+      if companion is None:
+        companion = messaging.new_message('starpilotCarState', valid=bool(cs_send.valid), logMonoTime=int(cs_send.logMonoTime))
+      companion.starpilotCarState.sourceCarStateMonoTime = int(cs_send.logMonoTime)
     if self.CP.brand == 'mazda':
       from openpilot.starpilot.car.mazda.dashboard import compose
       companion = compose(self.CP, self.CI.CS, CS, companion, car_state_stamp=int(cs_send.logMonoTime))
@@ -1263,6 +1278,8 @@ class Car:
       # radard reads the latest starpilotCarState: every one card sends carries the latest radar point statuses
       from openpilot.starpilot.car.honda import radar_point_status
       radar_point_status.write(companion.starpilotCarState, *self.radar_point_status)
+    if companion is not None and (brake_lights := bosch_brake_lights(self)) is not None:
+      companion.starpilotCarState.brakeLights = brake_lights
     self.car_gps_publisher.update(self.CI.CS, self.pm, companion)
     self.pm.send('carState', cs_send)
     if getattr(self, 'learning_stamp_observer', None) is not None:
@@ -1373,6 +1390,8 @@ class Car:
         self.radar_point_status = (int(tracks_msg.logMonoTime), dict(statuses))
         status_msg = messaging.new_message('starpilotCarState', valid=bool(tracks_msg.valid))
         radar_point_status.write(status_msg.starpilotCarState, *self.radar_point_status)
+        if (brake_lights := bosch_brake_lights(self)) is not None:
+          status_msg.starpilotCarState.brakeLights = brake_lights
         self.pm.send('starpilotCarState', status_msg)
       if getattr(self, "xcp_radar_logger", None) is not None:
         self.xcp_radar_logger.observe_radar_tracks(RD, time.monotonic_ns())
