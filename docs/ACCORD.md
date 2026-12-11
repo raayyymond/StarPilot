@@ -20,6 +20,15 @@ the source of truth if they drift.
 - Rate limit 250 deg/s (2.5 deg/frame); lateral accel and jerk limits 3.589.
 - Actuator delay 0.15 s (model value; lagd learns the rest).
 
+## Angle setpoint lead (`latcontrol_angle.py`, `AccordSetpointLead`, 2026-12-10, undriven)
+
+- Measured setpoint-to-wheel lag (route 000000a7) is ~0.15 s below 12 m/s, ~0.47 s at 12-17.5, ~0.2 s on
+  the highway, but the model gets one delay. The setpoint leads by `ACCORD_LEAD_T(v) * rate`, plus 0.14 deg
+  the way it is moving against EPS friction. The carcontroller's limits still apply after it.
+- `angleState.steeringAngleDesiredDeg` stays the pre-lead angle; `carControl.actuators.steeringAngleDeg` is led.
+- Check on the next drive (5+ min hands-off at 10-18 m/s): desired-to-wheel lag at 12-17.5 m/s under 0.25 s,
+  spread across speeds under 0.1 s, no new ring or grind.
+
 ## Bosch longitudinal (`bosch_longitudinal.py`)
 
 - Gas and brake gains are per-speed tables (`SpeedTable`, Accord only; other Bosch cars keep the single
