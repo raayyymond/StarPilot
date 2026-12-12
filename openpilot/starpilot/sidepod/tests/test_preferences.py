@@ -1,6 +1,7 @@
 """Strict saved side-pod owner; malformed bytes never activate and are never rewritten."""
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -120,3 +121,12 @@ def test_encode_refuses_invalid():
               Preferences(pods=(("a", PodEntry("up")),)), Preferences(enabled=1)):
     with pytest.raises(ValueError):
       encode(bad)
+
+
+_CORPUS = json.loads((Path(__file__).parent / "prefs_corpus.json").read_text())
+
+
+@pytest.mark.parametrize("case", _CORPUS, ids=[c["name"] for c in _CORPUS])
+def test_shared_corpus(case):
+  """The same documents are judged by podlinkd's C++ parser in test_podlinkd_review_fixes.py: the two must agree."""
+  assert (decode(case["doc"].encode()) is not None) == case["valid"], case["name"]

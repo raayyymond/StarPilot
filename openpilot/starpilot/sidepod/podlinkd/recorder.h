@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -41,6 +42,9 @@ class Recorder {
     uint64_t before_keyframe(int slot) const { return before_key_[slot].load(); }
     uint64_t write_errors() const { return write_errors_.load(); }
 
+    using Status = RecStatus;   // what PodLinkState publishes about the recording of one pod (types.h)
+    Status status(int slot) const;
+
  private:
     struct Ring;
     struct CamFile;
@@ -70,12 +74,23 @@ class Recorder {
     uint64_t route_seen_ = 0;
     std::string route_, root_;
     int target_seg_ = -1;
+    std::atomic<int> target_seg_snapshot_{-1};
     std::string target_dir_;
     std::atomic<bool> target_valid_{false};
     std::atomic<uint8_t> kf_[kMaxPods];
     std::atomic<bool> gone_[kMaxPods];
     std::atomic<uint64_t> before_key_[kMaxPods];
     std::atomic<uint64_t> write_errors_{0};
+    // disk-error back-off per camera (writer thread only, except the counters)
+    struct Fail { int64_t next_try = 0, backoff = 0, last_log = 0; uint64_t suppressed = 0; };
+    Fail fail_[kMaxPods * 2];
+    std::atomic<uint32_t> queue_peak_[kMaxPods];
+    std::atomic<uint64_t> dropped_[kMaxPods], partial_[kMaxPods], backoff_skipped_[kMaxPods], disk_errors_[kMaxPods];
+    std::atomic<int64_t> backoff_until_[kMaxPods * 2];
+    mutable std::mutex smu_;               // st_dir_, st_file_ (written by the writer thread, read by the publisher)
+    std::string st_dir_;
+    std::string st_file_[kMaxPods * 2];
+    void disk_failed(int slot, int cam, const char* what, int err, int64_t t);
     std::atomic<int64_t> last_kf_req_[kMaxPods * 2];
     FILE* index_ = nullptr;
 };

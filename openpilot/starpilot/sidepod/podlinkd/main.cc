@@ -3,7 +3,7 @@
 // podLinkState / podFrame / podDetections / podLanes / podImu / podEncodeIdx and records the pod video.
 //
 //   podlinkd [--transport usb | --transport unix:/prefix[,unix:/prefix2]] [--record-dir DIR] [--log-root DIR]
-//            [--calibration-dir DIR] [--no-realtime] [--fault-write-delay-ms N]
+//            [--check-prefs FILE (judge a preferences document, print valid|invalid, exit)] [--calibration-dir DIR] [--no-realtime] [--fault-write-delay-ms N]
 //
 // Threads: main (settings, discovery, 2 Hz podLinkState), one link thread per pod (which owns that pod's transport
 // event thread), one recorder (disk) thread.
@@ -46,6 +46,7 @@ bool parse_args(int argc, char** argv, Options* o) {
         else if (a == "--calibration-dir") { if (!val(&o->calibration_dir)) return false; }
         else if (a == "--fault-write-delay-ms") { if (!val(&v)) return false; o->test_write_delay_ms = atoi(v.c_str()); }
         else if (a == "--no-realtime") o->realtime = false;
+        else if (a == "--check-prefs") { if (!val(&o->check_prefs)) return false; }
         else { fprintf(stderr, "podlinkd: unknown argument %s\n", a.c_str()); return false; }
     }
     return true;
@@ -69,6 +70,19 @@ std::vector<std::string> split_unix(const std::string& t) {
 int main(int argc, char** argv) {
     Options opt;
     if (!parse_args(argc, argv, &opt)) return 2;
+    if (!opt.check_prefs.empty()) {   // test hook: judge one preferences document with the daemon's own parser; prints valid / invalid
+        FILE* f = fopen(opt.check_prefs.c_str(), "rb");
+        if (!f) return 2;
+        std::string raw;
+        char buf[4096];
+        size_t k;
+        while ((k = fread(buf, 1, sizeof buf, f)) > 0) raw.append(buf, k);
+        fclose(f);
+        Prefs p;
+        const bool ok = parse_prefs(raw, &p);
+        printf("%s\n", ok ? "valid" : "invalid");
+        return ok ? 0 : 1;
+    }
     if (opt.log_root.empty()) opt.log_root = Path::log_root();
     const bool use_usb = opt.transport == "usb";
     std::vector<std::string> prefixes;
@@ -87,6 +101,7 @@ int main(int argc, char** argv) {
     sigaction(SIGTERM, &sa, nullptr);
     sigaction(SIGINT, &sa, nullptr);
     signal(SIGPIPE, SIG_IGN);
+    signal(SIGXFSZ, SIG_IGN);   // a file size limit (or quota) must come back as a write error, not kill the daemon
 
     Publisher pub;
     Recorder rec(opt, pub);

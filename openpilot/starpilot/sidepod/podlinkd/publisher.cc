@@ -76,13 +76,15 @@ int64_t Publisher::frame(Scratch& s, int slot, uint8_t side, const pl_frame_meta
                 m.setTxNs(u64(tm.to_comma(static_cast<int64_t>(tx_pod))));
                 if (mid_pod) m.setMidExposureNs(u64(tm.to_comma(mid_pod)));
             }
+            m.setMidExposureValid(tm.ok && mid_pod != 0);
             m.setRxNs(u64(rx));
             m.setExposureUs(fm.exposure_us);
             m.setGain(static_cast<float>(fm.gain_q8) / 256.0f);
             m.setWidth(fm.width);
             m.setHeight(fm.height);
             m.setSyncState(sync_enum(tm.state()));
-            m.setSyncBoundNs(tm.bound());
+            m.setSyncBoundNs(tm.bound(std::min<int64_t>({static_cast<int64_t>(fm.t_sof_ns), static_cast<int64_t>(fm.t_isp_ns),
+                                                         static_cast<int64_t>(tx_pod), mid_pod ? mid_pod : INT64_MAX})));
         },
         [&](cereal::Event::Builder& e, uint64_t t) { e.getPodFrame().setPubNs(t); });
 }
@@ -113,7 +115,8 @@ int64_t Publisher::detections(Scratch& s, int slot, uint8_t side, const pl::List
             }
             m.setRxNs(u64(rx));
             m.setSyncState(sync_enum(tm.state()));
-            m.setSyncBoundNs(tm.bound());
+            m.setSyncBoundNs(tm.bound(std::min<int64_t>({static_cast<int64_t>(v.h.t_sof_ns), static_cast<int64_t>(v.h.t_done_ns),
+                                                         static_cast<int64_t>(tx_pod), mid_valid ? mid_pod : INT64_MAX})));
             auto list = m.initDetections(v.h.count);
             for (unsigned i = 0; i < v.h.count; i++) {
                 const pl_det d = pl::det_at(v, i);
@@ -157,7 +160,8 @@ int64_t Publisher::lanes(Scratch& s, int slot, uint8_t side, const pl::ListView&
             }
             m.setRxNs(u64(rx));
             m.setSyncState(sync_enum(tm.state()));
-            m.setSyncBoundNs(tm.bound());
+            m.setSyncBoundNs(tm.bound(std::min<int64_t>({static_cast<int64_t>(v.h.t_sof_ns), static_cast<int64_t>(v.h.t_done_ns),
+                                                         static_cast<int64_t>(tx_pod), mid_valid ? mid_pod : INT64_MAX})));
             auto list = m.initLines(v.h.count);
             pl::LaneIter it(v);
             pl_lane_line l;
@@ -207,7 +211,10 @@ int64_t Publisher::imu(Scratch& s, int slot, uint8_t side, const pl::ImuView& v,
             }
             m.setRxNs(u64(rx));
             m.setSyncState(sync_enum(tm.state()));
-            m.setSyncBoundNs(tm.bound());
+            // IMU sample times: the oldest sample, the INT1 stamp and the transmit stamp; tm.extra_bound_ns carries the IMU clock's own term
+            int64_t oldest = std::min<int64_t>(static_cast<int64_t>(v.h.t_int_ns), static_cast<int64_t>(tx_pod));
+            if (conv && v.h.count) oldest = std::min(oldest, sample_pod_ns[0]);
+            m.setSyncBoundNs(conv ? tm.bound(oldest) : UINT64_MAX);   // unconverted (no sample times): the convention of custom.capnp
             const unsigned n = v.h.count;
             const double gscale = (v.h.gyro_fs <= 4 ? kGyroDpsPerLsb[v.h.gyro_fs] : 0.0) * kDeg2Rad;
             const double ascale = (v.h.accel_fs <= 3 ? kAccelMgPerLsb[v.h.accel_fs] : 0.0) * 9.80665e-3;
@@ -259,7 +266,7 @@ int64_t Publisher::encode_idx(Scratch& s, const AuInfo& a, bool written, int32_t
             m.setRxNs(a.rx_ns);
             m.setWrittenNs(written ? u64(written_ns) : 0);
             m.setSyncState(sync_enum(a.sync_state));
-            m.setSyncBoundNs(a.bound);
+            m.setSyncBoundNs(a.converted ? a.bound : UINT64_MAX);
         },
         [&](cereal::Event::Builder& e, uint64_t t) { e.getPodEncodeIdx().setPubNs(t); });
 }
@@ -298,6 +305,29 @@ int64_t Publisher::link_state(Scratch& s, const PodSnapshot* snaps, int n, int64
                 o.setFaultBits(p.fault_bits);
                 o.setAppliedConfigSeq(p.applied_seq);
                 o.setConfigStatus(p.config_status);
+                o.setConfigBadOffset(p.config_bad_offset);
+                o.setProtocolMismatch(p.proto_mismatch);
+                o.setDaemonProtoVersion(p.daemon_proto);
+                {
+                    auto ec = o.initEffectiveConfig();
+                    ec.setValid(p.have_effective);
+                    if (p.have_effective) {
+                        const pl_config& c = p.effective;
+                        ec.setConfigSeq(c.config_seq); ec.setMode(c.mode); ec.setStreams(c.streams); ec.setMlCamMask(c.ml_cam_mask);
+                        ec.setMlEvery(c.ml_every); ec.setCamFps(c.cam_fps); ec.setVideoCodec(c.video_codec);
+                        auto kb = ec.initVideoKbps(2);
+                        kb.set(0, c.video_kbps[0]); kb.set(1, c.video_kbps[1]);
+                        ec.setDetConf(c.det_conf); ec.setDetMax(c.det_max); ec.setImuOdrHz(c.imu_odr_hz);
+                        ec.setImuBatchMs(c.imu_batch_ms); ec.setHostTimeoutMs(c.host_timeout_ms); ec.setSide(c.side);
+                    }
+                    auto rc = o.initRecording();
+                    rc.setActive(p.rec.recording); rc.setSegment(p.rec.segment); rc.setDirectory(p.rec.directory);
+                    auto fl = rc.initFiles(2);
+                    fl.set(0, p.rec.files[0]); fl.set(1, p.rec.files[1]);
+                    rc.setQueueDepth(p.rec.queue_depth); rc.setQueuePeak(p.rec.queue_peak); rc.setDropped(p.rec.dropped);
+                    rc.setDiskErrors(p.rec.disk_errors); rc.setPartialWrites(p.rec.partial_writes);
+                    rc.setBackoffSkipped(p.rec.backoff_skipped); rc.setBackingOff(p.rec.backing_off);
+                }
                 o.setRecoveryStep(static_cast<cereal::PodLinkState::Pod::RecoveryStep>(p.recovery));
                 o.setLinkUpCount(p.link_up_count);
                 o.setLastRxNs(u64(static_cast<int64_t>(p.last_rx_ns)));
@@ -384,6 +414,7 @@ int64_t Publisher::link_state(Scratch& s, const PodSnapshot* snaps, int n, int64
                     so.setMeasuredHz(q.hz);
                     auto t = so.initTotal(); t.setP50Ns(q.total[0]); t.setP95Ns(q.total[1]); t.setP99Ns(q.total[2]); t.setMaxNs(q.total[3]);
                     auto l = so.initLink(); l.setP50Ns(q.link[0]); l.setP95Ns(q.link[1]); l.setP99Ns(q.link[2]); l.setMaxNs(q.link[3]);
+                    so.setTotalValid(q.total_valid); so.setLinkValid(q.link_valid);
                     so.setSofJitterStdNs(q.sof_std); so.setSofJitterMaxNs(q.sof_max);
                     so.setRxJitterStdNs(q.rx_std); so.setRxJitterMaxNs(q.rx_max);
                 }

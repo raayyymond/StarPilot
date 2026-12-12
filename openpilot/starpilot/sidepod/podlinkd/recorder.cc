@@ -49,13 +49,15 @@ struct Recorder::Ring {
 
 struct Recorder::CamFile {
     int fd = -1, seg = -1, dir = -1;   // dir: index into dirs_
-    uint64_t pos = 0;
+    std::string dir_path;              // the directory the file is in: route AND segment (the number alone repeats across routes)
+    uint64_t pos = 0;                  // end of the last unit written completely
     uint8_t codec = 0;
     bool bad = false;                  // a write failed: wait for the next keyframe to open a fresh file
 };
 
 struct Recorder::DirLock {
     int seg = -1, fd = -1, refs = 0;
+    std::string path;                  // identity of the lock: full directory path, so route changes never alias
 };
 
 Recorder::Recorder(const Options& opt, Publisher& pub)
@@ -65,6 +67,9 @@ Recorder::Recorder(const Options& opt, Publisher& pub)
         kf_[i] = 0;
         gone_[i] = false;
         before_key_[i] = 0;
+        queue_peak_[i] = 0;
+        dropped_[i] = partial_[i] = backoff_skipped_[i] = disk_errors_[i] = 0;
+        backoff_until_[i * 2] = backoff_until_[i * 2 + 1] = 0;
         last_kf_req_[i * 2] = 0;
         last_kf_req_[i * 2 + 1] = 0;
     }
@@ -80,6 +85,7 @@ void Recorder::start() {
         mkdir(opt_.record_dir.c_str(), 0775);
         target_dir_ = opt_.record_dir;
         target_seg_ = 0;
+        target_seg_snapshot_ = 0;
         target_valid_ = true;
         index_ = fopen((opt_.record_dir + "/pod_index.csv").c_str(), "a");
     } else {
@@ -125,11 +131,11 @@ Recorder::Submit Recorder::submit(int slot, const AuInfo& info, const uint8_t* d
     if (!target_valid_.load(std::memory_order_relaxed)) return Submit::NoTarget;
     Ring& r = *ring_[slot];
     const uint32_t eh = r.ehead.load(std::memory_order_relaxed);
-    if (eh - r.etail.load(std::memory_order_acquire) >= kRingEntries || len > kRingBytes / 2) return Submit::Full;
+    if (eh - r.etail.load(std::memory_order_acquire) >= kRingEntries || len > kRingBytes / 2) { dropped_[slot]++; return Submit::Full; }
     uint64_t pos = r.bhead.load(std::memory_order_relaxed);
     size_t off = static_cast<size_t>(pos % kRingBytes);
     if (off + len > kRingBytes) { pos += kRingBytes - off; off = 0; }   // an entry is contiguous: skip the tail of the ring
-    if (pos + len - r.btail.load(std::memory_order_acquire) > kRingBytes) return Submit::Full;
+    if (pos + len - r.btail.load(std::memory_order_acquire) > kRingBytes) { dropped_[slot]++; return Submit::Full; }
     memcpy(r.buf.get() + off, data, len);
     Ring::Entry& e = r.ent[eh % kRingEntries];
     e.info = info;
@@ -138,6 +144,8 @@ Recorder::Submit Recorder::submit(int slot, const AuInfo& info, const uint8_t* d
     e.off = static_cast<uint32_t>(off);
     r.bhead.store(pos + len, std::memory_order_release);
     r.ehead.store(eh + 1, std::memory_order_release);
+    const uint32_t depth = eh + 1 - r.etail.load(std::memory_order_acquire);
+    if (depth > queue_peak_[slot].load(std::memory_order_relaxed)) queue_peak_[slot].store(depth, std::memory_order_relaxed);   // one producer per ring
     uint64_t one = 1;
     if (write(efd_, &one, sizeof one) < 0) {}
     return Submit::Queued;
@@ -191,9 +199,12 @@ void Recorder::on_route_change() {
     if (!opt_.record_dir.empty()) return;   // bench mode ignores the route
     route_ = route;
     target_seg_ = -1;
+    target_seg_snapshot_ = -1;
     target_dir_.clear();
     target_valid_ = false;
-    if (route_.empty()) { close_all(); return; }
+    close_all();   // the old route's files and directory locks go now; a new route never inherits them
+    { std::lock_guard<std::mutex> lk(smu_); st_dir_.clear(); }
+    if (route_.empty()) return;
     if (ifd_ >= 0 && !root_.empty()) inotify_add_watch(ifd_, root_.c_str(), IN_CREATE | IN_MOVED_TO | IN_ONLYDIR);  // no-op if watched
     scan_target();
 }
@@ -234,15 +245,21 @@ void Recorder::note_segment(int seg, const std::string& dir) {
     struct stat st;
     if (stat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return;
     target_seg_ = seg;
+    target_seg_snapshot_ = seg;
     target_dir_ = dir;
     target_valid_ = true;
+    {
+        std::lock_guard<std::mutex> lk(smu_);
+        const size_t slash = dir.rfind('/');
+        st_dir_ = slash == std::string::npos ? dir : dir.substr(slash + 1);
+    }
     for (int s = 0; s < kMaxPods; s++) kf_[s] |= 3;   // every camera: switch within one GOP at the latest
 }
 
 bool Recorder::open_cam(int slot, CamFile& c, const AuInfo& info) {
     // directory lock: shared, so the deleter's LOCK_EX | LOCK_NB fails while a file of ours is open in it
     int di = -1;
-    for (int i = 0; i < 6; i++) if (dirs_[i].refs > 0 && dirs_[i].seg == target_seg_) di = i;
+    for (int i = 0; i < 6; i++) if (dirs_[i].refs > 0 && dirs_[i].path == target_dir_) di = i;
     if (di < 0) {
         for (int i = 0; i < 6 && di < 0; i++) if (dirs_[i].refs == 0) di = i;
         if (di < 0) return false;
@@ -251,18 +268,22 @@ bool Recorder::open_cam(int slot, CamFile& c, const AuInfo& info) {
         if (flock(fd, LOCK_SH | LOCK_NB) != 0) { ::close(fd); return false; }   // the deleter holds it right now
         dirs_[di].seg = target_seg_;
         dirs_[di].fd = fd;
+        dirs_[di].path = target_dir_;
     }
     char name[40];
     snprintf(name, sizeof name, "pod_%s.%s", info.name, info.codec == PL_CODEC_H264 ? "h264" : "hevc");
     const int fd = openat(dirs_[di].fd, name, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
     if (fd < 0) {
-        if (dirs_[di].refs == 0) { ::close(dirs_[di].fd); dirs_[di].fd = -1; dirs_[di].seg = -1; }
+        const int e = errno;
+        if (dirs_[di].refs == 0) { ::close(dirs_[di].fd); dirs_[di] = DirLock(); }
+        errno = e;
         return false;
     }
     struct stat st;
     c.pos = fstat(fd, &st) == 0 ? static_cast<uint64_t>(st.st_size) : 0;   // a restarted daemon appends
     c.fd = fd;
     c.seg = target_seg_;
+    c.dir_path = target_dir_;
     c.dir = di;
     c.codec = info.codec;
     c.bad = false;
@@ -280,6 +301,46 @@ void Recorder::close_cam(CamFile& c) {
     c = CamFile();
 }
 
+// A failed open or write: count it, log it at most once per 30 s (with the number suppressed), and back off before the
+// next try (1 s, doubling to 30 s) so a full disk is not hammered at every keyframe of both cameras.
+void Recorder::disk_failed(int slot, int cam, const char* what, int err, int64_t t) {
+    write_errors_++;
+    disk_errors_[slot]++;
+    Fail& f = fail_[slot * 2 + (cam & 1)];
+    f.backoff = f.backoff ? std::min<int64_t>(f.backoff * 2, 30000000000ll) : 1000000000ll;
+    f.next_try = t + f.backoff;
+    backoff_until_[slot * 2 + (cam & 1)] = f.next_try;
+    if (f.last_log == 0 || t - f.last_log >= 30000000000ll) {
+        LOGE("podlinkd: %s of pod %d camera %d failed: %s (%llu similar errors not logged; retrying in %lld s)", what, slot, cam, strerror(err),
+             static_cast<unsigned long long>(f.suppressed), static_cast<long long>(f.backoff / 1000000000ll));
+        f.last_log = t;
+        f.suppressed = 0;
+    } else {
+        f.suppressed++;
+    }
+}
+
+Recorder::Status Recorder::status(int slot) const {
+    Status s;
+    s.recording = target_valid_.load();
+    s.segment = s.recording ? target_seg_snapshot_.load() : -1;
+    const Ring& r = *ring_[slot];
+    s.queue_depth = r.ehead.load(std::memory_order_acquire) - r.etail.load(std::memory_order_acquire);
+    s.queue_peak = queue_peak_[slot].load();
+    s.dropped = dropped_[slot].load();
+    s.disk_errors = disk_errors_[slot].load();
+    s.partial_writes = partial_[slot].load();
+    s.backoff_skipped = backoff_skipped_[slot].load();
+    const int64_t t = now_ns();
+    s.backing_off = t < backoff_until_[slot * 2].load() || t < backoff_until_[slot * 2 + 1].load();
+    {
+        std::lock_guard<std::mutex> lk(smu_);
+        strncpy(s.directory, st_dir_.c_str(), sizeof s.directory - 1);
+        for (int c = 0; c < 2; c++) strncpy(s.files[c], st_file_[slot * 2 + c].c_str(), sizeof s.files[c] - 1);
+    }
+    return s;
+}
+
 void Recorder::close_all() {
     for (int i = 0; i < kMaxPods * 2; i++) close_cam(cams_[i]);
 }
@@ -291,14 +352,27 @@ void Recorder::process(int slot, const AuInfo& info, const uint8_t* data, size_t
     uint64_t offset = 0;
     int seg = -1;
     if (target_valid_) {
-        const bool stale = c.fd < 0 || c.seg != target_seg_ || c.codec != info.codec;
+        const int ci = slot * 2 + (info.cam & 1);
+        const int64_t t_now = now_ns();
+        const bool stale = c.fd < 0 || c.dir_path != target_dir_ || c.codec != info.codec;
         if (stale && key) {
             close_cam(c);
-            if (!open_cam(slot, c, info)) { write_errors_++; request_key(slot, info.cam & 1); }
+            if (t_now < fail_[ci].next_try) {
+                backoff_skipped_[slot]++;              // a disk error is being waited out: no open at this keyframe
+            } else if (open_cam(slot, c, info)) {
+                std::lock_guard<std::mutex> lk(smu_);
+                char name[40];
+                snprintf(name, sizeof name, "pod_%s.%s", info.name, info.codec == PL_CODEC_H264 ? "h264" : "hevc");
+                st_file_[ci] = name;
+            } else {
+                disk_failed(slot, info.cam & 1, "opening the recording file", errno, t_now);
+                std::lock_guard<std::mutex> lk(smu_);
+                st_file_[ci].clear();
+            }
         }
         if (c.fd < 0 || c.bad) {
             before_key_[slot]++;                       // nothing to write into: wait for a keyframe with parameter sets
-            request_key(slot, info.cam & 1);
+            if (t_now >= fail_[ci].next_try) request_key(slot, info.cam & 1);
         } else {
             if (opt_.test_write_delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(opt_.test_write_delay_ms));
             size_t done = 0;
@@ -310,14 +384,21 @@ void Recorder::process(int slot, const AuInfo& info, const uint8_t* data, size_t
             }
             if (done == len) {
                 written = true;
+                if (fail_[ci].backoff) { fail_[ci].backoff = 0; fail_[ci].next_try = 0; backoff_until_[ci] = 0; }   // the disk works again (the log throttle stays)
                 offset = c.pos;
                 seg = c.seg;
                 c.pos += len;
             } else {
-                write_errors_++;
-                LOGE("podlinkd: write to segment %d failed: %s", c.seg, strerror(errno));
+                // A short write leaves a truncated access unit at the end of the file, which no decoder can resume
+                // after. Policy: cut the file back to the end of the last complete unit (c.pos), say the unit was not
+                // written (the published index entry has written = false), close the file and wait for the next
+                // keyframe with parameter sets (opened again in append mode at the cut), with the disk back-off.
+                const int err = errno;
+                if (::ftruncate(c.fd, static_cast<off_t>(c.pos)) != 0) LOGE("podlinkd: cannot cut %s back to its last good unit: %s", c.dir_path.c_str(), strerror(errno));
+                partial_[slot]++;
+                disk_failed(slot, info.cam & 1, "writing a unit", err ? err : EIO, now_ns());
                 close_cam(c);
-                request_key(slot, info.cam & 1);
+                { std::lock_guard<std::mutex> lk(smu_); st_file_[ci].clear(); }
             }
         }
     }

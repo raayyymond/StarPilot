@@ -6,6 +6,8 @@
 
 #include <stdint.h>
 
+#include <algorithm>
+
 #include <memory>
 #include <vector>
 
@@ -20,9 +22,19 @@ namespace podlinkd {
 // Conversion context of one received message: the estimate in force when its stamps were converted.
 struct Times {
     pl::SyncEstimate est;
-    bool ok = false;                 // pod stamps may be converted (estimate valid and not contradicted)
+    bool ok = false;                 // pod stamps may be converted (estimate valid; a contradicted estimate is discarded at once)
+    int64_t t_rx = 0;                // comma receive time of the message
+    int64_t extra_bound_ns = 0;      // added to the sync bound (the IMU clock's own bound for IMU sample times)
     uint8_t state() const { return static_cast<uint8_t>(est.state); }   // PodSyncState: init locked holdover lost
-    uint64_t bound() const { return ok && est.bound_ns > 0 ? static_cast<uint64_t>(est.bound_ns) : 0; }
+    // syncBoundNs of a message whose oldest converted pod stamp is oldest_pod_ns: the largest bound over the span of
+    // stamps (t_rx back to the oldest one; the bound is convex in time, so both ends cover everything between), plus
+    // extra_bound_ns. UINT64_MAX when the stamps were not converted: that value always comes with timesConverted false.
+    uint64_t bound(int64_t oldest_pod_ns) const {
+        if (!ok) return UINT64_MAX;
+        const int64_t b0 = est.bound_at(t_rx), b1 = est.bound_at(est.pod_to_comma(oldest_pod_ns));
+        if (b0 == pl::kBoundInvalid || b1 == pl::kBoundInvalid) return UINT64_MAX;
+        return static_cast<uint64_t>(std::max(b0, b1)) + static_cast<uint64_t>(std::max<int64_t>(0, extra_bound_ns));
+    }
     int64_t to_comma(int64_t pod_ns) const { return est.pod_to_comma(pod_ns); }
 };
 

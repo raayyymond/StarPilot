@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <set>
+#include <string>
+#include <vector>
 
 #include "json11/json11.hpp"
 
@@ -32,6 +34,75 @@ bool as_int(const json11::Json& j, int64_t lo, int64_t hi, int64_t* out) {
     return true;
 }
 
+// json11 parses every number to a double and keeps one value for a repeated key; preferences.py (json.loads with a
+// duplicate-key hook, `type(x) is int`) rejects both. This scan of the raw text applies the same two rules: no key
+// repeated within an object (compared after unescaping), and no number token with a fraction or an exponent
+// (1.0 and 5e5 are floats, not integers). It does not validate the rest of the syntax: json11 does that.
+void append_utf8(std::string* out, uint32_t cp) {
+    if (cp < 0x80) out->push_back(static_cast<char>(cp));
+    else if (cp < 0x800) { out->push_back(static_cast<char>(0xC0 | (cp >> 6))); out->push_back(static_cast<char>(0x80 | (cp & 0x3F))); }
+    else { out->push_back(static_cast<char>(0xE0 | (cp >> 12))); out->push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F))); out->push_back(static_cast<char>(0x80 | (cp & 0x3F))); }
+}
+
+bool strict_scan(const std::string& r) {
+    std::vector<std::set<std::string>> keys;   // one set per open object
+    std::vector<char> ctx;                     // 'o' or 'a'
+    bool expect_key = false;
+    const size_t n = r.size();
+    for (size_t i = 0; i < n;) {
+        const char c = r[i];
+        if (c == '"') {
+            std::string v;
+            i++;
+            for (; i < n && r[i] != '"'; i++) {
+                if (r[i] != '\\') { v.push_back(r[i]); continue; }
+                if (++i >= n) return false;
+                switch (r[i]) {
+                    case 'n': v.push_back('\n'); break;
+                    case 't': v.push_back('\t'); break;
+                    case 'r': v.push_back('\r'); break;
+                    case 'b': v.push_back('\b'); break;
+                    case 'f': v.push_back('\f'); break;
+                    case 'u': {
+                        if (i + 4 >= n) return false;
+                        uint32_t cp = 0;
+                        for (int k = 1; k <= 4; k++) {
+                            const char h = r[i + static_cast<size_t>(k)];
+                            cp = cp * 16 + static_cast<uint32_t>(h >= '0' && h <= '9' ? h - '0' : (h | 32) >= 'a' && (h | 32) <= 'f' ? (h | 32) - 'a' + 10 : 0);
+                        }
+                        append_utf8(&v, cp);
+                        i += 4;
+                        break;
+                    }
+                    default: v.push_back(r[i]);
+                }
+            }
+            if (i >= n) return false;
+            i++;
+            if (expect_key && !ctx.empty() && ctx.back() == 'o') {
+                if (!keys.back().insert(v).second) return false;   // duplicate key
+                expect_key = false;
+            }
+            continue;
+        }
+        if (c == '{') { ctx.push_back('o'); keys.emplace_back(); expect_key = true; }
+        else if (c == '[') { ctx.push_back('a'); expect_key = false; }
+        else if (c == '}' || c == ']') { if (ctx.empty()) return false; if (ctx.back() == 'o') keys.pop_back(); ctx.pop_back(); expect_key = false; }
+        else if (c == ',') expect_key = !ctx.empty() && ctx.back() == 'o';
+        else if (c == '-' || (c >= '0' && c <= '9')) {
+            size_t j = i;
+            while (j < n && (r[j] == '-' || r[j] == '+' || r[j] == '.' || r[j] == 'e' || r[j] == 'E' || (r[j] >= '0' && r[j] <= '9'))) {
+                if (r[j] == '.' || r[j] == 'e' || r[j] == 'E') return false;   // a float token where only integers exist
+                j++;
+            }
+            i = j;
+            continue;
+        }
+        i++;
+    }
+    return ctx.empty();
+}
+
 bool in(const std::string& v, std::initializer_list<const char*> opts) {
     for (const char* o : opts) if (v == o) return true;
     return false;
@@ -43,6 +114,7 @@ bool parse_prefs(const std::string& raw, Prefs* out) {
     *out = Prefs();
     if (raw.empty() || raw.size() > kMaxBytes) return false;
     std::string err;
+    if (!strict_scan(raw)) return false;
     const json11::Json j = json11::Json::parse(raw, err);
     if (!err.empty() || !j.is_object()) return false;
     const auto& o = j.object_items();
@@ -92,7 +164,7 @@ int preset_kbps(const std::string& video) {
     return 0;
 }
 
-PodConfig compute_config(const Settings& s, const PodPref* pref, const pl::Caps& caps) {
+PodConfig compute_config(const Settings& s, const PodPref* pref, const pl::Caps& caps, int sharing_pods) {
     PodConfig r;
     pl_config c = pl::config_default();
     c.side = pref ? pref->side : 0;
@@ -111,13 +183,17 @@ PodConfig compute_config(const Settings& s, const PodPref* pref, const pl::Caps&
     else if (codec == PL_CODEC_H264 && !h264 && h265) codec = PL_CODEC_H265;
     const bool codec_ok = codec == PL_CODEC_H264 ? h264 : h265;
     if (kbps > 0 && codec_ok) {
-        const int npods = std::max<int>(1, static_cast<int>(p.pods.size()));
-        const int share = (p.link_budget_kbps - 2000 * npods) / (2 * npods);   // 2 cameras per pod; ML + IMU take about 2 Mbit/s
-        const int use = std::max<int>(static_cast<int>(PL_CFG_KBPS_MIN), std::min(kbps, share));
-        c.video_codec = static_cast<uint8_t>(codec);
-        c.video_kbps[0] = c.video_kbps[1] = static_cast<uint32_t>(std::min<int>(use, static_cast<int>(PL_CFG_KBPS_MAX)));
-        if (caps.num_cams >= 1) streams |= PL_STREAM_VIDEO0;
-        if (caps.num_cams >= 2) streams |= PL_STREAM_VIDEO1;
+        // divided among the connected assigned pods (not the listed ones); 2 cameras per pod, ML + IMU take about 2 Mbit/s
+        // each. The sum over the pods never exceeds the budget: a share below the encoder's minimum means no video at all.
+        const int npods = std::max(1, std::min(sharing_pods, kMaxPrefPods));
+        const int64_t share = (static_cast<int64_t>(p.link_budget_kbps) - 2000ll * npods) / (2 * npods);
+        if (share >= static_cast<int64_t>(PL_CFG_KBPS_MIN)) {
+            const int use = static_cast<int>(std::min<int64_t>({static_cast<int64_t>(kbps), share, static_cast<int64_t>(PL_CFG_KBPS_MAX)}));
+            c.video_codec = static_cast<uint8_t>(codec);
+            c.video_kbps[0] = c.video_kbps[1] = static_cast<uint32_t>(std::max<int>(use, static_cast<int>(PL_CFG_KBPS_MIN)));
+            if (caps.num_cams >= 1) streams |= PL_STREAM_VIDEO0;
+            if (caps.num_cams >= 2) streams |= PL_STREAM_VIDEO1;
+        }
     }
     if (p.ml) {
         if (caps.features & PL_FEAT_DET) streams |= PL_STREAM_DET;

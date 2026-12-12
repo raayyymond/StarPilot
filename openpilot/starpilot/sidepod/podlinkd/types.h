@@ -30,6 +30,7 @@ struct Options {
     std::string record_dir;          // bench: write the pod files here instead of following loggerd
     std::string log_root;            // default: the tree's log root (LOG_ROOT or the device path)
     std::string calibration_dir = "/data/sidepod/calibration";
+    std::string check_prefs;         // test hook: parse this file as the preferences document and exit
     int test_write_delay_ms = 0;     // fault injection: the writer sleeps this long before every disk write
     bool realtime = true;            // ask for SCHED_FIFO for the libusb event thread
 };
@@ -65,6 +66,11 @@ struct Settings {
 // Settings shared from the manager thread to the link threads (copied out only when the version changed).
 class SettingsHub {
  public:
+    // Link threads: this slot has a connected pod that is assigned in the preferences. The link budget is divided among
+    // these pods (not among the pods the document lists), so a lone connected pod gets the whole budget and a pod that is
+    // not there takes none of it.
+    void set_pod_active(int slot, bool active) { if (slot >= 0 && slot < kMaxPods) act_[slot] = active; }
+    int active_pods() const { int n = 0; for (int i = 0; i < kMaxPods; i++) n += act_[i].load() ? 1 : 0; return n; }
     void set(const Settings& s) {
         std::lock_guard<std::mutex> lk(mu_);
         s_ = s;
@@ -77,6 +83,7 @@ class SettingsHub {
     mutable std::mutex mu_;
     Settings s_;
     std::atomic<uint64_t> ver_{0};
+    std::atomic<bool> act_[kMaxPods] = {};
 };
 
 // ---- per-pod snapshot ---------------------------------------------------------------------------------------
@@ -87,9 +94,25 @@ struct StreamSnap {
     float hz = 0;
     int64_t total[4] = {}, link[4] = {};   // p50 p95 p99 max, ns
     float sof_std = 0, sof_max = 0, rx_std = 0, rx_max = 0;
+    bool total_valid = false, link_valid = false;   // the window held converted samples; otherwise the quantiles are not data
 };
 
 constexpr int kMaxBins = 16;
+
+// Recording status of one pod (Recorder::status): what PodLinkState.Pod.recording publishes.
+struct RecStatus {
+    bool recording = false;            // a target segment directory is set
+    int32_t segment = -1;              // its number (-1: none)
+    char directory[64] = {};           // its name, "<route>--<segment>"
+    char files[2][32] = {};            // file open for each camera of this pod ("" = none), e.g. "pod_lf.hevc"
+    uint32_t queue_depth = 0;          // access units waiting for the writer now
+    uint32_t queue_peak = 0;           // most ever waiting
+    uint64_t dropped = 0;              // units refused because the queue was full
+    uint64_t disk_errors = 0;          // failed opens and writes
+    uint64_t partial_writes = 0;       // writes cut short: the file was truncated back to the last good unit
+    uint64_t backoff_skipped = 0;      // keyframes on which no open was tried because of the back-off
+    bool backing_off = false;          // a camera of this pod is waiting out a disk error
+};
 
 struct PodSnapshot {
     pl::SyncEstimator::BinRecord bins[kMaxBins];   // closed estimator bins not yet published (taken by the publisher)
@@ -104,6 +127,11 @@ struct PodSnapshot {
     uint8_t state = 0;               // PodLinkState.Pod.State (0 unknown, then pl_state + 1 ... see state_to_snap)
     uint32_t fault_bits = 0, applied_seq = 0;
     uint16_t config_status = 0, config_bad_offset = 0;
+    bool have_effective = false;     // CONFIG_STATE carried the pl_config the pod runs
+    pl_config effective = {};
+    bool proto_mismatch = false;     // the pod speaks another protocol version: not configured, needs an update (or the comma does)
+    uint8_t daemon_proto = PL_PROTO_VERSION;
+    RecStatus rec;
     uint8_t recovery = REC_NONE;
     uint32_t link_up_count = 0;
     uint64_t last_rx_ns = 0;

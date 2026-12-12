@@ -48,16 +48,17 @@ class PodLink {
     void on_message(const pl::RxMsg& m);
     void on_hello(const pl::RxMsg& m);
     void on_sync_rsp(const pl::RxMsg& m);
-    void on_frame_meta(const pl::RxMsg& m, bool step);
-    void on_list(const pl::RxMsg& m, bool lane, bool step);
-    void on_imu(const pl::RxMsg& m, bool step);
+    void on_frame_meta(const pl::RxMsg& m);
+    void on_list(const pl::RxMsg& m, bool lane);
+    void on_imu(const pl::RxMsg& m);
     void on_health(const pl::RxMsg& m);
     void on_config_state(const pl::RxMsg& m);
-    void on_video(const pl::RxMsg& m, bool step);
+    void on_video(const pl::RxMsg& m);
 
     bool send_rt(uint16_t type, const void* payload, size_t n, int64_t* t_tx = nullptr);
     void send_hello();
-    void send_sync(int64_t now);
+    bool send_sync_req(uint32_t token, int64_t now, int64_t* t1);   // the request SyncClient asked for; t1 = header stamp
+    void after_sync_feed(int64_t now);               // a clock violation discarded the estimate: drop what depended on it
     void send_command(uint8_t cmd);
     void send_keyframe_req(uint8_t mask);
     void maybe_send_config(int64_t now, bool force);
@@ -67,10 +68,10 @@ class PodLink {
     void clock_violation(int64_t now);
     void new_pod_session(const pl::HelloInfo& h, int64_t now);
 
-    Times make_times(int64_t t_rx, bool step);
+    Times make_times(int64_t t_rx);
     int64_t mid_lookup(int cam, uint32_t frame_id, bool* ok) const;
     void note(int stream, int64_t t_rx, uint32_t lost, bool conv, const Times& tm, int64_t tx_pod, int64_t t_pub, int64_t ref_pod,
-              int64_t sof_pod);
+              int64_t sof_pod, uint32_t stream_id);
     void count_only(int stream, int64_t t_rx, uint32_t lost);
     void build_snapshot(int64_t now);
     void set_recovery(uint8_t step, int64_t now);
@@ -101,8 +102,6 @@ class PodLink {
     void refresh_settings();
     uint8_t snap_side() const { return side_.load(); }
     pl::TxSeq rt_seq_;
-    int64_t sync_t1_[8] = {};
-    uint32_t sync_tok_[8] = {};
     std::atomic<uint8_t> side_{0};
     int64_t snap_asym_ = 0;
     uint32_t comma_session_ = 0;

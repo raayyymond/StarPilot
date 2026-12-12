@@ -57,13 +57,10 @@ struct PodLink::Session {
     pl::Caps caps;
     int64_t t_connect = 0, t_hello = 0, last_rt_in = 0, last_hello_sent = 0;
     // time
-    pl::SyncEstimator est;
-    pl::SyncSchedule sched{0x2545F4914F6CDD1Dull};
+    pl::SyncClient sync{0x2545F4914F6CDD1Dull};   // schedule, tokens, estimator: the same code podbench runs
     pl::ImuClock imu_clock;
     pl::TickContinuity tick_cont;
-    int64_t next_sync = 0, burst_until = 0;
-    uint32_t sync_token = 0;
-    uint32_t violations = 0;
+    uint32_t violations = 0;               // times the estimate was discarded by a clock violation
     // loss accounting
     pl::GapCounter rt_gap, bulk_gap, batch_gap;
     pl::GapCounter frame_gap[2], au_gap[2];
@@ -188,6 +185,7 @@ void PodLink::thread_main() {
 }
 
 void PodLink::disconnected_snapshot() {
+    hub_.set_pod_active(slot_, false);
     std::lock_guard<std::mutex> lk(tmu_);
     snap_.connected = false;
     snap_.recovery = REC_WAITING;
@@ -203,13 +201,11 @@ bool PodLink::run_session(pl::Transport& t) {
     const int64_t now = clk_.now_ns();
     s.t_connect = s.last_rt_in = now;
     s.settings_ver = ~0ull;
-    s.est.set_asymmetry_ns(0);
+    s.sync.set_asymmetry_ns(0);
     down_since_ = 0;
     rt_seq_.reset();
-    memset(sync_tok_, 0, sizeof sync_tok_);
     {
         std::lock_guard<std::mutex> lk(tmu_);
-        const PodSnapshot keep_counts = snap_;
         snap_ = PodSnapshot();
         snap_.present = true;
         snap_.link_up_count = link_ups_;
@@ -217,7 +213,6 @@ bool PodLink::run_session(pl::Transport& t) {
         snap_.sync_violations = 0;
         snap_.session_id = 0;
         if (!serial_.empty()) strncpy(snap_.serial, serial_.c_str(), sizeof snap_.serial - 1);
-        (void)keep_counts;
     }
     send_hello();
     for (;;) {
@@ -268,21 +263,11 @@ void PodLink::send_hello() {
     s_->last_hello_sent = clk_.now_ns();
 }
 
-void PodLink::send_sync(int64_t now) {
-    Session& s = *s_;
-    const uint32_t token = ++s.sync_token;
-    // t1 is the stamp the transport puts in the header of this very request (returned by send); matching is by token
+// One SYNC_REQ for pl::SyncClient: t1 is the stamp the transport puts in the header of this very request.
+bool PodLink::send_sync_req(uint32_t token, int64_t now, int64_t* t1) {
     const size_t n = pl::build_sync_req(payload_.get(), 2048, token, static_cast<uint64_t>(now));
     const size_t len = n ? pl::frame_encode(txbuf_.get(), 2048, PL_MSG_SYNC_REQ, rt_seq_.take(), payload_.get(), n) : 0;
-    if (!len) return;
-    int64_t t1 = 0;
-    if (tr_->send(pl::Ep::RtOut, txbuf_.get(), len, 20, &t1) > 0) {
-        sync_t1_[token & 7] = t1;
-        sync_tok_[token & 7] = token;
-    }
-    s.next_sync = now + s.sched.next_interval_ns(now < s.burst_until ? pl::SyncSchedule::Burst
-                                                  : (s.have_effective && s.effective.mode == PL_MODE_ACTIVE ? pl::SyncSchedule::Normal
-                                                                                                            : pl::SyncSchedule::Standby));
+    return len && tr_->send(pl::Ep::RtOut, txbuf_.get(), len, 20, t1) > 0;
 }
 
 void PodLink::send_command(uint8_t cmd) {
@@ -305,7 +290,7 @@ void PodLink::refresh_settings() {
     const PodPref* pref = s.settings.prefs.find(s.pod.serial);
     side_ = pref ? pref->side : 0;
     snap_asym_ = s.settings.prefs.valid ? s.settings.prefs.asymmetry_ns : 0;
-    s.est.set_asymmetry_ns(snap_asym_);
+    s.sync.set_asymmetry_ns(snap_asym_);
     std::lock_guard<std::mutex> lk(tmu_);
     snap_.listed = pref != nullptr;
     snap_.side = side_;
@@ -316,13 +301,14 @@ void PodLink::maybe_send_config(int64_t now, bool force) {
     Session& s = *s_;
     if (!s.have_pod || s.incompatible) return;
     if (!s.config_ready) {
-        const pl::SyncEstimate e = s.est.estimate(now);
+        const pl::SyncEstimate e = s.sync.estimate(now);
         if (e.state == pl::SyncState::Locked || now - s.t_hello >= 2 * kSec) s.config_ready = true;
         else return;
     }
     refresh_settings();
     const PodPref* pref = s.settings.prefs.find(s.pod.serial);
-    PodConfig pc = compute_config(s.settings, pref, s.caps);
+    hub_.set_pod_active(slot_, pref != nullptr && s.settings.prefs.valid);
+    PodConfig pc = compute_config(s.settings, pref, s.caps, std::max(1, hub_.active_pods()));
     pc.cfg.struct_version = 1;
     const bool differs = !s.have_sent || !same_config(pc.cfg, s.last_sent);
     const bool unacked = s.have_sent && s.applied_seq != s.last_sent.config_seq;
@@ -343,7 +329,7 @@ void PodLink::maybe_send_config(int64_t now, bool force) {
     s.have_sent = true;
     s.config_sent_ns = now;
     // the sync schedule follows the mode: burst on every change into ACTIVE keeps the estimator fed
-    if (pc.cfg.mode == PL_MODE_ACTIVE) s.burst_until = std::max(s.burst_until, now + 500 * kMs);
+    if (pc.cfg.mode == PL_MODE_ACTIVE) s.sync.restart_burst(now);
 }
 
 void PodLink::send_standby_best_effort() {
@@ -364,7 +350,7 @@ void PodLink::new_pod_session(const pl::HelloInfo& h, int64_t now) {
     s.pod = h;
     s.have_pod = true;
     s.t_hello = now;
-    s.est.reset();
+    s.sync.reset(now);
     s.imu_clock.reset();
     s.tick_cont.reset();
     s.rt_gap.reset(); s.bulk_gap.reset(); s.batch_gap.reset();
@@ -394,8 +380,6 @@ void PodLink::new_pod_session(const pl::HelloInfo& h, int64_t now) {
     s.caps = pl::Caps();
     if (h.has_features) s.caps.features = h.features;
     s.caps.num_cams = static_cast<uint8_t>(h.n_sensors ? h.n_sensors : 2);
-    s.burst_until = now + 2 * kSec;
-    s.next_sync = now;
     s.incompatible = h.proto_version != PL_PROTO_VERSION;
     if (s.incompatible) LOGE("podlinkd[%d]: pod %s speaks protocol %u, this daemon speaks %u: not configuring it", slot_, h.serial, h.proto_version, PL_PROTO_VERSION);
     const Settings st = hub_.get();
@@ -440,43 +424,38 @@ void PodLink::on_hello(const pl::RxMsg& m) {
     if (!fresh || m.t_rx_ns - s.last_hello_sent > 200 * kMs) send_hello();
 }
 
-Times PodLink::make_times(int64_t t_rx, bool step) {
+Times PodLink::make_times(int64_t t_rx) {
     Times tm;
-    tm.est = s_->est.estimate(t_rx);
-    tm.ok = tm.est.valid && !step;
+    tm.est = s_->sync.estimate(t_rx);
+    tm.ok = tm.est.valid;
+    tm.t_rx = t_rx;
     return tm;
 }
 
+// The estimator discarded its estimate (a sample contradicted its bound: the pod clock stepped): it relocks by itself
+// (SyncClient restarted the burst); what was derived from the old conversion goes too.
 void PodLink::clock_violation(int64_t now) {
+    (void)now;
     Session& s = *s_;
     s.violations++;
-    s.est.reset();
     s.imu_clock.reset();
-    s.burst_until = now + 2 * kSec;
-    s.next_sync = now;
+    for (auto& st : s.stats) st.break_chain();
     {
         std::lock_guard<std::mutex> lk(tmu_);
         snap_.sync_violations = s.violations;
     }
 }
 
+void PodLink::after_sync_feed(int64_t now) {
+    if (s_->sync.take_reset()) clock_violation(now);
+}
+
 void PodLink::on_sync_rsp(const pl::RxMsg& m) {
     Session& s = *s_;
     pl_sync_rsp r;
     if (!pl::parse_sync_rsp(m.payload, m.h.payload_len, &r)) return;
-    const unsigned k = r.token & 7;
-    if (sync_tok_[k] != r.token) return;   // not a request we still remember
-    const int64_t t1 = sync_t1_[k], t2 = u2i(r.t2_ns), t3 = u2i(m.h.t_tx_ns), t4 = m.t_rx_ns;
-    sync_tok_[k] = 0;
-    const pl::SyncEstimate e = s.est.estimate(t4);
-    if (e.valid) {
-        const int64_t margin = 200000 + 2 * std::llabs(snap_asym_);
-        const double theta1 = e.offset_at(t1), theta4 = e.offset_at(t4);
-        const bool down_bad = static_cast<double>(t2 - t1) < theta1 - static_cast<double>(e.bound_ns + margin);
-        const bool up_bad = static_cast<double>(t3 - t4) > theta4 + static_cast<double>(e.bound_ns + margin);
-        if (down_bad || up_bad) { clock_violation(t4); return; }
-    }
-    s.est.add_sync(t1, t2, t3, t4);
+    s.sync.on_response(r.token, r.t2_ns, m.h.t_tx_ns, m.t_rx_ns);   // plausibility and the bound check are the estimator's
+    after_sync_feed(m.t_rx_ns);
 }
 
 // ---- stream accounting ----------------------------------------------------------------------------------------
@@ -492,13 +471,14 @@ void PodLink::count_only(int k, int64_t t_rx, uint32_t lost) {
 }
 
 void PodLink::note(int k, int64_t t_rx, uint32_t lost, bool conv, const Times& tm, int64_t tx_pod, int64_t t_pub, int64_t ref_pod,
-                   int64_t sof_pod) {
+                   int64_t sof_pod, uint32_t stream_id) {
     count_only(k, t_rx, lost);
     if (lost) {
         Session& s = *s_;
         s.stats[k].add_lost(lost);
     }
-    if (conv && tm.ok) s_->stats[k].record(t_rx, t_rx - tm.to_comma(tx_pod), t_pub - tm.to_comma(ref_pod), tm.to_comma(sof_pod));
+    if (conv && tm.ok) s_->stats[k].record(t_rx, t_rx - tm.to_comma(tx_pod), t_pub - tm.to_comma(ref_pod), tm.to_comma(sof_pod), stream_id, tm.est.epoch);
+    else s_->stats[k].break_chain();   // an unconverted stretch is not a period
 }
 
 int64_t PodLink::mid_lookup(int cam, uint32_t frame_id, bool* ok) const {
@@ -510,11 +490,11 @@ int64_t PodLink::mid_lookup(int cam, uint32_t frame_id, bool* ok) const {
     return 0;
 }
 
-void PodLink::on_frame_meta(const pl::RxMsg& m, bool step) {
+void PodLink::on_frame_meta(const pl::RxMsg& m) {
     Session& s = *s_;
     pl_frame_meta fm;
     if (!pl::parse_frame_meta(m.payload, m.h.payload_len, &fm) || fm.cam > 1) return;
-    const Times tm = make_times(m.t_rx_ns, step);
+    const Times tm = make_times(m.t_rx_ns);
     const uint32_t lost = s.frame_gap[fm.cam].observe(fm.frame_id);
     // mid-exposure in pod time (5.2): needs the camera's SENSOR constants
     int64_t mid_pod = 0;
@@ -537,15 +517,15 @@ void PodLink::on_frame_meta(const pl::RxMsg& m, bool step) {
     s.cov[fm.cam][0].on_meta(fm.frame_id, streams_det && due);
     s.cov[fm.cam][1].on_meta(fm.frame_id, streams_lane && due);
     const int64_t t_pub = pub_.frame(scratch_, slot_, snap_side(), fm, m.h.seq, m.h.t_tx_ns, m.t_rx_ns, tm, have_mid ? mid_pod : 0);
-    note(S_META0 + fm.cam, m.t_rx_ns, lost, true, tm, u2i(m.h.t_tx_ns), t_pub, have_mid ? mid_pod : u2i(fm.t_sof_ns), u2i(fm.t_sof_ns));
+    note(S_META0 + fm.cam, m.t_rx_ns, lost, true, tm, u2i(m.h.t_tx_ns), t_pub, have_mid ? mid_pod : u2i(fm.t_sof_ns), u2i(fm.t_sof_ns), fm.frame_id);
 }
 
-void PodLink::on_list(const pl::RxMsg& m, bool lane, bool step) {
+void PodLink::on_list(const pl::RxMsg& m, bool lane) {
     Session& s = *s_;
     pl::ListView v;
     const bool ok = lane ? pl::parse_list_hdr(m.payload, m.h.payload_len, &v) : pl::parse_det(m.payload, m.h.payload_len, &v);
     if (!ok || v.h.cam > 1) return;
-    const Times tm = make_times(m.t_rx_ns, step);
+    const Times tm = make_times(m.t_rx_ns);
     pl::MlCoverage& cov = s.cov[v.h.cam][lane ? 1 : 0];
     const uint64_t before = cov.missing();
     cov.on_result(v.h.frame_id);
@@ -556,14 +536,14 @@ void PodLink::on_list(const pl::RxMsg& m, bool lane, bool step) {
     if (lane) t_pub = pub_.lanes(scratch_, slot_, snap_side(), v, m.h.seq, m.h.t_tx_ns, m.t_rx_ns, tm, mid_pod, mid_ok);
     else t_pub = pub_.detections(scratch_, slot_, snap_side(), v, m.h.seq, m.h.t_tx_ns, m.t_rx_ns, tm, mid_pod, mid_ok);
     note((lane ? S_LANE0 : S_DET0) + v.h.cam, m.t_rx_ns, lost, true, tm, u2i(m.h.t_tx_ns), t_pub, mid_ok ? mid_pod : u2i(v.h.t_sof_ns),
-         u2i(v.h.t_sof_ns));
+         u2i(v.h.t_sof_ns), v.h.frame_id);
 }
 
-void PodLink::on_imu(const pl::RxMsg& m, bool step) {
+void PodLink::on_imu(const pl::RxMsg& m) {
     Session& s = *s_;
     pl::ImuView v;
     if (!pl::parse_imu(m.payload, m.h.payload_len, &v)) return;
-    const Times tm = make_times(m.t_rx_ns, step);
+    Times tm = make_times(m.t_rx_ns);
     const uint32_t lost = s.batch_gap.observe(v.h.batch_seq);
     if (v.h.tick_period_ps) {
         const unsigned odr = s.have_effective && s.effective.imu_odr_hz ? s.effective.imu_odr_hz : 240;
@@ -573,9 +553,11 @@ void PodLink::on_imu(const pl::RxMsg& m, bool step) {
     for (unsigned i = 0; i < v.h.count; i++) s.tick_cont.observe(pl::imu_at(v, i).tick);
     const bool times = tm.ok && s.imu_clock.valid() && v.h.count <= kMaxImuRecs;
     if (times) for (unsigned i = 0; i < v.h.count; i++) imu_ns_[i] = s.imu_clock.sample_pod_time(pl::imu_at(v, i).tick, v.h.group_delay_us);
+    // the sample times carry the IMU clock's own error on top of the comma-pod sync bound: INT1 latency floor + envelope slack
+    tm.extra_bound_ns = times ? s.imu_clock.bound_ns() : 0;
     const int64_t t_pub = pub_.imu(scratch_, slot_, snap_side(), v, m.h.seq, m.h.t_tx_ns, m.t_rx_ns, tm, times ? imu_ns_.get() : nullptr);
     const int64_t ref = times && v.h.count ? imu_ns_[v.h.count - 1] : u2i(v.h.t_int_ns);
-    note(S_IMU, m.t_rx_ns, lost, times, tm, u2i(m.h.t_tx_ns), t_pub, ref, u2i(v.h.t_int_ns));
+    note(S_IMU, m.t_rx_ns, lost, times, tm, u2i(m.h.t_tx_ns), t_pub, ref, u2i(v.h.t_int_ns), v.h.batch_seq);
 }
 
 void PodLink::on_health(const pl::RxMsg& m) {
@@ -607,6 +589,7 @@ void PodLink::on_config_state(const pl::RxMsg& m) {
     s.rejected_valid = false;
     s.effective = cs.effective;
     s.have_effective = true;
+    { std::lock_guard<std::mutex> lk(tmu_); snap_.have_effective = true; snap_.effective = cs.effective; }
     s.applied_ns = m.t_rx_ns;
     // nominal periods for the jitter statistics
     const int64_t frame_ns = cs.effective.cam_fps ? kSec / cs.effective.cam_fps : 0;
@@ -615,18 +598,20 @@ void PodLink::on_config_state(const pl::RxMsg& m) {
         s.stats[S_VIDEO0 + c].set_nominal_period(frame_ns);
         s.stats[S_DET0 + c].set_nominal_period(frame_ns * std::max<int>(1, cs.effective.ml_every));
         s.stats[S_LANE0 + c].set_nominal_period(frame_ns * std::max<int>(1, cs.effective.ml_every));
+        s.stats[S_DET0 + c].set_id_step(std::max<uint32_t>(1, cs.effective.ml_every));   // frame ids of the ML streams step by ml_every
+        s.stats[S_LANE0 + c].set_id_step(std::max<uint32_t>(1, cs.effective.ml_every));
     }
     s.stats[S_IMU].set_nominal_period(static_cast<int64_t>(cs.effective.imu_batch_ms) * kMs);
 }
 
-void PodLink::on_video(const pl::RxMsg& m, bool step) {
+void PodLink::on_video(const pl::RxMsg& m) {
     Session& s = *s_;
     pl::AuView v;
     if (!pl::parse_video_au(m.payload, m.h.payload_len, &v) || v.h.cam > 1) return;
     const unsigned cam = v.h.cam;
     s.bulk_gap.observe(m.h.seq);
     const uint32_t lost = s.au_gap[cam].observe(v.h.au_seq);
-    const Times tm = make_times(m.t_rx_ns, step);
+    const Times tm = make_times(m.t_rx_ns);
     bool mid_ok = false;
     const int64_t mid_pod = mid_lookup(static_cast<int>(cam), v.h.frame_id, &mid_ok);
     AuInfo a;
@@ -647,7 +632,7 @@ void PodLink::on_video(const pl::RxMsg& m, bool step) {
     a.rx_ns = static_cast<uint64_t>(m.t_rx_ns);
     a.converted = tm.ok;
     a.sync_state = tm.state();
-    a.bound = tm.bound();
+    a.bound = tm.bound(std::min<int64_t>({u2i(v.h.t_sof_ns), u2i(v.h.t_enc_ns), u2i(m.h.t_tx_ns), mid_ok ? mid_pod : INT64_MAX}));
     a.mid_valid = tm.ok && mid_ok;
     if (tm.ok) {
         a.sof_ns = static_cast<uint64_t>(std::max<int64_t>(0, tm.to_comma(u2i(v.h.t_sof_ns))));
@@ -680,7 +665,7 @@ void PodLink::on_video(const pl::RxMsg& m, bool step) {
     int64_t t_pub = clk_.now_ns();
     if (!queued) t_pub = pub_.encode_idx(scratch_, a, false, -1, 0, 0);
     note(S_VIDEO0 + static_cast<int>(cam), m.t_rx_ns, lost, true, tm, u2i(m.h.t_tx_ns), t_pub, mid_ok ? mid_pod : u2i(v.h.t_sof_ns),
-         u2i(v.h.t_sof_ns));
+         u2i(v.h.t_sof_ns), v.h.au_seq);
 }
 
 void PodLink::on_message(const pl::RxMsg& m) {
@@ -694,27 +679,21 @@ void PodLink::on_message(const pl::RxMsg& m) {
     }
     if (type == PL_MSG_HELLO) { on_hello(m); return; }
     if (!s.have_pod) return;
-    // consistency of the one-packet up-samples with the estimate in force: a stamp later than the largest possible
-    // offset means the pod clock stepped (or the estimate is broken): do not convert this message
-    bool step = false;
-    if (m.ep == pl::Ep::RtIn && pl::SyncEstimator::up_eligible(m.wire_len) && type != PL_MSG_SYNC_RSP) {
-        const pl::SyncEstimate e = s.est.estimate(m.t_rx_ns);
-        if (e.valid) {
-            const double u = static_cast<double>(u2i(m.h.t_tx_ns) - m.t_rx_ns);
-            const double hi = e.offset_at(m.t_rx_ns) + static_cast<double>(e.bound_ns + 200000 + 2 * std::llabs(snap_asym_));
-            if (u > hi) { step = true; clock_violation(m.t_rx_ns); }
-        }
-        if (!step) s.est.add_up(m.t_rx_ns, u2i(m.h.t_tx_ns));
+    // one-packet messages are up samples; the estimator checks each against the bound in force and discards itself if a
+    // sample contradicts it, so the conversion below (made after the feed) is then unconverted
+    if (m.ep == pl::Ep::RtIn && type != PL_MSG_SYNC_RSP) {
+        s.sync.on_one_way(m.wire_len, m.t_rx_ns, m.h.t_tx_ns);
+        after_sync_feed(m.t_rx_ns);
     }
     switch (type) {
         case PL_MSG_SYNC_RSP: on_sync_rsp(m); break;
-        case PL_MSG_FRAME_META: on_frame_meta(m, step); break;
-        case PL_MSG_DET: on_list(m, false, step); break;
-        case PL_MSG_LANE: on_list(m, true, step); break;
-        case PL_MSG_IMU: on_imu(m, step); break;
+        case PL_MSG_FRAME_META: on_frame_meta(m); break;
+        case PL_MSG_DET: on_list(m, false); break;
+        case PL_MSG_LANE: on_list(m, true); break;
+        case PL_MSG_IMU: on_imu(m); break;
         case PL_MSG_HEALTH: on_health(m); break;
         case PL_MSG_CONFIG_STATE: on_config_state(m); break;
-        case PL_MSG_VIDEO_AU: on_video(m, step); break;
+        case PL_MSG_VIDEO_AU: on_video(m); break;
         case PL_MSG_LOG: {
             pl::LogView lv;
             if (pl::parse_log(m.payload, m.h.payload_len, &lv)) LOGD("podlinkd[%d] pod log: %.*s", slot_, static_cast<int>(lv.text_len), lv.text);
@@ -800,12 +779,13 @@ bool PodLink::stream_expected(int k) const {
 
 void PodLink::service(int64_t now) {
     Session& s = *s_;
-    s.est.tick(now);
     if (!s.have_pod) {
         if (now - s.last_hello_sent >= kSec) send_hello();   // pod HELLO not seen yet
     } else if (!s.incompatible) {
         refresh_settings();
-        if (now >= s.next_sync) send_sync(now);
+        const bool standby = !(s.have_effective && s.effective.mode == PL_MODE_ACTIVE);
+        s.sync.service(now, standby, [&](uint32_t token, int64_t* t1) { return send_sync_req(token, now, t1); });
+        after_sync_feed(now);
         maybe_send_config(now, false);
         const uint8_t mask = rec_.take_keyframe_mask(slot_);
         if (mask && s.have_effective) send_keyframe_req(mask);
@@ -837,12 +817,12 @@ void PodLink::build_snapshot(int64_t now) {
     p.health_valid = s.health_valid;
     p.health = s.health;
     p.health_rx_ns = static_cast<uint64_t>(s.health_rx);
-    p.sync = s.est.estimate(now);
+    p.sync = s.sync.estimate(now);
     pl::SyncEstimator::BinRecord fresh[kMaxBins];   // bins closed since the last snapshot
     int n_fresh = 0;
     for (;;) {
         pl::SyncEstimator::BinRecord tmp[8];
-        const size_t n = s.est.drain_bins(tmp, 8);
+        const size_t n = s.sync.estimator().drain_bins(tmp, 8);
         if (!n) break;
         for (size_t i = 0; i < n; i++) {
             if (n_fresh == kMaxBins) { for (int k = 1; k < kMaxBins; k++) fresh[k - 1] = fresh[k]; n_fresh--; }
@@ -852,8 +832,6 @@ void PodLink::build_snapshot(int64_t now) {
     p.n_bins = 0;
     p.asymmetry_ns = snap_asym_;
     p.sync_violations = s.violations;
-    const Settings& st = s.settings;
-    (void)st;
     for (unsigned c = 0; c < 2; c++)
         p.cam_running[c] = s.have_effective && s.effective.mode == PL_MODE_ACTIVE && (pl::cameras_running(s.effective) & (1u << c));
     const int64_t sec = now / kSec;
@@ -874,6 +852,8 @@ void PodLink::build_snapshot(int64_t now) {
         q.total[2] = static_cast<int64_t>(sm.total.p99); q.total[3] = static_cast<int64_t>(sm.total.max);
         q.link[0] = static_cast<int64_t>(sm.link.p50); q.link[1] = static_cast<int64_t>(sm.link.p95);
         q.link[2] = static_cast<int64_t>(sm.link.p99); q.link[3] = static_cast<int64_t>(sm.link.max);
+        q.total_valid = sm.total.count > 0;
+        q.link_valid = sm.link.count > 0;
         q.sof_std = static_cast<float>(sm.period_dev.stddev); q.sof_max = static_cast<float>(sm.period_dev.max_abs);
         q.rx_std = static_cast<float>(sm.arrival_dev.stddev); q.rx_max = static_cast<float>(sm.arrival_dev.max_abs);
     }
@@ -892,6 +872,11 @@ void PodLink::build_snapshot(int64_t now) {
     p.resyncs = s.resyncs;
     p.video_before_key = rec_.before_keyframe(slot_);
     p.writer_dropped = s.writer_dropped;
+    p.rec = rec_.status(slot_);
+    p.proto_mismatch = s.incompatible;
+    p.daemon_proto = PL_PROTO_VERSION;
+    p.have_effective = s.have_effective;
+    p.effective = s.effective;
     std::lock_guard<std::mutex> lk(tmu_);
     PodSnapshot old = snap_;   // bins not yet taken by the publisher stay in front of the fresh ones
     snap_ = p;

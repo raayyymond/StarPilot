@@ -1,0 +1,246 @@
+"""podlinkd fixes of the outside review: strict preferences (shared corpus), link budget over connected pods, per-message sync
+bound and the unconverted convention, recording (route+segment locks, partial writes, disk-error back-off) and the new
+status fields of podLinkState."""
+# ruff: noqa: C408
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import time
+
+import pytest
+
+from openpilot.starpilot.sidepod.tests.test_podlinkd_basic import last_ok
+from openpilot.starpilot.sidepod.tests.test_podlinkd_util import make_bench, podlinkd_bin, fakepod_bin, prefs_doc, conversion_errors, seg_dir  # noqa: F401
+
+CORPUS = json.loads((Path(__file__).parent / "prefs_corpus.json").read_text())
+U64_MAX = 2**64 - 1
+HOUR_NS = 3600 * 10**9
+
+
+# ---------------------------------------------------------------- preferences: the same corpus as test_preferences.py
+@pytest.mark.parametrize("case", CORPUS, ids=[c["name"] for c in CORPUS])
+def test_daemon_parser_agrees_with_the_corpus(case, podlinkd_bin, tmp_path):
+  f = tmp_path / "doc.json"
+  f.write_bytes(case["doc"].encode())
+  r = subprocess.run([podlinkd_bin, "--check-prefs", str(f)], capture_output=True, text=True, timeout=20)
+  assert r.stdout.strip() == ("valid" if case["valid"] else "invalid"), (case["name"], r.stdout, r.stderr)
+
+
+# ---------------------------------------------------------------- link budget
+def test_link_budget_is_divided_among_connected_assigned_pods(make_bench):
+  b = make_bench()
+  pa = b.add_pod("PA")                                       # PB is listed but not connected: PA gets the whole budget
+  b.set_prefs(prefs_doc({"PA": "left", "PB": "right"}, video="max", codec="h264", budget=20000))
+  b.start()
+  try:
+    b.wait_for(lambda: (last_ok(pa) or {}).get("mode") == 1, 15, "ACTIVE")
+  except AssertionError:
+    print("DBG pod", pa.out[-15:], "DBG daemon", (b.dir / "daemon.log").read_text()[-1500:])
+    raise
+  assert last_ok(pa)["kbps0"] == 9000                        # (20000 - 2000) / (2 * 1)
+
+
+def test_budget_too_small_for_the_encoder_minimum_gives_no_video(make_bench):
+  b = make_bench()
+  pa, pb = b.add_pod("PA"), b.add_pod("PB")
+  b.set_prefs(prefs_doc({"PA": "left", "PB": "right"}, video="max", budget=5000))   # (5000 - 4000) / 4 = 250: the minimum
+  b.start()
+  for p in (pa, pb):
+    b.wait_for(lambda p=p: (last_ok(p) or {}).get("mode") == 1, 15, "ACTIVE")
+  assert last_ok(pa)["kbps0"] == last_ok(pb)["kbps0"] == 250
+  b.set_prefs(prefs_doc({"PA": "left", "PB": "right"}, video="max", budget=4800))   # 200 < the minimum: no video, ML and IMU only
+  b.wait_for(lambda: all((last_ok(p) or {}).get("streams") == 4 | 8 | 16 for p in (pa, pb)), 15, "no video")
+
+
+# ---------------------------------------------------------------- bound per message and the unconverted convention
+def _all_stamped(b, start=0):
+  for svc in ("podFrame", "podDetections", "podLanes", "podImu"):
+    for _, e in b.collector.events(svc, start):
+      yield svc, getattr(e, svc)
+
+
+def test_every_message_obeys_the_unconverted_convention_and_the_bound_covers_old_stamps(make_bench):
+  b = make_bench()
+  pod = b.add_pod("PA", offset_ns=HOUR_NS, delay_us=150, down_delay_us=150, jitter_us=40)
+  b.set_prefs(prefs_doc({"PA": "left"}, video="off"))
+  b.start()
+  b.wait_locked("PA")
+  time.sleep(6.0)
+  n = 0
+  for svc, m in _all_stamped(b):
+    assert m.timesConverted == (m.syncBoundNs != U64_MAX), (svc, m.timesConverted, m.syncBoundNs)
+    n += 1
+  assert n > 100
+  # the bound belongs to the oldest stamp of the message: every converted stamp, the oldest included, is inside it
+  errs = conversion_errors(b, pod.truth, 0, "podFrame", ("sof", "isp", "tx"), 0)
+  assert len(errs) > 100 and all(abs(e) <= bd for _, e, bd in errs)
+  # a frame message is converted with the bound of its oldest stamp (sof) and that is far below the 5 ms tracker limit
+  assert max(bd for _, _, bd in errs) < 5_000_000
+  p = b.pod_state("PA")
+  assert p.sync.boundNs < 5_000_000 and p.sync.boundNs != U64_MAX
+
+
+@pytest.mark.parametrize("step_ns", [3_000_000, -3_000_000, 200_000, -200_000])
+def test_a_clock_step_is_flagged_and_published_converted_outside_the_bound_only_in_the_blind_window(make_bench, step_ns):
+  """A forward step shows in the first one-way message (u = t_tx - t_rx rises above the corridor): no message may be
+  outside its bound. A backward step shows only in a SYNC response (d = t2 - t1 falls below the corridor), so messages
+  converted in the up to ~one normal SYNC period after the step can be off by the step: that window is documented
+  (POD_LINK_DESIGN 5.3) and bounded here at 150 ms. A step smaller than the corridor is inside the bound by itself."""
+  b = make_bench()
+  pod = b.add_pod("PA", offset_ns=HOUR_NS, delay_us=100, down_delay_us=100, jitter_us=10)
+  b.set_prefs(prefs_doc({"PA": "left"}, video="off"))
+  b.start()
+  b.wait_locked("PA")
+  time.sleep(4.0)
+  n0 = b.collector.count("podFrame")
+  pod.cmd(f"step {step_ns}")
+  time.sleep(6.0)
+  if abs(step_ns) >= 1_000_000:
+    assert b.pod_state("PA").sync.stepCount >= 1
+  errs = conversion_errors(b, pod.truth, 0, "podFrame", ("sof", "tx"), n0)
+  assert errs
+  bad = [x for x in errs if abs(x[1]) > x[2]]
+  if step_ns > 0 or abs(step_ns) < 1_000_000:
+    assert not bad, (step_ns, len(bad), len(errs), bad[:3])
+  else:
+    assert len(bad) <= 6, (len(bad), bad[:3])                      # at most the messages of one SYNC period
+    t_step = [ts for ts, d in pod.truth._load()[3] if d == step_ns][0]
+    for _, e in b.collector.events("podFrame", n0):
+      m = e.podFrame
+      if m.timesConverted and abs(m.txNs - pod.truth.pod_to_comma(m.txPodNs)) > m.syncBoundNs:
+        assert pod.truth.pod_to_comma(m.txPodNs) - t_step < 150_000_000
+  for svc, m in _all_stamped(b, n0):
+    assert m.timesConverted == (m.syncBoundNs != U64_MAX)
+
+
+# ---------------------------------------------------------------- new schema fields, filled
+def test_status_fields_are_published(make_bench):
+  b = make_bench()
+  b.add_pod("PA")
+  b.set_prefs(prefs_doc({"PA": "left"}, video="record"))
+  b.start()
+  b.wait_active("PA")
+  b.wait_for(lambda: b.pod_state("PA").effectiveConfig.valid, 15, "effective config")
+  p = b.pod_state("PA")
+  ec = p.effectiveConfig
+  assert ec.mode == 1 and ec.side == 1 and list(ec.videoKbps) == [4000, 4000] and ec.configSeq == p.appliedConfigSeq
+  assert p.configStatus == 0 and p.configBadOffset == 0
+  assert not p.protocolMismatch and p.daemonProtoVersion == p.protoVersion
+  assert not p.recording.active and p.recording.segment == -1       # not onroad: nothing recorded
+  frames = [m for svc, m in _all_stamped(b) if svc == "podFrame"]
+  assert frames and all(m.midExposureValid == (m.midExposureNs != 0) for m in frames)
+
+
+def test_streams_without_latency_samples_are_published_as_absent(make_bench):
+  b = make_bench()
+  b.add_pod("PA")
+  b.set_prefs(prefs_doc({"PA": "left"}, video="off"))               # no video: the video streams never carry a latency
+  b.start()
+  b.wait_active("PA")
+  time.sleep(4.0)
+  p = b.pod_state("PA")
+  by = {(s.kind, s.cam): s for s in p.streams}
+  for (kind, cam), s in by.items():
+    if kind == "video":
+      assert not s.totalValid and not s.linkValid and s.count == 0, (kind, cam)
+    if kind == "frameMeta" and s.count > 20:
+      assert s.totalValid and s.linkValid, (kind, cam)
+
+
+def test_a_pod_of_another_protocol_is_flagged_and_left_alone(make_bench):
+  b = make_bench()
+  pa = b.add_pod("PA", proto_version=9)
+  b.set_prefs(prefs_doc({"PA": "left"}, video="record"))
+  b.start()
+  b.wait_for(lambda: b.state() is not None and len(b.state().pods) > 0 and b.state().pods[0].connected, 15, "connected")
+  b.wait_for(lambda: b.state().pods[0].protocolMismatch, 15, "protocol mismatch flag")
+  assert b.state().pods[0].protoVersion == 9 and b.state().pods[0].daemonProtoVersion != 9
+  time.sleep(1.5)
+  assert last_ok(pa) is None                                        # never configured: update needed
+
+
+# ---------------------------------------------------------------- recording
+ROUTE_A = "2026-12-12--13-00-00"
+ROUTE_B = "2026-12-12--14-00-00"
+
+
+def _grows(path, seconds=1.5):
+  a = path.stat().st_size if path.exists() else 0
+  time.sleep(seconds)
+  return (path.stat().st_size if path.exists() else 0) > a
+
+
+def test_a_new_route_with_the_same_segment_number_gets_its_own_files_and_locks(make_bench):
+  b = make_bench()
+  b.add_pod("PA")
+  b.set_prefs(prefs_doc({"PA": "left"}, video="record"))
+  b.set_onroad(True, ROUTE_A)
+  da = seg_dir(b.logroot, ROUTE_A, 0)
+  b.start()
+  b.wait_active("PA")
+  time.sleep(2.5)
+  fa = da / "pod_lf.hevc"
+  assert fa.exists() and fa.stat().st_size > 0
+  db = seg_dir(b.logroot, ROUTE_B, 0)                               # same segment number, another route
+  b.set_onroad(True, ROUTE_B)
+  b.wait_for(lambda: (db / "pod_lf.hevc").exists() and (db / "pod_lf.hevc").stat().st_size > 0, 15, "files in the new route")
+  assert _grows(db / "pod_lf.hevc")
+  size = fa.stat().st_size
+  time.sleep(1.0)
+  assert fa.stat().st_size == size                                  # the old route's file is closed
+  fd = os.open(da, os.O_RDONLY)                                     # and its directory lock released: a deleter can take it
+  try:
+    import fcntl
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+  finally:
+    os.close(fd)
+
+
+def _limited_daemon(b, kib):
+  """A podlinkd that may not write files larger than `kib` KiB (RLIMIT_FSIZE): writes come back short, then EFBIG."""
+  real = b.podlinkd_bin
+  wrapper = b.dir / "podlinkd_limited"
+  wrapper.write_text(f"#!/bin/bash\nulimit -f {kib}\nexec {real} \"$@\"\n")
+  wrapper.chmod(wrapper.stat().st_mode | stat.S_IEXEC)
+  b.podlinkd_bin = str(wrapper)
+
+
+def test_a_short_write_is_cut_back_marked_not_written_and_the_error_log_is_throttled(make_bench):
+  b = make_bench()
+  _limited_daemon(b, 2000)   # the fake keyframe is 937500 bytes, a delta unit 156250: about 7 units fit
+  b.add_pod("PA")
+  b.set_prefs(prefs_doc({"PA": "left"}, video="max"))
+  b.set_onroad(True, ROUTE_A)
+  d0 = seg_dir(b.logroot, ROUTE_A, 0)
+  b.start()
+  b.wait_active("PA")
+  b.wait_for(lambda: b.pod_state("PA").recording.partialWrites > 0, 40, "a partial write")
+  time.sleep(12.0)
+  rec = b.pod_state("PA").recording
+  assert rec.diskErrors >= 1 and rec.active and rec.segment == 0
+  b.daemon.stop()
+  time.sleep(0.3)
+  # every byte of every file is covered by the index records marked written: no truncated unit stays at the end of a file
+  evs = [e.podEncodeIdx for _, e in b.collector.events("podEncodeIdx")]
+  per = {}
+  for x in evs:
+    if not x.written:
+      continue
+    f = d0 / f"pod_l{'f' if x.cam == 0 else 'r'}.hevc"
+    data = f.read_bytes()
+    assert x.fileOffset + x.length <= len(data)
+    per.setdefault(f, []).append((x.fileOffset, x.length))
+  assert per, (len(evs), [(x.written, x.length, x.flags) for x in evs[:6]], (b.dir / 'daemon.log').read_text()[-800:], [f.stat().st_size for f in d0.iterdir()])
+  for f, runs in per.items():
+    runs.sort()
+    pos = 0
+    for off, ln in runs:
+      assert off == pos, (f, off, pos)                              # contiguous: nothing unaccounted between units
+      pos = off + ln
+    assert pos == f.stat().st_size, (f, pos, f.stat().st_size)      # and the file ends at the end of a good unit
+  assert any(not x.written for x in evs)
+  log = (b.dir / "daemon.log").read_text()
+  errors = [ln for ln in log.splitlines() if "failed:" in ln and ("writing a unit" in ln or "opening the recording file" in ln)]
+  assert 1 <= len(errors) <= 8, len(errors)                         # 4 cameras-worth at most, once per 30 s each, not once per keyframe
