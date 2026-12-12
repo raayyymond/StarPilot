@@ -17,6 +17,9 @@ double acc_limit_lon(int cls) { return (cls >= 0 && cls <= 4) ? ACC_LIMITS[cls][
 static double acc_limit_lat(int cls) { return (cls >= 0 && cls <= 4) ? ACC_LIMITS[cls][1] : 3.0; }
 static double vmax_of(int cls) { return (cls >= 0 && cls <= 4) ? VMAX[cls] : 60.0; }
 
+// kalman.py has its OWN B_SIGMA (0.5 deg); measurement.py (plane-bias coefficient of the noise fit) has another: B_SIGMA in measure.cpp
+static const double KB_SIGMA = 0.009;
+
 static inline void solve2(const double S[2][2], const double y[2], double out[2]) {
   double det = S[0][0] * S[1][1] - S[0][1] * S[1][0];
   out[0] = (S[1][1] * y[0] - S[0][1] * y[1]) / det;
@@ -44,7 +47,7 @@ void KF::init(const double z[2], const double R[2][2], const double hb[2], int c
   }
   x[0] = z[0]; x[1] = z[1];
   if (v0) { x[2] = v0[0]; x[3] = v0[1]; }
-  double sb2 = B_SIGMA * B_SIGMA;
+  double sb2 = KB_SIGMA * KB_SIGMA;
   for (int i = 0; i < 2; i++)
     for (int j = 0; j < 2; j++) P[i][j] = R[i][j] + sb2 * (hb[i] * hb[j]);
   for (int i = 0; i < 2; i++) { P[i][4] = -sb2 * hb[i]; P[4][i] = -sb2 * hb[i]; }
@@ -58,7 +61,7 @@ void KF::init(const double z[2], const double R[2][2], const double hb[2], int c
 void KF::reset_bias() {
   x[4] = 0.0;
   for (int j = 0; j < 5; j++) { P[4][j] = 0.0; P[j][4] = 0.0; }
-  P[4][4] = B_SIGMA * B_SIGMA;
+  P[4][4] = KB_SIGMA * KB_SIGMA;
 }
 
 void KF::acc_sigma(double& lon, double& lat, double& sp) const {
@@ -143,7 +146,7 @@ void KF::predict(const EgoMotion& ego) {
   Mat<4, 4> add = mm(mm(F4, Qm), tr(F4));
   for (int i = 0; i < 4; i++)
     for (int j = 0; j < 4; j++) Pn.a[i][j] += add.a[i][j];
-  Pn.a[4][4] += B_SIGMA * B_SIGMA * (1 - a * a);
+  Pn.a[4][4] += KB_SIGMA * KB_SIGMA * (1 - a * a);
   double J[4] = {x[1], -x[0], x[3], -x[2]};
   double sp2 = ego.sig_psi * ego.sig_psi;
   for (int i = 0; i < 4; i++)

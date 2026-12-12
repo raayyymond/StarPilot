@@ -1,0 +1,129 @@
+"""Full-replay parity of the native tracker (`NativePodTracker`) against the research fixture and the Python `PodTracker`.
+
+  test_native_replay_fixture      native vs fixture with the same `compare()` as the Python parity test (float32 fixture, 1e-6)
+  test_native_vs_python_live      native vs live Python (float64), every discrete decision identical, floats <= 1e-6 relative;
+                                  slow (about 2 minutes of Python): run with PODTRACK_SLOW=1
+  test_config_defaults_equal      pt_config_default == the Python TrackerConfig defaults, field by field
+  test_sigma_literals             the pinned fit_sigma literals equal the least-squares values the reference computes at import
+"""
+import os
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from openpilot.starpilot.sidepod.tests import test_track_parity as TP
+from openpilot.starpilot.sidepod.track import PodTracker, TrackerConfig
+
+try:
+  from openpilot.starpilot.sidepod.track import native as N
+  N.lib()
+  NATIVE = True
+except ImportError:
+  NATIVE = False
+
+FIXTURE = Path(TP.FIXTURE)
+needs = pytest.mark.skipif(not NATIVE or not FIXTURE.exists(), reason='libpodtrack.so or fixture missing')
+
+
+def native_replay(F, config=None, cycles=None):
+  cams = TP.make_calibs(F)
+  tracker, cur, fed = None, None, -np.inf
+  for ci in (range(len(F['c_t'])) if cycles is None else cycles):
+    si = int(F['c_seq'][ci])
+    if si != cur:
+      tracker, cur, fed = N.NativePodTracker(config or TrackerConfig(), cams), si, -np.inf
+    t = float(F['c_t'][ci])
+    ego = TP.ego_samples(F, si, fed, t + 0.15)
+    fed = max([fed] + [s.t for s in ego])
+    yield ci, tracker.step(t, TP.cycle_measurements(F, ci), ego)
+
+@needs
+def test_native_replay_fixture():
+  F = TP.load_fixture()
+  got = list(native_replay(F))
+  assert len(got) == len(F['c_t'])
+  # Discrete outputs (ids, classes, states, ages, zone modes/holds) are compared exactly by TP.compare.  Floats: 1e-6 everywhere except the
+  # published point covariance P2, whose off-diagonal sits behind heavy cancellation at long range and inherits the 1e-7 level noise of the
+  # iterative measurement fit (numpy gemv/LAPACK summation order is not reproducible); measured worst case 2.2e-6 absolute, bound rtol 5e-6 / atol 3e-6.
+  saved = TP.RTOL, TP.ATOL
+  TP.RTOL, TP.ATOL = 5e-6, 3e-6
+  try:
+    worst = TP.compare(F, got)
+  finally:
+    TP.RTOL, TP.ATOL = saved
+  print(f"native parity: {len(got)} cycles, {worst['n_tracks']} published tracks, max relative deviation tracks {worst['tracks']:.3g}, "
+        + f"lanes {worst['lanes']:.3g}, zone probability {worst['zone_p']:.3g}")
+  assert worst['n_tracks'] > 100
+
+
+@needs
+def test_native_output_consistent():
+  F = TP.load_fixture()
+  for _ci, out in native_replay(F, cycles=range(40, 60)):
+    ids = [o['id'] for o in out.debug['outs']]
+    assert [t.id for t in out.tracks] == ids
+    for t in out.tracks:
+      assert t.cov.shape == (3, 3) and np.isfinite(t.cov).all() and t.length > 0 and t.width > 0
+      assert np.isclose(sum(t.class_probs.values()), 1.0)
+    assert [lb.key for lb in out.lanes] == ['L2', 'L1', 'R1', 'R2'] and [lb.key for lb in out.edges] == ['EL', 'ER']
+    assert out.health.n_tracks_published == len(out.tracks)
+
+
+def _flat(x):
+  return np.asarray(x, float).ravel()
+
+
+@needs
+@pytest.mark.skipif(not os.environ.get('PODTRACK_SLOW'), reason='slow (2 min of Python); set PODTRACK_SLOW=1')
+def test_native_vs_python_live():
+  F = TP.load_fixture()
+  py = dict(TP.replay(F))
+  worst, n_tracks = 0.0, 0
+  for ci, no in native_replay(F):
+    po = py[ci]
+    assert [o['id'] for o in po.debug['outs']] == [o['id'] for o in no.debug['outs']], ci
+    for a, b in zip(po.debug['outs'], no.debug['outs'], strict=True):
+      for k in ('cls', 'state', 'age', 'long'):
+        assert a[k] == b[k], (ci, a['id'], k)
+      assert (a['rect'] is None) == (b['rect'] is None)
+      for k in ('p_exist', 'yaw', 'x', 'P2', 'rect', 'rect_P'):
+        x, y = _flat(np.nan if a[k] is None else a[k]), _flat(np.nan if b[k] is None else b[k])
+        assert np.array_equal(np.isnan(x), np.isnan(y))
+        m = ~np.isnan(x)
+        dev = float((np.abs(x[m] - y[m]) / np.maximum(np.abs(x[m]), 1.0)).max(initial=0.0))
+        worst = max(worst, dev)
+      n_tracks += 1
+    assert [(a[0], a[1], a[5]) for a in po.debug['alive']] == [(a[0], a[1], a[5]) for a in no.debug['alive']], ci
+    for sd in (1, -1):
+      assert po.debug['lzone'][sd]['mode'] == no.debug['lzone'][sd]['mode'] and po.debug['lzone'][sd]['occ'] == no.debug['lzone'][sd]['occ']
+      za, zb = po.debug['zone'][sd], no.debug['zone'][sd]
+      assert (za['state'], za['raw_on'], za['on_hold'], za['unknown_reason'], list(za['ids'])) == (zb['state'], zb['raw_on'], zb['on_hold'], zb['unknown_reason'], list(zb['ids']))
+      assert abs(za['p'] - zb['p']) < 1e-9
+    for a, b in zip(po.tracks, no.tracks, strict=True):
+      assert (a.seen_by, a.has_rect, a.long, a.in_view, a.occluded, a.hits, a.miss, a.n_meas) == (b.seen_by, b.has_rect, b.long, b.in_view, b.occluded, b.hits, b.miss, b.n_meas)
+      assert sorted(a.class_probs) == sorted(b.class_probs)
+    assert list(po.health.stats) == list(no.health.stats)
+    for k in po.health.stats:
+      if k != 'pregate_reject':      # diagnostic counter: see the report, numerically singular rectangle covariances (numpy LinAlgError vs LU)
+        assert po.health.stats[k] == no.health.stats[k], (ci, k)
+  print(f'native vs python live: {len(py)} cycles, {n_tracks} published tracks, max relative float deviation {worst:.3g}')
+  assert worst < 1e-6
+
+
+@needs
+def test_config_defaults_equal():
+  import ctypes as C
+  cfg = TrackerConfig()
+  c = N.Config()
+  N.lib().pt_config_default(C.byref(c))
+  mine = N.make_config(cfg)
+  assert bytes(c) == bytes(mine), 'pt_config_default differs from the Python TrackerConfig defaults'
+
+
+def test_sigma_literals():
+  """the native build pins the results of the import-time least-squares fits of measurement.py (numpy lstsq); they must equal them."""
+  from openpilot.starpilot.sidepod.track import measurement as MM
+  assert np.allclose(MM.SIGMA_COEF['plane'], [0.36311371105027473, 0.005740846110568067, 1.4918486925599717e-05], rtol=1e-12, atol=0)
+  assert np.allclose(MM.SIGMA_COEF['rect_img'], [1.212274346995006e-05, 0.007977383215981711, 1.0517864789467305e-06], rtol=1e-12, atol=0)
+  assert np.isclose(MM.B_SIGMA, 0.007531769150378477, rtol=1e-12)

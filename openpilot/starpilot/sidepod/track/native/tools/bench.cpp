@@ -15,7 +15,7 @@ struct Reader {
   std::vector<char> buf;
   size_t pos = 0;
   template <class T> T get() { T v; std::memcpy(&v, &buf[pos], sizeof v); pos += sizeof v; return v; }
-  template <class T> void get(T* p, size_t n) { std::memcpy(p, &buf[pos], n * sizeof(T)); pos += n * sizeof(T); }
+  template <class T> void get(T* p, size_t n) { if (n == 0) return; std::memcpy(p, &buf[pos], n * sizeof(T)); pos += n * sizeof(T); }
 };
 struct Cycle {
   double t;

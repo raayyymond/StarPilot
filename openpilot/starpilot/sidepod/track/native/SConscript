@@ -1,0 +1,11 @@
+# libpodtrack.so: C++17 port of sidepod/track (see Makefile for the standalone build; same flags).
+Import('env', 'arch')
+
+nat = env.Clone(LIBS=[])
+bad = ('-Werror', '-ffast-math', '-Ofast', '-funsafe-math-optimizations')
+nat['CCFLAGS'] = [f for f in nat['CCFLAGS'] if f not in bad and not f.startswith('-Wshadow')]
+nat['CXXFLAGS'] = [f for f in nat['CXXFLAGS'] if f not in bad]
+nat.Append(CXXFLAGS=['-std=c++17'], CCFLAGS=['-O2', '-ffp-contract=off', '-fno-fast-math', '-fvisibility=hidden'])
+if arch != 'comma_arm64':
+  nat.Append(CPPDEFINES=['PODTRACK_TEST_API'])    # leaf test ABI: host/pytest builds only, not shipped to the device
+nat.SharedLibrary('podtrack', Glob('src/*.cpp'))
