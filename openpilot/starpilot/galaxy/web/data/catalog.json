@@ -194,6 +194,14 @@
           "availability": "local-only"
         }
       ]
+    },
+    {
+      "name": "Side pods",
+      "path": "/sidepod",
+      "icon": "bi-hdd-network",
+      "description": "Inspect recorded side-pod data: link health, time sync, latency, camera frames and tracks",
+      "availability": "local-only",
+      "visibility": "authenticated"
     }
   ]
 }

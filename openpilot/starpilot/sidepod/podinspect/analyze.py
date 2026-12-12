@@ -1,0 +1,435 @@
+"""One streaming pass over a route's pod messages: loss accounting (design 3.5), latency stages and jitter (5.5),
+presence, link-state series and the raw up-samples the offline clock refit (5.3) needs.
+
+Segments are read one at a time and dropped; only compact accumulators stay (arrays of latencies, event lists).
+"""
+import bisect
+from array import array
+from collections import OrderedDict, defaultdict
+
+import numpy as np
+
+from openpilot.starpilot.sidepod.podinspect.store import KIND_NAMES, cam_name, load_segment, route_t0
+
+BIN_NS = 500_000_000            # 5.3: bins of 0.5 s
+GRACE_NS = 250_000_000          # frames this close to the end of the data may still lack their DET / LANE
+PRESENCE_GAP_S = {"frame": 0.25, "det": 0.25, "lane": 0.25, "video": 0.25, "imu": 0.1}
+SEVERITY = {"frame_id_gap": "error", "missing_detections": "error", "missing_lanes": "error", "au_seq_gap": "error",
+            "batch_seq_gap": "error", "tick_discontinuity": "error", "rt_seq_gap": "error", "crc_errors": "error",
+            "pod_disconnect": "error", "stream_stale": "error", "fault": "error", "sync_lost": "error",
+            "sync_holdover": "warn", "sync_step": "warn", "video_not_written": "warn", "writer_dropped": "warn",
+            "video_before_keyframe": "warn", "resyncs": "warn", "times_not_converted": "warn", "recovery": "warn"}
+LOSS_DELTAS = {"rtSeqGaps": "rt_seq_gap", "crcErrors": "crc_errors", "resyncs": "resyncs", "writerDropped": "writer_dropped",
+               "videoBeforeKeyframe": "video_before_keyframe"}
+STAGES = ("capture", "ml_det", "ml_lane", "ml_link_det", "ml_link_lane", "encode", "video_link", "publish", "link", "total")
+
+
+class Stream:
+  def __init__(self, kind, pod, cam, side):
+    self.kind, self.pod, self.cam, self.side = kind, pod, cam, side
+    self.count = self.unconverted = self.bytes = self.keyframes = self.flagged = 0
+    self.t_first = self.t_last = None
+    self.lost = defaultdict(int)
+    self.lat = defaultdict(lambda: array("d"))
+    self.sof_d, self.rx_d = array("d"), array("d")
+    self.tot_t, self.jit_t = array("d"), array("d")   # times of the total-latency samples / of the arrival differences
+    self.presence = []
+    self.sync_counts = defaultdict(int)
+    self.last_id = self.last_sof = self.last_rx = None
+    self.epoch = 0
+    self.dt = None   # imu: ticks per sample
+    self.last_tick = None
+
+  @property
+  def name(self):
+    return f"{cam_name(self.side, self.cam)}" if self.cam >= 0 else f"pod{self.pod}"
+
+  def seen(self, r, t, rx, sof_p, kind):
+    self.count += 1
+    if self.t_first is None:
+      self.t_first = t
+    gap = PRESENCE_GAP_S[kind] * 1e9
+    if self.presence and t - self.presence[-1][1] <= gap:
+      self.presence[-1][1] = t
+    else:
+      self.presence.append([t, t])
+    if self.last_sof is not None:
+      self.sof_d.append(sof_p - self.last_sof)
+      self.rx_d.append(rx - self.last_rx)
+      self.jit_t.append(t)
+    self.last_sof, self.last_rx, self.t_last = sof_p, rx, t
+    self.sync_counts[r["sync"]] += 1
+
+  def stage(self, name, ns, t):
+    self.lat[name].append(ns)
+    if name == "total":
+      self.tot_t.append(t)
+
+
+class Pod:
+  def __init__(self, slot):
+    self.slot = slot
+    self.side = "unassigned"
+    self.info = {}
+    self.series = []          # (t, state, offset, drift_ppb, tref, bound, sigma, session_index)
+    self.shares = defaultdict(float)
+    self.states = []          # [state, t0, t1]
+    self.sessions = []        # session ids in order of appearance
+    self.cameras = []
+    self.loss_prev = {}
+    self.loss_total = defaultdict(int)
+    self.bins = {}            # bin -> [max up-sample (ns, detrended to the bin centre), n, session index]
+    self.last_row = None
+    self.connected = None
+    self.disc_since = None
+    self.holdover_since = None
+    self.fault_bits = 0
+    self.fault_since = None
+    self.recovery = None
+    self.stale = {}           # (kind, cam) -> since
+    self.link_ups = 0
+    self.max_bound = 0
+
+
+class Analysis:
+  def __init__(self, sel):
+    self.sel = sel
+    self.t0 = route_t0(sel)
+    self.pods = {}
+    self.streams = OrderedDict()
+    self.events = []
+    self.seg_info = {}        # seg -> {"t_first", "t_last", "messages"}
+    self.fr = defaultdict(OrderedDict)    # (pod, cam) -> {(epoch, fid): (isp, conv)}
+    self.frames = defaultdict(list)       # (pod, cam) -> [(key, t, seg)]
+    self.det_seen = defaultdict(set)      # (kind, pod, cam) -> {(epoch, fid)}
+    self.t_end = 0
+    self.n_rows = 0
+    for seg in sel.segs:
+      data = load_segment(sel, seg)
+      self.seg_info[seg] = {"t_first": data.t_first, "t_last": data.t_last, "messages": len(data.rows), "events": data.n_events}
+      for r in data.rows:
+        getattr(self, "_" + r["k"])(r, seg)
+      self.n_rows += len(data.rows)
+      if data.t_last:
+        self.t_end = max(self.t_end, data.t_last)
+    self._finalize()
+
+  # ---- helpers ----------------------------------------------------------------------------------------------
+  def rel(self, t):
+    return round((t - self.t0) / 1e9, 6)
+
+  def pod(self, slot):
+    if slot not in self.pods:
+      self.pods[slot] = Pod(slot)
+    return self.pods[slot]
+
+  def stream(self, kind, pod, cam, side):
+    key = (kind, pod, cam)
+    if key not in self.streams:
+      self.streams[key] = Stream(kind, pod, cam, side)
+    return self.streams[key]
+
+  def event(self, code, pod, cam, seg, t, n=1, **detail):
+    self.events.append({"code": code, "severity": SEVERITY[code], "pod": pod, "cam": cam, "seg": seg, "t": t, "n": n, **detail})
+
+  def _up_sample(self, r):
+    """One-sided bound on pod-minus-comma offset: u = t_tx(pod) - t_rx(comma) <= theta (5.3). Binned, detrended."""
+    p = self.pod(r["pod"])
+    if not r["rx"] or not r["tx_p"] or not p.series:
+      return
+    b = p.series[-1][3] * 1e-9
+    k = r["rx"] // BIN_NS
+    u = r["tx_p"] - r["rx"] - b * (r["rx"] - (k * BIN_NS + BIN_NS // 2))
+    cur = p.bins.get(k)
+    if cur is None:
+      p.bins[k] = [u, 1, len(p.sessions) - 1]
+    else:
+      cur[0] = max(cur[0], u)
+      cur[1] += 1
+
+  def _epoch_check(self, s, ident, seg, t, code):
+    """Advance the id of a stream; returns the number of ids lost (a decrease is a restart: new epoch, nothing lost)."""
+    lost = 0
+    if s.last_id is not None:
+      if ident <= s.last_id:
+        s.epoch += 1
+      elif ident > s.last_id + 1:
+        lost = ident - s.last_id - 1
+        s.lost[code] += lost
+        self.event(code, s.pod, s.cam, seg, t, lost, after=s.last_id)
+    s.last_id = ident
+    return lost
+
+  # ---- message handlers -------------------------------------------------------------------------------------
+  def _frame(self, r, seg):
+    s = self.stream("frame", r["pod"], r["cam"], r["side"])
+    p = self.pod(r["pod"])
+    if p.side == "unassigned":
+      p.side = r["side"]
+    s.seen(r, r["t"], r["rx"], r["sof_p"], "frame")
+    s.flagged += r["flags"] & 1
+    self._epoch_check(s, r["fid"], seg, r["t"], "frame_id_gap")
+    key = (s.epoch, r["fid"])
+    self.frames[(r["pod"], r["cam"])].append((key, r["t"], seg))
+    fr = self.fr[(r["pod"], r["cam"])]
+    fr[key] = (r["isp"], r["conv"])
+    if len(fr) > 600:
+      fr.popitem(last=False)
+    if r["conv"]:
+      s.stage("capture", r["isp"] - r["mid"], r["t"])
+      s.stage("link", r["rx"] - r["tx"], r["t"])
+      s.stage("publish", r["pub"] - r["rx"], r["t"])
+      s.stage("total", r["pub"] - r["mid"], r["t"])
+    else:
+      s.unconverted += 1
+    self._up_sample(r)
+
+  def _model(self, r, seg, kind):
+    s = self.stream(kind, r["pod"], r["cam"], r["side"])
+    s.seen(r, r["t"], r["rx"], r["sof_p"], kind)
+    fs = self.streams.get(("frame", r["pod"], r["cam"]))
+    key = (fs.epoch if fs else 0, r["fid"])
+    self.det_seen[(kind, r["pod"], r["cam"])].add(key)
+    if not r["conv"]:
+      s.unconverted += 1
+      return
+    fr = self.fr[(r["pod"], r["cam"])].get(key)
+    if fr and fr[1]:
+      s.stage("ml_" + kind, r["done"] - fr[0], r["t"])
+    s.stage("ml_link_" + kind, r["rx"] - r["done"], r["t"])
+    s.stage("link", r["rx"] - r["tx"], r["t"])
+    s.stage("publish", r["pub"] - r["rx"], r["t"])
+    if r["mid_ok"]:
+      s.stage("total", r["pub"] - r["mid"], r["t"])
+
+  def _det(self, r, seg):
+    self._model(r, seg, "det")
+
+  def _lane(self, r, seg):
+    self._model(r, seg, "lane")
+
+  def _video(self, r, seg):
+    s = self.stream("video", r["pod"], r["cam"], r["side"])
+    s.seen(r, r["t"], r["rx"], r["sof_p"], "video")
+    self._epoch_check(s, r["au"], seg, r["t"], "au_seq_gap")
+    if r["written"]:
+      s.bytes += r["length"]
+    else:
+      s.lost["not_written"] += 1
+      self.event("video_not_written", r["pod"], r["cam"], seg, r["t"], 1, frame_id=r["fid"])
+    s.keyframes += r["flags"] & 1
+    if not r["conv"]:
+      s.unconverted += 1
+      return
+    fs = self.streams.get(("frame", r["pod"], r["cam"]))
+    fr = self.fr[(r["pod"], r["cam"])].get((fs.epoch if fs else 0, r["fid"]))
+    if fr and fr[1]:
+      s.stage("encode", r["enc"] - fr[0], r["t"])
+    s.stage("video_link", r["rx"] - r["enc"], r["t"])
+    s.stage("link", r["rx"] - r["tx"], r["t"])
+    s.stage("publish", r["pub"] - r["rx"], r["t"])
+    if r["mid_ok"]:
+      s.stage("total", r["pub"] - r["mid"], r["t"])
+
+  def _imu(self, r, seg):
+    s = self.stream("imu", r["pod"], -1, r["side"])
+    s.seen(r, r["t"], r["rx"], r["int_p"], "imu")
+    if r["n"] > 1:
+      s.dt = (r["tick1"] - r["tick0"]) / (r["n"] - 1)
+    if s.last_id is not None and r["batch"] == s.last_id + 1 and s.dt and s.last_tick is not None:
+      jump = (r["tick0"] - s.last_tick) % (1 << 32)
+      if abs(jump - s.dt) > 0.5 * s.dt:
+        s.lost["tick_discontinuity"] += 1
+        self.event("tick_discontinuity", r["pod"], -1, seg, r["t"], 1, ticks=jump, expected=round(s.dt, 1))
+    self._epoch_check(s, r["batch"], seg, r["t"], "batch_seq_gap")
+    s.last_tick = r["tick1"]
+    if r["conv"]:
+      s.stage("link", r["rx"] - r["tx"], r["t"])
+      s.stage("publish", r["pub"] - r["rx"], r["t"])
+      s.stage("total", r["pub"] - r["ns1"], r["t"])
+    else:
+      s.unconverted += 1
+    self._up_sample(r)
+
+  def _tracks(self, r, seg):
+    pass
+
+  def _link(self, r, seg):
+    t = r["t"]
+    for q in r.get("pods", []):
+      p = self.pod(q.get("slot", 0))
+      sync, loss = q.get("sync", {}), q.get("loss", {})
+      if q.get("side", "unassigned") != "unassigned":
+        p.side = q["side"]
+      info = {k: q.get(k) for k in ("serial", "name", "swVersion", "protoVersion", "protoMinor", "hwRev", "bootCount",
+                                    "listedInPreferences", "calibrationPresent", "usbSpeed")}
+      p.info.update({k: v for k, v in info.items() if v is not None})
+      if q.get("cameras"):
+        p.cameras = q["cameras"]
+      session = q.get("sessionId", 0)
+      first = not p.sessions
+      new_session = session not in p.sessions
+      if new_session:
+        p.sessions.append(session)
+        if len(p.sessions) > 1:   # the pod restarted: every id stream starts again
+          for s in self.streams.values():
+            if s.pod == p.slot:
+              s.last_id = s.last_sof = s.last_rx = s.last_tick = None
+              s.epoch += 1
+        p.loss_prev = {}
+      if q.get("linkUpCount", 0) > p.link_ups:
+        p.link_ups = q["linkUpCount"]
+      # connection
+      conn = q.get("connected", False)
+      if not conn and p.disc_since is None:
+        p.disc_since = t
+      elif conn and p.disc_since is not None:
+        self.event("pod_disconnect", p.slot, None, seg, p.disc_since, 1, duration_s=round((t - p.disc_since) / 1e9, 3))
+        p.disc_since = None
+      p.connected = conn
+      state = q.get("state", "unknown") if conn else "disconnected"
+      if p.states and p.states[-1][0] == state:
+        p.states[-1][2] = t
+      else:
+        p.states.append([state, t, t])
+      if p.last_row is not None:
+        p.shares[p.last_row[0]] += min(t - p.last_row[1], 2_000_000_000)
+      p.last_row = (state if conn else "disconnected", t)
+      # sync
+      sstate = sync.get("state", "init")
+      if conn:
+        p.series.append((t, sstate, sync.get("offsetNs", 0), sync.get("driftPpb", 0.0), sync.get("tRefNs", 0),
+                         sync.get("boundNs", 0), sync.get("sigmaNs", 0.0), len(p.sessions) - 1))
+        p.max_bound = max(p.max_bound, sync.get("boundNs", 0))
+      self._episode(p, "holdover_since", conn and sstate == "holdover", "sync_holdover", seg, t)
+      if conn and sstate == "lost" and (len(p.series) < 2 or p.series[-2][1] != "lost"):
+        self.event("sync_lost", p.slot, None, seg, t, 1, bound_ns=sync.get("boundNs", 0))
+      # faults and recovery
+      bits = q.get("faultBits", 0)
+      if bits and not p.fault_bits:
+        p.fault_since = t
+      elif p.fault_bits and not bits:
+        self.event("fault", p.slot, None, seg, p.fault_since, 1, bits=p.fault_bits, duration_s=round((t - p.fault_since) / 1e9, 3))
+      p.fault_bits = bits or 0
+      step = q.get("recoveryStep", "none")
+      if step != "none" and step != p.recovery:
+        self.event("recovery", p.slot, None, seg, t, 1, step=step)
+      p.recovery = step
+      # stale streams
+      for st in q.get("streams", []):
+        key = (st.get("kind", "frameMeta"), st.get("cam", -1))
+        if st.get("stale"):
+          p.stale.setdefault(key, t)
+        elif key in p.stale:
+          since = p.stale.pop(key)
+          self.event("stream_stale", p.slot, key[1] if key[1] >= 0 else None, seg, since, 1, stream=key[0],
+                     duration_s=round((t - since) / 1e9, 3))
+      # online loss counters (cleared by a new session)
+      for name in (*LOSS_DELTAS, "frameIdGaps", "missingDetections", "missingLanes", "auSeqGaps", "batchSeqGaps",
+                   "tickDiscontinuities"):
+        v = loss.get(name, 0)
+        prev = p.loss_prev.get(name)
+        # the first row of the data is a baseline; a new session starts from zero; a smaller value is a reset
+        d = (0 if first else v) if prev is None else (v - prev if v >= prev else v)
+        p.loss_prev[name] = v
+        p.loss_total[name] += d
+        if d and name in LOSS_DELTAS:
+          self.event(LOSS_DELTAS[name], p.slot, None, seg, t, d, source="podLinkState")
+
+  def _episode(self, p, attr, active, code, seg, t):
+    since = getattr(p, attr)
+    if active and since is None:
+      setattr(p, attr, t)
+    elif not active and since is not None:
+      self.event(code, p.slot, None, seg, since, 1, duration_s=round((t - since) / 1e9, 3))
+      setattr(p, attr, None)
+
+  # ---- end of data ------------------------------------------------------------------------------------------
+  def _finalize(self):
+    for p in self.pods.values():   # episodes still open at the end of the data
+      end = p.series[-1][0] if p.series else self.t_end
+      seg = self.sel.segs[-1]
+      self._episode(p, "holdover_since", False, "sync_holdover", seg, end)
+      if p.disc_since is not None:
+        self.event("pod_disconnect", p.slot, None, seg, p.disc_since, 1, duration_s=round((end - p.disc_since) / 1e9, 3), open=True)
+      if p.fault_bits:
+        self.event("fault", p.slot, None, seg, p.fault_since, 1, bits=p.fault_bits, open=True)
+      for key, since in p.stale.items():
+        self.event("stream_stale", p.slot, key[1] if key[1] >= 0 else None, seg, since, 1, stream=key[0], open=True)
+    for (pod, cam), frames in self.frames.items():   # FRAME_META without DET / LANE (3.5)
+      for kind, code in (("det", "missing_detections"), ("lane", "missing_lanes")):
+        if (kind, pod, cam) not in self.streams:
+          continue   # that model never produced anything on this camera (disabled in the settings?): absent, not lost
+        seen = self.det_seen[(kind, pod, cam)]
+        s = self.streams[(kind, pod, cam)]
+        run = None
+        for key, t, seg in frames:
+          if t > self.t_end - GRACE_NS or key in seen:
+            if run:
+              self.event(code, pod, cam, run[1], run[0], run[2], first_frame_id=run[3])
+              run = None
+            continue
+          s.lost["missing"] += 1
+          if run:
+            run[2] += 1
+          else:
+            run = [t, seg, 1, key[1]]
+        if run:
+          self.event(code, pod, cam, run[1], run[0], run[2], first_frame_id=run[3])
+    for (pod, p) in self.pods.items():
+      n = sum(s.unconverted for s in self.streams.values() if s.pod == pod)
+      if n:
+        self.event("times_not_converted", pod, None, self.sel.segs[0], self.t_end, n)
+    self.events.sort(key=lambda e: e["t"])
+
+  # ---- views ------------------------------------------------------------------------------------------------
+  def findings(self):
+    agg = OrderedDict()
+    for e in self.events:
+      cam = e["cam"] if e["cam"] is not None and e["cam"] >= 0 else None   # the IMU has no camera
+      key = (e["code"], e["pod"], cam, e.get("stream"))
+      a = agg.setdefault(key, {"code": e["code"], "severity": e["severity"], "pod": e["pod"], "cam": cam,
+                               "count": 0, "occurrences": 0, "first_t": self.rel(e["t"]), "segments": set()})
+      if e.get("stream"):
+        a["stream"] = e["stream"]
+      a["count"] += e["n"]
+      a["occurrences"] += 1
+      a["segments"].add(e["seg"])
+    out = []
+    for a in agg.values():
+      a["segments"] = sorted(a["segments"])
+      out.append(a)
+    return out
+
+  def segment_health(self):
+    rank = {"warn": 1, "error": 2}
+    worst = {s: 0 for s in self.sel.segs}
+    counts = {s: defaultdict(int) for s in self.sel.segs}
+    for e in self.events:
+      worst[e["seg"]] = max(worst.get(e["seg"], 0), rank[e["severity"]])
+      counts[e["seg"]][e["code"]] += e["n"]
+    names = ("ok", "warn", "bad")
+    return [{"segment": s, "health": names[worst[s]], "counts": dict(counts[s]), **{k: v for k, v in self.seg_info[s].items()
+             if k == "messages"}} for s in self.sel.segs]
+
+
+def qstats(arr_ns):
+  """Latency summary in milliseconds."""
+  if not len(arr_ns):
+    return None
+  a = np.frombuffer(arr_ns, dtype=np.float64) / 1e6
+  q = np.percentile(a, [50, 95, 99])
+  return {"n": int(a.size), "min": round(float(a.min()), 4), "p50": round(float(q[0]), 4), "p95": round(float(q[1]), 4),
+          "p99": round(float(q[2]), 4), "max": round(float(a.max()), 4)}
+
+
+def jitter(diffs_ns):
+  """Standard deviation and max deviation (us) of successive differences about their median period; gaps excluded."""
+  if len(diffs_ns) < 3:
+    return None
+  d = np.frombuffer(diffs_ns, dtype=np.float64)
+  nominal = float(np.median(d))
+  d = d[d < 1.5 * nominal]
+  dev = d - nominal
+  return {"nominal_ms": round(nominal / 1e6, 4), "std_us": round(float(dev.std()) / 1e3, 2),
+          "max_us": round(float(np.abs(dev).max()) / 1e3, 2), "n": int(d.size)}
