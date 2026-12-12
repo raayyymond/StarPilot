@@ -1,0 +1,626 @@
+"""The facade `podcalibd` drives: one `PodCalibrator` per pod serial.
+
+Feed methods take timestamps in SECONDS on one monotonic clock (the comma's); no wall clock is read.  `step(t)` returns a `msg.Pod`
+(the design's `podCalibration.Pod`, field by field).  Garbage (NaN, wrong shapes, timestamps going backwards) is rejected and counted
+in `stats`.  Memory is bounded: fixed-size rings, short deques.
+
+Typical use per pod:
+  feed_comma_calibration(rpy_calib | None, calibrated)  at 4 Hz       feed_car(...)                       at 100 Hz
+  feed_comma_imu(t, accel_sensord, gyro_sensord)        at 104 Hz      feed_comma_lanes(...)               at 20 Hz
+  feed_pod_imu(t, accel, gyro)                          at the pod's rate        feed_pod_lanes(...)      per camera frame
+  feed_object(t, role, expanding)                       per tracked object (second form of the side check)
+  connect(t) at every link-up, disconnect(), step(t) at 4 Hz, export() / restore() around Params.
+Comma IMU numbers are the raw `sensord` message values (see frames.py: they are not the device frame).
+"""
+from collections import deque
+import math
+
+import numpy as np
+
+from . import budget, frames, lane_direction as ld, mount, rot, side as sd
+from .fusion import NEED, Fusion
+from .imu_align import A1_MIN_SPEED, A2_CLOSE, COMMA_POS_V, Aligner, Gravity, GyroBlock, HeadingBinner, HeadingBlock, TiltTracker, wrap
+from .lens import Lens
+from .msg import MOUNT_FULL, MOUNT_INVALID, MOUNT_REDUCED, Camera, Pod, Reason, Req, Requirement, SideSource, Source, Status
+from .store import PodRecord
+
+D = math.pi / 180.0
+TILT_APPLY_DEG, TILT_EVENT_DEG, TILT_HOLD_S = 0.2, 0.5, 2.0
+PEER_SAME_DEG = 0.3                  # both pods show the same tilt change: the comma moved
+HEADING_AGREE_DEG = 20.0             # A1 against A2 for sideConfirmed
+COMMA_LANE_MAX_AGE_S = 0.5
+CHECK_MIN_SPEED = 5.0
+MOVING_SPEED = 0.3
+LANE_MAX_DV = 0.6                    # m/s over 2 s (0.3 m/s^2): lane frames in harder acceleration are not used
+STEADY_LAT = 0.2                    # m/s^2: speed x turn rate (centripetal) that still counts as steady
+STEADY_DV = 0.3                     # m/s: speed spread over 2 s that still counts as steady for the gravity direction
+SUSPECT_RANGE_CAP_M = 5.0
+IMU_DEAD_S = 1.0
+LANE_WHY_S = 5.0
+
+WAITING_REASON = {Req.headingEvents: Reason.needAcceleration, Req.rotation: Reason.needTurns, Req.commaReady: Reason.commaNotCalibrated}
+GATE_REASONS = {"speed", "curvature", "vertical", "blinker", "heading", "spacing", "block_geometry", "block_residual"}
+
+
+class PodCalibrator:
+  def __init__(self, serial, slot=0, car=None, lens=None, imu_only_feeds_zones=False, preference="auto", factory_source="design",
+               factory_crc=0, body_from_imu=None):
+    self.serial, self.slot = serial, slot
+    self.car = car if car is not None else _generic_car()
+    self.lens = lens or Lens()
+    self.imu_only_feeds_zones = imu_only_feeds_zones
+    self.preference = preference
+    self.factory_source, self.factory_crc = factory_source, factory_crc     # source None = no record at all
+    self.body_from_imu = body_from_imu
+    self.override = None
+    self.height_suspect = False
+    self.synced = True
+    self.reset_generation = ""
+    self.stats = {}
+    self.connected = True
+    self.peer_side, self.peer_tilt = None, None
+    self.mount_events_total = 0
+    self._full_reset()
+
+  # ================================================================== state
+  def _full_reset(self):
+    self.al = Aligner(self.body_from_imu)
+    self.fusion = Fusion(design_lens=self.factory_source == "design")
+    self.gyro_block, self.heading_block, self.hbinner = GyroBlock(), HeadingBlock(), HeadingBinner()
+    self.tilt, self.gravity = TiltTracker(), Gravity()
+    self.decider, self.check = sd.SideDecider(), sd.SideCheck()
+    self.acc = {r: ld.LaneAccumulator(self.lens) for r in (frames.ROLE_FORWARD, frames.ROLE_REAR)}
+    self.bands = {r: mount.BandState() for r in self.acc}
+    self.steer = {r: mount.WindowSteer() for r in self.acc}
+    self.limiter = {r: budget.RangeLimiter() for r in self.acc}
+    self.r_vw = frames.vehicle_from_device((0.0, 0.0, 0.0))
+    self.comma_ready = getattr(self, "comma_ready", False)
+    self.v, self.standstill, self.gear_forward, self.steer_deg = 0.0, True, True, 0.0
+    self.v_hist = deque(maxlen=80)
+    self.blinker_t = -1e9
+    self.yaw_rate, self.pitch_rates = 0.0, deque(maxlen=20)
+    self.comma_lane = None                        # (t, y_left, p_left, y_right, p_right, chi)
+    self.last_t, self.last_pod_imu_t = 0.0, None
+    self.last_fit, self.tilt_deg = None, 0.0
+    self.psi_a1 = None
+    self.est, self.est_dirty = None, True
+    self.tilt_since, self.tilt_max = None, 0.0
+    self.apply_tilt_now = False
+    self.comma_moved = False
+    self.recal, self.mount_changed, self.not_mounted = False, False, False
+    self.lane_why = (-1e9, "")
+    self.lane_seen_t = -1e9
+    self.redo_pending = False
+    self.status, self.status_since = Status.uncalibrated, 0.0
+    self.side_confirmed = False
+    self.flipped = 0
+    self._event_flag = False
+
+  def redo(self, generation):
+    """'Redo calibration': deletes this pod's state (the caller deletes the stored entry); works while driving"""
+    self._full_reset()
+    self.reset_generation, self.redo_pending = str(generation), True
+
+  def connect(self, t):
+    """link-up: the pod is possibly re-mounted.  What was learned becomes the base of remount mode (tilt applied from gravity at
+    once, side decided and confirmed again, yaw unverified until fresh evidence); a pod that learned nothing starts afresh."""
+    est = self._estimate()
+    keep = est.r_wb is not None and est.source in ("a1", "base")
+    base_n = self.fusion.counts()
+    sig, tilt = est.sigma, self.tilt
+    mevents = self.fusion.mount_events
+    self.connected = True
+    self.al = Aligner(self.body_from_imu)
+    self.gyro_block, self.heading_block, self.hbinner = GyroBlock(), HeadingBlock(), HeadingBinner()
+    self.decider, self.check = sd.SideDecider(), sd.SideCheck()
+    self.side_confirmed = False
+    self.tilt.win = []
+    self.psi_a1 = None
+    for a in self.acc.values():
+      a.reset()
+    for s in self.steer.values():
+      s.reset()
+    if keep:
+      self.fusion.restore(est.r_wb, sig, base_n["a1"], base_n["a2"])
+      self.fusion.mount_events = mevents
+      self.recal = True
+    else:
+      self.fusion.reset()
+    self.apply_tilt_now, self.tilt_since = True, None
+    self.est_dirty = True
+    self.last_t = max(self.last_t, t)
+
+  def disconnect(self):
+    self.connected = False
+
+  def set_peer(self, side=None, tilt_change_deg=None):
+    """the other pod's side (conflict check) and its current tilt change as a V-frame (x, y) vector in deg (comma-moved check)"""
+    self.peer_side, self.peer_tilt = side, tilt_change_deg
+
+  def set_override(self, height_m, height_std_m, x_m, y_m, xy_std_m):
+    """developer-only mount override (design 8.4); published as positionSource = override"""
+    vals = (height_m, height_std_m, x_m, y_m, xy_std_m)
+    if all(isinstance(v, (int, float)) and math.isfinite(v) for v in vals) and height_std_m > 0 and xy_std_m > 0:
+      self.override = tuple(float(v) for v in vals)
+    else:
+      self._count("badOverride")
+
+  def clear_override(self):
+    self.override = None
+
+  def set_factory(self, source, crc=0):
+    self.factory_source, self.factory_crc = source, crc
+    self.fusion.design_lens = source == "design"
+
+  def set_height_suspect(self, flag):
+    self.height_suspect = bool(flag)
+
+  def set_synced(self, flag):
+    self.synced = bool(flag)
+
+  def _count(self, key):
+    self.stats[key] = self.stats.get(key, 0) + 1
+
+  # ================================================================== inputs
+  def feed_comma_calibration(self, rpy_calib, calibrated):
+    """`extrinsicsCalibration`: rpyCalib (roll, pitch, yaw) and whether it is valid.  Not valid: rpy 0 and commaReady is unmet."""
+    ok = bool(calibrated) and rpy_calib is not None and len(rpy_calib) == 3 and all(isinstance(x, (int, float)) and math.isfinite(x) for x in rpy_calib)
+    if calibrated and not ok:
+      self._count("badCalibration")
+    self.comma_ready = ok
+    self.r_vw = frames.vehicle_from_device(tuple(rpy_calib) if ok else (0.0, 0.0, 0.0))
+    self.est_dirty = True
+
+  def feed_car(self, t, v_ego, standstill, gear_forward, steering_angle_deg, blinker):
+    """`carState`: v_ego (m/s, >= 0), standstill, forward gear (drive, not reverse / park), steering angle, any blinker on"""
+    if not _finite(t, v_ego, steering_angle_deg):
+      self._count("garbage")
+      return
+    self.v, self.standstill, self.gear_forward, self.steer_deg = abs(float(v_ego)), bool(standstill), bool(gear_forward), float(steering_angle_deg)
+    self.v_hist.append((t, self.v))
+    if blinker:
+      self.blinker_t = t
+    self.last_t = max(self.last_t, t)
+
+  def _steady(self, t, dv=STEADY_DV):
+    """speed constant to `dv` m/s over the last 2 s: no linear acceleration leaks into the gravity direction (A3) or the squat (B)"""
+    vs = [v for tt, v in self.v_hist if t - 2.0 <= tt <= t + 0.5]
+    return len(vs) >= 10 and max(vs) - min(vs) < dv
+
+  def feed_comma_lanes(self, t, y_left, p_left, y_right, p_right, heading_in_lane):
+    """`modelV2` lane lines: lateral offsets (m, V frame; left positive), line probabilities, heading of the car against the lane (rad,
+    positive = the car points left of the lane)"""
+    if not _finite(t, y_left, p_left, y_right, p_right, heading_in_lane):
+      self._count("garbage")
+      return
+    self.comma_lane = (t, y_left, p_left, y_right, p_right, heading_in_lane)
+
+  def feed_comma_imu(self, t, accel_sensord, gyro_sensord):
+    self.al.feed_comma(t, accel_sensord, gyro_sensord)
+    self._drain(t)
+
+  def feed_pod_imu(self, t, accel, gyro):
+    self.al.feed_pod(t, accel, gyro)
+    if _finite(t):
+      self.last_pod_imu_t = t
+    self._drain(t)
+
+  def feed_object(self, t, role, expanding):
+    """one tracked object in the forward / rear role camera: does it expand (True) or contract?  Forward gear above 5 m/s only."""
+    if role not in (frames.ROLE_FORWARD, frames.ROLE_REAR) or not _finite(t):
+      self._count("garbage")
+      return
+    if self.gear_forward and self.v > CHECK_MIN_SPEED:
+      self.check.feed_object(bool(expanding), role)
+
+  # ================================================================== binning -> blocks
+  def _drain(self, t):
+    if not _finite(t):
+      return
+    for b in self.al.pop():
+      self._on_bin(b)
+
+  def _on_bin(self, b):
+    gv = self.r_vw @ b.g_w
+    self.yaw_rate = float(gv[2])
+    self.pitch_rates.append(float(gv[1]))
+    if self.v > A1_MIN_SPEED and self.connected:
+      if not self.gyro_block.add(b.g_b, b.g_w):
+        self._count("a1Dropped")
+      elif self.gyro_block.ready:
+        r, observed = self.gyro_block.solve()
+        self.gyro_block = GyroBlock()
+        if observed:
+          self._block_result(self.fusion.add_a1(r), "a1")
+        else:
+          self._count("a1Unobserved")
+    hb = self.hbinner.add(b, self.v)
+    if hb is not None:
+      self._on_heading_bin(hb, b.t)
+
+  def _lever(self):
+    """pod position minus comma position in V (prior; the y part only once the side is known)"""
+    s = {frames.LEFT: 1.0, frames.RIGHT: -1.0}.get(self.decider.side, 0.0)
+    pos = self._position()[0]
+    return np.array([pos[0] - COMMA_POS_V[0], s * abs(pos[1]) - COMMA_POS_V[1], pos[2] - COMMA_POS_V[2]])
+
+  def _on_heading_bin(self, hb, t):
+    self.tilt.add_bin(hb, self._steady(t) and self.v * float(np.linalg.norm(hb.w_w)) < STEADY_LAT)
+    self.gravity.add_bin(hb, self.r_vw)
+    self._tilt_step(t)
+    if self.v > MOVING_SPEED and self.connected:
+      self.heading_block.add(hb)
+    fit = self.heading_block.fit(self.r_vw, self._lever(), self.gravity.vectors())
+    self.last_fit = fit
+    if fit is None:
+      return
+    self.tilt_deg = fit.tilt_deg
+    self.decider.update(fit)
+    if fit.excitation >= A2_CLOSE:
+      self.heading_block = HeadingBlock()
+      ev = self.decider.on_block(fit.psi, self.psi_a1)
+      if ev == "flip":
+        self._flip(fit.psi)
+        return
+      if ev == "dead":
+        self.not_mounted = True
+      else:
+        self.not_mounted = False
+      self._block_result(self.fusion.add_a2(fit.r_wb, self.r_vw), "a2")
+
+  def _flip(self, psi):
+    """both A1 and A2 put the heading in the other sector over a full block: everything for this pod resets, the side is re-decided"""
+    self.flipped += 1
+    mevents = self.fusion.mount_events
+    keep_comma = self.comma_ready
+    self._full_reset()
+    self.comma_ready = keep_comma
+    self.fusion.mount_events = mevents + 1
+    self.decider.candidate, self.decider.streak, self.decider.side = sd.sector(psi), 2, sd.sector(psi)
+    self.recal = True
+    self._count("sideFlips")
+
+  def _block_result(self, res, kind):
+    self.est_dirty = True
+    if res == "event":
+      if kind == "a2" and self.fusion.base is not None:
+        self.fusion.new_mount()
+      else:
+        est = self._estimate()
+        self.fusion.mount_event(est.r_wb, est.sigma)
+      self._after_mount_event()
+    elif res == "outlier":
+      self._count(kind + "Outlier")
+
+  def _after_mount_event(self):
+    self.mount_changed, self.recal = True, True
+    for a in self.acc.values():
+      a.reset()
+    for s in self.steer.values():
+      s.pending_since = None
+    self._event_flag = True
+    self.est_dirty = True
+
+  # ------------------------------------------------------------------ A3
+  def _tilt_step(self, t):
+    if self.tilt.ref is None:
+      est = self._estimate()
+      if est.r_wb is not None and est.source != "prelim":
+        self.tilt.set_reference(est.r_wb)
+      return
+    q = self.tilt.change()
+    if q is None:
+      return
+    ang = math.degrees(rot.angle(q))
+    thresh = 0.05 if self.apply_tilt_now else TILT_APPLY_DEG
+    if ang <= thresh:
+      self.tilt_since, self.tilt_max, self.comma_moved = None, 0.0, False
+      return
+    if self.tilt_since is None:
+      self.tilt_since, self.tilt_max = t, 0.0
+    self.tilt_max = max(self.tilt_max, ang)
+    if t - self.tilt_since < (0.0 if self.apply_tilt_now else TILT_HOLD_S):
+      return
+    v = (self.r_vw @ rot.to_rotvec(q))[:2]
+    if self.peer_tilt is not None and math.degrees(float(np.linalg.norm(v))) > TILT_APPLY_DEG \
+       and float(np.linalg.norm(np.degrees(v) - np.asarray(self.peer_tilt, float))) < PEER_SAME_DEG:
+      self.comma_moved = True                        # both pods moved the same way against the comma: the comma moved; hold
+      return
+    self.comma_moved = False
+    est = self._estimate()
+    self.fusion.apply_tilt(q)
+    self.est_dirty = True
+    self.apply_tilt_now, self.tilt_since = False, None
+    if self.tilt_max > TILT_EVENT_DEG:
+      est = self._estimate()
+      self.fusion.mount_event(est.r_wb, est.sigma)
+      self._after_mount_event()
+    est = self._estimate()
+    if est.r_wb is not None:
+      self.tilt.rebase(est.r_wb)
+
+  @property
+  def tilt_change_deg(self):
+    """the pod's present tilt change against the comma as a V-frame (x, y) vector in deg, for the other pod's `set_peer`"""
+    q = self.tilt.change() if self.tilt.ref is not None else None
+    return None if q is None else tuple(np.degrees((self.r_vw @ rot.to_rotvec(q))[:2]))
+
+  # ================================================================== lane frames
+  def feed_pod_lanes(self, t, role, physical, lines):
+    """one frame of the lane model of one camera: `lines` = [LaneLine] (pixels of the sensor).  role / physical as in the message."""
+    if not _finite(t) or role not in self.acc or physical not in (0, 1) or not isinstance(lines, (list, tuple)):
+      self._count("garbage")
+      return
+    side = self.decider.side
+    acc = self.acc[role]
+    if side is None or not self.connected:
+      acc.reject("noSide")
+      return
+    if frames.role_of_physical(side, physical) != role:
+      acc.reject("roleMismatch")
+      return
+    self.lane_seen_t = t
+    cl = self.comma_lane
+    have_comma = cl is not None and 0.0 <= t - cl[0] <= COMMA_LANE_MAX_AGE_S
+    chi = cl[5] if have_comma else 0.0
+    blinker_clear = 0.0 if t - self.blinker_t < 0 else t - self.blinker_t
+    why = ld.gate_reason(self.v, self.yaw_rate, np.mean(self.pitch_rates) if self.pitch_rates else 0.0, blinker_clear, chi)
+    if why == "heading" and not have_comma:
+      why = None
+    if why is None and not self.gear_forward:
+      why = "gear"
+    if why is None and not self._steady(t, LANE_MAX_DV):           # not in the design's gate list: the car squats ~0.5 deg per m/s^2
+      why = "accel"
+    acc.frames_per_block = ld.FRAMES_PER_BLOCK * (1 if have_comma else 2)
+    est = self._estimate()
+    pos = self._position()[0]
+    r_bc = frames.body_from_camera(physical)
+    r_vb = est.r_vb if est.r_vb is not None else self.r_vw @ rot.project(self.r_vw.T @ frames.vehicle_from_body_nominal(side))
+    r_vc = r_vb @ r_bc
+    if why is not None:
+      acc.reject(why)
+      self.lane_why = (t, why)
+    else:
+      res = acc.add_frame(lines, chi, r_vc, pos[2])
+      if res is not None:
+        self.lane_why = (t, res)
+      elif acc.ready:
+        blk = acc.close(t)
+        if blk is None:
+          self.lane_why = (t, "block")
+        else:
+          self._block_result(self.fusion.add_b(role, r_bc @ blk.d_cam, blk.chi, self.r_vw), "b")
+    # side check, first form: the forward-role camera's near line against the comma's same-side line
+    if role == frames.ROLE_FORWARD:
+      self._side_check_frame(t, side, lines, r_vc, pos, have_comma)
+
+  def _side_check_frame(self, t, side, lines, r_vc, pos, have_comma):
+    cl = self.comma_lane
+    pod = comma = None
+    if have_comma and self.gear_forward and self.v > CHECK_MIN_SPEED and t - self.blinker_t > 1.0:
+      sign = 1.0 if side == frames.LEFT else -1.0
+      y_c, p_c = (cl[1], cl[2]) if side == frames.LEFT else (cl[3], cl[4])
+      if p_c >= 0.5:
+        pod = ld.near_line_offset(self.lens, lines, r_vc, sign * abs(pos[1]), pos[2])
+        comma = y_c
+        if pod is not None and (pod * sign < 0.2):          # the nearest line must be on the pod's own side
+          pod = None
+    self.check.feed(t, pod, comma if pod is not None else None)
+
+  # ================================================================== outputs
+  def _position(self):
+    """-> ((x, y, z), (sx, sy, sz), Source): the pod's position in V in use (y of the left pod positive; the right pod mirrored when its side is known)"""
+    c = self.car
+    s = -1.0 if self.decider.side == frames.RIGHT else 1.0
+    if self.override is not None:
+      h, hs, x, y, xys = self.override
+      return (x, s * abs(y), h), (xys, xys, hs), Source.override
+    return (c.x_m, s * c.y_half_m, c.height_m), (c.x_std_m, c.y_std_m, c.height_std_m), Source.prior
+
+  def _estimate(self):
+    if self.est is None or self.est_dirty:
+      self.est = self.fusion.estimate(self.r_vw, self.last_fit.r_wb if self.last_fit is not None else None)
+      self.est_dirty = False
+      if self.fusion.a1.count >= NEED["a1"]:
+        self.psi_a1 = rot.to_euler(self.r_vw @ rot.chordal_mean(self.fusion.a1.items))[2]
+    return self.est
+
+  def _published_side(self):
+    pref = self.preference if self.preference in frames.SIDES else None
+    if pref is not None:
+      return pref, SideSource.manual
+    if self.decider.side is not None:
+      return self.decider.side, SideSource.detected
+    return None, SideSource.none
+
+  def step(self, t):
+    """-> msg.Pod"""
+    if not _finite(t):
+      self._count("garbage")
+      t = self.last_t
+    t = max(t, self.last_t)
+    self.last_t = t
+    self._drain(t)
+    self.est_dirty = True
+    est = self._estimate()
+    detected = self.decider.side
+    side, side_source = self._published_side()
+    counts = self.fusion.counts()
+    reasons = set()
+
+    # ---- side, confirmation, conflicts
+    bad = sd.mount_reason(self.last_fit.tilt_deg) if self.last_fit is not None else None
+    if self.not_mounted and bad is None:
+      bad = Reason.notMounted
+    invalid = set()
+    if bad == Reason.upsideDown:
+      invalid.add(Reason.upsideDown)
+    if self.check.contradicted_any:
+      invalid.add(Reason.sideContradicted)
+    c = sd.conflict_reason(detected, self.peer_side, self.preference)
+    if c is not None:
+      invalid.add(c)
+    if est.vision_disagrees:
+      invalid.add(Reason.visionDisagrees)
+    a_agree = self.psi_a1 is not None and self.fusion.a2.count >= 1 and abs(wrap(self.psi_a1 - self._a2_yaw())) <= HEADING_AGREE_DEG * D
+    b_agree = self._b_agrees(est)
+    self.side_confirmed = bool(detected is not None and self.check.confirmed and a_agree and b_agree and not invalid and bad is None)
+    if self.not_mounted or bad == Reason.notMounted:
+      reasons.add(Reason.notMounted)
+    reasons |= invalid
+
+    # ---- mount bands, window steering, trusted range per camera
+    pos, pos_std, pos_src = self._position()
+    cams, bands, wanted_reasons = [], [], set()
+    mount_event = self._event_flag
+    self._event_flag = False
+    for role in (frames.ROLE_FORWARD, frames.ROLE_REAR):
+      phys = frames.physical_of_role(side, role) if side else role
+      r_bc = frames.body_from_camera(phys)
+      band, dx, dy, ddy, rng = MOUNT_FULL, 0, 0, 0, 0.0
+      if est.r_vb is not None and side is not None:
+        r_vc = est.r_vb @ r_bc
+        r_design = frames.nominal_vehicle_from_camera(side, phys)
+        band, br = self.bands[role].update(mount.attitude_error_deg(r_vc, r_design), side)
+        wanted_reasons.update(br)
+        wx, wy, wd, limited = mount.wanted_window(self.lens, r_vc, r_design, role)
+        if limited and band == MOUNT_FULL:
+          band = MOUNT_REDUCED
+        dx, dy, ddy = self.steer[role].update(t, (wx, wy, wd), mount_event)
+      bands.append(band)
+      cams.append([role, phys, band, dx, dy, ddy])
+    reasons |= wanted_reasons
+
+    # ---- requirements, progress, waiting
+    sc_have, sc_need = self.check.progress()
+    reqs = [Requirement(Req.headingEvents, counts["a2"], NEED["a2"]), Requirement(Req.rotation, counts["a1"], NEED["a1"]),
+            Requirement(Req.laneFront, counts["bf"], NEED["b"]), Requirement(Req.laneRear, counts["br"], NEED["b"]),
+            Requirement(Req.sideCheck, sc_have, sc_need), Requirement(Req.commaReady, int(self.comma_ready), 1)]
+    waiting = [r.kind for r in reqs if r.have < r.need]
+    progress = int(min(min(r.have, r.need) / r.need for r in reqs) * 100)
+    core_ok = all(r.have >= r.need for r in reqs if r.kind not in (Req.laneFront, Req.laneRear))
+    reasons |= self._waiting_reasons(t, waiting)
+    if self.factory_source is None:
+      reasons.add(Reason.noFactoryRecord)
+    if self.redo_pending:
+      reasons.add(Reason.redoRequested)
+    if self.height_suspect:
+      reasons.add(Reason.heightSuspect)
+    imu_dead = self.last_pod_imu_t is None or t - self.last_pod_imu_t > IMU_DEAD_S
+    if imu_dead and self.connected and self.last_pod_imu_t is not None:
+      reasons.add(Reason.imuDead)
+    if not self.synced:
+      reasons.add(Reason.unsynced)
+    if self.comma_moved:
+      reasons.add(Reason.commaNotCalibrated)
+    if self.mount_changed and self.recal:
+      reasons.add(Reason.mountChanged)
+
+    # ---- status
+    yaw_ok = est.source != "base" or est.yaw_tier in ("a2_4", "a2_2", "b")
+    if invalid or MOUNT_INVALID in bands:
+      status = Status.invalid
+    elif not self.connected or (detected is None and counts["a1"] == 0 and counts["a2"] == 0 and est.r_wb is None) or self.not_mounted:
+      status = Status.uncalibrated
+    elif self.side_confirmed and core_ok and yaw_ok and est.source in ("a1", "base"):
+      status = Status.calibrated
+      self.recal = self.mount_changed = False
+      self.redo_pending = False
+    elif self.recal:
+      status = Status.recalibrating
+    else:
+      status = Status.calibrating
+    if status != self.status:
+      self.status, self.status_since = status, t
+    if status != Status.calibrating:
+      reasons.discard(Reason.none)
+
+    # ---- trusted range
+    sig = dict(roll=float(est.sigma[0]), pitch=float(est.sigma[1]), yaw=float(est.sigma[2]), height=pos_std[2], x=pos_std[0], y=pos_std[1])
+    base_range = budget.trusted_range(sig)
+    evidence = est.b_active or self.imu_only_feeds_zones
+    out_cams = []
+    for role, phys, band, dx, dy, ddy in cams:
+      want = base_range
+      if status != Status.calibrated or not self.side_confirmed or not self.connected or not evidence or self.factory_source is None \
+         or imu_dead or not self.synced or self.comma_moved or band == MOUNT_INVALID:
+        want = 0.0
+      if band == MOUNT_REDUCED:
+        want = min(want, mount.REDUCED_RANGE_CAP_M)
+      if self.height_suspect:
+        want = min(want, SUSPECT_RANGE_CAP_M)
+      rng = self.limiter[role].update(t, want)
+      r_vc = (est.r_vb @ frames.body_from_camera(phys)) if est.r_vb is not None else np.eye(3)
+      acc = self.acc[role]
+      out_cams.append(Camera(role, phys, tuple(float(x) for x in r_vc.ravel()), tuple(float(est.sigma[i]) for i in range(3)), float(rng),
+                             band, dx, dy, ddy, acc.used, acc.rejected))
+    rpy = rot.to_euler(est.r_vb) if est.r_vb is not None else (0.0, 0.0, 0.0)
+    if not reasons and status == Status.calibrating:
+      reasons.add(Reason.none)
+    return Pod(self.serial, self.slot, self.connected, status, progress, sorted(reasons), side or "unknown", side_source, self.side_confirmed,
+               tuple(float(x) for x in rpy), tuple(float(x) for x in est.sigma), tuple(float(x) for x in pos), tuple(float(x) for x in pos_std),
+               pos_src, int(self.factory_crc), self.factory_source or "", out_cams, reqs, waiting, self.fusion.mount_events,
+               int(round(self.status_since * 1e9)))
+
+  def _a2_yaw(self):
+    ys = np.array([rot.to_euler(self.r_vw @ r)[2] for r in self.fusion.a2.items])
+    return math.atan2(np.sin(ys).mean(), np.cos(ys).mean()) if len(ys) else 0.0
+
+  def _b_agrees(self, est):
+    """(b) of design 6.4: B's travel direction agrees with the role's expected pixel.  First form of the check (lane lines): at least
+    one lane block must exist and none disagree; second form (no lines): nothing to disagree with."""
+    if est.vision_disagrees:
+      return False
+    if self.check.passed:
+      return self.fusion.b[frames.ROLE_FORWARD].count + self.fusion.b[frames.ROLE_REAR].count >= 1 or self.fusion.base is not None
+    return self.check.passed_objects
+
+  def _waiting_reasons(self, t, waiting):
+    out = set()
+    for w in waiting:
+      if w in WAITING_REASON:
+        out.add(WAITING_REASON[w])
+    lane_wait = {Req.laneFront, Req.laneRear, Req.sideCheck} & set(waiting)
+    if lane_wait:
+      recent = t - self.lane_why[0] <= LANE_WHY_S
+      seen = t - self.lane_seen_t <= LANE_WHY_S
+      if not seen:
+        out.add(Reason.needLaneLines)
+      elif recent and self.lane_why[1] in GATE_REASONS | {"gear", "noSide"}:
+        out.add(Reason.needStraightRoad)
+      elif recent:
+        out.add(Reason.needLaneLines)
+      if Req.sideCheck in waiting and self.check.wants_wander:
+        out.add(Reason.needLaneWander)
+    return out
+
+  # ================================================================== persistence
+  def export(self):
+    """-> store.PodRecord of what persists, or None until there is something worth storing"""
+    est = self._estimate()
+    if est.r_wb is None or est.source not in ("a1", "base") or self.tilt.ref is None:
+      return None
+    r_ref, g_ref, _, e_ref = self.tilt.ref
+    c = self.fusion.counts()
+    return PodRecord(self.serial, int(self.factory_crc), tuple(float(x) for x in g_ref), tuple(float(x) for x in e_ref),
+                     tuple(float(x) for x in est.r_wb.ravel()), tuple(float(x) for x in est.sigma), c["a1"], c["a2"])
+
+  def restore(self, rec):
+    """a stored record at start-up: voided (False) when the factory record it was learned with is not the one in use"""
+    if rec is None or rec.serial != self.serial or rec.factory_crc != self.factory_crc:
+      return False
+    r = np.array(rec.r_wb).reshape(3, 3)
+    self.fusion.restore(r, rec.sigma, rec.n_a1, rec.n_a2)
+    self.tilt.load_reference(r, rec.g_ref_b, rec.e_ref)
+    self.apply_tilt_now, self.recal = True, True
+    self.est_dirty = True
+    return True
+
+
+def _finite(*xs):
+  return all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in xs)
+
+
+def _generic_car():
+  from . import car as car_mod
+  return car_mod.priors(car_mod.load(), "", 2.7)

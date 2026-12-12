@@ -1,0 +1,64 @@
+"""`trustedRangeM` (design 2.2): the largest distance at which the 1-sigma position error of the reference target stays within the bar.
+
+Formulae: the single-error rows of design 2.1 (the review's /tmp/rv/budget.py `err`, reused here: a ground point of the target seen
+through a rotated ray and re-intersected with a ground plane at the wrong height), combined by root sum of squares, plus the x / y
+position sigmas.  Reference target: the near side of a car in the next lane, TARGET_LATERAL_M to the side of the lens; camera height
+0.9 m.  The table of design 2.2 is reproduced in test_podcal_sim.py (`/tmp/rv3_tr.py` is the same arithmetic).
+"""
+import math
+
+from . import rot
+
+BAR_FOREAFT_M = 1.2                  # 1 sigma [A; owner decision 2]
+BAR_SIDEWAYS_M = 0.5
+TARGET_LATERAL_M = 1.7
+CAMERA_HEIGHT_M = 0.9                # of the reference geometry (the design table); the true height is the prior / override
+RANGE_MAX_M = 15.0
+RANGE_STEP_M = 0.5
+RISE_M_PER_S = 0.5 / 10.0            # rises by at most 0.5 m per 10 s; falls at once
+
+
+def _ground_error(d, rotation=None, dh=0.0, lateral=TARGET_LATERAL_M, h=CAMERA_HEIGHT_M):
+  """(fore-aft, sideways) error in m of the ground point (d, lateral) when the viewing ray is turned by `rotation` or the assumed height is off by dh"""
+  p = (rotation @ [d, lateral, -h]) if rotation is not None else [d, lateral, -h]
+  scale = (h + dh) / -p[2]
+  return p[0] * scale - d, p[1] * scale - lateral
+
+
+def position_error(d, sigma):
+  """-> (fore-aft m, sideways m) 1-sigma at distance d.  sigma = dict roll, pitch, yaw (rad), height, x, y (m)"""
+  comps = [_ground_error(d, rotation=rot.rot_y(sigma["pitch"])), _ground_error(d, rotation=rot.rot_z(sigma["yaw"])),
+           _ground_error(d, rotation=rot.rot_x(sigma["roll"])), _ground_error(d, dh=sigma["height"])]
+  return (math.sqrt(sum(c[0] ** 2 for c in comps) + sigma["x"] ** 2), math.sqrt(sum(c[1] ** 2 for c in comps) + sigma["y"] ** 2))
+
+
+def trusted_range(sigma, bar_fa=BAR_FOREAFT_M, bar_side=BAR_SIDEWAYS_M):
+  """largest d (0.5 m steps, at most 15 m) with the position error inside the bar; 0 when even 0.5 m is outside; non-finite sigma -> 0"""
+  if not all(math.isfinite(v) and v >= 0 for v in sigma.values()):
+    return 0.0
+  best = 0.0
+  for i in range(1, int(RANGE_MAX_M / RANGE_STEP_M) + 1):
+    d = i * RANGE_STEP_M
+    fa, sd = position_error(d, sigma)
+    if fa > bar_fa or sd > bar_side:
+      break
+    best = d
+  return best
+
+
+class RangeLimiter:
+  """falls at once, rises by at most 0.5 m per 10 s of input time"""
+
+  def __init__(self):
+    self.value, self.t = 0.0, None
+
+  def reset(self, value=0.0):
+    self.value, self.t = value, None
+
+  def update(self, t, wanted):
+    """first call, or time going backwards: nothing may rise"""
+    rise = RISE_M_PER_S * (t - self.t) if self.t is not None and t >= self.t else 0.0
+    if self.t is None or t > self.t:
+      self.t = t
+    self.value = wanted if wanted <= self.value else min(wanted, self.value + rise)
+    return self.value

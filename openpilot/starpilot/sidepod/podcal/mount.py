@@ -1,0 +1,109 @@
+"""Mount bands (design 4.1) and lane / detector window steering (design 4.2).
+
+Bands are defined on each camera's attitude against the ROAD relative to the design attitude (30 deg down, yaw 45 / 135, roll 0): the
+rotation E = R_VC R_VC_design^T in the vehicle frame, split into roll (about x), pitch (about y, positive = tilted down) and yaw
+(about z, positive = turned left) -- not on a per-car panel angle.
+"""
+import math
+
+import numpy as np
+
+from . import frames, rot
+from .msg import MOUNT_FULL, MOUNT_INVALID, MOUNT_REDUCED, Reason
+
+# ---- PROVISIONAL (owner decision 1): graded limits in degrees, (full, reduced); beyond reduced = invalid.  Roll is provisional
+# (no evidence yet that the models tolerate it); pitch / yaw are the owner's 2026-12-12 values.  One place, change here only.
+LIMITS_DEG = {"pitch": (10.0, 15.0), "yaw": (10.0, 15.0), "roll": (8.0, 12.0)}
+HYSTERESIS_DEG = 0.5                  # on every boundary
+REDUCED_RANGE_CAP_M = 6.0             # [A] to be measured with shims on the first drive
+
+# ---- window steering
+QUANT_PX = 8
+SEND_DIFF_PX = 16
+SEND_AFTER_S = 10.0
+SEND_MIN_GAP_S = 60.0
+LANE_DX_MAX, LANE_DY_MAX, DET_DY_MAX = 320, 256, 86      # sensor px (PL_CFG_WIN_*_MAX; the detector crop leaves +-86 rows)
+
+
+def attitude_error_deg(r_vc, r_vc_design):
+  """(roll, pitch, yaw) of R_VC R_VC_design^T in degrees"""
+  return tuple(math.degrees(a) for a in rot.to_euler(r_vc @ r_vc_design.T))
+
+
+class BandState:
+  """band of one camera with hysteresis: worse when an angle passes a limit, better only 0.5 deg inside it"""
+
+  def __init__(self):
+    self.level = {"pitch": 0, "yaw": 0, "roll": 0}      # 0 full, 1 reduced, 2 invalid
+
+  def reset(self):
+    self.level = dict.fromkeys(self.level, 0)
+
+  def update(self, angles_deg, side):
+    """angles_deg = (roll, pitch, yaw).  -> (band, [Reason])"""
+    ang = {"roll": angles_deg[0], "pitch": angles_deg[1], "yaw": angles_deg[2]}
+    reasons = []
+    for axis, a in ang.items():
+      full, reduced = LIMITS_DEG[axis]
+      lvl = self.level[axis]
+      m = abs(a) if math.isfinite(a) else math.inf
+      want = 0 if m <= full else 1 if m <= reduced else 2
+      if want > lvl:
+        lvl = want
+      else:                                   # improve one level at a time, only when 0.5 deg inside the limit
+        while lvl > 0 and m <= LIMITS_DEG[axis][lvl - 1] - HYSTERESIS_DEG:
+          lvl -= 1
+      self.level[axis] = lvl
+      if lvl:
+        if axis == "pitch":
+          reasons.append(Reason.tiltedDown if a > 0 else Reason.tiltedUp)
+        elif axis == "roll":
+          reasons.append(Reason.rolled)
+        else:                                 # yaw: positive = turned left; for a left pod that turns a forward camera towards the rear
+          toward_rear = a > 0 if side == frames.LEFT else a < 0
+          reasons.append(Reason.turnedRearward if toward_rear else Reason.turnedForward)
+    band = {0: MOUNT_FULL, 1: MOUNT_REDUCED, 2: MOUNT_INVALID}[max(self.level.values())]
+    return band, reasons
+
+
+def travel_pixel(lens, r_vc, role):
+  d = frames.travel_direction_in_camera(r_vc, role)
+  return lens.pixels(d[None])[0]
+
+
+def wanted_window(lens, r_vc, r_vc_design, role):
+  """-> (dx, dy, det_dy, limited) in sensor px, quantised to 8 px: where the calibrated travel direction lands minus where the nominal
+  mount has it (the crop is moved by that).  `limited` when a limit clipped it."""
+  est, nom = travel_pixel(lens, r_vc, role), travel_pixel(lens, r_vc_design, role)
+  if not (np.isfinite(est).all() and np.isfinite(nom).all()):
+    return 0, 0, 0, True
+  q = lambda v, m: int(max(-m, min(m, QUANT_PX * round(v / QUANT_PX))))
+  dx, dy = est - nom
+  out = (q(dx, LANE_DX_MAX), q(dy, LANE_DY_MAX), q(dy, DET_DY_MAX))
+  return (*out, abs(dx) > LANE_DX_MAX or abs(dy) > LANE_DY_MAX)
+
+
+class WindowSteer:
+  """hysteresis of the published offsets: a new value only when it differs by more than 16 px for 10 s, at most once per 60 s, at
+  once on a mount event"""
+
+  def __init__(self):
+    self.applied = (0, 0, 0)
+    self.pending_since = None
+    self.last_sent = None
+
+  def reset(self):
+    self.__init__()
+
+  def update(self, t, wanted, mount_event=False):
+    if mount_event:
+      self.applied, self.pending_since, self.last_sent = tuple(wanted), None, t
+      return self.applied
+    if max(abs(a - b) for a, b in zip(wanted, self.applied, strict=True)) <= SEND_DIFF_PX:
+      self.pending_since = None
+      return self.applied
+    if self.pending_since is None or t < self.pending_since:
+      self.pending_since = t
+    if t - self.pending_since >= SEND_AFTER_S and (self.last_sent is None or t - self.last_sent >= SEND_MIN_GAP_S):
+      self.applied, self.pending_since, self.last_sent = tuple(wanted), None, t
+    return self.applied
