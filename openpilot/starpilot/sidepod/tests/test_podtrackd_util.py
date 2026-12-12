@@ -78,6 +78,21 @@ def gyro_msg(x=0.0, y=0.0, z=0.0, t_ns=None, event_ns=None):
   return m
 
 
+def prime_bias(daemon, bias=0.0, seconds=3.0, end_ns=T0 - 1000 * MS):
+  """a standstill window (gyroscope ~104 Hz, carState 100 Hz, car at rest) that ends `end_ns`: the daemon then has a bias estimate and
+  trusts its gyroscope (without one it uses carState's yaw rate).  Used by tests that start 'driving' at T0."""
+  t = end_ns - int(seconds * 1e9)
+  next_g = next_c = t
+  while t < end_ns:
+    if t >= next_g:
+      daemon.on_gyro(gyro_msg(0.0, 0.0, -bias, t), t)
+      next_g += 9_615_385
+    if t >= next_c:
+      daemon.on_car_state(car_msg(t, v=0.0, yaw_rate=0.0, standstill=True), t)
+      next_c += 10 * MS
+    t += MS
+
+
 def extrinsics_msg(rpy=None, calibrated=True):
   m = messaging.new_message("extrinsicsCalibration")
   m.extrinsicsCalibration.calStatus = "calibrated" if calibrated else "uncalibrated"

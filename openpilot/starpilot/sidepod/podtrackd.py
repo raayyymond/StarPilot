@@ -75,6 +75,24 @@ CAR_YAW_MIN_SPEED = 2.0                                 # m/s
 IMU_STALE_NS = 200_000_000                              # podImu gravity older than this at the frame time -> no IMU prior
 IMU_TAU_S = 0.05                                        # accel low-pass (the core itself subtracts a window mean, see pod_tracker)
 YAW_NONE, YAW_GYRO, YAW_CAR = 0, 1, 2
+# Ego input bounds (anything outside is refused at arrival and counted in egoRefused; the side then reads unknown / ego once stale)
+EGO_MAX_SPEED = 100.0                                   # m/s |carState.vEgo|
+EGO_MAX_YAW = 10.0                                      # rad/s |carState.yawRate|
+GYRO_MAX = 35.0                                         # rad/s per axis: the +-2000 dps full scale of the LSM6DS class
+# Gyro trust (design: the gyroscope replaces carState's yaw rate only with a bias that is known and consistent)
+#   no bias estimate yet (e.g. restart while driving): untrusted, carState yaw rate is used.
+#   Standstill samples count only while carState.yawRate is within CAR_YAW_STILL of 0 (the car itself says it is not turning).
+#   The running bias may move at most BIAS_DRIFT_BASE + BIAS_DRIFT_RATE * (time since the last accepted window) away from that
+#   window's median; a sample that would take it farther is not absorbed and the gyro is untrusted (slow rotation at rest: ferry,
+#   turntable).  The gyro is untrusted too when the running bias reaches the BIAS_MAX clamp.  Trust returns only through a full
+#   standstill window (BIAS_N samples, spread <= BIAS_SPREAD, car yaw ~0) whose median is within BIAS_MAX of zero AND within the
+#   drift envelope of the last accepted window (the first window after start has no envelope).
+CAR_YAW_STILL = 0.01                                    # rad/s
+BIAS_DRIFT_BASE = 0.003                                 # rad/s
+BIAS_DRIFT_RATE = 0.0015 / 60.0                         # rad/s per second (0.0015 rad/s per minute, MEMS zero-rate temperature drift)
+MODEL_MAX_POINTS = 256                                  # modelV2 lane line points (the model reports 33)
+MODEL_MAX_M = 1000.0                                    # |x|, |y| of a modelV2 lane point and its std
+INGEST_ERROR_NS =2 * PUBLISH_PERIOD_NS                 # sides read unknown / fault this long after a handler failed
 
 
 def boot_ns():
@@ -82,6 +100,39 @@ def boot_ns():
     return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
   except AttributeError:  # not Linux
     return time.monotonic_ns()
+
+
+def enum_name(value):
+  """the name of a capnp enum value, or None when the wire carries a value this schema does not know (str() raises there)."""
+  try:
+    return str(value)
+  except Exception:
+    return None
+
+
+def _finite(*values):
+  return all(math.isfinite(v) for v in values)
+
+
+def valid_output(out):
+  """a core output that may be published: every track value and covariance finite, probabilities in [0, 1], zone states known; known
+  lane stations finite.  A core that produced anything else is faulty (NaN inputs it did not refuse, memory damage)."""
+  try:
+    for t in out.tracks:
+      vals = [t.x, t.y, t.heading, t.length, t.width, t.speed, t.p_exist, *t.nearest, *np.ravel(t.cov), *np.ravel(t.point), *np.ravel(t.point_cov)]
+      if not _finite(*vals) or not 0.0 <= t.p_exist <= 1.0 or not all(_finite(v) and 0.0 <= v <= 1.0 for v in t.class_probs.values()):
+        return False
+    for s in SIDES:
+      z = out.zones[s]
+      if z.state not in ("occupied", "free", "unknown") or not (0.0 <= z.p_occupied <= 1.0):         # False for NaN
+        return False
+    for b in [*out.lanes, *out.edges]:
+      known = np.asarray(b.known, bool)
+      if not np.all(np.isfinite(np.asarray(b.y)[known])) or np.any(np.isnan(np.asarray(b.var)[known])):
+        return False
+    return True
+  except Exception:
+    return False
 
 
 # ---------------------------------------------------------------- core factory
@@ -182,7 +233,11 @@ class PodTrackDaemon:
     self.gyro_ns, self.gyro_yaw = None, 0.0   # time and value of the newest gyro yaw rate (left positive, vehicle frame, bias NOT removed)
     self.bias = None                 # gyro yaw bias, rad/s, estimated at standstill; None until a full standstill window
     self.bias_buf, self.bias_reject = [], []   # standstill samples of the window that starts the estimate / restarts it after rejections
-    self.gyro_untrusted = False      # the last full standstill window had a median beyond BIAS_MAX
+    self.gyro_untrusted = False      # drift / clamp / out-of-range window: see the gyro trust rules at the constants
+    self.bias_anchor, self.bias_anchor_ns = None, None   # median and time of the last accepted standstill window
+    self.car_yaw = 0.0               # newest carState.yawRate (finite)
+    self.ingest_error_ns = None      # arrival time of the last handler failure
+    self.slots = {}                  # pod slot (the `pod` field of the pod messages) -> serial, from podLinkState
     self.car_zero_since = None       # since when carState.yawRate has been exactly 0.0 while driving
     self.car_yaw_dead = False
     self.calib_from_device = np.eye(3)
@@ -204,12 +259,25 @@ class PodTrackDaemon:
 
   def _reload(self, prefs):
     loaded, rejected = {}, {}
-    for serial, entry in prefs.pods:         # file reads outside the lock
-      cal = self.load_calibration(entry.calibration, serial) if entry.calibration else None
-      if cal is not None:
-        why = cal.side_mismatch(entry.side)
-        if why:                              # a geometry of the other side must never put tracks on this one
-          rejected[entry.side], cal = why, None
+    try:
+      pods = list(prefs.pods)
+    except Exception:                        # unreadable preferences: no pod is configured, every side reads unknown
+      pods = []
+    for item in pods:                        # file reads outside the lock
+      try:
+        serial, entry = item
+        if entry.side not in SIDES:
+          continue
+        cal = self.load_calibration(entry.calibration, serial) if entry.calibration else None
+        if cal is not None:
+          why = cal.side_mismatch(entry.side)
+          if why:                            # a geometry of the other side must never put tracks on this one
+            rejected[entry.side], cal = why, None
+      except Exception:                      # a bad file or entry is 'no calibration for that pod', never a crash
+        if not (isinstance(item, tuple) and len(item) == 2 and getattr(item[1], "side", None) in SIDES):
+          continue
+        serial, entry = item
+        cal = None
       loaded[entry.side] = (serial, cal)
     key = tuple(sorted((side, serial, cal.digest if cal else None) for side, (serial, cal) in loaded.items()))
     with self.lock:
@@ -259,20 +327,36 @@ class PodTrackDaemon:
     return serial, cal
 
   # ---------------------------------------------------------------- ingest
-  def on_link_state(self, msg, now_ns):
-    with self.lock:
-      self.link_ns = now_ns
-      link = {}
-      for p in msg.podLinkState.pods:
-        link[str(p.serial)] = dict(connected=bool(p.connected), state=str(p.state), fault=int(p.faultBits), sync_state=str(p.sync.state),
-                                   bound=int(p.sync.boundNs))
-      self.link = link
+  def ingest(self, handler, msg, now_ns):
+    """run one message handler; whatever it raises (a value of the wire the schema does not know, a bad field) is counted as malformed
+    and makes both sides unknown / fault for INGEST_ERROR_NS: the loop goes on, nothing is guessed."""
+    try:
+      handler(msg, now_ns)
+    except Exception:
+      with self.lock:
+        self.counters.malformed += 1
+        self.ingest_error_ns = now_ns
 
-  def on_extrinsics(self, msg):
+  def on_link_state(self, msg, now_ns):
+    link, slots = {}, {}
+    for p in msg.podLinkState.pods:
+      serial = str(p.serial)
+      state, sync = enum_name(p.state), enum_name(p.sync.state)
+      if state is None or sync is None:      # a value this daemon does not know: that pod is reported as faulted and unsynced
+        with self.lock:
+          self.counters.malformed += 1
+      link[serial] = dict(connected=bool(p.connected), state=state or STATE_FAULT, fault=int(p.faultBits), sync_state=sync or "unknown",
+                          bound=int(p.sync.boundNs))
+      slots[int(p.slot)] = serial
+    with self.lock:
+      self.link_ns, self.link, self.slots = now_ns, link, slots
+
+  def on_extrinsics(self, msg, now_ns=None):
     """device -> calibrated (x forward, y right, z down) frame from the comma's calibration; identity until valid (flagged)."""
     e = msg.extrinsicsCalibration
     with self.lock:
-      if str(e.calStatus) == "calibrated" and len(e.rpyCalib) == 3 and np.all(np.isfinite(list(e.rpyCalib))):
+      if enum_name(e.calStatus) == "calibrated" and len(e.rpyCalib) == 3 and np.all(np.isfinite(list(e.rpyCalib))) and \
+         np.all(np.abs(list(e.rpyCalib)) <= math.pi):
         self.calib_from_device = rot_from_euler(np.array(list(e.rpyCalib), np.float64)).T
         self.mount_valid = True
       else:
@@ -288,8 +372,10 @@ class PodTrackDaemon:
   def on_gyro(self, msg, now_ns=None):
     """raw gyroscope (device frame) -> yaw rate about the vehicle's up axis, left positive; bias learned only at standstill.
     Time: the sensor event's own timestamp (CLOCK_MONOTONIC, from the IMU interrupt) when plausible, else logMonoTime."""
-    v = list(msg.gyroscope.gyro.v)
-    if len(v) != 3 or not np.all(np.isfinite(v)):
+    v = [float(x) for x in msg.gyroscope.gyro.v]
+    if len(v) != 3 or not _finite(*v) or max(abs(x) for x in v) > GYRO_MAX:
+      with self.lock:
+        self.counters.ego_refused += 1
       return
     stamp, event = int(msg.logMonoTime), int(msg.gyroscope.timestamp)
     t = self._boot(event if stamp - 500_000_000 <= event <= stamp + 20_000_000 else stamp)
@@ -298,19 +384,28 @@ class PodTrackDaemon:
         return
       yaw = -float((self.calib_from_device @ np.array(v, np.float64))[2])    # calibrated frame has z down: left-positive = -z
       self.gyro_ns, self.gyro_yaw = t, yaw
-      if self.standstill and self.car_ns is not None and abs(t - self.car_ns) <= STALE_NS:
-        self._bias_sample(yaw)
+      if self.standstill and self.car_ns is not None and abs(t - self.car_ns) <= STALE_NS and abs(self.car_yaw) <= CAR_YAW_STILL:
+        self._bias_sample(yaw, t)
       else:
         self.bias_buf, self.bias_reject = [], []
 
-  def _bias_sample(self, yaw):
-    """Robust bias estimate.  Start (and restart after a run of rejected samples) from the MEDIAN of BIAS_N standstill samples, so
-    a first outlier cannot become the bias; the running average follows only samples near it; a bias beyond BIAS_MAX is never
-    taken: the gyroscope is then not trusted (carState.yawRate is used) until a window is within the limit again."""
-    if self.bias is not None and abs(yaw - self.bias) < BIAS_GATE:
-      self.bias = float(np.clip(self.bias + BIAS_ALPHA * (yaw - self.bias), -BIAS_MAX, BIAS_MAX))
-      self.bias_reject, self.gyro_untrusted = [], False     # every valid bias is within BIAS_GATE of any other: the gate cannot lock out
-      return
+  @property
+  def gyro_trusted(self):
+    return self.bias is not None and not self.gyro_untrusted
+
+  def _bias_sample(self, yaw, t):
+    """Robust bias estimate under the gyro trust rules (see the constants).  Start (and restart after a run of rejected samples) from
+    the MEDIAN of BIAS_N standstill samples, so a first outlier cannot become the bias; the running average follows only samples near
+    it and only inside the drift envelope of the last accepted window."""
+    if self.bias is not None and self.bias_anchor is not None and not self.gyro_untrusted and abs(yaw - self.bias) < BIAS_GATE:
+      new = self.bias + BIAS_ALPHA * (yaw - self.bias)
+      envelope = BIAS_DRIFT_BASE + BIAS_DRIFT_RATE * max(0.0, (t - self.bias_anchor_ns) * 1e-9)
+      if abs(new - self.bias_anchor) <= envelope and abs(new) <= BIAS_MAX + 1e-6:
+        self.bias = new
+        self.bias_reject = []
+        return
+      self.gyro_untrusted = True                # drifting away from the last window, or at the clamp: the gyro is doubtful
+      self.bias_reject = []
     buf = self.bias_buf if self.bias is None else self.bias_reject
     buf.append(yaw)
     if len(buf) < BIAS_N:
@@ -320,37 +415,47 @@ class PodTrackDaemon:
     buf.clear()
     if hi - lo > BIAS_SPREAD:                  # not at rest after all (the car rolls with standstill set, vibration)
       return
-    if abs(med) <= BIAS_MAX:
+    envelope = BIAS_DRIFT_BASE + BIAS_DRIFT_RATE * max(0.0, (t - (self.bias_anchor_ns or t)) * 1e-9)
+    if abs(med) <= BIAS_MAX and (self.bias_anchor is None or abs(med - self.bias_anchor) <= envelope):
       self.bias, self.gyro_untrusted = med, False
+      self.bias_anchor, self.bias_anchor_ns = med, t
     else:
       self.gyro_untrusted = True
 
   def on_car_state(self, msg, now_ns=None):
-    """carState has no sensor time: logMonoTime (monotonic) converted once.  `now_ns`: arrival on the boot clock (plausibility only)."""
+    """carState has no sensor time: logMonoTime (monotonic) converted once.  `now_ns`: arrival on the boot clock (plausibility only).
+    A non-finite or absurd speed / yaw rate (|vEgo| > EGO_MAX_SPEED, |yawRate| > EGO_MAX_YAW) is refused and counted in egoRefused."""
     cs = msg.carState
+    v_ego, yaw_car = float(cs.vEgo), float(cs.yawRate)
     t = self._boot(msg.logMonoTime)
     with self.lock:
+      if not _finite(v_ego, yaw_car) or abs(v_ego) > EGO_MAX_SPEED or abs(yaw_car) > EGO_MAX_YAW:
+        self.counters.ego_refused += 1
+        return
       if not self._plausible(t, now_ns):
         return
       self.car_ns = t
+      self.car_yaw = yaw_car
       self.standstill = bool(cs.standstill)
-      if self.gyro_ns is not None and abs(t - self.gyro_ns) <= GYRO_STALE_NS and not self.gyro_untrusted:
-        yaw, self.yaw_source = self.gyro_yaw - (self.bias or 0.0), YAW_GYRO
+      if self.gyro_ns is not None and abs(t - self.gyro_ns) <= GYRO_STALE_NS and self.gyro_trusted:
+        yaw, self.yaw_source = self.gyro_yaw - self.bias, YAW_GYRO
       else:
-        yaw, self.yaw_source = float(cs.yawRate), YAW_CAR          # only when the gyroscope is absent or not trusted
-      if float(cs.yawRate) == 0.0 and not self.standstill and float(cs.vEgo) > CAR_YAW_MIN_SPEED:
+        yaw, self.yaw_source = yaw_car, YAW_CAR          # only when the gyroscope is absent or not trusted
+      if yaw_car == 0.0 and not self.standstill and v_ego > CAR_YAW_MIN_SPEED:
         self.car_zero_since = t if self.car_zero_since is None else self.car_zero_since
         self.car_yaw_dead = t - self.car_zero_since >= CAR_YAW_ZERO_NS
       else:
         self.car_zero_since, self.car_yaw_dead = None, False
-      self.ego.append(EgoSample(t * 1e-9, speed=float(cs.vEgo), yaw_rate=yaw))
+      self.ego.append(EgoSample(t * 1e-9, speed=v_ego, yaw_rate=yaw))
       del self.ego[:-2000]
 
   def on_imu(self, msg, now_ns):
     """podImu -> low-passed unit gravity ('down') in the IMU frame: the accelerometer reads +g upward at rest, so down = -accel."""
     b = msg.podImu
-    side = str(b.side)
-    if side not in SIDES or not b.timesConverted or str(b.syncState) not in VALID_SYNC or int(b.syncBoundNs) > SYNC_BOUND_NS:
+    side, sync = enum_name(b.side), enum_name(b.syncState)
+    if side is None or sync is None:           # a wire value this schema does not know
+      raise ValueError("unknown enum value")
+    if side not in SIDES or not b.timesConverted or sync not in VALID_SYNC or int(b.syncBoundNs) > SYNC_BOUND_NS:
       return
     ts, acc = list(b.sampleNs), list(b.accel)
     if len(acc) != 3 * len(ts):
@@ -361,12 +466,15 @@ class PodTrackDaemon:
       for i, t in enumerate(ts):
         a = np.array(acc[3 * i:3 * i + 3], np.float64)
         n = float(np.linalg.norm(a))
-        if not (1.0 < n < 40.0) or (times and t <= times[-1]):
+        if not (1.0 < n < 40.0) or (times and t <= times[-1]):      # also False for NaN / inf
           continue
         dt = (t - times[-1]) * 1e-9 if times else None
         filt = a if filt is None or dt is None or dt > 0.1 else filt + dt / (IMU_TAU_S + dt) * (a - filt)
+        nf = float(np.linalg.norm(filt))
+        if not nf > 1e-3:                        # opposed samples can cancel in the low-pass: no direction, restart from this sample
+          filt, nf = a, n
         times.append(int(t))
-        gs.append(-filt / np.linalg.norm(filt))
+        gs.append(-filt / nf)
       del times[:-400], gs[:-400]
       self.imu_filt[side] = filt
 
@@ -376,25 +484,40 @@ class PodTrackDaemon:
     i = bisect_right(times, mid_ns) - 1
     if i < 0 or mid_ns - times[i] > IMU_STALE_NS:
       return None
-    return model.imu_to_camera @ gs[i]
+    g = model.imu_to_camera @ gs[i]
+    return g if np.all(np.isfinite(g)) else None
 
-  def on_model(self, msg):
+  def on_model(self, msg, now_ns=None):
+    """modelV2 lane lines -> the comma's lane report.  Anything unreadable, non-finite or out of range (probability outside [0, 1], std
+    negative, more than MODEL_MAX_POINTS points, |x| or |y| beyond MODEL_MAX_M) drops the report: counted as malformed, and the
+    previous report is discarded too (it is no longer 'the newest'), so the core gets no comma lanes until a good one arrives."""
     m = msg.modelV2
+    comma = None
     try:
-      if len(m.laneLines) != 4 or len(m.laneLineProbs) != 4 or len(m.laneLineStds) != 4:
-        return
-      lines = [dict(x=np.array(ln.x, np.float64), y=np.array(ln.y, np.float64)) for ln in m.laneLines]
-      comma = CommaLanes(lines, [float(p) for p in m.laneLineProbs], [float(s) for s in m.laneLineStds])
+      if len(m.laneLines) == 4 and len(m.laneLineProbs) == 4 and len(m.laneLineStds) == 4:
+        lines = [dict(x=np.array(ln.x, np.float64), y=np.array(ln.y, np.float64)) for ln in m.laneLines]
+        probs, stds = [float(p) for p in m.laneLineProbs], [float(s) for s in m.laneLineStds]
+        ok = all(len(ln["x"]) == len(ln["y"]) <= MODEL_MAX_POINTS and np.all(np.abs(ln["x"]) <= MODEL_MAX_M) and
+                 np.all(np.abs(ln["y"]) <= MODEL_MAX_M) for ln in lines)                     # False for NaN
+        ok = ok and all(0.0 <= p <= 1.0 for p in probs) and all(0.0 <= s <= MODEL_MAX_M for s in stds)
+        comma = CommaLanes(lines, probs, stds) if ok else None
+        if not ok:
+          with self.lock:
+            self.counters.malformed += 1
     except Exception:
-      return
+      with self.lock:
+        self.counters.malformed += 1
     with self.lock:
-      self.model = (self._boot(msg.logMonoTime), comma)
+      self.model = None if comma is None else (self._boot(msg.logMonoTime), comma)
 
   def _accept(self, body, now_ns):
     """refusal rules of 7.4 -> Pending key or None."""
     c = self.counters
-    side = str(body.side)
-    if side not in SIDES or str(body.syncState) not in VALID_SYNC or not body.timesConverted or not body.midExposureValid or \
+    side, sync = enum_name(body.side), enum_name(body.syncState)
+    if side is None or sync is None:           # a wire value this schema does not know: malformed, never guessed
+      c.malformed += 1
+      return None
+    if side not in SIDES or sync not in VALID_SYNC or not body.timesConverted or not body.midExposureValid or \
        int(body.midExposureNs) <= 0:
       c.refused_unsynced += 1
       if side in SIDES:
@@ -412,8 +535,13 @@ class PodTrackDaemon:
       c.refused_unsynced += 1
       self.last_sync_refusal_ns[side] = now_ns
       return None
-    _, cal = self._pod_of(side)
+    serial, cal = self._pod_of(side)
     if cal is None or int(body.cam) not in cal.cameras:
+      c.refused_uncalibrated += 1
+      return None
+    # the frame must come from the pod this side's calibration belongs to: the slot of the message maps to a serial through
+    # podLinkState; polled preferences of podlinkd and of this daemon can differ for a moment, and an unmapped slot proves nothing
+    if self.slots.get(int(body.pod)) != serial or cal.serial != serial:
       c.refused_uncalibrated += 1
       return None
     key = (int(body.pod), int(body.cam), int(body.frameId))
@@ -512,8 +640,13 @@ class PodTrackDaemon:
       bad0 = model.stats.malformed
       try:
         dets, lines = [], (None if pf.lane is None else [])
+        if len(pf.det.detections) > calibration_module.MAX_DETECTIONS or (pf.lane is not None and len(pf.lane.lines) > calibration_module.MAX_LINES):
+          raise ValueError("more items than the protocol allows")
         for d in pf.det.detections:
-          det = model.convert_detection(CLASSES.get(str(d.cls), 0), d.score, list(d.kpX), list(d.kpY), list(d.kpVisibility))
+          cls = CLASSES.get(enum_name(d.cls))
+          if cls is None:                      # a class this daemon does not know is not a car
+            raise ValueError("unknown class")
+          det = model.convert_detection(cls, d.score, list(d.kpX), list(d.kpY), list(d.kpVisibility))
           if det is not None:
             dets.append(det)
         if model.stats.malformed > bad0:      # a detection that cannot be read is not 'nothing seen': the whole frame is no evidence
@@ -521,7 +654,10 @@ class PodTrackDaemon:
           continue
         if pf.lane is not None:
           for ln in pf.lane.lines:
-            lines += model.convert_line(0 if str(ln.kind) == "lane" else 1, ln.score, list(ln.xs), list(ln.ys))
+            kind = {"lane": 0, "roadEdge": 1}.get(enum_name(ln.kind))
+            if kind is None:
+              raise ValueError("unknown line kind")
+            lines += model.convert_line(kind, ln.score, list(ln.xs), list(ln.ys))
           if model.stats.malformed > bad0:    # likewise for the lines: no lane information instead of 'no lines'
             lines = None
         g = self._gravity(pf.side, pf.cam, pf.mid_ns, model)
@@ -568,6 +704,9 @@ class PodTrackDaemon:
     with self.lock:
       if gen != self.gen:        # the configuration changed while the core ran: the result belongs to a geometry that is gone
         return True
+      if not valid_output(out):  # NaN / out-of-range from the core: never published; this cycle reads unknown (fault), the core is reset
+        self._fault()
+        return True
       self.faulted = False
       self.proc_ms.append(ms)
       self.counters.cycles += 1
@@ -608,9 +747,9 @@ class PodTrackDaemon:
     refused = self.last_sync_refusal_ns[side]
     if refused is not None and now_ns - refused <= STALE_NS and (self.last_ok_ns[side] is None or self.last_ok_ns[side] < refused):
       return "unsynced"
-    if self.faulted:
+    if self.faulted or (self.ingest_error_ns is not None and 0 <= now_ns - self.ingest_error_ns <= INGEST_ERROR_NS):
       return "fault"
-    last = self.last_proc_ns[side]
+    last =self.last_proc_ns[side]
     if last is None or now_ns - last > STALE_NS or self.output is None:
       return "stale"
     if self.stale_cameras(side, now_ns):      # every calibrated camera of the pod must be fresh: one dead camera leaves a blind sector
@@ -637,6 +776,10 @@ class PodTrackDaemon:
     with self.lock:
       out = self.output
       reasons = self._update_sides(now_ns)
+      # Event.valid: the message itself is trustworthy as a message = the daemon is healthy (worker alive, last cycle not faulted, no
+      # handler failed just now).  It does NOT say the zones are known: that is each zone's `state` (unknown / free / occupied).
+      msg.valid = bool(not self.worker_dead() and not self.faulted and
+                       not (self.ingest_error_ns is not None and 0 <= now_ns - self.ingest_error_ns <= INGEST_ERROR_NS))
       p = msg.podTracks
       p.version = 1
       p.validTimeNs = int(self.valid_ns)
@@ -689,7 +832,7 @@ class PodTrackDaemon:
       h.rightAgeMs = -1.0 if self.last_proc_ns["right"] is None else (now_ns - self.last_proc_ns["right"]) * 1e-6
       h.backlogCycles = len(self.cycles)
       h.core = 1 if self.core_name == "native" else 0
-      gyro_fresh = self.gyro_ns is not None and now_ns - self.gyro_ns <= GYRO_STALE_NS and not self.gyro_untrusted
+      gyro_fresh = self.gyro_ns is not None and now_ns - self.gyro_ns <= GYRO_STALE_NS and self.gyro_trusted
       car_fresh = self.car_ns is not None and now_ns - self.car_ns <= STALE_NS
       h.yawSource = YAW_GYRO if gyro_fresh else (YAW_CAR if car_fresh else YAW_NONE)
       h.yawBiasRadS = float(self.bias or 0.0)
@@ -748,8 +891,50 @@ class PodTrackDaemon:
       o.y = [float(y) if k else float("nan") for y, k in zip(b.y, known, strict=True)]
       o.variance = [float(v) for v in b.var]
 
+  # ---------------------------------------------------------------- main-loop pieces (each one never raises)
+  def dispatch(self, name, msg, now_ns):
+    self.ingest(getattr(self, HANDLERS[name]), msg, now_ns)
+
+  def safe_tick(self, now_ns):
+    try:
+      self.tick(now_ns)
+    except Exception:
+      self.worker_error()
+
+  def poll_preferences(self, read):
+    """the 1 s preference poll: a new document swaps the configuration, an unchanged one re-reads the calibration files; a failure
+    keeps the running configuration (counted as malformed) and the next poll tries again."""
+    try:
+      prefs = read()
+      if prefs != self.prefs:
+        self.set_preferences(prefs)
+      else:
+        self.reload_calibrations()
+    except Exception:
+      with self.lock:
+        self.counters.malformed += 1
+
+  def build_safe(self, now_ns):
+    """`build`, but never raising: a failure publishes both sides unknown / fault (the loop keeps its 20 Hz)."""
+    try:
+      return self.build(now_ns)
+    except Exception:
+      with self.lock:
+        self.counters.worker_errors += 1
+      from openpilot.cereal import messaging
+      msg = messaging.new_message("podTracks")
+      msg.valid = False
+      msg.podTracks.version = 1
+      for z in (msg.podTracks.left, msg.podTracks.right):
+        z.state, z.reason = "unknown", "fault"
+      return msg
+
 
 # ---------------------------------------------------------------- process entry
+HANDLERS = {"podDetections": "on_detections", "podLanes": "on_lanes", "podLinkState": "on_link_state", "podImu": "on_imu",
+            "carState": "on_car_state", "gyroscope": "on_gyro", "extrinsicsCalibration": "on_extrinsics", "modelV2": "on_model"}
+
+
 def _worker(daemon, stop):
   while not stop.is_set():
     try:
@@ -765,44 +950,38 @@ def main():  # pragma: no cover - needs sockets
   from openpilot.cereal import messaging
   from openpilot.common.params import Params
   params = Params()
-  daemon = PodTrackDaemon(preferences_module.effective(params))
-  names = ["podDetections", "podLanes", "podLinkState", "podImu", "carState", "gyroscope", "extrinsicsCalibration", "modelV2"]
-  socks = {n: messaging.sub_sock(n, conflate=False) for n in names}
+  try:
+    prefs = preferences_module.effective(params)
+  except Exception:
+    prefs = preferences_module.Preferences()
+  daemon = PodTrackDaemon(prefs)
+  socks = {n: messaging.sub_sock(n, conflate=False) for n in HANDLERS}
   pm = messaging.PubMaster(["podTracks"])
   stop = threading.Event()
   daemon.worker = threading.Thread(target=_worker, args=(daemon, stop), daemon=True)
   daemon.worker.start()
   next_pub = daemon.clock()
   next_pref = time.monotonic()
-  handlers = {"podDetections": lambda m, now: daemon.on_detections(m, now), "podLanes": lambda m, now: daemon.on_lanes(m, now),
-              "podLinkState": lambda m, now: daemon.on_link_state(m, now), "carState": lambda m, now: daemon.on_car_state(m, now),
-              "podImu": lambda m, now: daemon.on_imu(m, now), "gyroscope": lambda m, now: daemon.on_gyro(m, now),
-              "extrinsicsCalibration": lambda m, now: daemon.on_extrinsics(m),
-              "modelV2": lambda m, now: daemon.on_model(m)}
   while True:
     daemon.refresh_clock_offset()
     now = daemon.clock()
     for n, s in socks.items():
       for m in messaging.drain_sock(s):
-        handlers[n](m, now)
-    daemon.tick(now)
+        daemon.dispatch(n, m, now)
+    daemon.safe_tick(now)
     if daemon.worker_dead():
       # a worker that died anyway (not an Exception: those are counted and survived): publish unknown once, then exit and let
       # the manager restart a clean process (state, warm-up); restarting only the thread would hide whatever killed it
-      pm.send("podTracks", daemon.build(now))
+      pm.send("podTracks", daemon.build_safe(now))
       raise SystemExit("podtrackd: worker thread died")
     if now >= next_pub:
       next_pub += PUBLISH_PERIOD_NS
       if next_pub < now:
         next_pub = now + PUBLISH_PERIOD_NS
-      pm.send("podTracks", daemon.build(now))
+      pm.send("podTracks", daemon.build_safe(now))
     if time.monotonic() >= next_pref:
       next_pref = time.monotonic() + PREFERENCES_PERIOD_S
-      prefs = preferences_module.effective(params)
-      if prefs != daemon.prefs:
-        daemon.set_preferences(prefs)
-      else:
-        daemon.reload_calibrations()
+      daemon.poll_preferences(lambda: preferences_module.effective(params))
     time.sleep(0.003)
 
 

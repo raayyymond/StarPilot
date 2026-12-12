@@ -8,7 +8,7 @@ import pytest
 from openpilot.common.transformations.orientation import rot_from_euler
 from openpilot.starpilot.sidepod import calibration
 from openpilot.starpilot.sidepod.tests.test_podtrackd_util import (EXAMPLE, MS, T0, FakeCore, car_det, car_msg, extrinsics_msg, feed_stream,
-                                                                   gyro_msg, imu_msg, loader, mirror, new_daemon, zone)
+                                                                   gyro_msg, imu_msg, loader, mirror, new_daemon, prime_bias, zone)
 
 HZ104 = 9_615_385
 
@@ -50,6 +50,7 @@ def test_standstill_bias_ignores_a_turning_car_that_claims_standstill():
 
 def test_mount_rotation_from_extrinsics_and_flag():
   d = new_daemon()
+  prime_bias(d)                                                    # a gyroscope without a standstill bias estimate is not trusted
   rpy = (0.02, 0.05, 0.1)
   d.on_extrinsics(extrinsics_msg(rpy))
   omega_calib = np.array([0.01, -0.02, -0.30])                     # calibrated frame: z down, so a left turn is negative z
@@ -66,6 +67,7 @@ def test_mount_rotation_from_extrinsics_and_flag():
 
 def test_source_selection_gyro_then_carstate_when_gyro_absent_or_gone():
   d = new_daemon()
+  prime_bias(d)
   d.on_car_state(car_msg(T0, v=10.0, yaw_rate=0.07), T0)           # no gyroscope ever
   assert d.ego[-1].yaw_rate == pytest.approx(0.07) and d.build(T0 + MS).podTracks.health.yawSource == 2
   d.on_gyro(gyro_msg(0, 0, -0.30, T0 + 10 * MS), T0 + 10 * MS)
@@ -77,6 +79,7 @@ def test_source_selection_gyro_then_carstate_when_gyro_absent_or_gone():
 
 def test_car_that_reports_zero_yaw_rate_still_gets_the_real_rotation_from_the_gyro():
   d = new_daemon()
+  prime_bias(d)
   drive_gyro(d, T0, 2.0, -0.15, standstill=False, v=12.0, yaw_rate=0.0)       # a Honda: carState.yawRate stays 0
   assert all(abs(s.yaw_rate - 0.15) < 1e-6 for s in d.ego[-20:])
 

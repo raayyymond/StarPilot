@@ -44,7 +44,11 @@ the camera optical frame; absent = identity (so the version stays 1).  podtrackd
 Lens model: pixel (u, v) -> x_d = (u - cx) / fx, y_d = (v - cy) / fy, r_d = |(x_d, y_d)| = theta_d; theta from theta_d by Newton
 iteration (exact inverse of the polynomial); ray = (sin theta x_d / r_d, sin theta y_d / r_d, cos theta).  The virtual camera
 shares the optical axis and centre of the real one and is a plain pinhole with focal length f_v = (width / 2) / tan(hfov / 2) and
-principal point at the image centre; a ray maps to f_v (X / Z, Y / Z) + c.  `to_virtual` / `from_virtual` are exact inverses
+principal point at the image centre; a ray maps to f_v (X / Z, Y / Z) + c.
+f_v is raised above that value (the effective field of view is then narrower than `hfovDeg`, see `effective_hfov_deg`) when the in-view
+region of the core's fov test (the image plus its FOV_MARGIN_* margins) would otherwise reach beyond `maxFieldDeg`: with the defaults
+(1280x720, 100 degrees, 50 degrees) f_v = 706 px, about 84 degrees; setting a larger `maxFieldDeg` (the lens permitting)
+gives it back.  `to_virtual` / `from_virtual` are exact inverses
 (tested by round trip) inside the field limit.
 
 PROVISIONAL, NOT APPROVED BY THE OWNER: the research tracker has only a pinhole model.  Its measurement-noise model
@@ -75,6 +79,17 @@ MAX_BYTES = 65536
 DEFAULT_MAX_FIELD_DEG = 50.0
 DEFAULT_VIRTUAL_HFOV_DEG = 100.0
 N_KEYPOINTS = 5
+MAX_DEPTH = 16                       # JSON nesting depth a calibration file may have (the document needs 5)
+MAX_DETECTIONS = 64                  # per frame: PL_CFG_DET_MAX_MAX of the pod protocol
+MAX_LINES = 64                       # lane lines per frame (generous: the decoder reports a handful)
+MAX_LINE_POINTS = 1024               # per line: PL_CFG_LANE_PTS_MAX
+PIXEL_MARGIN = 0.5                   # a sensor pixel may lie this fraction of the image size beyond the image (truncated objects
+                                     # have regressed corners outside it); farther = malformed, never clamped
+# The core's in-view test (track/views.py make_fov_fn, mirrored in native geometry.cpp fov_test) counts a ground point as seen when it
+# projects into [-FOV_MARGIN_X, width + FOV_MARGIN_X) x [0, height + FOV_MARGIN_BOTTOM) of the virtual image;
+# test_podtrackd_verify pins them.
+FOV_MARGIN_X = 100.0
+FOV_MARGIN_BOTTOM = 40.0
 PROVENANCES = ("measured", "nominal", "example")
 MIN_LATERAL_M = 0.2                  # a camera of the left (right) pod is at least this far left (right) of the vehicle centre line
 YAW_TOLERANCE_DEG = 30.0
@@ -87,9 +102,12 @@ class CalibrationError(ValueError):
 
 
 def _num(value, low=-1e9, high=1e9):
-  if type(value) not in (int, float) or isinstance(value, bool) or not math.isfinite(value) or not low <= value <= high:
-    raise CalibrationError(f"bad number {value!r}")
-  return float(value)
+  try:
+    if type(value) in (int, float) and math.isfinite(value) and low <= value <= high:
+      return float(value)
+  except OverflowError:                 # an integer with hundreds of digits does not convert to a float
+    pass
+  raise CalibrationError("bad number")
 
 
 def _keys(obj, required, optional=()):
@@ -142,7 +160,16 @@ class CameraModel:
   # ---- virtual pinhole
   @property
   def virtual_f(self):
-    return (self.width / 2.0) / math.tan(math.radians(self.hfov_deg) / 2.0)
+    """focal length of the virtual pinhole: the one of `hfovDeg`, or larger when the core's in-view region (the image plus the margins
+    of its fov test, FOV_MARGIN_*) would otherwise reach beyond `maxFieldDeg`, where points are dropped: the region the core counts as
+    'looked at' must be a region where measurements can arrive, else a track there decays as 'seen nothing' (design 7.4)."""
+    f_hfov = (self.width / 2.0) / math.tan(math.radians(self.hfov_deg) / 2.0)
+    r_view = math.hypot(self.width / 2.0 + FOV_MARGIN_X, self.height / 2.0 + FOV_MARGIN_BOTTOM)
+    return max(f_hfov, r_view / math.tan(math.radians(self.lens.max_field_deg)))
+
+  @property
+  def effective_hfov_deg(self):
+    return math.degrees(2.0 * math.atan((self.width / 2.0) / self.virtual_f))
 
   def virtual_K(self):
     f = self.virtual_f
@@ -218,10 +245,21 @@ class CameraModel:
     return self.ray_to_pixel(ray / np.linalg.norm(ray))
 
   # ---- tracker inputs
+  @staticmethod
+  def _unit(v):
+    """a score / visibility / probability: finite and in [0, 1]."""
+    return isinstance(v, (int, float, np.floating)) and 0.0 <= v <= 1.0          # False for NaN
+
+  def _pixel(self, x, y):
+    """finite and within PIXEL_MARGIN of the sensor image."""
+    mx, my = PIXEL_MARGIN * self.width, PIXEL_MARGIN * self.height
+    return -mx <= x <= self.width + mx and -my <= y <= self.height + my          # False for NaN
+
   def convert_detection(self, cls, score, kx, ky, vis):
     """-> `Detection` in virtual pixels, or None when no keypoint is inside the field limit or the message is malformed
     (not exactly N_KEYPOINTS of each array, non-finite score or visibility); malformed ones are counted in `stats.malformed`."""
-    if not (len(kx) == len(ky) == len(vis) == N_KEYPOINTS) or not math.isfinite(score) or not all(math.isfinite(v) for v in vis):
+    if not (len(kx) == len(ky) == len(vis) == N_KEYPOINTS) or not self._unit(score) or not all(self._unit(v) for v in vis) or \
+       not all(self._pixel(x, y) for x, y in zip(kx, ky, strict=True)):
       self.stats.malformed += 1
       return None
     pts, ok = [], []
@@ -247,7 +285,8 @@ class CameraModel:
   def convert_line(self, kind, score, xs, ys):
     """-> list of `LaneLine` pieces in virtual pixels (cut where points are beyond the field limit or outside the virtual image);
     [] and `stats.malformed` when the arrays differ in length or the score is not finite."""
-    if len(xs) != len(ys) or not math.isfinite(score):
+    if len(xs) != len(ys) or len(xs) > MAX_LINE_POINTS or not self._unit(score) or \
+       not all(self._pixel(x, y) for x, y in zip(xs, ys, strict=True)):
       self.stats.malformed += 1
       return []
     pieces, cur = [], []
@@ -357,6 +396,28 @@ def parse(document):
   return PodCalibration(document["serial"], out, document["provenance"], digest)
 
 
+def _depth_ok(raw):
+  """True when the JSON text nests at most MAX_DEPTH deep (checked before parsing: the parser recurses)."""
+  depth, in_str, esc = 0, False, False
+  for b in raw:
+    if in_str:
+      if esc:
+        esc = False
+      elif b == 0x5C:
+        esc = True
+      elif b == 0x22:
+        in_str = False
+    elif b == 0x22:
+      in_str = True
+    elif b in (0x5B, 0x7B):
+      depth += 1
+      if depth > MAX_DEPTH:
+        return False
+    elif b in (0x5D, 0x7D):
+      depth -= 1
+  return True
+
+
 def load(name, serial=None, directory=CALIBRATION_DIR, allow_example=False):
   """-> PodCalibration or None (missing, unreadable, malformed, for another serial, or provenance "example" unless
   `allow_example` (tests only): the pod is then uncalibrated)."""
@@ -364,10 +425,10 @@ def load(name, serial=None, directory=CALIBRATION_DIR, allow_example=False):
   try:
     with open(path, "rb") as f:
       raw = f.read(MAX_BYTES + 1)
-    if len(raw) > MAX_BYTES:
+    if len(raw) > MAX_BYTES or not _depth_ok(raw):
       return None
     cal = parse(json.loads(raw))
-  except (OSError, ValueError, TypeError, KeyError):
+  except Exception:      # anything a file can provoke (OverflowError, RecursionError, MemoryError, ...) is 'no calibration'
     return None
   if serial is not None and cal.serial != serial:
     return None

@@ -288,6 +288,14 @@ class NativePodTracker:
       raise RuntimeError(lib().pt_last_error(self._h).decode())
 
   # ------------------------------------------------------------ marshalling
+  @staticmethod
+  def _finite(what, *values):
+    """the C++ core assumes finite inputs (a NaN there is silently turned into tracks at NaN and zones 'occupied'): refuse them here,
+    so that it fails like the Python reference does."""
+    for v in values:
+      if not np.all(np.isfinite(np.asarray(v, float))):
+        raise ValueError(f'non-finite input: {what}')
+
   def _marshal(self, meas, ego):
     keep = []                                        # buffers that must outlive the call
     nf = len(meas.frames)
@@ -295,13 +303,16 @@ class NativePodTracker:
     for i, f in enumerate(meas.frames):
       cf = frames[i]
       cf.cam = self._index.get(f.cam, -1)
+      self._finite('frame time', f.t)
       cf.t = float(f.t)
       dets = (Detection * max(1, len(f.detections)))()
       for j, d in enumerate(f.detections):
         dd = dets[j]
+        self._finite('detection', d.score, d.kp)
         dd.cls, dd.score = int(d.cls), float(d.score)
         dd.kp[:] = np.asarray(d.kp, float).ravel()
         if d.box is not None:
+          self._finite('detection box', d.box)
           dd.has_box = 1
           dd.box[:] = [float(v) for v in d.box]
       keep.append(dets)
@@ -312,18 +323,22 @@ class NativePodTracker:
         lines = (LaneLine * max(1, len(f.lanes)))()
         for j, ln in enumerate(f.lanes):
           pts = np.ascontiguousarray(ln.pts, dtype=np.float64).reshape(-1, 2)
+          self._finite('lane line', ln.score, pts)
           keep.append(pts)
           lines[j].kind, lines[j].score, lines[j].n_pts = int(ln.kind), float(ln.score), len(pts)
           lines[j].pts = pts.ctypes.data_as(C.POINTER(D))
         keep.append(lines)
         cf.n_lane, cf.lanes = len(f.lanes), C.cast(lines, C.POINTER(LaneLine))
       if f.gravity_cam is not None:
+        self._finite('gravity', f.gravity_cam)
         cf.has_gravity = 1
         cf.gravity_cam[:] = np.asarray(f.gravity_cam, float).ravel()
       if f.T_cam_to_vehicle is not None:
+        self._finite('extrinsics', f.T_cam_to_vehicle)
         cf.has_T = 1
         cf.T_cam_to_vehicle[:] = np.asarray(f.T_cam_to_vehicle, float).ravel()
       if f.imu_omega_noise is not None:
+        self._finite('imu noise', f.imu_omega_noise)
         cf.has_noise = 1
         cf.imu_omega_noise[:] = np.asarray(f.imu_omega_noise, float).ravel()
     keep.append(frames)
@@ -339,6 +354,8 @@ class NativePodTracker:
         y = np.ascontiguousarray(cl.lane_lines[k]['y'], dtype=np.float64)
         if len(x) != len(y):
           raise ValueError('comma lane line: x and y differ in length')
+        # x, y: not checked here: both cores read a NaN y as 'no point' (lanes.comma_consume); the daemon refuses NaN reports before this
+        self._finite('comma lane probability / std', cl.probs[k], cl.stds[k])
         keep += [x, y]
         m.comma.n_pts[k] = len(x)
         m.comma.x[k] = x.ctypes.data_as(C.POINTER(D))
@@ -350,18 +367,23 @@ class NativePodTracker:
     es = (EgoSampleC * max(1, len(ego)))()
     for i, s in enumerate(ego):
       e = es[i]
+      self._finite('ego sample', s.t, s.speed, s.yaw_rate)
       e.t, e.speed, e.yaw_rate = float(s.t), float(s.speed), float(s.yaw_rate)
       if s.accel is not None:
+        self._finite('ego accel', s.accel)
         e.has_accel, e.accel = 1, float(s.accel)
       if s.gyro is not None:
+        self._finite('ego gyro', s.gyro)
         e.has_gyro = 1
         e.gyro[:] = [float(v) for v in s.gyro]
       if s.pose is not None:
+        self._finite('ego pose', s.pose)
         e.has_pose = 1
         e.pose[:] = [float(v) for v in s.pose]
     return m, es, keep
 
   def step(self, t, meas, ego):
+    self._finite('step time', t)
     m, es, keep = self._marshal(meas, list(ego))
     out = C.POINTER(OutputC)()
     L = lib()

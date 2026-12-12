@@ -40,7 +40,7 @@ def test_round_trip_is_exact_inside_the_field_limit():
   rng = np.random.default_rng(1)
   worst = 0.0
   n = 0
-  for _ in range(2000):
+  for _ in range(5000):                  # the accepted part of the sensor is about 40 %: the virtual image lies inside the field limit
     u, v = rng.uniform(0, 1280), rng.uniform(0, 720)
     p = m.to_virtual(u, v)
     if p is None:
