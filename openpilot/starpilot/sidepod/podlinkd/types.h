@@ -1,0 +1,126 @@
+// Shared types of podlinkd: command line options, the settings the manager thread hands to the link threads, and
+// the snapshot a link thread publishes about its pod (read by the 2 Hz podLinkState publisher).
+#pragma once
+
+#include <stdint.h>
+#include <string.h>
+
+#include <atomic>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "../link/podlink.h"
+#include "../link/sync.hpp"
+
+namespace podlinkd {
+
+constexpr int kMaxPods = 2;
+constexpr int kNumStreams = 9;  // meta0 meta1 det0 det1 lane0 lane1 imu video0 video1
+enum StreamIndex { S_META0 = 0, S_DET0 = 2, S_LANE0 = 4, S_IMU = 6, S_VIDEO0 = 7 };
+enum StreamKind { K_META = 0, K_DET = 1, K_LANE = 2, K_IMU = 3, K_VIDEO = 4 };  // = PodLinkState.Pod.Stream.Kind
+inline StreamKind stream_kind(int i) { return i < 2 ? K_META : i < 4 ? K_DET : i < 6 ? K_LANE : i == 6 ? K_IMU : K_VIDEO; }
+inline int stream_cam(int i) { return i < S_IMU ? i % 2 : i == S_IMU ? -1 : i - S_VIDEO0; }
+
+// PodLinkState.Pod.RecoveryStep
+enum Recovery : uint8_t { REC_NONE = 0, REC_RESEND = 1, REC_RESTART = 2, REC_USB_RESET = 3, REC_WAITING = 4 };
+
+struct Options {
+    std::string transport = "usb";   // "usb" or "unix:/prefix[,unix:/prefix2]"
+    std::string record_dir;          // bench: write the pod files here instead of following loggerd
+    std::string log_root;            // default: the tree's log root (LOG_ROOT or the device path)
+    std::string calibration_dir = "/data/sidepod/calibration";
+    int test_write_delay_ms = 0;     // fault injection: the writer sleeps this long before every disk write
+    bool realtime = true;            // ask for SCHED_FIFO for the libusb event thread
+};
+
+// ---- preferences -> settings --------------------------------------------------------------------------------
+struct PodPref {
+    std::string serial;
+    uint8_t side = 0;                // 1 left, 2 right
+    std::string calibration;         // file name inside the calibration directory, or empty
+};
+
+struct Prefs {
+    bool valid = false;              // a document that passed the checks of preferences.py; otherwise everything is off
+    bool enabled = false;
+    std::string mode = "auto", video = "record", codec = "h265";
+    bool ml = true, imu = true, block_lane_change = false;
+    int link_budget_kbps = 120000;
+    int64_t asymmetry_ns = 0;
+    std::vector<PodPref> pods;
+    const PodPref* find(const std::string& serial) const {
+        for (const auto& p : pods) if (p.serial == serial) return &p;
+        return nullptr;
+    }
+};
+
+struct Settings {
+    Prefs prefs;
+    bool onroad = false;
+    std::string route;               // CurrentRoute ("" = no route: no recording)
+    uint64_t version = 0;            // bumped on every change
+};
+
+// Settings shared from the manager thread to the link threads (copied out only when the version changed).
+class SettingsHub {
+ public:
+    void set(const Settings& s) {
+        std::lock_guard<std::mutex> lk(mu_);
+        s_ = s;
+        s_.version = ++ver_;
+    }
+    Settings get() const { std::lock_guard<std::mutex> lk(mu_); return s_; }
+    uint64_t version() const { return ver_.load(); }
+
+ private:
+    mutable std::mutex mu_;
+    Settings s_;
+    std::atomic<uint64_t> ver_{0};
+};
+
+// ---- per-pod snapshot ---------------------------------------------------------------------------------------
+struct StreamSnap {
+    bool running = false, stale = false;
+    uint32_t count = 0, lost = 0;     // in the window
+    uint64_t total_count = 0, total_lost = 0;
+    float hz = 0;
+    int64_t total[4] = {}, link[4] = {};   // p50 p95 p99 max, ns
+    float sof_std = 0, sof_max = 0, rx_std = 0, rx_max = 0;
+};
+
+constexpr int kMaxBins = 16;
+
+struct PodSnapshot {
+    pl::SyncEstimator::BinRecord bins[kMaxBins];   // closed estimator bins not yet published (taken by the publisher)
+    int n_bins = 0;
+    bool present = false;            // the slot has seen a pod since the daemon started
+    bool connected = false;
+    char serial[48] = {}, name[48] = {}, sw[48] = {};
+    uint8_t side = 0;                // 0 unassigned, 1 left, 2 right
+    bool listed = false, calibration = false;
+    uint8_t proto = 0, proto_minor = 0, hw_rev = 0, usb_speed = 0, app_sha[8] = {};
+    uint32_t session_id = 0, boot_count = 0, features = 0;
+    uint8_t state = 0;               // PodLinkState.Pod.State (0 unknown, then pl_state + 1 ... see state_to_snap)
+    uint32_t fault_bits = 0, applied_seq = 0;
+    uint16_t config_status = 0, config_bad_offset = 0;
+    uint8_t recovery = REC_NONE;
+    uint32_t link_up_count = 0;
+    uint64_t last_rx_ns = 0;
+    bool health_valid = false;
+    uint64_t health_rx_ns = 0;
+    pl_health health = {};
+    pl::SyncEstimate sync;
+    int64_t asymmetry_ns = 0;
+    uint32_t sync_violations = 0;    // estimates withdrawn because a sample contradicted them (counted as steps)
+    unsigned n_cams = 0;
+    pl_tlv_sensor sensors[2] = {};
+    bool cam_running[2] = {};
+    StreamSnap streams[kNumStreams];
+    // PodLinkState.Pod.Loss
+    uint64_t rt_seq_gaps = 0, bulk_seq_gaps = 0, frame_id_gaps = 0, missing_det = 0, missing_lane = 0, au_seq_gaps = 0,
+             batch_seq_gaps = 0, tick_discont = 0, crc_errors = 0, resyncs = 0, video_before_key = 0, writer_dropped = 0;
+    int64_t snap_ns = 0;
+};
+
+}  // namespace podlinkd

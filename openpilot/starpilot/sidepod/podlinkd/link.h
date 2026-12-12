@@ -1,0 +1,114 @@
+// One link thread per pod: connection, handshake, SYNC, estimator, time conversion, statistics, configuration,
+// recovery ladder and publishing for one pod (docs/POD_LINK_DESIGN.md sections 4 and 5). The transport's own event
+// thread only stamps and parses; everything here runs on this thread, so a stuck pod never delays the other one.
+#pragma once
+
+#include <stdint.h>
+
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+
+#include "../link/clock.hpp"
+#include "../link/transport.hpp"
+#include "publisher.h"
+#include "recorder.h"
+#include "types.h"
+
+namespace podlinkd {
+
+class PodLink {
+ public:
+    PodLink(int slot, const Options& opt, SettingsHub& hub, Publisher& pub, Recorder& rec);
+    ~PodLink();
+
+    // Exactly one of the two before start(): a Unix socket prefix (bench), or a USB serial.
+    void set_unix_prefix(const std::string& prefix);
+    void set_usb_serial(const std::string& serial);
+    void retarget_usb(const std::string& serial);   // another pod took this slot (the old one is gone)
+
+    void start();
+    void stop();                                    // asks the thread to leave a STANDBY config behind and exit
+    void join();
+
+    PodSnapshot snapshot();   // takes the closed sync bins: call once per podLinkState
+    bool usb_mode() const { return unix_prefix_.empty(); }
+    std::string usb_serial() const;
+    int64_t down_since_ns() const { return down_since_.load(); }   // 0 while connected
+
+ private:
+    struct Session;
+    void thread_main();
+    std::unique_ptr<pl::Transport> open_transport();
+    bool run_session(pl::Transport& t);             // false: leave the connection and wait (ladder exhausted / error)
+    bool pump_one(int wait_ms);
+
+    void on_message(const pl::RxMsg& m);
+    void on_hello(const pl::RxMsg& m);
+    void on_sync_rsp(const pl::RxMsg& m);
+    void on_frame_meta(const pl::RxMsg& m, bool step);
+    void on_list(const pl::RxMsg& m, bool lane, bool step);
+    void on_imu(const pl::RxMsg& m, bool step);
+    void on_health(const pl::RxMsg& m);
+    void on_config_state(const pl::RxMsg& m);
+    void on_video(const pl::RxMsg& m, bool step);
+
+    bool send_rt(uint16_t type, const void* payload, size_t n, int64_t* t_tx = nullptr);
+    void send_hello();
+    void send_sync(int64_t now);
+    void send_command(uint8_t cmd);
+    void send_keyframe_req(uint8_t mask);
+    void maybe_send_config(int64_t now, bool force);
+    void send_standby_best_effort();
+    void service(int64_t now);                      // timers: sync, config, keyframe, ladder, staleness, snapshot
+    bool ladder(int64_t now);                       // false: step 3 done, leave the session
+    void clock_violation(int64_t now);
+    void new_pod_session(const pl::HelloInfo& h, int64_t now);
+
+    Times make_times(int64_t t_rx, bool step);
+    int64_t mid_lookup(int cam, uint32_t frame_id, bool* ok) const;
+    void note(int stream, int64_t t_rx, uint32_t lost, bool conv, const Times& tm, int64_t tx_pod, int64_t t_pub, int64_t ref_pod,
+              int64_t sof_pod);
+    void count_only(int stream, int64_t t_rx, uint32_t lost);
+    void build_snapshot(int64_t now);
+    void set_recovery(uint8_t step, int64_t now);
+    void disconnected_snapshot();
+    uint32_t expected_period_ms(int stream) const;
+    bool stream_expected(int stream) const;
+
+    const int slot_;
+    const Options opt_;
+    SettingsHub& hub_;
+    Publisher& pub_;
+    Recorder& rec_;
+    pl::BootClock clk_;
+    std::string unix_prefix_;
+    mutable std::mutex tmu_;                        // serial_, snapshot_
+    std::string serial_, new_serial_;
+    std::atomic<bool> retarget_{false};
+    PodSnapshot snap_;
+    std::thread th_;
+    std::atomic<bool> stop_{false};
+    std::atomic<int64_t> down_since_{0};
+    pl::Transport* tr_ = nullptr;
+    pl::Transport* usb_ = nullptr;                  // = tr_ when it is a UsbTransport
+    std::unique_ptr<Session> s_;
+    std::unique_ptr<uint8_t[]> rxbuf_, txbuf_, payload_;
+    std::unique_ptr<int64_t[]> imu_ns_;
+    Publisher::Scratch scratch_;
+    void refresh_settings();
+    uint8_t snap_side() const { return side_.load(); }
+    pl::TxSeq rt_seq_;
+    int64_t sync_t1_[8] = {};
+    uint32_t sync_tok_[8] = {};
+    std::atomic<uint8_t> side_{0};
+    int64_t snap_asym_ = 0;
+    uint32_t comma_session_ = 0;
+    uint32_t last_cfg_seq_ = 0;
+    int64_t backoff_ms_ = 1000;
+    uint32_t link_ups_ = 0;
+};
+
+}  // namespace podlinkd

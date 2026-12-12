@@ -1,0 +1,176 @@
+// podlinkd: comma-side daemon of the pod link (docs/POD_LINK_DESIGN.md). Owns the USB (or, for benches and tests,
+// Unix-socket) links to up to two side pods, converts their time stamps to the comma clock, publishes
+// podLinkState / podFrame / podDetections / podLanes / podImu / podEncodeIdx and records the pod video.
+//
+//   podlinkd [--transport usb | --transport unix:/prefix[,unix:/prefix2]] [--record-dir DIR] [--log-root DIR]
+//            [--calibration-dir DIR] [--no-realtime] [--fault-write-delay-ms N]
+//
+// Threads: main (settings, discovery, 2 Hz podLinkState), one link thread per pod (which owns that pod's transport
+// event thread), one recorder (disk) thread.
+#include <signal.h>
+#include <sys/timex.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "common/hardware/hw.h"
+#include "common/params.h"
+#include "common/swaglog.h"
+#include "common/timing.h"
+#include "link.h"
+#include "prefs.h"
+#include "publisher.h"
+#include "recorder.h"
+#ifdef PL_WITH_LIBUSB
+#include "../link/transport_usb.hpp"
+#endif
+
+using namespace podlinkd;
+
+namespace {
+
+std::atomic<bool> g_stop{false};
+void on_signal(int) { g_stop = true; }
+
+bool parse_args(int argc, char** argv, Options* o) {
+    for (int i = 1; i < argc; i++) {
+        const std::string a = argv[i];
+        auto val = [&](std::string* out) { if (i + 1 >= argc) return false; *out = argv[++i]; return true; };
+        std::string v;
+        if (a == "--transport") { if (!val(&o->transport)) return false; }
+        else if (a == "--record-dir") { if (!val(&o->record_dir)) return false; }
+        else if (a == "--log-root") { if (!val(&o->log_root)) return false; }
+        else if (a == "--calibration-dir") { if (!val(&o->calibration_dir)) return false; }
+        else if (a == "--fault-write-delay-ms") { if (!val(&v)) return false; o->test_write_delay_ms = atoi(v.c_str()); }
+        else if (a == "--no-realtime") o->realtime = false;
+        else { fprintf(stderr, "podlinkd: unknown argument %s\n", a.c_str()); return false; }
+    }
+    return true;
+}
+
+std::vector<std::string> split_unix(const std::string& t) {
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while (pos < t.size()) {
+        size_t c = t.find(',', pos);
+        if (c == std::string::npos) c = t.size();
+        const std::string item = t.substr(pos, c - pos);
+        if (item.compare(0, 5, "unix:") == 0 && item.size() > 5) out.push_back(item.substr(5));
+        pos = c + 1;
+    }
+    return out;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    Options opt;
+    if (!parse_args(argc, argv, &opt)) return 2;
+    if (opt.log_root.empty()) opt.log_root = Path::log_root();
+    const bool use_usb = opt.transport == "usb";
+    std::vector<std::string> prefixes;
+    if (!use_usb) {
+        prefixes = split_unix(opt.transport);
+        if (prefixes.empty() || prefixes.size() > static_cast<size_t>(kMaxPods)) {
+            fprintf(stderr, "podlinkd: --transport usb | unix:/path[,unix:/path2]\n");
+            return 2;
+        }
+    }
+#ifndef PL_WITH_LIBUSB
+    if (use_usb) { fprintf(stderr, "podlinkd: built without USB support\n"); return 2; }
+#endif
+    struct sigaction sa = {};
+    sa.sa_handler = on_signal;
+    sigaction(SIGTERM, &sa, nullptr);
+    sigaction(SIGINT, &sa, nullptr);
+    signal(SIGPIPE, SIG_IGN);
+
+    Publisher pub;
+    Recorder rec(opt, pub);
+    SettingsHub hub;
+    Publisher::Scratch scratch;
+    Params params;
+
+    // settings: preferences + onroad state, polled at 2 Hz
+    std::string last_raw = "\x01";
+    bool last_onroad = false, first = true;
+    auto poll_settings = [&]() {
+        const std::string raw = params.get("SidePodPreferences");
+        const bool onroad = params.get("IsOffroad") == "0";
+        const std::string r = onroad ? params.get("CurrentRoute") : std::string();
+        if (first || raw != last_raw || onroad != last_onroad) {
+            Settings s;
+            if (!parse_prefs(raw, &s.prefs) && !raw.empty()) LOGW("podlinkd: SidePodPreferences invalid: everything stays off");
+            s.onroad = onroad;
+            hub.set(s);
+            last_raw = raw;
+            last_onroad = onroad;
+            first = false;
+        }
+        rec.set_route(r);
+    };
+    poll_settings();
+    rec.start();
+
+    std::unique_ptr<PodLink> links[kMaxPods];
+    int n_links = 0;
+    for (const auto& p : prefixes) {
+        links[n_links].reset(new PodLink(n_links, opt, hub, pub, rec));
+        links[n_links]->set_unix_prefix(p);
+        links[n_links]->start();
+        n_links++;
+    }
+
+    int64_t next_settings = 0, next_publish = 0, next_discovery = 0;
+    while (!g_stop) {
+        const int64_t now = static_cast<int64_t>(nanos_since_boot());
+        if (now >= next_settings) { poll_settings(); next_settings = now + 500000000; }
+#ifdef PL_WITH_LIBUSB
+        if (use_usb && now >= next_discovery) {
+            next_discovery = now + 1000000000;
+            const auto devs = pl::UsbTransport::enumerate(PL_USB_VID, PL_USB_PID);
+            for (const auto& d : devs) {
+                if (d.serial.empty()) continue;   // unreadable (permissions): cannot tell pods apart
+                bool known = false;
+                for (int i = 0; i < n_links; i++) known = known || links[i]->usb_serial() == d.serial;
+                if (known) continue;
+                if (n_links < kMaxPods) {
+                    links[n_links].reset(new PodLink(n_links, opt, hub, pub, rec));
+                    links[n_links]->set_usb_serial(d.serial);
+                    links[n_links]->start();
+                    LOGW("podlinkd: pod %s on slot %d", d.serial.c_str(), n_links);
+                    n_links++;
+                } else {
+                    // both slots belong to serials that are not here any more: the new pod takes the one down longest
+                    int best = -1;
+                    int64_t oldest = 0;
+                    for (int i = 0; i < n_links; i++) {
+                        const int64_t ds = links[i]->down_since_ns();
+                        if (ds != 0 && now - ds > 10000000000ll && (best < 0 || ds < oldest)) { best = i; oldest = ds; }
+                    }
+                    if (best >= 0) { links[best]->retarget_usb(d.serial); LOGW("podlinkd: pod %s takes slot %d", d.serial.c_str(), best); }
+                }
+            }
+        }
+#else
+        (void)next_discovery;
+#endif
+        if (now >= next_publish) {
+            next_publish = now + 500000000;
+            PodSnapshot snaps[kMaxPods];
+            for (int i = 0; i < n_links; i++) snaps[i] = links[i]->snapshot();
+            struct timex tx = {};
+            tx.modes = 0;
+            const int64_t freq = adjtimex(&tx) >= 0 ? static_cast<int64_t>(tx.freq) : 0;
+            pub.link_state(scratch, snaps, kMaxPods, freq);
+        }
+        usleep(20000);
+    }
+    for (int i = 0; i < n_links; i++) links[i]->stop();
+    for (int i = 0; i < n_links; i++) links[i]->join();
+    rec.stop();
+    return 0;
+}

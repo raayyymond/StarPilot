@@ -1,0 +1,83 @@
+// Video recording (section 7.3). The link threads copy each access unit into a per-pod SPSC byte ring (no
+// allocation, no lock, never blocks); one writer thread drains the rings, follows loggerd's segment directories with
+// inotify, writes pod_<side><position>.hevc / .h264 at keyframes that carry parameter sets, holds flock(LOCK_SH)
+// on every directory it has a file open in, never creates .lock files, and publishes one podEncodeIdx per unit.
+#pragma once
+
+#include <stdint.h>
+
+#include <atomic>
+#include <memory>
+#include <string>
+#include <thread>
+
+#include "../link/txq.hpp"
+#include "publisher.h"
+#include "types.h"
+
+namespace podlinkd {
+
+class Recorder {
+ public:
+    enum class Submit { Queued, NoTarget, Full };
+
+    Recorder(const Options& opt, Publisher& pub);
+    ~Recorder();
+    void start();
+    void stop();
+
+    // Manager thread: the route loggerd is writing ("" = none: nothing is recorded).
+    void set_route(const std::string& route);
+
+    // Link thread of `slot`. Copies the unit; the caller publishes the index entry itself unless it was queued.
+    Submit submit(int slot, const AuInfo& info, const uint8_t* data, size_t len);
+    // Cameras of `slot` that need a keyframe now (bit per camera); clears the request.
+    uint8_t take_keyframe_mask(int slot) { return kf_[slot].exchange(0); }
+    // The pod went away: close its files so the directories can be released.
+    void pod_gone(int slot);
+    // Ask for a keyframe of camera `cam` (rate limited unless `now`); the link thread sends the KEYFRAME_REQ.
+    void request_key(int slot, int cam, bool now = false);
+    bool recording() const { return target_valid_.load(); }
+    uint64_t before_keyframe(int slot) const { return before_key_[slot].load(); }
+    uint64_t write_errors() const { return write_errors_.load(); }
+
+ private:
+    struct Ring;
+    struct CamFile;
+    struct DirLock;
+    void thread_main();
+    void process(int slot, const AuInfo& info, const uint8_t* data, size_t len);
+    void on_route_change();
+    void scan_target();
+    void drain_inotify();
+    void note_segment(int seg, const std::string& dir);
+    bool open_cam(int slot, CamFile& c, const AuInfo& info);
+    void close_cam(CamFile& c);
+    void close_all();
+
+    Options opt_;
+    Publisher& pub_;
+    std::unique_ptr<Ring> ring_[kMaxPods];
+    std::unique_ptr<CamFile[]> cams_;     // [slot * 2 + cam]
+    std::unique_ptr<DirLock[]> dirs_;
+    std::unique_ptr<Publisher::Scratch> scratch_;
+    std::thread th_;
+    std::atomic<bool> stop_{false};
+    int efd_ = -1, ifd_ = -1;
+    pl::Mutex mu_;                         // route
+    std::string route_pending_;
+    std::atomic<uint64_t> route_ver_{0};
+    uint64_t route_seen_ = 0;
+    std::string route_, root_;
+    int target_seg_ = -1;
+    std::string target_dir_;
+    std::atomic<bool> target_valid_{false};
+    std::atomic<uint8_t> kf_[kMaxPods];
+    std::atomic<bool> gone_[kMaxPods];
+    std::atomic<uint64_t> before_key_[kMaxPods];
+    std::atomic<uint64_t> write_errors_{0};
+    std::atomic<int64_t> last_kf_req_[kMaxPods * 2];
+    FILE* index_ = nullptr;
+};
+
+}  // namespace podlinkd

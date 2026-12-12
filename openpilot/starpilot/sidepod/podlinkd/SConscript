@@ -1,0 +1,9 @@
+Import('env', 'arch', 'common', 'messaging')
+
+# podlinkd: comma-side daemon of the pod link. The pod link core (../link) is vendored header-only code.
+if arch != "Darwin":
+  podlinkd_env = env.Clone()
+  podlinkd_env.Append(CPPDEFINES=['PL_WITH_LIBUSB'])
+  podlinkd_env.Program('podlinkd',
+                       ['main.cc', 'link.cc', 'publisher.cc', 'recorder.cc', 'prefs.cc'],
+                       LIBS=[common, messaging, 'pthread', 'usb-1.0'])
