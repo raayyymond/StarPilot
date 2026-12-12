@@ -15,6 +15,15 @@ Cycle definition (PROVISIONAL, a tracker-design decision for the owner)
   updates from one camera inside a cycle (counted as one hit); (b) the output is up to CYCLE_S + REORDER_S late; (c) the
   research had five cameras with overlapping views, here four.  CYCLE_S = 0.050 would halve the latency but halve the
   confirmation time (150 ms) and the tentative-miss budget; not chosen because it retunes in effect.
+Time base: ONE clock inside podtrackd, the comma boot clock (CLOCK_BOOTTIME): pod measurement times (`midExposureNs`), the arrival
+  times given to the handlers, every EgoSample, the model age and the core's `t`.  Inputs stamped on another clock are converted
+  exactly once, at arrival, by `_boot()`: cereal Python publishers (carState, modelV2, sensord's gyroscope) stamp `logMonoTime`
+  with time.monotonic() (CLOCK_MONOTONIC), so boot = mono + offset with offset = (boot - mono) sampled in-process in the main loop
+  (`refresh_clock_offset`, every pass).  For ego samples the time of the measurement counts, not the arrival: the gyroscope uses the
+  sensor event's own `timestamp` (sensord stamps it from the IMU interrupt, converted to CLOCK_MONOTONIC) when it is plausible
+  (not older than 0.5 s and not later than 20 ms after the message), else `logMonoTime`; carState has no sensor time, so its
+  `logMonoTime` (stamped when card published it).  A sample whose converted time is more than STALE_NS old or FUTURE_NS ahead of the
+  arrival is refused and counted (`egoRefused`): a wrong offset then makes the ego input unavailable (`ego`), never silently late.
 Overload: cycles wait in a queue of at most MAX_BACKLOG; when the core is behind the OLDEST waiting cycles are dropped whole and
   counted (`droppedCycles`).  The publisher keeps its 20 Hz; `validTimeNs` is the time of the last processed measurement set; a
   side whose newest processed measurement is older than the stale rule is `unknown` (stale).
@@ -56,6 +65,13 @@ PREFERENCES_PERIOD_S = 1.0
 GYRO_STALE_NS = 200_000_000                             # gyroscope is ~104 Hz
 BIAS_ALPHA = 0.0005                                     # per gyro sample at standstill: time constant ~19 s at 104 Hz
 BIAS_GATE = 0.05                                        # rad/s: a standstill sample farther than this from the bias is not bias
+BIAS_N = 200                                            # standstill samples (about 2 s) whose median starts / restarts the estimate
+BIAS_MAX = 0.02                                         # rad/s (1.15 deg/s): MEMS gyros of the LSM6DS class (comma IMU, pod LSM6DSV16X) have
+                                                        # a factory-trimmed zero-rate offset of about +-1 deg/s; a standstill median beyond
+                                                        # this is a sensor problem, not a bias: the gyroscope is then not trusted
+BIAS_SPREAD = 0.05                                      # rad/s: 10-90 percentile width of a standstill window; wider = not at rest
+CAR_YAW_ZERO_NS = 2_000_000_000                         # carState.yawRate exactly 0.0 this long while driving = the port has no yaw rate
+CAR_YAW_MIN_SPEED = 2.0                                 # m/s
 IMU_STALE_NS = 200_000_000                              # podImu gravity older than this at the frame time -> no IMU prior
 IMU_TAU_S = 0.05                                        # accel low-pass (the core itself subtracts a window mean, see pod_tracker)
 YAW_NONE, YAW_GYRO, YAW_CAR = 0, 1, 2
@@ -113,15 +129,27 @@ class Counters:
   dropped_cycles: int = 0
   core_errors: int = 0
   cycles: int = 0
+  worker_errors: int = 0       # exceptions that reached the worker loop
+  malformed: int = 0           # detections / lines / frames dropped for their shape
+  incomplete_frames: int = 0   # frames whose detection part never arrived: no occupancy evidence, not given to the core
+  ego_refused: int = 0         # carState / gyroscope samples whose converted time is implausible against the arrival
 
 
 class PodTrackDaemon:
-  def __init__(self, prefs=None, load_calibration=None, core=None, core_factory=None, config=None, clock=boot_ns, directory=preferences_module.CALIBRATION_DIR):
+  def __init__(self, prefs=None, load_calibration=None, core=None, core_factory=None, config=None, clock=boot_ns, directory=preferences_module.CALIBRATION_DIR,
+               mono_clock=time.monotonic_ns):
     self.prefs = prefs or preferences_module.Preferences()
     self.config = config or TrackerConfig()
     self.core_choice = core
     self.make_core = core_factory or make_core
-    self.clock = clock
+    self.clock = clock                # the boot clock (the time base of everything inside, see the module docstring)
+    self.mono_clock = mono_clock      # the clock cereal Python publishers stamp logMonoTime with
+    self.mono_offset_ns = 0           # boot - mono; the main loop refreshes it every pass, tests set it
+    self.gen = 0                      # bumped whenever the core is dropped: a result computed for an older one is discarded
+    self.cal_key = None               # effective (side, serial, calibration digest) set the core was built for
+    self.cal_reject = {}              # side -> why a loaded calibration was refused
+    self.faulted = False              # the last cycle raised: unknown / fault until a cycle succeeds
+    self.worker = None                # the worker thread, when the main loop watches it
     self.directory = directory
     self.load_calibration = load_calibration or (lambda name, serial: calibration_module.load(name, serial, self.directory))
     self.lock = threading.RLock()
@@ -148,11 +176,15 @@ class PodTrackDaemon:
     self.zone_since = dict.fromkeys(SIDES, (None, None, 0))
     self.proc_ms = deque(maxlen=100)
     self.last_seen = {}
-    self.seq = 0
-    self.car_ns = None               # arrival of the newest carState
+    self.last_cam_ns = {}            # (side, cam) -> measurement time of the newest processed frame of that camera
+    self.car_ns = None               # measurement time (boot clock) of the newest carState
     self.standstill = False
-    self.gyro_ns, self.gyro_yaw = None, 0.0   # newest gyro yaw rate (left positive, vehicle frame, bias NOT removed)
-    self.bias = None                 # gyro yaw bias, rad/s, estimated at standstill; None until the first standstill sample
+    self.gyro_ns, self.gyro_yaw = None, 0.0   # time and value of the newest gyro yaw rate (left positive, vehicle frame, bias NOT removed)
+    self.bias = None                 # gyro yaw bias, rad/s, estimated at standstill; None until a full standstill window
+    self.bias_buf, self.bias_reject = [], []   # standstill samples of the window that starts the estimate / restarts it after rejections
+    self.gyro_untrusted = False      # the last full standstill window had a median beyond BIAS_MAX
+    self.car_zero_since = None       # since when carState.yawRate has been exactly 0.0 while driving
+    self.car_yaw_dead = False
     self.calib_from_device = np.eye(3)
     self.mount_valid = False
     self.yaw_source = YAW_NONE
@@ -163,12 +195,64 @@ class PodTrackDaemon:
 
   # ---------------------------------------------------------------- configuration
   def set_preferences(self, prefs):
+    self._reload(prefs)
+
+  def reload_calibrations(self):
+    """re-read the calibration files of the current preferences (the preference poll calls this): a file edited in place has a new
+    digest and rebuilds the core like a changed preference does."""
+    self._reload(self.prefs)
+
+  def _reload(self, prefs):
+    loaded, rejected = {}, {}
+    for serial, entry in prefs.pods:         # file reads outside the lock
+      cal = self.load_calibration(entry.calibration, serial) if entry.calibration else None
+      if cal is not None:
+        why = cal.side_mismatch(entry.side)
+        if why:                              # a geometry of the other side must never put tracks on this one
+          rejected[entry.side], cal = why, None
+      loaded[entry.side] = (serial, cal)
+    key = tuple(sorted((side, serial, cal.digest if cal else None) for side, (serial, cal) in loaded.items()))
     with self.lock:
-      self.prefs = prefs
-      self.cals = {}
-      for serial, entry in prefs.pods:
-        cal = self.load_calibration(entry.calibration, serial) if entry.calibration else None
-        self.cals[entry.side] = (serial, cal)
+      self.prefs, self.cals, self.cal_reject = prefs, loaded, rejected
+      if key != self.cal_key:                # sides swapped, other file, other content: the core holds the old extrinsics
+        self.cal_key = key
+        self._drop_core(clear_input=True)
+
+  def _drop_core(self, clear_input):
+    """forget the core and everything that depended on it; the next cycle builds a new one and the sides warm up again.
+    clear_input: also drop frames and cycles that were accepted under the old configuration."""
+    self.gen += 1
+    self.core, self.core_cams, self.output = None, (), None
+    self.ready_since = dict.fromkeys(SIDES)
+    self.last_proc_ns = dict.fromkeys(SIDES)
+    self.last_ok_ns = dict.fromkeys(SIDES)
+    self.last_cam_ns = {}
+    self.last_seen = {}
+    if clear_input:
+      self.pending, self.ready = {}, []
+      self.cycles.clear()
+
+  def _fault(self):
+    self.counters.core_errors += 1
+    self.faulted = True
+    self._drop_core(clear_input=False)
+
+  def worker_error(self):
+    """an exception reached the worker loop: count it, fail both sides to unknown, keep going."""
+    with self.lock:
+      self.counters.worker_errors += 1
+      self._fault()
+
+  def worker_dead(self):
+    return self.worker is not None and not self.worker.is_alive()
+
+  def refresh_clock_offset(self):
+    """boot - monotonic, sampled now; called by the main loop before every drain so that conversions are at most one pass old."""
+    self.mono_offset_ns = self.clock() - self.mono_clock()
+
+  def _boot(self, mono_ns):
+    """a CLOCK_MONOTONIC stamp (cereal Python publishers) on the boot clock; the only conversion in the daemon."""
+    return int(mono_ns) + self.mono_offset_ns
 
   def _pod_of(self, side):
     serial, cal = self.cals.get(side, (None, None))
@@ -194,32 +278,72 @@ class PodTrackDaemon:
       else:
         self.calib_from_device, self.mount_valid = np.eye(3), False
 
-  def on_gyro(self, msg, now_ns):
-    """raw gyroscope (device frame) -> yaw rate about the vehicle's up axis, left positive; bias learned only at standstill."""
+  def _plausible(self, t_boot, now_ns):
+    """a converted sample time must be near the arrival, else the conversion (or the sender's clock) is wrong: refuse and count."""
+    if now_ns is not None and (now_ns - t_boot > STALE_NS or t_boot - now_ns > FUTURE_NS):
+      self.counters.ego_refused += 1
+      return False
+    return True
+
+  def on_gyro(self, msg, now_ns=None):
+    """raw gyroscope (device frame) -> yaw rate about the vehicle's up axis, left positive; bias learned only at standstill.
+    Time: the sensor event's own timestamp (CLOCK_MONOTONIC, from the IMU interrupt) when plausible, else logMonoTime."""
     v = list(msg.gyroscope.gyro.v)
     if len(v) != 3 or not np.all(np.isfinite(v)):
       return
+    stamp, event = int(msg.logMonoTime), int(msg.gyroscope.timestamp)
+    t = self._boot(event if stamp - 500_000_000 <= event <= stamp + 20_000_000 else stamp)
     with self.lock:
+      if not self._plausible(t, now_ns):
+        return
       yaw = -float((self.calib_from_device @ np.array(v, np.float64))[2])    # calibrated frame has z down: left-positive = -z
-      self.gyro_ns, self.gyro_yaw = now_ns, yaw
-      car_fresh = self.car_ns is not None and now_ns - self.car_ns <= STALE_NS
-      if self.standstill and car_fresh:
-        if self.bias is None:
-          self.bias = yaw
-        elif abs(yaw - self.bias) < BIAS_GATE:
-          self.bias += BIAS_ALPHA * (yaw - self.bias)
+      self.gyro_ns, self.gyro_yaw = t, yaw
+      if self.standstill and self.car_ns is not None and abs(t - self.car_ns) <= STALE_NS:
+        self._bias_sample(yaw)
+      else:
+        self.bias_buf, self.bias_reject = [], []
+
+  def _bias_sample(self, yaw):
+    """Robust bias estimate.  Start (and restart after a run of rejected samples) from the MEDIAN of BIAS_N standstill samples, so
+    a first outlier cannot become the bias; the running average follows only samples near it; a bias beyond BIAS_MAX is never
+    taken: the gyroscope is then not trusted (carState.yawRate is used) until a window is within the limit again."""
+    if self.bias is not None and abs(yaw - self.bias) < BIAS_GATE:
+      self.bias = float(np.clip(self.bias + BIAS_ALPHA * (yaw - self.bias), -BIAS_MAX, BIAS_MAX))
+      self.bias_reject, self.gyro_untrusted = [], False     # every valid bias is within BIAS_GATE of any other: the gate cannot lock out
+      return
+    buf = self.bias_buf if self.bias is None else self.bias_reject
+    buf.append(yaw)
+    if len(buf) < BIAS_N:
+      return
+    med = float(np.median(buf))
+    lo, hi = np.percentile(buf, [10, 90])
+    buf.clear()
+    if hi - lo > BIAS_SPREAD:                  # not at rest after all (the car rolls with standstill set, vibration)
+      return
+    if abs(med) <= BIAS_MAX:
+      self.bias, self.gyro_untrusted = med, False
+    else:
+      self.gyro_untrusted = True
 
   def on_car_state(self, msg, now_ns=None):
+    """carState has no sensor time: logMonoTime (monotonic) converted once.  `now_ns`: arrival on the boot clock (plausibility only)."""
     cs = msg.carState
-    now_ns = int(msg.logMonoTime) if now_ns is None else now_ns
+    t = self._boot(msg.logMonoTime)
     with self.lock:
-      self.car_ns = now_ns
+      if not self._plausible(t, now_ns):
+        return
+      self.car_ns = t
       self.standstill = bool(cs.standstill)
-      if self.gyro_ns is not None and now_ns - self.gyro_ns <= GYRO_STALE_NS:
+      if self.gyro_ns is not None and abs(t - self.gyro_ns) <= GYRO_STALE_NS and not self.gyro_untrusted:
         yaw, self.yaw_source = self.gyro_yaw - (self.bias or 0.0), YAW_GYRO
       else:
-        yaw, self.yaw_source = float(cs.yawRate), YAW_CAR          # only when the gyroscope is absent
-      self.ego.append(EgoSample(msg.logMonoTime * 1e-9, speed=float(cs.vEgo), yaw_rate=yaw))
+        yaw, self.yaw_source = float(cs.yawRate), YAW_CAR          # only when the gyroscope is absent or not trusted
+      if float(cs.yawRate) == 0.0 and not self.standstill and float(cs.vEgo) > CAR_YAW_MIN_SPEED:
+        self.car_zero_since = t if self.car_zero_since is None else self.car_zero_since
+        self.car_yaw_dead = t - self.car_zero_since >= CAR_YAW_ZERO_NS
+      else:
+        self.car_zero_since, self.car_yaw_dead = None, False
+      self.ego.append(EgoSample(t * 1e-9, speed=float(cs.vEgo), yaw_rate=yaw))
       del self.ego[:-2000]
 
   def on_imu(self, msg, now_ns):
@@ -264,9 +388,9 @@ class PodTrackDaemon:
     except Exception:
       return
     with self.lock:
-      self.model = (int(msg.logMonoTime), comma)
+      self.model = (self._boot(msg.logMonoTime), comma)
 
-  def _accept(self, body, kind, now_ns):
+  def _accept(self, body, now_ns):
     """refusal rules of 7.4 -> Pending key or None."""
     c = self.counters
     side = str(body.side)
@@ -300,7 +424,7 @@ class PodTrackDaemon:
 
   def _on_part(self, body, kind, now_ns):
     with self.lock:
-      got = self._accept(body, kind, now_ns)
+      got = self._accept(body, now_ns)
       if got is None:
         return
       side, key, mid = got
@@ -371,36 +495,66 @@ class PodTrackDaemon:
     return True
 
   def _measurements(self, cyc):
-    frames = []
+    """-> (Measurements, [Pending that went in]).  A frame is skipped (and counted) when its camera has no calibration, its
+    detection part never arrived (no evidence about occupancy: it must not look like 'saw nothing'), or it cannot be converted.
+    The lane part, when missing, is passed as None = 'no lane information from this camera' (the core reads [] as 'saw no lines')."""
+    frames, used = [], []
+    c = self.counters
     for pf in cyc.frames:
       _, cal = self._pod_of(pf.side)
-      if cal is None:
+      model = None if cal is None else cal.cameras.get(pf.cam)
+      if model is None:
+        c.refused_uncalibrated += 1
         continue
-      model = cal.cameras[pf.cam]
-      dets, lines = [], []
-      if pf.det is not None:
+      if pf.det is None:
+        c.incomplete_frames += 1
+        continue
+      bad0 = model.stats.malformed
+      try:
+        dets, lines = [], (None if pf.lane is None else [])
         for d in pf.det.detections:
           det = model.convert_detection(CLASSES.get(str(d.cls), 0), d.score, list(d.kpX), list(d.kpY), list(d.kpVisibility))
           if det is not None:
             dets.append(det)
-      if pf.lane is not None:
-        for ln in pf.lane.lines:
-          lines += model.convert_line(0 if str(ln.kind) == "lane" else 1, ln.score, list(ln.xs), list(ln.ys))
-      g = self._gravity(pf.side, pf.cam, pf.mid_ns, model)
+        if model.stats.malformed > bad0:      # a detection that cannot be read is not 'nothing seen': the whole frame is no evidence
+          c.malformed += model.stats.malformed - bad0
+          continue
+        if pf.lane is not None:
+          for ln in pf.lane.lines:
+            lines += model.convert_line(0 if str(ln.kind) == "lane" else 1, ln.score, list(ln.xs), list(ln.ys))
+          if model.stats.malformed > bad0:    # likewise for the lines: no lane information instead of 'no lines'
+            lines = None
+        g = self._gravity(pf.side, pf.cam, pf.mid_ns, model)
+      except Exception:      # one unreadable frame is dropped and counted; the camera then goes stale if it keeps happening
+        c.malformed += 1
+        continue
+      c.malformed += model.stats.malformed - bad0
       self.gravity_cams[f"{pf.side[0]}{pf.cam}"] = g is not None
       frames.append(CameraFrame(f"{pf.side[0]}{pf.cam}", pf.mid_ns * 1e-9, dets, lines, gravity_cam=g))
-    return Measurements(frames, cyc.comma)
+      used.append(pf)
+    return Measurements(frames, cyc.comma), used
 
   def process_one(self):
-    """run the oldest waiting cycle through the core (worker thread).  -> True if a cycle was processed."""
+    """run the oldest waiting cycle through the core (worker thread).  -> True if a cycle was taken.
+    Any exception on the way (core factory, measurement building, the step) is counted, drops the core and makes both sides
+    `unknown` (fault) until a later cycle succeeds and the sides have warmed up again."""
     with self.lock:
       if not self.cycles:
         return False
       cyc = self.cycles.popleft()
-      if not self._ensure_core():
+      gen = self.gen
+      try:
+        if not self._ensure_core():
+          self.counters.dropped_cycles += 1          # nothing is calibrated: the cycle is lost, say so
+          return True
+        core = self.core
+        meas, used = self._measurements(cyc)
+      except Exception:
+        self._fault()
         return True
-      core = self.core
-      meas = self._measurements(cyc)
+      if not used:
+        self.counters.dropped_cycles += 1
+        return True
       ego = self.ego
       self.ego = []
     t0 = time.perf_counter()
@@ -408,23 +562,24 @@ class PodTrackDaemon:
       out = core.step(cyc.t_end_ns * 1e-9, meas, ego)
     except Exception:
       with self.lock:
-        self.counters.core_errors += 1
-        self.core = None
-        self.core_cams = ()
-        self.output = None
-        self.ready_since = dict.fromkeys(SIDES)
+        self._fault()
       return True
     ms = (time.perf_counter() - t0) * 1e3
     with self.lock:
+      if gen != self.gen:        # the configuration changed while the core ran: the result belongs to a geometry that is gone
+        return True
+      self.faulted = False
       self.proc_ms.append(ms)
       self.counters.cycles += 1
-      self.counters.used += len(cyc.frames)
+      self.counters.used += len(used)
       self.output = out
-      self.valid_ns = cyc.t_end_ns
-      for pf in cyc.frames:
+      self.valid_ns = max(self.valid_ns, cyc.t_end_ns)
+      for pf in used:
         self.last_ok_ns[pf.side] = pf.mid_ns
         prev = self.last_proc_ns[pf.side]
         self.last_proc_ns[pf.side] = pf.mid_ns if prev is None else max(prev, pf.mid_ns)
+        k = (pf.side, pf.cam)
+        self.last_cam_ns[k] = max(pf.mid_ns, self.last_cam_ns.get(k, 0))
       for t in out.tracks:
         if t.seen_by:
           self.last_seen[t.id] = cyc.t_end_ns
@@ -436,6 +591,8 @@ class PodTrackDaemon:
   # ---------------------------------------------------------------- per-side state
   def side_reason(self, side, now_ns):
     """why `side` is unknown now, or None."""
+    if self.worker_dead():       # nothing is being computed any more: every side is unknown
+      return "fault"
     serial, cal = self._pod_of(side)
     if serial is None:
       return "disconnected"
@@ -451,12 +608,26 @@ class PodTrackDaemon:
     refused = self.last_sync_refusal_ns[side]
     if refused is not None and now_ns - refused <= STALE_NS and (self.last_ok_ns[side] is None or self.last_ok_ns[side] < refused):
       return "unsynced"
+    if self.faulted:
+      return "fault"
     last = self.last_proc_ns[side]
     if last is None or now_ns - last > STALE_NS or self.output is None:
       return "stale"
+    if self.stale_cameras(side, now_ns):      # every calibrated camera of the pod must be fresh: one dead camera leaves a blind sector
+      return "stale"
     if self.car_ns is None or now_ns - self.car_ns > STALE_NS:      # no speed, and with it no usable yaw-rate source
       return "ego"
+    if self.yaw_source == YAW_CAR and self.car_yaw_dead:             # a yaw rate that is exactly 0 for seconds while driving is missing
+      return "ego"
     return None
+
+  def stale_cameras(self, side, now_ns):
+    """cameras of `side` that must deliver (every camera of its calibration: a pod calibrated with one camera is expected to run
+    only that one, and the zone logic of the core decides what one camera can cover) and whose newest processed frame is too old."""
+    _, cal = self._pod_of(side)
+    if cal is None:
+      return []
+    return [c for c in sorted(cal.cameras) if now_ns - self.last_cam_ns.get((side, c), -1 << 60) > STALE_NS]
 
   # ---------------------------------------------------------------- publish
   def build(self, now_ns, msg=None):
@@ -491,6 +662,8 @@ class PodTrackDaemon:
         if (prev[0], prev[1]) != (state, reason):
           self.zone_since[s] = (state, reason, now_ns)
         zone.sinceNs = int(self.zone_since[s][2])
+        cal = self._pod_of(s)[1]
+        zone.calibrationMeasured = bool(cal is not None and cal.measured)     # an unmeasured calibration is for inspection only
       if out is not None and fresh:
         self._fill_tracks(p, out)
       else:
@@ -500,6 +673,12 @@ class PodTrackDaemon:
       c = self.counters
       h.measurementsUsed, h.refusedSyncBound, h.refusedAge = c.used, c.refused_sync_bound, c.refused_age
       h.refusedUnsynced, h.refusedLate, h.droppedCycles = c.refused_unsynced, c.refused_late, c.dropped_cycles
+      h.refusedUncalibrated, h.coreErrors, h.workerErrors = c.refused_uncalibrated, c.core_errors, c.worker_errors
+      h.malformedItems, h.incompleteFrames, h.egoRefused = c.malformed, c.incomplete_frames, c.ego_refused
+      cals = [self._pod_of(s)[1] for s in SIDES]
+      h.staleCameraMask = sum(1 << (i * 2 + cam) for i, s in enumerate(SIDES) for cam in self.stale_cameras(s, now_ns))
+      h.nonMeasuredMask = sum(1 << i for i, cal in enumerate(cals) if cal is not None and not cal.measured)
+      h.rejectedCalibrationMask = sum(1 << i for i, s in enumerate(SIDES) if s in self.cal_reject)
       h.reorderDelayMs = REORDER_S * 1e3
       pm = list(self.proc_ms)
       h.cycleMs = float(pm[-1]) if pm else 0.0
@@ -510,7 +689,7 @@ class PodTrackDaemon:
       h.rightAgeMs = -1.0 if self.last_proc_ns["right"] is None else (now_ns - self.last_proc_ns["right"]) * 1e-6
       h.backlogCycles = len(self.cycles)
       h.core = 1 if self.core_name == "native" else 0
-      gyro_fresh = self.gyro_ns is not None and now_ns - self.gyro_ns <= GYRO_STALE_NS
+      gyro_fresh = self.gyro_ns is not None and now_ns - self.gyro_ns <= GYRO_STALE_NS and not self.gyro_untrusted
       car_fresh = self.car_ns is not None and now_ns - self.car_ns <= STALE_NS
       h.yawSource = YAW_GYRO if gyro_fresh else (YAW_CAR if car_fresh else YAW_NONE)
       h.yawBiasRadS = float(self.bias or 0.0)
@@ -573,7 +752,12 @@ class PodTrackDaemon:
 # ---------------------------------------------------------------- process entry
 def _worker(daemon, stop):
   while not stop.is_set():
-    if not daemon.process_one():
+    try:
+      busy = daemon.process_one()
+    except Exception:        # never let the thread die silently: count it, both sides go unknown, keep going
+      daemon.worker_error()
+      busy = False
+    if not busy:
       time.sleep(0.002)
 
 
@@ -586,7 +770,8 @@ def main():  # pragma: no cover - needs sockets
   socks = {n: messaging.sub_sock(n, conflate=False) for n in names}
   pm = messaging.PubMaster(["podTracks"])
   stop = threading.Event()
-  threading.Thread(target=_worker, args=(daemon, stop), daemon=True).start()
+  daemon.worker = threading.Thread(target=_worker, args=(daemon, stop), daemon=True)
+  daemon.worker.start()
   next_pub = daemon.clock()
   next_pref = time.monotonic()
   handlers = {"podDetections": lambda m, now: daemon.on_detections(m, now), "podLanes": lambda m, now: daemon.on_lanes(m, now),
@@ -595,11 +780,17 @@ def main():  # pragma: no cover - needs sockets
               "extrinsicsCalibration": lambda m, now: daemon.on_extrinsics(m),
               "modelV2": lambda m, now: daemon.on_model(m)}
   while True:
+    daemon.refresh_clock_offset()
     now = daemon.clock()
     for n, s in socks.items():
       for m in messaging.drain_sock(s):
         handlers[n](m, now)
     daemon.tick(now)
+    if daemon.worker_dead():
+      # a worker that died anyway (not an Exception: those are counted and survived): publish unknown once, then exit and let
+      # the manager restart a clean process (state, warm-up); restarting only the thread would hide whatever killed it
+      pm.send("podTracks", daemon.build(now))
+      raise SystemExit("podtrackd: worker thread died")
     if now >= next_pub:
       next_pub += PUBLISH_PERIOD_NS
       if next_pub < now:
@@ -610,6 +801,8 @@ def main():  # pragma: no cover - needs sockets
       prefs = preferences_module.effective(params)
       if prefs != daemon.prefs:
         daemon.set_preferences(prefs)
+      else:
+        daemon.reload_calibrations()
     time.sleep(0.003)
 
 
