@@ -2064,6 +2064,8 @@ struct PodTracks @0xc679046b2570d6f8 {
     occupyingIds @2 :List(UInt32);
     reason @3 :UnknownReason;            # why unknown; none unless state is unknown
     sinceNs @4 :UInt64;                  # comma time the current state began
+    calibrationMeasured @5 :Bool;        # the side's calibration has provenance "measured"; false (also for an old message) = for
+                                         # inspection only: the lane-change hook must not act on this zone
 
     enum State {
       unknown @0;                        # first value: an unset or old message reads as unknown
@@ -2103,6 +2105,15 @@ struct PodTracks @0xc679046b2570d6f8 {
     yawBiasRadS @16 :Float32;            # gyro yaw bias estimated at standstill
     mountIdentity @17 :Bool;             # gyro used with an identity device mount (no valid extrinsicsCalibration)
     gravityMask @18 :UInt8;              # cameras fed with pod-IMU gravity: bit side*2+cam; others run without the IMU prior
+    refusedUncalibrated @19 :UInt32;     # frames of a camera without calibration
+    coreErrors @20 :UInt32;              # cycles that raised (core factory, measurement building, step): core rebuilt, both sides unknown
+    workerErrors @21 :UInt32;            # exceptions that reached the worker loop
+    malformedItems @22 :UInt32;          # detections / lines / frames dropped for their shape
+    incompleteFrames @23 :UInt32;        # frames whose detection part never arrived
+    egoRefused @24 :UInt32;              # carState / gyroscope samples whose converted time was implausible
+    staleCameraMask @25 :UInt8;          # calibrated cameras without a fresh frame: bit side*2+cam
+    nonMeasuredMask @26 :UInt8;          # bit per side (0 left, 1 right): calibration provenance is not "measured"
+    rejectedCalibrationMask @27 :UInt8;  # bit per side: a calibration file was refused because its geometry belongs to the other side
   }
 }
 

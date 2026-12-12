@@ -43,7 +43,8 @@ def pinhole_calibration(F):
   calibs = {c.name: c for c in make_calibs(F)}
   cams = {"left": {}, "right": {}}
   for name, (side, cam) in CAM_MAP.items():
-    m = PinholeModel(cam, 1280, 720, Lens(1, 1, 0, 0, (0, 0, 0, 0)), 90.0, (0, 0, 0), 0, 0, 0)
+    sign = 1.0 if side == "left" else -1.0       # the geometry the daemon's side rule looks at (the fixture's own calib is used for tracking)
+    m = PinholeModel(cam, 1280, 720, Lens(1, 1, 0, 0, (0, 0, 0, 0)), 90.0, (0, sign * 0.95, 0), sign * (45.0 if cam == 0 else 135.0), 0, 0)
     m.fixture_calib = calibs[name]
     cams[side][cam] = m
   return {side: PodCalibration(f"{side[0].upper()}SER", cams[side]) for side in cams}

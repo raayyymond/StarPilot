@@ -7,14 +7,14 @@ import numpy as np
 import pytest
 
 from openpilot.starpilot.sidepod import calibration
-from openpilot.starpilot.sidepod.tests.test_podtrackd_util import EXAMPLE
+from openpilot.starpilot.sidepod.tests.test_podtrackd_util import EXAMPLE, example_document, mirror
 
 
 def doc():
   return json.loads(EXAMPLE.read_text())
 
 
-def model(k=(0.02, -0.01, 0.003, -0.0005), max_deg=70.0):
+def model(k=(0.02, -0.01, 0.003, -0.0005), max_deg=50.0):
   d = doc()
   d["cameras"][0]["lens"]["k"] = list(k)
   d["cameras"][0]["lens"]["maxFieldDeg"] = max_deg
@@ -93,7 +93,8 @@ def test_virtual_pinhole_scale_near_the_axis_matches_the_lens():
 @pytest.mark.parametrize("edit", [lambda d: d.update(extra=1), lambda d: d.update(version=2), lambda d: d["cameras"][0].update(cam=2),
                                   lambda d: d["cameras"][0]["lens"].update(k=[0, 0]), lambda d: d["cameras"][0]["lens"].update(fx=float("nan")),
                                   lambda d: d["cameras"][0]["extrinsics"].update(position=[1, 2]), lambda d: d["cameras"].clear(),
-                                  lambda d: d["cameras"][0]["lens"].update(maxFieldDeg=95), lambda d: d.update(serial="bad serial!")])
+                                  lambda d: d["cameras"][0]["lens"].update(maxFieldDeg=95), lambda d: d.update(serial="bad serial!"),
+                                  lambda d: d.pop("provenance"), lambda d: d.update(provenance="guess")])
 def test_strict_parser_rejects(edit):
   d = copy.deepcopy(doc())
   edit(d)
@@ -102,9 +103,108 @@ def test_strict_parser_rejects(edit):
 
 
 def test_load_missing_malformed_and_wrong_serial(tmp_path):
-  (tmp_path / "ok.json").write_text(json.dumps({**doc(), "serial": "S1"}))
+  (tmp_path / "ok.json").write_text(json.dumps({**doc(), "serial": "S1", "provenance": "measured"}))
   (tmp_path / "bad.json").write_text("{not json")
   assert calibration.load("ok.json", "S1", str(tmp_path)) is not None
   assert calibration.load("ok.json", "OTHER", str(tmp_path)) is None
   assert calibration.load("bad.json", "S1", str(tmp_path)) is None
   assert calibration.load("missing.json", "S1", str(tmp_path)) is None
+
+
+# ---------------------------------------------------------------- M5: the virtual image must cover the accepted field
+def test_max_field_beyond_the_virtual_image_is_refused():
+  # before: maxFieldDeg 70 with a 100 degree virtual camera was accepted; points 50-70 degrees off axis mapped to x ~ 2100 px
+  d = doc()
+  d["cameras"][0]["lens"]["maxFieldDeg"] = 70.0
+  with pytest.raises(calibration.CalibrationError):
+    calibration.parse(d)
+  d["cameras"][0]["lens"]["maxFieldDeg"] = 50.0
+  assert calibration.parse(d).cameras[0].lens.max_field_deg == 50.0
+  d["cameras"][0]["lens"].pop("maxFieldDeg")                           # the default follows the virtual field of view
+  d["cameras"][0]["virtual"]["hfovDeg"] = 60.0
+  assert calibration.parse(d).cameras[0].lens.max_field_deg == 30.0
+
+
+def test_points_outside_the_virtual_image_are_dropped_never_clamped():
+  m = model(k=(0, 0, 0, 0))
+  # centre column, 5 px from the top of the sensor: 0.654 rad off axis -> virtual row -56 (the virtual image is only 720 rows high)
+  assert m.to_virtual(640.0, 5.0) is None
+  det = m.convert_detection(0, 0.9, [640.0] * 5, [5.0] * 5, [1.0] * 5)
+  assert det is None and m.stats.detections_dropped == 1
+  det = m.convert_detection(0, 0.9, [700.0, 760.0, 760.0, 700.0, 640.0], [500.0, 500.0, 440.0, 440.0, 5.0], [1.0] * 5)
+  assert det is not None and det.kp[4, 2] == 0.0 and m.stats.keypoints_dropped == 1
+  assert m.convert_line(0, 0.8, [640.0] * 3, [4.0, 5.0, 6.0]) == [] and m.stats.line_points_dropped == 3
+  inside = [m.to_virtual(float(u), float(v)) for u in range(0, 1280, 40) for v in range(0, 720, 40)]
+  assert all(p is None or (0 <= p[0] <= 1279 and 0 <= p[1] <= 719) for p in inside)
+
+
+# ---------------------------------------------------------------- M1: malformed messages and the Newton step never raise
+def test_malformed_detection_and_line_shapes_are_dropped_and_counted():
+  m = model()
+  five = [700.0, 720.0, 740.0, 760.0, 780.0]
+  assert m.convert_detection(0, 0.9, five, five[:4], [1.0] * 5) is None      # before: ValueError from zip(strict=True)
+  assert m.convert_detection(0, 0.9, five, five, [1.0] * 4) is None
+  assert m.convert_detection(0, 0.9, five[:4], five[:4], [1.0] * 4) is None
+  assert m.convert_detection(0, float("nan"), five, five, [1.0] * 5) is None
+  assert m.convert_line(0, 0.8, five, five[:3]) == []                         # before: ValueError
+  assert m.convert_line(0, float("inf"), five, five) == []
+  assert m.stats.malformed == 6
+  assert m.convert_detection(0, 0.9, five, [500.0] * 5, [1.0] * 5) is not None and m.stats.malformed == 6
+
+
+def test_vanishing_distortion_derivative_drops_the_point_instead_of_raising():
+  import dataclasses
+  m = model(k=(0, 0, 0, 0))
+  bad = dataclasses.replace(m, lens=dataclasses.replace(m.lens, k=(-1.0 / 3.0, 0.0, 0.0, 0.0)))   # d theta_d / d theta = 0 at theta = 1
+  assert bad._dtheta_d(1.0) == 0.0
+  assert math.isnan(bad.theta_from_distorted(1.0))                           # before: ZeroDivisionError
+  assert bad.to_virtual(640.0 + 543.0, 360.0) is None
+  assert bad.convert_line(0, 0.8, [640.0 + 543.0] * 3, [360.0] * 3) == []
+  d = doc()
+  d["cameras"][0]["lens"]["k"] = [-1.0 / 3.0, 0.0, 0.0, 0.0]
+  d["cameras"][0]["lens"]["maxFieldDeg"] = 50.0
+  assert calibration.parse(d)                                                # monotonic over 50 degrees (0.87 rad < 1): fine
+  d["cameras"][0]["lens"]["k"] = [-1.0, 0.0, 0.0, 0.0]
+  with pytest.raises(calibration.CalibrationError):                          # a lens that turns back inside the accepted field
+    calibration.parse(d)
+
+
+# ---------------------------------------------------------------- M6: provenance and side
+def test_provenance_is_required_and_example_never_loads_outside_tests(tmp_path):
+  for provenance, loads in (("measured", True), ("nominal", True), ("example", False)):
+    (tmp_path / f"{provenance}.json").write_text(json.dumps({**doc(), "serial": "S1", "provenance": provenance}))
+    assert (calibration.load(f"{provenance}.json", "S1", str(tmp_path)) is not None) is loads, provenance
+  assert calibration.load("example.json", "S1", str(tmp_path), allow_example=True).provenance == "example"
+  d = doc()
+  del d["provenance"]
+  (tmp_path / "none.json").write_text(json.dumps({**d, "serial": "S1"}))
+  assert calibration.load("none.json", "S1", str(tmp_path)) is None
+  assert EXAMPLE.read_text().count('"provenance": "example"') == 1          # the shipped example says what it is
+
+
+def test_calibration_digest_follows_the_content():
+  a, b = calibration.parse(doc()), calibration.parse(doc())
+  d = doc()
+  d["cameras"][1]["extrinsics"]["yawDeg"] = 140.0
+  assert a.digest == b.digest != "" and calibration.parse(d).digest != a.digest
+
+
+def test_side_rule_accepts_the_mount_variation_and_refuses_the_other_side():
+  left, right = example_document("L"), mirror(example_document("L"))
+  assert calibration.parse(left).side_mismatch("left") is None and calibration.parse(right).side_mismatch("right") is None
+  assert "right" in calibration.parse(left).side_mismatch("right")           # a left geometry under a right entry (before: accepted)
+  assert "left" in calibration.parse(right).side_mismatch("left")
+  for jitter in (-8.0, 8.0, 25.0):                                           # the +-5-8 degree mounting variation, and up to 25
+    d = example_document("L")
+    for c in d["cameras"]:
+      c["extrinsics"]["yawDeg"] += jitter
+    assert calibration.parse(d).side_mismatch("left") is None, jitter
+  d = example_document("L")
+  d["cameras"][0]["extrinsics"]["yawDeg"] = 45.0 + 35.0
+  assert calibration.parse(d).side_mismatch("left") is not None             # 35 degrees off the nominal mount
+  d = example_document("L")
+  d["cameras"][1]["extrinsics"]["yawDeg"] = 45.0                             # camera 1 pointing forward: not a rear camera
+  assert calibration.parse(d).side_mismatch("left") is not None
+  d = example_document("L")
+  d["cameras"][0]["extrinsics"]["position"][1] = 0.05                        # on the centre line: belongs to neither side
+  assert calibration.parse(d).side_mismatch("left") is not None and calibration.parse(d).side_mismatch("right") is not None

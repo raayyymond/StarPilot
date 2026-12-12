@@ -16,10 +16,26 @@ MS = 1_000_000
 T0 = 1_000_000 * 1_000_000_000          # an arbitrary boot time, ns
 
 
-def example_calibration(serial):
+def mirror(doc):
+  """the right-pod geometry of a left-pod calibration document: y and yaw change sign."""
+  doc = json.loads(json.dumps(doc))
+  for c in doc["cameras"]:
+    c["extrinsics"]["position"][1] = -c["extrinsics"]["position"][1]
+    c["extrinsics"]["yawDeg"] = -c["extrinsics"]["yawDeg"]
+  return doc
+
+
+def example_document(serial, side=None, provenance=None):
+  """the example file for `serial`; the side follows the serial ('R...' is the right pod) unless given."""
   doc = json.loads(EXAMPLE.read_text())
   doc["serial"] = serial
-  return calibration.parse(doc)
+  if provenance:
+    doc["provenance"] = provenance
+  return mirror(doc) if (side or ("right" if serial.startswith("R") else "left")) == "right" else doc
+
+
+def example_calibration(serial, side=None, provenance=None):
+  return calibration.parse(example_document(serial, side, provenance))
 
 
 def prefs(left="LSER", right="RSER", calibrated=(True, True)):
@@ -52,9 +68,13 @@ def link_msg(pods, now_ns=None):
   return m
 
 
-def gyro_msg(x=0.0, y=0.0, z=0.0):
+def gyro_msg(x=0.0, y=0.0, z=0.0, t_ns=None, event_ns=None):
+  """t_ns: the message's logMonoTime (the clock of its publisher); event_ns: the sensor event's own timestamp (default = t_ns)."""
   m = messaging.new_message("gyroscope")
   m.gyroscope.init("gyro").v = [float(x), float(y), float(z)]
+  if t_ns is not None:
+    m.logMonoTime = int(t_ns)
+    m.gyroscope.timestamp = int(t_ns if event_ns is None else event_ns)
   return m
 
 
@@ -121,7 +141,7 @@ def lane_msg(side, cam, frame_id, mid_ns, lines=(), sync="locked", bound=100_000
   return m
 
 
-def car_msg(t_ns, v=10.0, yaw_rate=0.0, standstill=False):
+def car_msg(t_ns, v=10.0, yaw_rate=0.003, standstill=False):
   m = messaging.new_message("carState")
   m.logMonoTime = t_ns
   m.carState.vEgo = v
@@ -140,8 +160,10 @@ def car_det(x_off=0.0):
 
 def feed_stream(daemon, t_start_ns, t_end_ns, step_ns=5 * MS, cameras=(("left", 0), ("left", 1), ("right", 0), ("right", 1)),
                 period_ns=50 * MS, latency_ns=15 * MS, dets=None, process=True, sync="locked", bound=100_000, on_tick=None,
-                car_hz_ns=10 * MS, link_every_ns=500 * MS, link_pods=None, car=True, imu=None, imu_until=None, standstill=False):
-  """drive the daemon on a simulated clock: cameras at 20 Hz (phase-shifted), car 100 Hz, link 2 Hz.  Returns the sim end time."""
+                car_hz_ns=10 * MS, link_every_ns=500 * MS, link_pods=None, car=True, imu=None, imu_until=None, standstill=False,
+                mono_offset_ns=0, lanes=True, yaw_rate=0.003):
+  """drive the daemon on a simulated clock: cameras at 20 Hz (phase-shifted), car 100 Hz, link 2 Hz.  Returns the sim end time.
+  mono_offset_ns: the car messages are stamped on a clock that is this far BEHIND the boot clock (the caller tells the daemon)."""
   link_pods = link_pods if link_pods is not None else [dict(serial="LSER"), dict(serial="RSER")]
   frame_ids = dict.fromkeys(cameras, 0)
   next_cam = {c: t_start_ns + i * 11 * MS for i, c in enumerate(cameras)}
@@ -155,7 +177,7 @@ def feed_stream(daemon, t_start_ns, t_end_ns, step_ns=5 * MS, cameras=(("left", 
       for side in ("left", "right"):
         daemon.on_imu(imu_msg(side, [t], [imu]), t)
     if car and t >= next_car:
-      daemon.on_car_state(car_msg(t, standstill=standstill), t)
+      daemon.on_car_state(car_msg(t - mono_offset_ns, yaw_rate=yaw_rate, standstill=standstill), t)
       next_car += car_hz_ns
     for c in cameras:
       mid = next_cam[c]
@@ -164,7 +186,8 @@ def feed_stream(daemon, t_start_ns, t_end_ns, step_ns=5 * MS, cameras=(("left", 
         side, cam = c
         ds = dets(c, mid) if dets else []
         daemon.on_detections(det_msg(side, cam, frame_ids[c], mid, ds, sync, bound), t)
-        daemon.on_lanes(lane_msg(side, cam, frame_ids[c], mid, (), sync, bound), t)
+        if lanes:
+          daemon.on_lanes(lane_msg(side, cam, frame_ids[c], mid, (), sync, bound), t)
         next_cam[c] += period_ns
     daemon.tick(t)
     if process:
@@ -185,11 +208,16 @@ class FakeCore:
     self.gravity = []
     self.cost_s = cost_s
     self.zones = zones if zones is not None else {"left": "free", "right": "free"}
+    self.calibs = list(calibs)
     self.cams = [c.name for c in calibs]
+    self.ego_t = []          # ego sample times (s) in the order given
+    self.lanes_none = []     # (cam, lanes is None) per frame
     FakeCore.instances.append(self)
 
   def step(self, t, meas, ego):
     self.calls.append((t, [(f.cam, f.t, len(f.detections)) for f in meas.frames], len(ego)))
+    self.ego_t += [e.t for e in ego]
+    self.lanes_none += [(f.cam, f.lanes is None) for f in meas.frames]
     self.gravity.append([(f.cam, None if f.gravity_cam is None else np.asarray(f.gravity_cam)) for f in meas.frames])
     if self.cost_s:
       time.sleep(self.cost_s)

@@ -6,6 +6,7 @@ File: `<CALIBRATION_DIR>/<name>.json`, `<name>` is the file named by the pod's e
   {
     "version": 1,
     "serial": "0123abcd",                      # informational; must equal the serial the preferences map to this file
+    "provenance": "measured",                  # required: "measured" | "nominal" (from CAD) | "example" (never loaded on a device)
     "cameras": [                               # one entry per camera; `cam` as on the wire (0 forward, 1 rear)
       {
         "cam": 0,
@@ -13,7 +14,8 @@ File: `<CALIBRATION_DIR>/<name>.json`, `<name>` is the file named by the pod's e
         "lens": {                              # OpenCV-fisheye "equidistant" model: theta_d = theta (1 + k1 t^2 + k2 t^4 + k3 t^6 + k4 t^8)
           "fx": 543.0, "fy": 543.0, "cx": 640.0, "cy": 360.0,
           "k": [0.0, 0.0, 0.0, 0.0],           # k1..k4
-          "maxFieldDeg": 70.0                  # points farther from the optical axis than this are dropped (default 70)
+          "maxFieldDeg": 50.0                  # points farther from the optical axis than this are dropped (default min(50, hfov / 2));
+                                               # must be <= hfovDeg / 2: the virtual image has to cover the whole accepted field
         },
         "virtual": {"hfovDeg": 100.0},         # optional: horizontal field of view of the virtual pinhole camera (default 100)
         "extrinsics": {                        # camera optical frame -> vehicle frame, see below
@@ -27,6 +29,13 @@ File: `<CALIBRATION_DIR>/<name>.json`, `<name>` is the file named by the pod's e
 Extrinsics: the camera looks along +x of the vehicle when all three angles are 0 (optical axes: x right, y down, z forward);
 yawDeg turns it to the left (counter-clockwise seen from above), pitchDownDeg tilts it towards the ground, rollDeg rotates it
 about its own optical axis (counter-clockwise seen from behind).  R = Rz(yaw) Ry(pitchDown) Rx(roll) R0.
+
+Provenance and side: `parse` accepts all three provenance values; `load` (the only path on a device) refuses "example" (the pod is
+then uncalibrated).  Only "measured" calibrations may influence a lane-change block: podtrackd publishes `calibrationMeasured` per
+zone and the hook ignores a zone whose flag is false.  `PodCalibration.side_mismatch(side)` refuses a calibration whose geometry
+does not belong to the side it is assigned to: a left camera sits at y >= +MIN_LATERAL_M, a right one at y <= -MIN_LATERAL_M, and the
+yaw of camera 0 / 1 is within YAW_TOLERANCE_DEG of +-45 / +-135 degrees (left positive).  The tolerance (30 degrees) is several times
+the +-5-8 degree mounting variation and far below the 90 degrees between a left and a right mount.
 
 Pod IMU: each camera entry may carry "imuToCamera", a 3x3 row-major rotation (9 numbers) taking a vector in the pod IMU frame to
 the camera optical frame; absent = identity (so the version stays 1).  podtrackd turns the accelerometer into a unit gravity
@@ -45,9 +54,12 @@ axis close to the real lens, but a pixel at 60 degrees off axis is stretched abo
 pixel noise the tracker assumes is too small in the periphery: the accuracy claims of the research (RESEARCH_LOG) do not transfer to
 the product lens, and no accuracy figure for the fisheye input exists.  Points beyond `maxFieldDeg` are dropped and counted
 (`AdapterStats`), never clamped; a detection loses the keypoints beyond the limit (they become invisible) and is dropped when none
-is left; a lane line is cut at dropped points.
+is left; a lane line is cut at dropped points.  A point whose virtual pixel falls outside the virtual image is dropped in the same
+way (the virtual image is wider than it is high: a point near the top or bottom of the sensor can leave it), never clamped to the
+edge, which would look like a cut-off object.
 """
 from dataclasses import dataclass, field
+import hashlib
 import json
 import math
 import os
@@ -60,8 +72,13 @@ from openpilot.starpilot.sidepod.track import CameraCalib, Detection, LaneLine
 
 VERSION = 1
 MAX_BYTES = 65536
-DEFAULT_MAX_FIELD_DEG = 70.0
+DEFAULT_MAX_FIELD_DEG = 50.0
 DEFAULT_VIRTUAL_HFOV_DEG = 100.0
+N_KEYPOINTS = 5
+PROVENANCES = ("measured", "nominal", "example")
+MIN_LATERAL_M = 0.2                  # a camera of the left (right) pod is at least this far left (right) of the vehicle centre line
+YAW_TOLERANCE_DEG = 30.0
+NOMINAL_YAW_DEG = {0: 45.0, 1: 135.0}   # left pod, camera 0 forward / 1 rear; the right pod is the mirror image
 _SERIAL = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
@@ -96,6 +113,7 @@ class AdapterStats:
   detections_dropped: int = 0
   line_points_dropped: int = 0
   lines_dropped: int = 0
+  malformed: int = 0               # detections / lines whose arrays have the wrong shape or non-finite scores: dropped
 
 
 @dataclass
@@ -146,13 +164,19 @@ class CameraModel:
     return 1.0 + t2 * (3 * k[0] + t2 * (5 * k[1] + t2 * (7 * k[2] + t2 * 9 * k[3])))
 
   def theta_from_distorted(self, theta_d):
+    """exact inverse of the polynomial by Newton iteration; NaN when the derivative vanishes or the iteration does not converge
+    (a lens that is not monotonic there), so that callers drop the point instead of raising or inventing an angle."""
     theta = theta_d
+    step = math.inf
     for _ in range(50):
-      step = (self._theta_d(theta) - theta_d) / self._dtheta_d(theta)
+      slope = self._dtheta_d(theta)
+      if not slope > 1e-6:
+        return math.nan
+      step = (self._theta_d(theta) - theta_d) / slope
       theta -= step
       if abs(step) < 1e-14:
         break
-    return theta
+    return theta if abs(step) < 1e-9 and math.isfinite(theta) else math.nan
 
   def pixel_to_ray(self, u, v):
     """sensor pixel -> unit ray (camera frame x right, y down, z forward) and field angle theta (rad)."""
@@ -176,12 +200,16 @@ class CameraModel:
     return l.fx * rd * x / rxy + l.cx, l.fy * rd * y / rxy + l.cy
 
   def to_virtual(self, u, v):
-    """sensor pixel -> virtual pinhole pixel, or None when beyond the field limit (or behind the virtual image plane)."""
+    """sensor pixel -> virtual pinhole pixel, or None when beyond the field limit, behind the virtual image plane, not finite, or
+    outside the virtual image (never clamped)."""
     ray, theta = self.pixel_to_ray(u, v)
-    if theta > math.radians(self.lens.max_field_deg) or ray[2] <= 1e-6:
+    if not theta <= math.radians(self.lens.max_field_deg) or not ray[2] > 1e-6:
       return None
     f = self.virtual_f
-    return f * ray[0] / ray[2] + self.width / 2.0, f * ray[1] / ray[2] + self.height / 2.0
+    x, y = f * ray[0] / ray[2] + self.width / 2.0, f * ray[1] / ray[2] + self.height / 2.0
+    if not (0.0 <= x <= self.width - 1.0 and 0.0 <= y <= self.height - 1.0):
+      return None
+    return x, y
 
   def from_virtual(self, uv, vv):
     """exact inverse of to_virtual (virtual pixel -> sensor pixel)."""
@@ -191,7 +219,11 @@ class CameraModel:
 
   # ---- tracker inputs
   def convert_detection(self, cls, score, kx, ky, vis):
-    """-> `Detection` in virtual pixels, or None when no keypoint is inside the field limit."""
+    """-> `Detection` in virtual pixels, or None when no keypoint is inside the field limit or the message is malformed
+    (not exactly N_KEYPOINTS of each array, non-finite score or visibility); malformed ones are counted in `stats.malformed`."""
+    if not (len(kx) == len(ky) == len(vis) == N_KEYPOINTS) or not math.isfinite(score) or not all(math.isfinite(v) for v in vis):
+      self.stats.malformed += 1
+      return None
     pts, ok = [], []
     for x, y in zip(kx, ky, strict=True):
       p = self.to_virtual(float(x), float(y))
@@ -213,7 +245,11 @@ class CameraModel:
     return Detection(int(cls), float(score), kp, box)
 
   def convert_line(self, kind, score, xs, ys):
-    """-> list of `LaneLine` pieces in virtual pixels (cut where points are beyond the field limit)."""
+    """-> list of `LaneLine` pieces in virtual pixels (cut where points are beyond the field limit or outside the virtual image);
+    [] and `stats.malformed` when the arrays differ in length or the score is not finite."""
+    if len(xs) != len(ys) or not math.isfinite(score):
+      self.stats.malformed += 1
+      return []
     pieces, cur = [], []
     for x, y in zip(xs, ys, strict=True):
       p = self.to_virtual(float(x), float(y))
@@ -235,6 +271,24 @@ class CameraModel:
 class PodCalibration:
   serial: str
   cameras: dict  # cam -> CameraModel
+  provenance: str = "example"
+  digest: str = ""   # sha256 of the canonical document: a changed file (or a different file) is a different calibration
+
+  @property
+  def measured(self):
+    return self.provenance == "measured"
+
+  def side_mismatch(self, side):
+    """None when every camera's position and yaw belong to `side`, else a short reason (see the module docstring)."""
+    sign = 1.0 if side == "left" else -1.0
+    for cam, m in self.cameras.items():
+      if sign * m.position[1] < MIN_LATERAL_M:
+        return f"camera {cam} at y={m.position[1]:.2f} m does not belong to the {side} side"
+      want = sign * NOMINAL_YAW_DEG[cam]
+      diff = abs((m.yaw_deg - want + 180.0) % 360.0 - 180.0)
+      if diff > YAW_TOLERANCE_DEG:
+        return f"camera {cam} yaw {m.yaw_deg:.0f} deg is {diff:.0f} deg from the {side}-side mount ({want:.0f})"
+    return None
 
   def calibs(self, side):
     """{tracker camera name: CameraCalib}; names are `l0 l1 r0 r1` (side initial + wire cam)."""
@@ -259,9 +313,11 @@ def _rotation(m):
 
 
 def parse(document):
-  _keys(document, {"version", "serial", "cameras"})
+  _keys(document, {"version", "serial", "provenance", "cameras"})
   if document["version"] != VERSION or type(document["serial"]) is not str or not _SERIAL.fullmatch(document["serial"]):
     raise CalibrationError("bad version or serial")
+  if document["provenance"] not in PROVENANCES:
+    raise CalibrationError("provenance")
   cams = document["cameras"]
   if type(cams) is not list or not 1 <= len(cams) <= 2:
     raise CalibrationError("cameras")
@@ -279,11 +335,13 @@ def parse(document):
     k = lens["k"]
     if type(k) is not list or len(k) != 4:
       raise CalibrationError("k")
-    lens_ = Lens(_num(lens["fx"], 1, 1e5), _num(lens["fy"], 1, 1e5), _num(lens["cx"], 0, 8192), _num(lens["cy"], 0, 8192),
-                 tuple(_num(v, -10, 10) for v in k), _num(lens.get("maxFieldDeg", DEFAULT_MAX_FIELD_DEG), 1, 89))
     virtual = c.get("virtual", {})
     _keys(virtual, set(), {"hfovDeg"})
     hfov = _num(virtual.get("hfovDeg", DEFAULT_VIRTUAL_HFOV_DEG), 20, 150)
+    lens_ = Lens(_num(lens["fx"], 1, 1e5), _num(lens["fy"], 1, 1e5), _num(lens["cx"], 0, 8192), _num(lens["cy"], 0, 8192),
+                 tuple(_num(v, -10, 10) for v in k), _num(lens.get("maxFieldDeg", min(DEFAULT_MAX_FIELD_DEG, hfov / 2.0)), 1, 89))
+    if lens_.max_field_deg > hfov / 2.0:      # the virtual image must cover every point the lens limit lets through
+      raise CalibrationError("maxFieldDeg exceeds half the virtual field of view")
     e = c["extrinsics"]
     _keys(e, {"position", "yawDeg", "pitchDownDeg"}, {"rollDeg"})
     pos = e["position"]
@@ -292,11 +350,16 @@ def parse(document):
     out[cam] = CameraModel(cam, w, h, lens_, hfov, tuple(_num(v, -20, 20) for v in pos), _num(e["yawDeg"], -360, 360),
                            _num(e["pitchDownDeg"], -90, 90), _num(e.get("rollDeg", 0.0), -180, 180),
                            _rotation(c.get("imuToCamera")))
-  return PodCalibration(document["serial"], out)
+    probe = out[cam]       # the distortion polynomial must be increasing over the accepted field (the inverse is then unique)
+    if not all(probe._dtheta_d(t) > 0.05 for t in np.linspace(0.0, math.radians(lens_.max_field_deg), 64)):
+      raise CalibrationError("lens polynomial not monotonic over the field")
+  digest = hashlib.sha256(json.dumps(document, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+  return PodCalibration(document["serial"], out, document["provenance"], digest)
 
 
-def load(name, serial=None, directory=CALIBRATION_DIR):
-  """-> PodCalibration or None (missing, unreadable, malformed, or for another serial: the pod is then uncalibrated)."""
+def load(name, serial=None, directory=CALIBRATION_DIR, allow_example=False):
+  """-> PodCalibration or None (missing, unreadable, malformed, for another serial, or provenance "example" unless
+  `allow_example` (tests only): the pod is then uncalibrated)."""
   path = os.path.join(directory, name)
   try:
     with open(path, "rb") as f:
@@ -307,5 +370,7 @@ def load(name, serial=None, directory=CALIBRATION_DIR):
   except (OSError, ValueError, TypeError, KeyError):
     return None
   if serial is not None and cal.serial != serial:
+    return None
+  if cal.provenance == "example" and not allow_example:
     return None
   return cal
