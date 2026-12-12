@@ -199,3 +199,93 @@ TEST(parser_truncated_header_waits_then_completes) {
     p.feed(f.data() + 20, f.size() - 20, sink);
     CHECK_EQ(n, 1);
 }
+
+// ---- hostile input: bounded work per fed byte (port of the reviewer's parse_dos.cpp) -------------------------------
+// A header costs its sender nothing: magic + fields + the public header CRC. With a payload_len near the maximum every
+// such header used to cost a CRC over ~1 MiB (2 MiB of forged headers = 63.6 s CPU). The parser now pays payload CRCs
+// from a credit of 4 bytes per fed byte (capped): the total work is linear in the input.
+#include <chrono>
+
+namespace {
+void forged_header(uint8_t* h, uint32_t payload_len, uint32_t seq) {
+    wr32(h + 0, PL_MAGIC);
+    h[4] = PL_PROTO_VERSION;
+    h[5] = static_cast<uint8_t>(PL_FLAG_CRC);
+    wr16(h + 6, PL_MSG_DET);
+    wr32(h + 8, seq);
+    wr32(h + 12, payload_len);
+    wr64(h + 16, 0);
+    wr32(h + 24, 0x12345678u);   // payload CRC that no payload matches
+    frame_fix_hdr_crc(h);
+}
+double seconds_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+}  // namespace
+
+TEST(parser_forged_large_headers_cost_linear_work) {
+    const uint32_t kMax = 1u << 20;
+    const size_t total = 2u << 20;   // 2 MiB of back-to-back forged headers, each claiming kMax payload bytes
+    std::vector<uint8_t> flood(total);
+    for (size_t o = 0; o + PL_HDR_SIZE <= total; o += PL_HDR_SIZE) forged_header(flood.data() + o, kMax, static_cast<uint32_t>(o / PL_HDR_SIZE));
+    FrameParser p(kMax);
+    uint64_t frames = 0;
+    auto sink = [&](const Frame&) { frames++; };
+    const auto t0 = std::chrono::steady_clock::now();
+    for (size_t off = 0; off < total; off += 4096) p.feed(flood.data() + off, std::min<size_t>(4096, total - off), sink);
+    const double dt = seconds_since(t0);
+    CHECK_EQ(frames, 0);
+    const uint64_t cap = 2 * static_cast<uint64_t>(kMax) + 65536;
+    const uint64_t n_calls = total / 4096;
+    // work: payload CRCs <= 4 x fed + the initial credit; header CRCs 28 bytes per magic match (<= 1 per 4 fed bytes, +1 per call)
+    const uint64_t bound = 4 * static_cast<uint64_t>(total) + cap + 28 * (total / 4 + n_calls);
+    printf("    forged flood: %.3f s, %llu crc bytes for %zu fed (bound %llu), %llu budget skips\n", dt,
+           static_cast<unsigned long long>(p.stats().crc_bytes), total, static_cast<unsigned long long>(bound),
+           static_cast<unsigned long long>(p.stats().budget_skips));
+    CHECK(p.stats().crc_bytes <= bound);
+    CHECK(dt < 5.0);   // the unfixed parser needed 63.6 s for the same input
+    // the stream resynchronises once the flood ends: valid frames behind it come out
+    Rng r(9);
+    std::vector<uint8_t> tail;
+    std::vector<uint32_t> seqs;
+    for (uint32_t i = 0; i < 1600; i++) {   // 3.2 MB: the last forged claim may park up to 1 MiB of it
+        auto f = make_frame(PL_MSG_DET, i, 2000, r, 5);
+        tail.insert(tail.end(), f.begin(), f.end());
+        seqs.push_back(i);
+    }
+    std::vector<uint32_t> got;
+    auto sink2 = [&](const Frame& f) { got.push_back(f.h.seq); };
+    for (size_t off = 0; off < tail.size(); off += 4096) p.feed(tail.data() + off, std::min<size_t>(4096, tail.size() - off), sink2);
+    CHECK(got.size() >= 1000);                   // all but what the last forged claim swallowed while it waited for its 1 MiB
+    CHECK(!got.empty() && got.back() == 1599);   // and the newest frame is there
+}
+
+TEST(parser_byte_at_a_time_hostile_stream_is_bounded) {
+    const uint32_t kMax = 1u << 20;
+    std::vector<uint8_t> s;
+    for (int i = 0; i < 64; i++) { uint8_t h[PL_HDR_SIZE]; forged_header(h, kMax - 1 - static_cast<uint32_t>(i), static_cast<uint32_t>(i)); s.insert(s.end(), h, h + PL_HDR_SIZE); }
+    Rng r(3);
+    for (size_t i = 0; i < 300000; i++) s.push_back(static_cast<uint8_t>(r.next()));
+    FrameParser p(kMax);
+    auto sink = [&](const Frame&) {};
+    const auto t0 = std::chrono::steady_clock::now();
+    for (uint8_t b : s) p.feed(&b, 1, sink);
+    const double dt = seconds_since(t0);
+    // worst case 4 payload-CRC bytes + one 28-byte header CRC per fed byte, plus the initial credit
+    CHECK(p.stats().crc_bytes <= 33 * s.size() + 2 * static_cast<uint64_t>(kMax) + 65536);
+    CHECK(dt < 5.0);
+}
+
+TEST(parser_payload_corruption_inside_a_frame_still_costs_one_crc) {
+    Rng r(11);
+    auto f = make_frame(PL_MSG_DET, 1, 800, r, 5);
+    f[100] ^= 0x40;
+    auto g = make_frame(PL_MSG_DET, 2, 800, r, 5);
+    FrameParser p(4096);
+    std::vector<uint32_t> got;
+    auto sink = [&](const Frame& fr) { got.push_back(fr.h.seq); };
+    p.feed(f.data(), f.size(), sink);
+    p.feed(g.data(), g.size(), sink);
+    CHECK(got == std::vector<uint32_t>{2});
+    CHECK_EQ(p.stats().payload_crc_errors, 1);
+}

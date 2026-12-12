@@ -26,14 +26,19 @@
 #include <libusb.h>
 #endif
 
+#include <stdio.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #if defined(_WIN32)
@@ -63,8 +68,15 @@ class UsbTransport : public Transport {
     };
     struct DeviceInfo { std::string serial; int bus = 0, address = 0; };
 
-    // All attached devices with this VID/PID (serial read from the string descriptor; empty if unreadable).
+    // All attached devices with this VID/PID (serial read from the string descriptor; empty if unreadable). A device
+    // is opened (and its string descriptor read over EP0) only the first time it is seen at a bus / address: later calls
+    // answer from a cache, so polling this every second neither opens a device that is already claimed by a transport
+    // nor disturbs its control endpoint. Entries of devices that are gone are dropped (a re-plug is read again).
     static std::vector<DeviceInfo> enumerate(uint16_t vid, uint16_t pid) {
+        static std::mutex cache_mu;
+        static std::map<std::tuple<int, int, int, int>, std::string> cache;   // (bus, address, bcdDevice, iSerialNumber) -> serial
+        std::lock_guard<std::mutex> cache_lk(cache_mu);
+        std::set<std::tuple<int, int, int, int>> present;
         std::vector<DeviceInfo> out;
         libusb_context* ctx = nullptr;
         if (libusb_init(&ctx) != 0) return out;
@@ -76,16 +88,25 @@ class UsbTransport : public Transport {
             DeviceInfo di;
             di.bus = libusb_get_bus_number(list[i]);
             di.address = libusb_get_device_address(list[i]);
-            libusb_device_handle* h = nullptr;
-            if (libusb_open(list[i], &h) == 0) {
-                char s[128] = {};
-                if (d.iSerialNumber) libusb_get_string_descriptor_ascii(h, d.iSerialNumber, reinterpret_cast<unsigned char*>(s), sizeof s);
-                di.serial = s;
-                libusb_close(h);
+            const auto key = std::make_tuple(di.bus, di.address, static_cast<int>(d.bcdDevice), static_cast<int>(d.iSerialNumber));
+            present.insert(key);
+            const auto hit = cache.find(key);
+            if (hit != cache.end()) {
+                di.serial = hit->second;
+            } else {
+                libusb_device_handle* h = nullptr;
+                if (libusb_open(list[i], &h) == 0) {
+                    char s[128] = {};
+                    if (d.iSerialNumber) libusb_get_string_descriptor_ascii(h, d.iSerialNumber, reinterpret_cast<unsigned char*>(s), sizeof s);
+                    di.serial = s;
+                    libusb_close(h);
+                }
+                if (!di.serial.empty()) cache[key] = di.serial;   // unreadable (permissions): try again next time
             }
             out.push_back(di);
         }
         if (n >= 0) libusb_free_device_list(list, 1);
+        for (auto it = cache.begin(); it != cache.end();) it = present.count(it->first) ? std::next(it) : cache.erase(it);
         libusb_exit(ctx);
         return out;
     }
@@ -163,6 +184,8 @@ class UsbTransport : public Transport {
     std::string realtime_note() const { std::lock_guard<std::mutex> lk(note_mu_); return rt_note_; }
     int usb_speed() const { return dev_ ? libusb_get_device_speed(dev_) : 0; }
     std::string serial() const { return serial_; }
+    // Transfers deliberately leaked by teardown (libusb did not return them), process-wide.
+    static size_t leaked_transfers() { return leaked_.load(); }
     uint8_t endpoint_address(Ep e) const { return addr_[static_cast<int>(e)]; }
     bool endpoint_is_interrupt(Ep e) const { return intr_[static_cast<int>(e)]; }
     const Options& options() const { return opt_; }
@@ -299,6 +322,7 @@ class UsbTransport : public Transport {
     // Completion callback (event thread). t_rx is the first statement.
     static void LIBUSB_CALL on_complete(libusb_transfer* t) {
         Xfer* x = static_cast<Xfer*>(t->user_data);
+        if (!x->self) return;   // leaked by a teardown that gave up on it: its transport is gone
         const int64_t t_rx = x->self->clk_.now_ns();
         x->self->complete(x, t, t_rx);
     }
@@ -395,20 +419,38 @@ class UsbTransport : public Transport {
         running_ = false;
         teardown();
     }
+    // Free the session. A transfer that is still active here (the event thread gave up after the 2 s deadline, so
+    // libusb never returned it) is owned by libusb: freeing it, its buffer, the device handle or the context would be a
+    // use-after-free whenever it completes. Those are leaked on purpose, with an error line, and counted
+    // (leaked_transfers()); everything that is safely ours is released as before.
     void teardown() {
-        for (auto& x : in_) if (x->t) libusb_free_transfer(x->t);
-        for (auto& v : out_) { for (auto& x : v) if (x->t) libusb_free_transfer(x->t); v.clear(); }
-        in_.clear();
+        size_t stuck = 0;
+        auto reap = [&](std::vector<std::unique_ptr<Xfer>>& v) {
+            for (auto& x : v) {
+                if (x->active.load()) { stuck++; x->self = nullptr; (void)x.release(); }   // leaked: libusb still owns t and buf
+                else if (x->t) libusb_free_transfer(x->t);
+            }
+            v.clear();
+        };
+        reap(in_);
+        for (auto& v : out_) reap(v);
         inflight_ = 0;
-        if (h_) {
-            if (claimed_) libusb_release_interface(h_, iface_);
-            libusb_close(h_);
+        if (stuck) {
+            leaked_.fetch_add(stuck);
+            fprintf(stderr, "podlink: USB teardown: %zu transfer(s) not returned by libusb after cancel + 2 s; leaking them, the device handle and the context deliberately\n", stuck);
+            h_ = nullptr;      // not closed: libusb_close with transfers pending is undefined
+            ctx_ = nullptr;    // not exited, for the same reason
+        } else {
+            if (h_) {
+                if (claimed_) libusb_release_interface(h_, iface_);
+                libusb_close(h_);
+            }
+            h_ = nullptr;
+            if (ctx_) libusb_exit(ctx_);
+            ctx_ = nullptr;
         }
         claimed_ = false;
-        h_ = nullptr;
         dev_ = nullptr;
-        if (ctx_) libusb_exit(ctx_);
-        ctx_ = nullptr;
     }
 
     Options opt_;
@@ -429,6 +471,7 @@ class UsbTransport : public Transport {
     std::atomic<bool> up_{false}, running_{false}, prio_done_{false}, rt_ok_{false};
     std::atomic<int> inflight_{0};
     std::atomic<int64_t> stop_deadline_ns_{0};
+    static inline std::atomic<size_t> leaked_{0};
     mutable std::mutex note_mu_;
     std::string rt_note_;
 };

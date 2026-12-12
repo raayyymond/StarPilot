@@ -44,7 +44,7 @@ TEST(stream_stats_latency_and_jitter) {
     int64_t t = 1000000000ll;
     for (int i = 0; i < 200; i++) {
         const int64_t sof = t, rx = t + 40000000 + (i % 10) * 100000;  // arrival jitter up to 0.9 ms
-        st.record(rx, 500000 + (i % 10) * 100000, rx - sof + 30000000, sof + ((i % 5 == 0) ? 200000 : 0));
+        st.record(rx, 500000 + (i % 10) * 100000, rx - sof + 30000000, sof + ((i % 5 == 0) ? 200000 : 0), static_cast<uint32_t>(i), 0);
         t += 50000000;
     }
     const StreamSummary s = st.summarize(t + 40000000);
@@ -102,4 +102,38 @@ TEST(tick_continuity) {
     CHECK_EQ(t.discontinuities(), 0u);
     t.observe(0xFFFFFF00u + 100u * 197u + 5000u);  // jump
     CHECK_EQ(t.discontinuities(), 1u);
+}
+
+TEST(stream_stats_jitter_skips_gaps_and_relocks) {
+    // 20 Hz stream, perfectly regular, but frames 10..12 are lost, frame 30 follows a re-lock (epoch change) and the
+    // stretch 50..54 was not converted: none of that is jitter
+    StreamStats st(50000000);
+    uint32_t epoch = 0;
+    int64_t t = 1000000000ll;
+    for (uint32_t i = 0; i < 100; i++, t += 50000000) {
+        if (i >= 10 && i <= 12) continue;       // lost
+        if (i >= 50 && i <= 54) continue;       // not converted: no record() call
+        if (i == 30) epoch = 1;                 // the estimator was reset
+        st.record(t + 40000000, 500000, 40000000, t, i, epoch);
+    }
+    const StreamSummary s = st.summarize(t + 40000000);
+    CHECK_EQ(s.count, 92);
+    CHECK_EQ(s.period_dev.max_abs, 0);          // before the fix: whole periods at the gaps and at the epoch change
+    CHECK_EQ(s.arrival_dev.max_abs, 0);
+    CHECK(s.period_dev.count > 70);
+    // ids stepping by n (ML every n frames)
+    StreamStats ml(100000000);
+    ml.set_id_step(2);
+    int64_t u = 0;
+    for (uint32_t i = 0; i < 40; i += 2, u += 100000000) ml.record(u + 5, 1, 1, u, i, 0);
+    ml.record(u + 5 + 100000000, 1, 1, u + 100000000, 42, 0);   // 40 skipped: not consecutive
+    const StreamSummary m = ml.summarize(u + 200000000);
+    CHECK_EQ(m.period_dev.max_abs, 0);
+    CHECK_EQ(m.period_dev.count, 19);
+    // an explicit break (unconverted stretch noticed by the caller)
+    StreamStats b(50000000);
+    b.record(10, 1, 1, 0, 0, 0);
+    b.break_chain();
+    b.record(150000030, 1, 1, 150000000, 1, 0);
+    CHECK_EQ(b.summarize(1000000000).period_dev.count, 0);
 }

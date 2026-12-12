@@ -1,4 +1,5 @@
 // Unit tests: RxHub, the bounded receive queue shared by all transports (portable).
+#include <chrono>
 #include <vector>
 
 #include "../transport.hpp"
@@ -114,4 +115,28 @@ TEST(hub_oversize_for_caller_buffer_is_discarded) {
     RxMsg m;
     CHECK_EQ(h.pop(&m, small, sizeof small, 0), static_cast<int>(TR_OVERFLOW));
     CHECK_EQ(h.pop(&m, small, sizeof small, 0), 0);
+}
+
+TEST(hub_bulk_forged_headers_do_not_stall_the_receive_thread) {
+    // the bulk reassembly path is the FrameParser: 2 MiB of forged 1 MiB-claiming headers must cost linear work
+    RxHub h(1 << 16, 0);
+    const size_t total = 2u << 20;
+    std::vector<uint8_t> flood(total, 0);
+    for (size_t o = 0; o + PL_HDR_SIZE <= total; o += PL_HDR_SIZE) {
+        uint8_t* p = flood.data() + o;
+        wr32(p, PL_MAGIC); p[4] = PL_PROTO_VERSION; p[5] = PL_FLAG_CRC; wr16(p + 6, PL_MSG_VIDEO_AU);
+        wr32(p + 8, 1); wr32(p + 12, PL_MAX_MSG_BULK_IN - 64); wr32(p + 24, 77);
+        frame_fix_hdr_crc(p);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    for (size_t off = 0; off < total; off += 16384) h.on_stream(Ep::BulkIn, flood.data() + off, std::min<size_t>(16384, total - off), 1);
+    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(dt < 5.0);
+    CHECK_EQ(h.stats(Ep::BulkIn).msgs, 0);
+    // RT messages are single transfers, checked with one bounded frame_parse: a forged claim over the RT limit is refused outright
+    uint8_t rt[64];
+    memcpy(rt, flood.data(), 32);
+    wr32(rt + 12, PL_MAX_MSG_RT_IN + 1); frame_fix_hdr_crc(rt);
+    h.on_message(Ep::RtIn, rt, 32, 1);
+    CHECK_EQ(h.stats(Ep::RtIn).bad_frames, 1);
 }

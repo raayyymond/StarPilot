@@ -52,6 +52,7 @@ struct Options {
     double seconds = 0;
     int64_t step_at_ms = -1, step_ns = 0;
     uint32_t corrupt_ppm = 0;
+    unsigned proto_version = 0;   // 0 = this build's PL_PROTO_VERSION
     uint32_t features = PL_FEAT_LOOPBACK | PL_FEAT_BW_TEST | PL_FEAT_BLOB | PL_FEAT_DET | PL_FEAT_LANE | PL_FEAT_H264 |
                         PL_FEAT_H265 | PL_FEAT_IMU | PL_FEAT_INTR_RT | PL_FEAT_STANDBY;
     int det_count = 9, lane_lines = 7, lane_pts = 42;
@@ -121,6 +122,7 @@ struct Pod {
         HelloInfo h;
         h.role = PL_ROLE_POD;
         h.session_id = session_id;
+        if (opt.proto_version) h.proto_version = static_cast<uint8_t>(opt.proto_version);   // test: a pod of another protocol
         strcpy(h.name, "fakepod");
         strcpy(h.sw, "fakepod 1");
         snprintf(h.serial, sizeof h.serial, "%s", opt.serial.c_str());
@@ -544,6 +546,7 @@ bool parse_args(int argc, char** argv, Options* o) {
         std::string v;
         if (val("--socket", &o->socket) || val("--truth-file", &o->truth_file) || val("--serial", &o->serial)) continue;
         if (val("--session-id", &v)) { o->session_id = static_cast<uint32_t>(strtoul(v.c_str(), nullptr, 0)); continue; }
+        if (val("--proto-version", &v)) { o->proto_version = static_cast<unsigned>(strtoul(v.c_str(), nullptr, 0)); continue; }
         if (val("--features", &v)) { o->features = static_cast<uint32_t>(strtoul(v.c_str(), nullptr, 16)); continue; }
         if (val("--offset-ns", &v)) { o->offset_ns = atoll(v.c_str()); continue; }
         if (val("--drift-ppm", &v)) { o->drift_ppm = atof(v.c_str()); continue; }

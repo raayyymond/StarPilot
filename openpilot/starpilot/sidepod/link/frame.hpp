@@ -98,7 +98,7 @@ inline size_t frame_encode(uint8_t* out, size_t cap, uint16_t msg_type, uint32_t
 }
 
 // ---- parse --------------------------------------------------------------------------------------------------
-enum class Parse { Ok, NeedMore, BadHeader, BadPayload };
+enum class Parse { Ok, NeedMore, BadHeader, BadPayload, OverBudget };
 
 // Decode the 32-byte header at p (no validation).
 inline FrameHdr hdr_decode(const uint8_t* p) {
@@ -116,8 +116,13 @@ inline FrameHdr hdr_decode(const uint8_t* p) {
 
 // Parse exactly one frame at the start of buf (no resynchronisation). BadHeader: magic, header CRC, payload_len
 // bound or the v2 CRC flag failed (the caller may skip a byte and rescan); NeedMore: header fine but frame
-// incomplete; BadPayload: payload CRC failed. On Ok, *f is filled and f->wire_len is the consumed size.
-inline Parse frame_parse(const uint8_t* buf, size_t len, Frame* f, size_t max_payload = PL_MAX_PAYLOAD) {
+// incomplete; BadPayload: payload CRC failed; OverBudget: the header is valid and the frame complete but the CRC
+// work budget (below) does not cover its payload, so it was not checked. On Ok, *f is filled and f->wire_len is the
+// consumed size.
+// budget (optional): CRC-work credit in bytes. A payload CRC is only run if payload_len <= *budget, and is then
+// charged to it. A forged header costs the sender nothing (its CRC is public), so without a budget a stream of
+// forged headers with a large payload_len makes the receiver run a CRC over up to max_payload bytes per header.
+inline Parse frame_parse(const uint8_t* buf, size_t len, Frame* f, size_t max_payload = PL_MAX_PAYLOAD, uint64_t* budget = nullptr) {
     if (len < PL_HDR_SIZE) return Parse::NeedMore;
     if (rd32(buf) != PL_MAGIC || rd32(buf + 28) != crc32(buf, 28)) return Parse::BadHeader;
     const FrameHdr h = hdr_decode(buf);
@@ -125,8 +130,14 @@ inline Parse frame_parse(const uint8_t* buf, size_t len, Frame* f, size_t max_pa
     if (h.version == PL_PROTO_VERSION && !(h.flags & PL_FLAG_CRC)) return Parse::BadHeader;
     const size_t total = PL_HDR_SIZE + h.payload_len + ((h.flags & PL_FLAG_PAD1) ? 1 : 0);
     if (len < total) return Parse::NeedMore;
-    if ((h.flags & PL_FLAG_CRC) && crc32(buf + PL_HDR_SIZE, h.payload_len) != h.payload_crc) return Parse::BadPayload;
-    f->h = h;
+    f->h = h;   // also on BadPayload / OverBudget, for the caller's accounting
+    if (h.flags & PL_FLAG_CRC) {
+        if (budget) {
+            if (h.payload_len > *budget) return Parse::OverBudget;
+            *budget -= h.payload_len;
+        }
+        if (crc32(buf + PL_HDR_SIZE, h.payload_len) != h.payload_crc) return Parse::BadPayload;
+    }
     f->payload = buf + PL_HDR_SIZE;
     f->wire_len = total;
     return Parse::Ok;
@@ -139,15 +150,25 @@ struct ParserStats {
     uint64_t hdr_crc_errors = 0;      // magic found but header CRC / bounds failed
     uint64_t payload_crc_errors = 0;  // header valid, payload CRC failed
     uint64_t skipped_bytes = 0;       // bytes discarded while hunting for a header
+    uint64_t crc_bytes = 0;           // bytes run through a CRC (headers and payloads): the work done
+    uint64_t budget_skips = 0;        // complete frames with a valid header whose payload CRC was not run (budget)
 };
 
 // Streaming parser: feed arbitrary chunks of a byte stream; every valid frame is passed to the sink. After any
 // corruption it resynchronises on magic + header CRC (+ payload CRC), never trusting a length it could not verify.
+//
+// Worst-case work per fed byte (hostile input included): the magic hunt is O(1); a header CRC covers 28 bytes and is
+// only run where the 4 magic bytes match (once per 4 bytes scanned, plus once per feed call for a frame that is still
+// incomplete); payload CRCs are paid from a credit of kCrcCreditPerByte bytes per fed byte (capped), so the payload
+// CRC work over the life of the parser is <= kCrcCreditPerByte x bytes_in + the initial credit. A forged header that
+// claims a large payload can still make the parser wait for that many bytes before it gives up on the frame (it then
+// resynchronises byte by byte inside what it has buffered, which is cheap: see the credit).
 class FrameParser {
  public:
     // max_payload bounds the accepted payload_len (and sizes the one buffer allocated here).
     explicit FrameParser(size_t max_payload = 1u << 20)
-        : max_payload_(max_payload), cap_(PL_HDR_SIZE + max_payload + 1 + 4096), buf_(new uint8_t[cap_]) {}
+        : max_payload_(max_payload), cap_(PL_HDR_SIZE + max_payload + 1 + 4096), credit_cap_(2 * static_cast<uint64_t>(max_payload) + 65536),
+          credit_(credit_cap_), buf_(new uint8_t[cap_]) {}
 
     // Consume n bytes; calls sink(const Frame&) per valid frame, in order. Payload pointers are valid in the call.
     template <class Sink> void feed(const uint8_t* data, size_t n, Sink&& sink) {
@@ -155,15 +176,18 @@ class FrameParser {
         while (n) {
             const size_t room = cap_ - len_;
             const size_t k = n < room ? n : room;
+            credit_ += static_cast<uint64_t>(k) * kCrcCreditPerByte;   // earned by these bytes, spendable on them at once
             memcpy(buf_.get() + len_, data, k);
             len_ += k;
             data += k;
             n -= k;
             process(sink);
+            if (credit_ > credit_cap_) credit_ = credit_cap_;   // what is not spent does not pile up
         }
     }
     // Drop buffered partial data (after a reconnect or ENABLE).
-    void reset() { len_ = 0; }
+    void reset() { len_ = 0; credit_ = credit_cap_; }
+    static constexpr uint64_t kCrcCreditPerByte = 4;
     const ParserStats& stats() const { return st_; }
     size_t buffered() const { return len_; }
 
@@ -179,7 +203,9 @@ class FrameParser {
                 break;
             }
             Frame f;
-            const Parse r = frame_parse(b + pos, len_ - pos, &f, max_payload_);
+            const Parse r = frame_parse(b + pos, len_ - pos, &f, max_payload_, &credit_);
+            st_.crc_bytes += PL_HDR_SIZE - 4;   // the header CRC (magic matched)
+            if (r == Parse::Ok || r == Parse::BadPayload) st_.crc_bytes += f.h.payload_len;
             if (r == Parse::Ok) {
                 st_.frames++;
                 sink(static_cast<const Frame&>(f));
@@ -187,7 +213,9 @@ class FrameParser {
             } else if (r == Parse::NeedMore) {
                 break;
             } else {
-                if (r == Parse::BadHeader) st_.hdr_crc_errors++; else st_.payload_crc_errors++;
+                if (r == Parse::BadHeader) st_.hdr_crc_errors++;
+                else if (r == Parse::OverBudget) st_.budget_skips++;
+                else st_.payload_crc_errors++;
                 pos++;
                 st_.skipped_bytes++;
             }
@@ -199,6 +227,7 @@ class FrameParser {
     }
 
     size_t max_payload_, cap_;
+    uint64_t credit_cap_ = 0, credit_ = 0;   // payload-CRC work credit (bytes)
     std::unique_ptr<uint8_t[]> buf_;
     size_t len_ = 0;
     ParserStats st_;

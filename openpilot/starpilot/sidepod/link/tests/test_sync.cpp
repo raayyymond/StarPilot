@@ -257,7 +257,7 @@ TEST(sync_phase_beat_randomised_period_removes_bias) {
         sim.run(est, 120, [&](int64_t now) {
             const SyncEstimate e = est.estimate(now);
             if (e.valid && now > 20 * kSec) {
-                const double err = fabs(e.offset_at(now) - sim.theta(now) + (random_period ? 0 : 0));
+                const double err = fabs(e.offset_at(now) - sim.theta(now));
                 *max_err = std::max(*max_err, err);
                 sum += err;
                 n++;

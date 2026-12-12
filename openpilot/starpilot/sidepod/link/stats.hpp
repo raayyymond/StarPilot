@@ -169,20 +169,29 @@ class StreamStats {
     // nominal_period_ns: expected spacing of frames (0 = jitter not tracked).
     explicit StreamStats(int64_t nominal_period_ns = 0) : nominal_(nominal_period_ns) {}
     void set_nominal_period(int64_t ns) { nominal_ = ns; }
+    // Expected difference of successive frame ids (1; the ML-every-n streams step by n). Period and arrival jitter are
+    // only taken between messages that are exactly this far apart.
+    void set_id_step(uint32_t step) { id_step_ = step ? step : 1; }
     void reset() { total_.clear(); link_.clear(); pdev_.clear(); adev_.clear(); count_ = lost_ = 0; have_ = false; }
+    // Forget the previous message for the jitter statistics (a re-lock, an unconverted stretch).
+    void break_chain() { have_ = false; }
     // One received message: t_rx (comma clock), link latency t_rx - t_tx_converted, total latency t_pub - midexposure,
-    // t_sof converted to comma time (period jitter).
-    void record(int64_t t_rx, int64_t link_ns, int64_t total_ns, int64_t t_sof) {
+    // t_sof converted to comma time (period jitter). frame_id: the stream's own counter (frame_id, au_seq, batch_seq);
+    // epoch: SyncEstimate::epoch of the conversion. Jitter is taken only between consecutive ids of the same epoch: a
+    // lost frame or a re-lock would otherwise show as a whole period of jitter.
+    void record(int64_t t_rx, int64_t link_ns, int64_t total_ns, int64_t t_sof, uint32_t frame_id, uint32_t epoch) {
         count_++;
         total_.add(t_rx, static_cast<double>(total_ns));
         link_.add(t_rx, static_cast<double>(link_ns));
-        if (have_ && nominal_ > 0) {
+        if (have_ && nominal_ > 0 && epoch == last_epoch_ && static_cast<uint32_t>(frame_id - last_id_) == id_step_) {
             pdev_.add(t_rx, static_cast<double>((t_sof - last_sof_) - nominal_));
             adev_.add(t_rx, static_cast<double>((t_rx - last_rx_) - nominal_));
         }
         have_ = true;
         last_sof_ = t_sof;
         last_rx_ = t_rx;
+        last_id_ = frame_id;
+        last_epoch_ = epoch;
     }
     void add_lost(uint64_t n) { lost_ += n; }
     StreamSummary summarize(int64_t now_ns, int64_t span_ns = 10000000000ll) const {
@@ -199,6 +208,7 @@ class StreamStats {
     uint64_t count_ = 0, lost_ = 0;
     bool have_ = false;
     int64_t last_sof_ = 0, last_rx_ = 0;
+    uint32_t last_id_ = 0, last_epoch_ = 0, id_step_ = 1;
 };
 
 }  // namespace pl
