@@ -1,0 +1,160 @@
+"""Per-side blind-spot zone state: the probability that a published road user overlaps the zone, the decision rule of
+record ("P >= 0.3, held 0.3 s") and the explicit `unknown`.
+
+Extracted from npu/track/zone.py (ZoneConfig geometry), npu/bevtrack/zone_prob.py (`p_overlap`, the probability of an
+occupied side-frame, the hold) and the owner / design rules of RESEARCH_LOG E29 / E34 / D6 ("unknown for the first 0.5 s
+after power-on", hold in SECONDS).
+
+P(occupied) = 1 - prod over tracks (1 - existence x P(track footprint overlaps the zone)); P(overlap) by sampling the
+track's (x, y, heading) from its covariance (K = 48 fixed standard-normal samples, std scale 1.0, plus a 0.1 m / 1 deg
+floor); tracks without a rectangle state: (x, y) from the published point covariance and the class-size box.
+Decision: ON when P >= 0.3; stays ON for `hold_s` seconds after the last cycle with P >= 0.3 (research: 3 frames at
+10 Hz, E34 recommended rule `h3p1>=0.3`).  Zone geometry = ISO 17387:2008-era PLACEHOLDER (to be re-derived from
+ISO 17387:2026 before any gate is frozen), as in the research.
+"""
+# ruff: noqa: C408  (dict(...) calls kept as in the research code)
+import math
+from dataclasses import dataclass
+
+import numpy as np
+
+from .geometry import overlap_axis_rect, rect_poly, rect_state
+
+# default_rng(0).normal(size=(48, 3)) of the research (zone_prob.py), frozen here so that the result does not depend on
+# the numpy version's generator stream.
+Z_TABLE = np.array([
+  (0.1257302210933933, -0.1321048632913019, 0.6404226504432821),
+  (0.10490011715303971, -0.535669373161111, 0.36159505490948474),
+  (1.3040000451301372, 0.9470809631292422, -0.7037352358069926),
+  (-1.2654214710460525, -0.6232744625373522, 0.0413259793472436),
+  (-2.3250307746388343, -0.21879166393254573, -1.2459109472530652),
+  (-0.7322673547034516, -0.5442589828573099, -0.31630015636915454),
+  (0.4116305363741328, 1.0425133694426776, -0.12853466294403426),
+  (1.3664634705496859, -0.6651946734866135, 0.3515100700930197),
+  (0.9034701816518086, 0.09401229776087457, -0.7434992493538084),
+  (-0.9217253762584194, -0.45772582566733916, 0.2201951234700494),
+  (-1.009618183538736, -0.20917557487171307, -0.15922500991447772),
+  (0.5408455846858077, 0.2146591225063409, 0.3553727090399214),
+  (-0.6538286094183394, -0.12961363369276946, 0.7839754700613295),
+  (1.4934311452207607, -1.2590655321041202, 1.5139237747390626),
+  (1.3458754237823045, 0.7813114007004275, 0.2644556303293035),
+  (-0.3139228145364278, 1.4580206835369587, 1.9602583164499647),
+  (1.801634869866125, 1.31510376473437, 0.357380410658956),
+  (-1.2083186322821715, -0.004454133120083229, 0.6564749350763358),
+  (-1.2883614637495544, 0.39512206018200824, 0.42986369482223),
+  (0.6960427239628685, -1.184117966757189, -0.6617025720390349),
+  (-0.43643524714322124, -1.169801907772864, 1.739367877130134),
+  (-0.4959107284421519, 0.3289696294602021, -0.258572545473924),
+  (1.5834728788021222, 1.3203609870818391, 0.6333526228249152),
+  (-2.2035098806466507, 0.05202897425988651, 0.6836861907765345),
+  (1.0039615758421696, -0.6179070447076008, 1.8220113633283233),
+  (-1.3204309700132935, -0.6615280218152191, 0.9350499881140221),
+  (0.049054613825311656, 2.002392583645255, 0.18851919251246557),
+  (-0.6331940901922267, -0.37756350523280824, -1.0911461176191954),
+  (-1.277680166386608, 0.6304114907682319, 0.5811658124128057),
+  (1.294558819441117, -0.7546057912599311, 1.689107452443673),
+  (-0.2873877078086663, 1.5744082788445868, -0.4327858471825968),
+  (-0.735483292342275, 0.24978537155866684, 1.0314530848694723),
+  (0.16100957671534466, -0.5855288241233366, -1.341219714076669),
+  (-1.401520214917428, 0.5026828498748657, 0.989713033285805),
+  (-0.1642945926252907, -1.0743648582284346, 0.8730421526217066),
+  (-1.2803939447145731, -0.7130680950592722, 0.6210178535400985),
+  (-2.2501411735745918, 0.38636959756630584, -0.5816408364095031),
+  (0.10927969747781388, -0.07570152622082311, 0.20211439504395987),
+  (0.6941719367070082, -0.7583697508984092, 1.4209820223119163),
+  (0.726093788947765, 0.843732662303268, 1.1648639811110282),
+  (0.7875882217058694, 0.844078680578592, 0.07559361074288512),
+  (-1.4267738509897323, -0.13504510003701392, -0.7695146401767057),
+  (-1.4227417685154136, 0.25845279091298756, -0.5685494541476426),
+  (-1.0298044380114637, -1.0430010800715654, 0.26841707970891465),
+  (0.35867194917034445, 1.3224574697668332, -0.013914668524093734),
+  (1.0418397592128221, 1.4022648267725224, 1.1501656361496921),
+  (-2.3653039062769743, 1.228683719203421, 0.33962000824864264),
+  (0.42377135285334727, 0.37122741773625884, 0.3827571602707609),
+])
+
+
+@dataclass
+class ZoneConfig:
+  # ---- ISO 17387:2008-era PLACEHOLDER geometry (vehicle frame: x forward, y left; origin = vehicle reference point)
+  ego_front: float = 2.6        # m, front edge of the ego vehicle from the origin
+  ego_rear: float = -2.6        # m, rear edge
+  ego_half_width: float = 1.0   # m
+  lat_min: float = 0.5          # m from the ego side: zone starts here ...
+  lat_max: float = 3.0          # ... and ends here (adjacent lane)
+  bsz_behind: float = 3.0       # m behind the rear edge (Line B) .. the front edge
+  # ---- decision rule of record (RESEARCH_LOG E34: P >= 0.3 held 0.3 s; D6: unknown for 0.5 s after power-on)
+  p_on: float = 0.3
+  hold_s: float = 0.3
+  hold_tol_s: float = 0.05      # a hold of 3 frames at 10 Hz = 0.3 s; frame times jitter by a few ms
+  warmup_s: float = 0.5
+  scale: float = 1.0            # covariance std scale of the sampled overlap probability (E34: x1)
+
+  def bsz(self, side):
+    y0 = self.ego_half_width + self.lat_min
+    y1 = self.ego_half_width + self.lat_max
+    return (self.ego_rear - self.bsz_behind, self.ego_front, (y0, y1) if side > 0 else (-y1, -y0))
+
+
+def p_overlap(o, zone, scale, Z=Z_TABLE):
+  """probability that the track `o` (a published-track dict of RectPodTracker: x, rect, rect_P, P2, cls) overlaps the
+  zone (x0, x1, y0, y1)."""
+  x0, x1, y0, y1 = zone
+  s, has = rect_state(o)
+  # quick reject: centre farther than 8 m from the zone box
+  dx = max(x0 - s[0], 0.0, s[0] - x1)
+  dy = max(y0 - s[1], 0.0, s[1] - y1)
+  if math.hypot(dx, dy) > 8.0:
+    return 0.0
+  if has and o.get('rect_P') is not None:
+    P = np.array(o['rect_P'], float) * scale * scale
+  else:
+    P = np.zeros((3, 3))
+    P[:2, :2] = np.array(o.get('P2', np.eye(2) * 0.25), float) * scale * scale
+  P = P + np.diag([0.1 ** 2, 0.1 ** 2, math.radians(1.0) ** 2])
+  try:
+    Lc = np.linalg.cholesky(P)
+  except np.linalg.LinAlgError:
+    Lc = np.diag(np.sqrt(np.maximum(np.diag(P), 1e-6)))
+  hit = 0
+  for z in Z:
+    d = Lc @ z
+    if overlap_axis_rect(rect_poly(s[:2] + d[:2], s[2] + d[2], s[4], s[3]), x0, x1, y0, y1):
+      hit += 1
+  return hit / len(Z)
+
+
+def p_occupied(outs, zone, scale, Z=Z_TABLE):
+  """P(occupied) of one side and the ids of the tracks that can overlap it: 1 - prod (1 - existence x P(overlap))."""
+  q = 1.0
+  ids = []
+  for o in outs:
+    po = p_overlap(o, zone, scale, Z)
+    if po > 0:
+      q *= 1.0 - min(1.0, float(o['p_exist'])) * po
+      ids.append(o['id'])
+  return 1.0 - q, ids
+
+
+class SideZone:
+  """one side's rule: P >= p_on, held hold_s, `unknown` while the start-up window runs or an external reason says so."""
+
+  def __init__(self, side, cfg=None):
+    self.side = side
+    self.cfg = cfg or ZoneConfig()
+    self.last_on_t = None
+
+  def update(self, t, t_start, outs, unknown_reason=None):
+    """-> dict(state, p, raw_on, ids, unknown_reason).  t: time of this cycle; t_start: time of the first cycle."""
+    c = self.cfg
+    x0, x1, (y0, y1) = c.bsz(self.side)
+    p, ids = p_occupied(outs, (x0, x1, y0, y1), c.scale)
+    raw_on = p >= c.p_on
+    if raw_on:
+      self.last_on_t = t
+    on = raw_on or (self.last_on_t is not None and t - self.last_on_t <= c.hold_s + c.hold_tol_s)
+    reason = unknown_reason
+    if reason is None and t - t_start < c.warmup_s:
+      reason = 'warmup'
+    state = 'unknown' if reason is not None else ('occupied' if on else 'free')
+    return dict(state=state, p=p, raw_on=raw_on, on_hold=on, ids=ids, unknown_reason=reason)
