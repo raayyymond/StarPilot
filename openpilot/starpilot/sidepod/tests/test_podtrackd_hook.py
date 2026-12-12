@@ -1,0 +1,134 @@
+"""The lane-change hook: the pod can only ADD a block; preference off is bit-identical to the unmodified function."""
+# ruff: noqa: C408
+import itertools
+import random
+from types import SimpleNamespace
+
+from openpilot.cereal import log
+from openpilot.common.constants import CV
+from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+from openpilot.starpilot.lateral.lane_change_preferences import LaneChangePolicy
+from openpilot.starpilot.sidepod import blindspot
+
+NOW = 5_000_000_000_000
+ZONES = ("free", "occupied", "unknown", "stale", "absent")
+
+
+def car(**changes):
+  values = {"vEgo": 30 * CV.MPH_TO_MS, "leftBlinker": False, "rightBlinker": False, "steeringPressed": False, "steeringTorque": 0.0,
+            "leftBlindspot": False, "rightBlindspot": False}
+  values.update(changes)
+  return SimpleNamespace(**values)
+
+
+class FakeSM:
+  def __init__(self, left, right, age_ns):
+    self.data = {"podTracks": SimpleNamespace(left=SimpleNamespace(state=left), right=SimpleNamespace(state=right))}
+    self.logMonoTime = {"podTracks": 0 if age_ns is None else NOW - age_ns}
+
+  def __getitem__(self, k):
+    return self.data[k]
+
+
+def sm_for(zone_left, zone_right):
+  """zone: free / occupied / unknown (fresh message), stale (message 400 ms old, occupied), absent (no message at all)."""
+  def one(z):
+    return "occupied" if z == "stale" else ("unknown" if z == "absent" else z)
+  if zone_left == "absent" and zone_right == "absent":
+    return FakeSM("unknown", "unknown", None)
+  age = 400_000_000 if "stale" in (zone_left, zone_right) else 20_000_000
+  return FakeSM(one(zone_left), one(zone_right), age)
+
+
+def attempt(direction_left, car_flag, pod):
+  """one lane-change attempt with the driver's torque applied in preLaneChange; -> (blocked, helper state tuple)."""
+  h = DesireHelper(LaneChangePolicy())
+  flags = {"leftBlinker": direction_left, "rightBlinker": not direction_left,
+           ("leftBlindspot" if direction_left else "rightBlindspot"): car_flag}
+  h.update(car(**flags), True, 1.0, pod_blindspot=pod)
+  assert h.lane_change_state == log.LaneChangeState.preLaneChange
+  torque = 1.0 if direction_left else -1.0
+  h.update(car(**flags, steeringPressed=True, steeringTorque=torque), True, 1.0, pod_blindspot=pod)
+  return h.lane_change_state != log.LaneChangeState.laneChangeStarting, (h.lane_change_state, h.lane_change_direction, h.desire, h.auto_status)
+
+
+def test_truth_table_pod_never_less_restrictive_and_off_is_identical():
+  for direction_left, car_flag, zl, zr, pref in itertools.product((True, False), (False, True), ZONES, ZONES, (False, True)):
+    pb = blindspot.PodBlindspot(None, read=lambda _p, pref=pref: pref)
+    pod = pb.sample(sm_for(zl, zr), NOW)
+    without_blocked, without_state = attempt(direction_left, car_flag, None)
+    with_blocked, with_state = attempt(direction_left, car_flag, pod)
+    case = (direction_left, car_flag, zl, zr, pref)
+    assert (not without_blocked) or with_blocked, case                       # never less restrictive
+    assert without_blocked == car_flag, case                                 # the car's own flag decides without the pod
+    if not pref:
+      assert pod is None and with_state == without_state, case              # preference off: identical, not just equivalent
+    else:
+      side_zone = zl if direction_left else zr
+      fresh = "stale" not in (zl, zr)                       # one stale flag makes the whole message stale
+      expected = car_flag or (fresh and side_zone == "occupied")
+      assert with_blocked == expected, case
+      assert pod is not None
+
+
+def test_stale_absent_unknown_and_free_never_add_a_block_and_never_clear_one():
+  pb = blindspot.PodBlindspot(None, read=lambda _p: True)
+  for z in ("free", "unknown", "stale", "absent"):
+    assert pb.sample(sm_for(z, z), NOW) == (False, False)
+  assert pb.sample(sm_for("occupied", "free"), NOW) == (True, False)
+  assert pb.sample(sm_for("free", "occupied"), NOW) == (False, True)
+  # the pod says free while the car says blocked: still blocked
+  assert attempt(True, True, (False, False))[0]
+
+
+def test_freshness_boundary_is_300ms():
+  pb = blindspot.PodBlindspot(None, read=lambda _p: True)
+  assert pb.sample(FakeSM("occupied", "free", 299_000_000), NOW) == (True, False)
+  assert pb.sample(FakeSM("occupied", "free", 301_000_000), NOW) == (False, False)
+  assert pb.sample(FakeSM("occupied", "free", None), NOW) == (False, False)
+  assert pb.sample(FakeSM("occupied", "free", -400_000_000), NOW) == (False, False)      # a timestamp from the future is not fresh
+
+
+def test_preference_is_cached_and_failures_mean_off():
+  calls = []
+
+  def read(_p):
+    calls.append(1)
+    return True
+  pb = blindspot.PodBlindspot(None, read=read)
+  sm = sm_for("occupied", "free")
+  pb.sample(sm, NOW)
+  pb.sample(sm, NOW + 500_000_000)
+  assert len(calls) == 1
+  pb.sample(sm, NOW + 1_100_000_000)
+  assert len(calls) == 2
+
+  def boom(_p):
+    raise OSError("x")
+  assert blindspot.PodBlindspot(None, read=boom).sample(sm, NOW) is None
+
+
+def test_default_preference_is_off(tmp_path):
+  from openpilot.starpilot.sidepod import preferences
+
+  class P:
+    def get_param_path(self, key):
+      return str(tmp_path / "missing")
+  assert preferences.block_lane_change(P()) is False
+
+
+def test_random_sequences_with_hook_off_are_bit_identical_to_the_unhooked_call():
+  rng = random.Random(7)
+  for _ in range(40):
+    policy = LaneChangePolicy(auto_lane_change=rng.random() < 0.5, auto_delay_s=0.3)
+    a, b, c = DesireHelper(policy), DesireHelper(policy), DesireHelper(policy)
+    for _ in range(80):
+      cs = car(leftBlinker=rng.random() < 0.5, rightBlinker=rng.random() < 0.2, leftBlindspot=rng.random() < 0.3,
+               rightBlindspot=rng.random() < 0.3, steeringPressed=rng.random() < 0.5, steeringTorque=rng.choice((-1.0, 1.0)))
+      kw = dict(auto_evidence=rng.random() < 0.7, engaged=rng.random() < 0.9)
+      prob = rng.choice((0.0, 1.0, 0.01))
+      a.update(cs, True, prob, **kw)
+      b.update(cs, True, prob, pod_blindspot=None, **kw)
+      c.update(cs, True, prob, pod_blindspot=(False, False), **kw)
+      keys = ("lane_change_state", "lane_change_direction", "lane_change_timer", "pre_lane_change_timer", "desire", "auto_status", "prev_one_blinker")
+      assert [getattr(a, k) for k in keys] == [getattr(b, k) for k in keys] == [getattr(c, k) for k in keys]

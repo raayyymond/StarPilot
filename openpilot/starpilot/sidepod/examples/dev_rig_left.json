@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "serial": "devrig-left",
+  "cameras": [
+    {
+      "cam": 0,
+      "width": 1280,
+      "height": 720,
+      "lens": {"fx": 543.0, "fy": 543.0, "cx": 640.0, "cy": 360.0, "k": [0.0, 0.0, 0.0, 0.0], "maxFieldDeg": 70.0},
+      "virtual": {"hfovDeg": 100.0},
+      "extrinsics": {"position": [3.0, 0.95, 0.9], "yawDeg": 45.0, "pitchDownDeg": 30.0, "rollDeg": 0.0}
+    },
+    {
+      "cam": 1,
+      "width": 1280,
+      "height": 720,
+      "lens": {"fx": 543.0, "fy": 543.0, "cx": 640.0, "cy": 360.0, "k": [0.0, 0.0, 0.0, 0.0], "maxFieldDeg": 70.0},
+      "virtual": {"hfovDeg": 100.0},
+      "extrinsics": {"position": [3.0, 0.95, 0.9], "yawDeg": 135.0, "pitchDownDeg": 30.0, "rollDeg": 0.0}
+    }
+  ]
+}

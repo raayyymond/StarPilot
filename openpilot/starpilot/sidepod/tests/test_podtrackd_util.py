@@ -1,0 +1,183 @@
+"""Helpers of the podtrackd tests (no tests in here): message builders, a fake bus clock and a fake tracker core."""
+# ruff: noqa: C408
+import json
+from pathlib import Path
+import time
+
+import numpy as np
+
+from openpilot.cereal import messaging
+from openpilot.starpilot.sidepod import calibration, podtrackd
+from openpilot.starpilot.sidepod.preferences import PodEntry, Preferences
+from openpilot.starpilot.sidepod.track.types import Health, LaneBoundaryOut, SideZoneOut, TrackerOutput
+
+EXAMPLE = Path(__file__).parent.parent / "examples" / "dev_rig_left.json"
+MS = 1_000_000
+T0 = 1_000_000 * 1_000_000_000          # an arbitrary boot time, ns
+
+
+def example_calibration(serial):
+  doc = json.loads(EXAMPLE.read_text())
+  doc["serial"] = serial
+  return calibration.parse(doc)
+
+
+def prefs(left="LSER", right="RSER", calibrated=(True, True)):
+  pods = []
+  if left:
+    pods.append((left, PodEntry("left", f"{left}.json" if calibrated[0] else None)))
+  if right:
+    pods.append((right, PodEntry("right", f"{right}.json" if calibrated[1] else None)))
+  return Preferences(enabled=True, pods=tuple(sorted(pods)))
+
+
+def loader(name, serial):
+  return example_calibration(serial)
+
+
+def link_msg(pods, now_ns=None):
+  """pods: list of dict(serial, connected=True, state='active', fault=0, sync='locked', bound=100_000)."""
+  m = messaging.new_message("podLinkState")
+  ls = m.podLinkState
+  ls.version = 1
+  lst = ls.init("pods", len(pods))
+  for i, (o, p) in enumerate(zip(lst, pods, strict=True)):
+    o.slot = i
+    o.serial = p["serial"]
+    o.connected = p.get("connected", True)
+    o.state = p.get("state", "active")
+    o.faultBits = p.get("fault", 0)
+    o.sync.state = p.get("sync", "locked")
+    o.sync.boundNs = p.get("bound", 100_000)
+  return m
+
+
+def det_msg(side, cam, frame_id, mid_ns, dets=(), sync="locked", bound=100_000, converted=True, mid_valid=True):
+  """dets: list of (cls name, score, [x]*5, [y]*5, [vis]*5)."""
+  m = messaging.new_message("podDetections")
+  d = m.podDetections
+  d.version = 1
+  d.pod = 0 if side == "left" else 1
+  d.side = side
+  d.cam = cam
+  d.frameId = frame_id
+  d.timesConverted = converted
+  d.midExposureValid = mid_valid
+  d.midExposureNs = mid_ns
+  d.syncState = sync
+  d.syncBoundNs = bound
+  lst = d.init("detections", len(dets))
+  for o, (cls, score, kx, ky, vis) in zip(lst, dets, strict=True):
+    o.cls, o.score = cls, score
+    o.kpX, o.kpY, o.kpVisibility = kx, ky, vis
+  return m
+
+
+def lane_msg(side, cam, frame_id, mid_ns, lines=(), sync="locked", bound=100_000):
+  m = messaging.new_message("podLanes")
+  d = m.podLanes
+  d.version = 1
+  d.pod = 0 if side == "left" else 1
+  d.side = side
+  d.cam = cam
+  d.frameId = frame_id
+  d.timesConverted = True
+  d.midExposureValid = True
+  d.midExposureNs = mid_ns
+  d.syncState = sync
+  d.syncBoundNs = bound
+  lst = d.init("lines", len(lines))
+  for o, (kind, score, xs, ys) in zip(lst, lines, strict=True):
+    o.kind, o.score, o.xs, o.ys = kind, score, xs, ys
+  return m
+
+
+def car_msg(t_ns, v=10.0, yaw_rate=0.0):
+  m = messaging.new_message("carState")
+  m.logMonoTime = t_ns
+  m.carState.vEgo = v
+  m.carState.yawRate = yaw_rate
+  return m
+
+
+CAR_KP = ([700.0, 760.0, 760.0, 700.0, 730.0], [500.0, 500.0, 440.0, 440.0, 470.0], [1.0] * 5)
+
+
+def car_det(x_off=0.0):
+  kx, ky, vis = CAR_KP
+  return ("car", 0.9, [x + x_off for x in kx], ky, vis)
+
+
+def feed_stream(daemon, t_start_ns, t_end_ns, step_ns=5 * MS, cameras=(("left", 0), ("left", 1), ("right", 0), ("right", 1)),
+                period_ns=50 * MS, latency_ns=15 * MS, dets=None, process=True, sync="locked", bound=100_000, on_tick=None,
+                car_hz_ns=10 * MS, link_every_ns=500 * MS, link_pods=None):
+  """drive the daemon on a simulated clock: cameras at 20 Hz (phase-shifted), car 100 Hz, link 2 Hz.  Returns the sim end time."""
+  link_pods = link_pods if link_pods is not None else [dict(serial="LSER"), dict(serial="RSER")]
+  frame_ids = dict.fromkeys(cameras, 0)
+  next_cam = {c: t_start_ns + i * 11 * MS for i, c in enumerate(cameras)}
+  next_car, next_link = t_start_ns, t_start_ns
+  t = t_start_ns
+  while t < t_end_ns:
+    if t >= next_link:
+      daemon.on_link_state(link_msg(link_pods), t)
+      next_link += link_every_ns
+    if t >= next_car:
+      daemon.on_car_state(car_msg(t))
+      next_car += car_hz_ns
+    for c in cameras:
+      mid = next_cam[c]
+      if t >= mid + latency_ns:
+        frame_ids[c] += 1
+        side, cam = c
+        ds = dets(c, mid) if dets else []
+        daemon.on_detections(det_msg(side, cam, frame_ids[c], mid, ds, sync, bound), t)
+        daemon.on_lanes(lane_msg(side, cam, frame_ids[c], mid, (), sync, bound), t)
+        next_cam[c] += period_ns
+    daemon.tick(t)
+    if process:
+      while daemon.process_one():
+        pass
+    if on_tick:
+      on_tick(t)
+    t += step_ns
+  return t
+
+
+class FakeCore:
+  """records what it was given; zone states from `zones` (dict side -> state)."""
+  instances = []
+
+  def __init__(self, config=None, calibs=(), cost_s=0.0, zones=None):
+    self.calls = []
+    self.cost_s = cost_s
+    self.zones = zones if zones is not None else {"left": "free", "right": "free"}
+    self.cams = [c.name for c in calibs]
+    FakeCore.instances.append(self)
+
+  def step(self, t, meas, ego):
+    self.calls.append((t, [(f.cam, f.t, len(f.detections)) for f in meas.frames], len(ego)))
+    if self.cost_s:
+      time.sleep(self.cost_s)
+    zones = {s: SideZoneOut(s, st, 0.9 if st == "occupied" else 0.0, st == "occupied", (7,) if st == "occupied" else (), None, "lane", False)
+             for s, st in self.zones.items()}
+    x = np.arange(-20.0, 40.1, 1.0)
+    lanes = [LaneBoundaryOut(k, x, np.full(len(x), 1.7), np.full(len(x), 0.01), np.ones(len(x), bool)) for k in ("L2", "L1", "R1", "R2")]
+    return TrackerOutput(t, [], lanes, lanes[:2], zones, Health(t, len(self.calls), 0, 0, len(meas.frames), {}, 0.0, False, {}))
+
+
+def fake_factory(**kw):
+  def make(config, calibs, which=None):
+    return FakeCore(config, calibs, **kw), "python"
+  return make
+
+
+def new_daemon(**kw):
+  p = kw.pop("prefs", prefs())
+  factory = kw.pop("core_factory", fake_factory())
+  d = podtrackd.PodTrackDaemon(p, loader, core_factory=factory, **kw)
+  return d
+
+
+def zone(msg, side):
+  z = getattr(msg.podTracks, side)
+  return str(z.state), str(z.reason)

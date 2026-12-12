@@ -38,7 +38,8 @@ class DesireHelper:
             (self.lane_change_state == LaneChangeState.preLaneChange or
              (self.lane_change_state == LaneChangeState.off and not self.prev_one_blinker)))
 
-  def update(self, carstate, lateral_active, lane_change_prob, *, auto_evidence=False, engaged=False, navigation_turn=False, route_turn=False):
+  def update(self, carstate, lateral_active, lane_change_prob, *, auto_evidence=False, engaged=False, navigation_turn=False, route_turn=False,
+             pod_blindspot=None):
     v_ego = carstate.vEgo
     one_blinker = carstate.leftBlinker != carstate.rightBlinker
     if not carstate.leftBlinker and not carstate.rightBlinker:
@@ -81,6 +82,9 @@ class DesireHelper:
 
         blindspot_detected = ((carstate.leftBlindspot and self.lane_change_direction == LaneChangeDirection.left) or
                               (carstate.rightBlindspot and self.lane_change_direction == LaneChangeDirection.right))
+        if pod_blindspot is not None:  # side pods can only add a block (sidepod/blindspot.py)
+          blindspot_detected = blindspot_detected or ((pod_blindspot[0] and self.lane_change_direction == LaneChangeDirection.left) or
+                                                       (pod_blindspot[1] and self.lane_change_direction == LaneChangeDirection.right))
         if not (self.policy.auto_lane_change and engaged and auto_evidence and not blindspot_detected and
                 not self.auto_signal_blocked):
           self.pre_lane_change_timer = 0.0

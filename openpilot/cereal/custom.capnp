@@ -2073,6 +2073,15 @@ struct PodTracks @0xc679046b2570d6f8 {
     reorderDelayMs @3 :Float32;
     cycleMs @4 :Float32;
     podsUsed @5 :UInt8;                  # bit per side: 0 left, 1 right
+    refusedUnsynced @6 :UInt32;          # sync state not locked / holdover, or times not converted
+    droppedCycles @7 :UInt32;            # whole cycles dropped, oldest first, because the core was behind
+    processMsP50 @8 :Float32;            # core processing time per cycle, last 100 cycles
+    processMsP99 @9 :Float32;
+    leftAgeMs @10 :Float32;              # per-side freshness: now - time of the newest processed measurement; -1 never
+    rightAgeMs @11 :Float32;
+    backlogCycles @12 :UInt8;            # cycles waiting for the core when this message was made
+    refusedLate @13 :UInt32;             # arrived after its reorder slot was released
+    core @14 :UInt8;                     # tracker core in use: 0 python reference, 1 native
   }
 }
 
