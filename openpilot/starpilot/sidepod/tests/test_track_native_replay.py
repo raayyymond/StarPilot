@@ -43,9 +43,10 @@ def test_native_replay_fixture():
   F = TP.load_fixture()
   got = list(native_replay(F))
   assert len(got) == len(F['c_t'])
-  # Discrete outputs (ids, classes, states, ages, zone modes/holds) are compared exactly by TP.compare.  Floats: 1e-6 everywhere except the
-  # published point covariance P2, whose off-diagonal sits behind heavy cancellation at long range and inherits the 1e-7 level noise of the
-  # iterative measurement fit (numpy gemv/LAPACK summation order is not reproducible); measured worst case 2.2e-6 absolute, bound rtol 5e-6 / atol 3e-6.
+  # TP.compare checks all discrete outputs exactly and the structure; its float bound is widened ONLY so that it does not stop at P2.
+  # Per-field float bounds are asserted separately below (1e-6 for everything except P2).
+  # EXCEPTION P2 (published point covariance, 2x2 at slots 7..10): bound 5e-6, measured worst 2.2e-6 absolute. Cause: the off-diagonal sits behind
+  # heavy cancellation at long range and inherits the ~1e-7 noise of the iterative measurement fit (numpy gemv/LAPACK summation order is not reproducible).
   saved = TP.RTOL, TP.ATOL
   TP.RTOL, TP.ATOL = 5e-6, 3e-6
   try:
@@ -54,7 +55,23 @@ def test_native_replay_fixture():
     TP.RTOL, TP.ATOL = saved
   print(f"native parity: {len(got)} cycles, {worst['n_tracks']} published tracks, max relative deviation tracks {worst['tracks']:.3g}, "
         + f"lanes {worst['lanes']:.3g}, zone probability {worst['zone_p']:.3g}")
-  assert worst['n_tracks'] > 100
+  assert worst["n_tracks"] > 100
+  ti, tf = F["e_tr_i"], F["e_tr_f"]
+  field_worst = {"P2": 0.0, "other": 0.0}
+  for ci, out in got:
+    for o, r in zip(out.debug["outs"], np.nonzero(ti[:, 0] == ci)[0], strict=True):
+      mine = np.array([o["p_exist"], np.nan if o["yaw"] is None else o["yaw"], *o["x"], *o["P2"].ravel(),
+                       *(o["rect"] if o["rect"] is not None else [np.nan] * 7), *(o["rect_P"].ravel() if o["rect_P"] is not None else [np.nan] * 9)])
+      f = tf[r]
+      ok = ~np.isnan(f)
+      d = np.abs(mine - f) / np.maximum(np.abs(f), 1.0)
+      d[~ok] = 0.0
+      field_worst["P2"] = max(field_worst["P2"], float(d[7:11].max()))
+      d[7:11] = 0.0
+      field_worst["other"] = max(field_worst["other"], float(d.max()))
+  print("per-field worst relative deviation:", field_worst)
+  assert field_worst["P2"] <= 5e-6
+  assert field_worst["other"] <= 1e-6
 
 
 @needs

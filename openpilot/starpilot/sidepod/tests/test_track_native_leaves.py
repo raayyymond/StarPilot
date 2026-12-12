@@ -26,7 +26,8 @@ except ImportError:  # library not built
 
 GOLD = Path(__file__).parent / 'native_golden' / 'native_leaf_goldens.npz'
 RTOL, ATOL = 1e-10, 1e-12
-SENS_FACTOR, SENS_CASES, ITER_FLOOR = 25.0, 150, 1e-6
+SENS_CASES = 150
+ITER_BOUND = {"measure": 1e-6, "rf_fit": 1e-7, "rectkf_update": 1e-7}   # fixed relative bounds, |a-b|/max(|b|,1) (observed 1.6e-7 / 2e-9 / 3e-10)
 needs_lib = pytest.mark.skipif(LIB is None or not HAVE_TEST_API, reason='libpodtrack.so (with the test API) not built')
 LEAVES = {  # name -> (C function, output length)
   'measure': ('pt_test_measure', 20), 'rf_fit': ('pt_test_rf_fit', 47), 'rectkf_update': ('pt_test_rectkf_update', 57), 'kf_predict': ('pt_test_kf_predict', 30),
@@ -150,10 +151,11 @@ def test_leaf_parity_iterative(name):
     sens = float(np.abs(live - pert)[1:].__truediv__(scale[1:]).max(initial=0.0)) if name != 'measure' else float((np.abs(live - pert)[1:10] / scale[1:10]).max())
     dev, ok_bar = compare(name, got, ref)
     n_over_bar += not ok_bar
-    dev_live, ok = compare(name, got, live, max(SENS_FACTOR * sens, ITER_FLOOR))
-    assert ok, (name, int(i), dev_live, sens)
+    dev_live, ok = compare(name, got, ref, ITER_BOUND[name])
+    assert ok, (name, int(i), dev_live, ITER_BOUND[name])
+
     worst_dev, worst_sens = max(worst_dev, dev), max(worst_sens, sens)
-  print(f'leaf {name}: {len(idx)} cases, max relative deviation {worst_dev:.3g}, python one-ulp sensitivity max {worst_sens:.3g}, cases above the 1e-10 bar {n_over_bar}')
+  print(f'leaf {name}: {len(idx)} cases, max relative deviation {worst_dev:.3g}, python one-ulp sensitivity max {worst_sens:.3g}, cases above the 1e-10 bar {n_over_bar}; asserted bound {ITER_BOUND[name]:g}')
 
 
 @needs_lib
