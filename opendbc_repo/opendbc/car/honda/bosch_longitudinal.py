@@ -85,8 +85,25 @@ BOSCH_TABLE_LEARNER_CARS = frozenset((CAR.HONDA_ACCORD,))
 # and the 0 and 3 m/s knots could not hold it. 0.64 / 0.63 = 1.0 is the factor the whole 1-3 m/s range needs; the table
 # interpolates to neighbours near 0.7, so the knot itself is 1.3 to average 1.06 across that range. It rarely sees a
 # learnable frame, so this start is what the car runs on for a long time.
+# 2026-12-11 (routes 000000a4, a7, a8, a9: 42 min of openpilot long, 29 of them on a near-steady gas): the gas is not
+# proportional to the force asked.
+# The gas the table sends for zero force already gives ACCORD_GAS_FREE of net force (idle and converter torque; gone
+# by 30 m/s), every unit of force above that costs the factor in table force, and below it the closing throttle takes
+# only ACCORD_GAS_CLOSING_SLOPE (8-15 m/s, table force -> net force: -0.15 -> -0.36, -0.06 -> -0.02, 0.06 -> 0.16,
+# 0.17 -> 0.37, 0.36 -> 0.63, 0.56 -> 0.89, 1.09 -> 1.70). One factor through the origin fitted the light throttle the
+# car cruises on and left a firm one short: +0.08 m/s^2 over the request at -0.25..0.25, -0.22 to -0.39 under it at
+# 0.9-1.4 (3-15 m/s). The factors from 3 m/s up are the same median, table force / (net force - free force), on
+# those routes; fitted on either pair of routes and judged on the other the steady error falls from 0.196 to 0.171
+# and 0.169 to 0.129 m/s^2 rms, and with the values below from 0.179 to 0.142 on all four (predicted from the logged
+# gas, undriven). Under 3 m/s there are 30 s of steady gas, so the 1.5 m/s knot keeps its 1.3 and the 0 knot becomes
+# 0.7, which asks the gas the old 0.64 did at 1 m/s^2; 35 m/s has no data and takes its neighbour's.
 ACCORD_GAS_FACTOR_BP = [0.0, 1.5, 3.0, 6.0, 10.0, 20.0, 30.0, 35.0]
-ACCORD_GAS_FACTOR_V = [0.64, 1.3, 0.64, 0.55, 0.52, 0.50, 0.49, 0.37]
+ACCORD_GAS_FACTOR_V = [0.7, 1.3, 0.9, 0.75, 0.65, 0.63, 0.61, 0.6]
+ACCORD_GAS_FREE_BP = [20.0, 30.0]
+ACCORD_GAS_FREE_V = [0.08, 0.0]  # m/s^2 of net force at table force zero
+ACCORD_GAS_CLOSING_SLOPE = 0.35  # table force per m/s^2 below the free force
+# The saved gas table under 'gas' holds factors through the origin; they are 0.7 of these and are not read.
+GAS_TABLE_STATE_KEY = 'gas_over_free'
 ACCORD_BRAKE_RATIO_BP = [0.0, 5.0, 15.0, 25.0, 35.0]
 ACCORD_BRAKE_RATIO_V = [0.95, 1.08, 1.13, 1.07, 1.10]
 TABLE_UPDATE_HZ = 50  # update() runs on every other 100 Hz control frame
@@ -171,6 +188,16 @@ class SpeedTable:
     return True
 
 
+def accord_gas_free_force(v_ego: float) -> float:
+  return float(np.interp(v_ego, ACCORD_GAS_FREE_BP, ACCORD_GAS_FREE_V))
+
+
+def accord_gas_table_force(force: float, v_ego: float, factor: float) -> float:
+  """The table force whose gas gives `force` on the Accord: the factor above the free force, the closing slope below."""
+  over = force - accord_gas_free_force(v_ego)
+  return over * (factor if over >= 0.0 else ACCORD_GAS_CLOSING_SLOPE)
+
+
 def brake_command(accel: float, ratio: float) -> float:
   """Divide a brake request by the learned delivery ratio, fading to pass-through for hard braking."""
   if accel >= 0.0 or ratio <= 0.0:
@@ -234,12 +261,14 @@ class BoschLongitudinal:
   def tables_state(self):
     if self.gas_table is None:
       return None
-    return {'gas': self.gas_table.state(), 'brake': self.brake_table.state()}
+    return {GAS_TABLE_STATE_KEY: self.gas_table.state(), 'brake': self.brake_table.state()}
 
   def load_tables(self, state) -> bool:
     if self.gas_table is None or not isinstance(state, dict):
       return False
-    return bool(self.gas_table.load(state.get('gas', {})) and self.brake_table.load(state.get('brake', {})))
+    brake = self.brake_table.load(state.get('brake', {}))
+    gas = self.gas_table.load(state.get(GAS_TABLE_STATE_KEY, {}))
+    return bool(brake or gas)
 
   def set_factors(self, gas, wind):
     self.bosch_gas_factor = float(gas) if math.isfinite(gas) and 0.01 <= gas <= 3.0 else 1.0
@@ -292,7 +321,10 @@ class BoschLongitudinal:
         else:
           self.bosch_gas_factor_before_gasmax = self.bosch_gas_factor
           self.bosch_wind_factor_before_gasmax = self.bosch_wind_factor
-    gas_lookup_input = gas_pedal_force * self.bosch_gas_factor
+    if self.gas_table is not None:
+      gas_lookup_input = accord_gas_table_force(gas_pedal_force, v_ego, self.bosch_gas_factor)
+    else:
+      gas_lookup_input = gas_pedal_force * self.bosch_gas_factor
     self.gas = float(np.interp(gas_lookup_input, self.params.BOSCH_GAS_LOOKUP_BP, self.params.BOSCH_GAS_LOOKUP_V))
     self.gas = min(self.gas, max(60.0, self.bosch_last_gas + 60.0))
     self.bosch_last_gas = self.gas
@@ -312,7 +344,8 @@ class BoschLongitudinal:
     """Teach the per-speed tables from what the last command did, on steady commands only.
 
     Gas sample: the table force the gas sent one frame ago stood for, over the net force the powertrain produced
-    (aEgo plus grade plus aero).  Brake sample: aEgo over the accel sent while the Bosch brake was in charge.
+    (aEgo plus grade plus aero) beyond its free force.  Brake sample: aEgo over the accel sent while the Bosch brake
+    was in charge.
     """
     v_ego = CS.out.vEgo
     if CS.out.brakePressed or v_ego <= 1.0:
@@ -322,7 +355,8 @@ class BoschLongitudinal:
         40.0 < self.bosch_last_gas < gas_rail - 50.0 and gas_pedal_force > self.params.BOSCH_GAS_LOOKUP_BP[0]):
       bp, lookup = self.params.BOSCH_GAS_LOOKUP_BP, self.params.BOSCH_GAS_LOOKUP_V
       table_force = float(np.interp(self.bosch_last_gas, lookup, bp))
-      net_force = CS.out.aEgo + math.sin(self.pitch) * ACCELERATION_DUE_TO_GRAVITY + wind_brake_mps2 * self.bosch_wind_factor
+      net_force = (CS.out.aEgo + math.sin(self.pitch) * ACCELERATION_DUE_TO_GRAVITY +
+                   wind_brake_mps2 * self.bosch_wind_factor - accord_gas_free_force(v_ego))
       if table_force > 0.05 and net_force > 0.15:
         self.gas_table.learn(v_ego, table_force / net_force)
     if (self.bosch_braking and self.bosch_last_gas <= 0.0 and len(self.brake_history) == STEADY_FRAMES and

@@ -7,10 +7,12 @@ import pytest
 from opendbc.can import CANPacker
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, Bus, gen_empty_fingerprint, structs
 from opendbc.car.honda import hondacan
-from opendbc.car.honda.bosch_longitudinal import (ACCORD_BRAKE_RATIO_V, ACCORD_COAST_BAND_BP, ACCORD_GAS_FACTOR_BP,
-                                                 ACCORD_GAS_FACTOR_V, BOSCH_BRAKE_FORCE_ON, BOSCH_BRAKE_FORCE_RELEASE,
-                                                 BRAKE_RATIO_LIMITS, GAS_FACTOR_LIMITS, STEADY_FRAMES, TABLE_PRIOR_WEIGHT,
-                                                 BoschLongitudinal, SpeedTable, bosch_brake_force_thresholds, brake_command,
+from opendbc.car.honda.bosch_longitudinal import (ACCORD_BRAKE_RATIO_V, ACCORD_COAST_BAND_BP, ACCORD_GAS_CLOSING_SLOPE,
+                                                 ACCORD_GAS_FACTOR_BP, ACCORD_GAS_FACTOR_V, ACCORD_GAS_FREE_V,
+                                                 BOSCH_BRAKE_FORCE_ON, BOSCH_BRAKE_FORCE_RELEASE, BRAKE_RATIO_LIMITS,
+                                                 GAS_FACTOR_LIMITS, GAS_TABLE_STATE_KEY, STEADY_FRAMES, TABLE_PRIOR_WEIGHT,
+                                                 BoschLongitudinal, SpeedTable, accord_gas_free_force, accord_gas_table_force,
+                                                 bosch_brake_force_thresholds, brake_command,
                                                  get_honda_bosch_wind_brake_mps2, qualified)
 from opendbc.car.honda.interface import CarInterface
 from opendbc.car.honda.values import CAR, DBC, CarControllerParams
@@ -334,9 +336,57 @@ def test_a_saved_table_keeps_what_it_learned_when_a_knot_is_added_between_its_kn
   assert new.load(old.state())
   learned, now = dict(zip(old_bp, old.values(), strict=True)), dict(zip(ACCORD_GAS_FACTOR_BP, new.values(), strict=True))
   assert {knot: now[knot] for knot in old_bp} == learned, 'every old knot is exactly what the car had'
-  assert now[1.5] == 1.3 and new.weights[1] == 0.0, 'the new knot starts on its logged default'
-  assert new.value(1.5) == 1.3 and learned[0.0] < new.value(0.75) < 1.3
+  launch = ACCORD_GAS_FACTOR_V[1]
+  assert now[1.5] == launch and new.weights[1] == 0.0, 'the new knot starts on its logged default'
+  assert new.value(1.5) == launch and learned[0.0] < new.value(0.75) < launch
   assert SpeedTable(ACCORD_GAS_FACTOR_BP, ACCORD_GAS_FACTOR_V, GAS_FACTOR_LIMITS).load(new.state()), 'and round-trips after'
   duplicate = old.state()
   duplicate['bp'][1] = duplicate['bp'][0]
   assert not new.load(duplicate)
+
+
+def test_accord_gas_is_the_factor_above_the_free_force_and_the_closing_slope_below():
+  free = ACCORD_GAS_FREE_V[0]
+  assert accord_gas_free_force(10.0) == free and accord_gas_free_force(25.0) == pytest.approx(free / 2) and accord_gas_free_force(33.0) == 0.0
+  assert accord_gas_table_force(free, 10.0, 0.65) == 0.0
+  assert accord_gas_table_force(free + 1.0, 10.0, 0.65) == pytest.approx(0.65)
+  assert accord_gas_table_force(free - 0.2, 10.0, 0.65) == pytest.approx(-0.2 * ACCORD_GAS_CLOSING_SLOPE)
+  # the gas sent follows it: at 10 m/s on the flat the table force is factor x (accel + aero - free)
+  controller = owner()
+  cc, cs = inputs(speed=10.0, measured=1.0)
+  for _ in range(40):
+    gas = controller.update(cc, cs, 1.0)[1]
+  factor = ACCORD_GAS_FACTOR_V[ACCORD_GAS_FACTOR_BP.index(10.0)]
+  low, high = controller.params.BOSCH_GAS_LOOKUP_BP
+  force = factor * (1.0 + get_honda_bosch_wind_brake_mps2(10.0) - free)
+  assert gas == pytest.approx((force - low) / (high - low) * controller.params.BOSCH_GAS_LOOKUP_V[-1], rel=1e-3)
+  # a Civic's gas is still its one factor through the origin
+  civic = owner(CAR.HONDA_CIVIC_BOSCH)
+  cc, cs = inputs(speed=0.0, measured=1.0, state="off")
+  for _ in range(40):
+    gas = civic.update(cc, cs, 1.0)[1]
+  assert gas == pytest.approx((1.0 - low) / (high - low) * civic.params.BOSCH_GAS_LOOKUP_V[-1])
+
+
+def test_accord_gas_factor_is_learned_against_the_force_beyond_the_free_force():
+  controller = owner()
+  knot = ACCORD_GAS_FACTOR_BP.index(10.0)
+  before = controller.gas_table.values()[knot]
+  # the car delivers exactly what the shape predicts: nothing to learn
+  steady_run(controller, 1.0, 10.0, 1.0, frames=STEADY_FRAMES + 300)
+  assert controller.gas_table.values()[knot] == pytest.approx(before, abs=1e-3)
+
+
+def test_a_saved_table_of_factors_through_the_origin_is_not_read_and_the_brake_table_is():
+  controller = owner()
+  steady_run(controller, -1.0, 15.0, -1.3, frames=STEADY_FRAMES + 200)
+  state = controller.tables_state()
+  old_gas = SpeedTable(ACCORD_GAS_FACTOR_BP, [0.5] * len(ACCORD_GAS_FACTOR_BP), GAS_FACTOR_LIMITS)
+  for _ in range(4000):
+    old_gas.learn(20.0, 0.45)
+  saved = {'gas': old_gas.state(), 'brake': state['brake']}
+  fresh = owner()
+  assert fresh.load_tables(saved)
+  assert fresh.gas_table.values() == ACCORD_GAS_FACTOR_V
+  assert fresh.brake_table.values() == controller.brake_table.values()
+  assert set(fresh.tables_state()) == {GAS_TABLE_STATE_KEY, 'brake'}
