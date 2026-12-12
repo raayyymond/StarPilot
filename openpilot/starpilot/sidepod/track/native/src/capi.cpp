@@ -1,0 +1,176 @@
+// The C ABI of podtrack.h.  Nothing throws across it; every entry point catches and reports through the error text.
+#include <cstdio>
+#include <cstring>
+#include <new>
+
+#include "internal.hpp"
+
+struct pt_tracker {
+  pt::Core core;
+};
+
+static char g_create_error[256] = "";
+
+static void set_err(char* dst, size_t n, const char* msg) {
+  std::snprintf(dst, n, "%s", msg);
+}
+
+extern "C" {
+
+PT_API void pt_config_default(pt_config* c) {
+  if (!c) return;
+  std::memset(c, 0, sizeof *c);
+  pt_params& p = c->params;
+  p.HIGH = 0.45; p.LOW = 0.15; p.GATE_D2 = 13.8; p.GATE_D2_LOW = 9.21; p.GATE_COAST = 13.8;
+  p.BIAS_STATE = 0; p.BIAS_AS_WHITE = 0;
+  p.V0_EGO_FRAC = 0.5; p.SIG_V0[0] = 14.0; p.SIG_V0[1] = 3.0;
+  p.Q_OBS = 0.5; p.IOU_RESCUE = 0.5; p.IOU_W = 4.0; p.ACC_GATE = 1.5;
+  p.N_CONFIRM = 3; p.N_CONFIRM_VEH = -1; p.N_CONFIRM_VEH_BELOW = 1.01;
+  p.TENT_MAX_MISS = 2;
+  p.P_INIT = 0.5; p.P_HIT = 0.6; p.P_DELETE = 0.15; p.P_OUTPUT = 0.3;
+  p.n_tau_inview = 3;
+  p.TAU_INVIEW[0][0] = 10.0; p.TAU_INVIEW[0][1] = 3.0;
+  p.TAU_INVIEW[1][0] = 25.0; p.TAU_INVIEW[1][1] = 1.5;
+  p.TAU_INVIEW[2][0] = 1e9;  p.TAU_INVIEW[2][1] = 0.8;
+  p.TAU_OCCLUDED = 3.0; p.TAU_BESIDE = 6.0; p.TAU_OUTVIEW = 0.6;
+  p.BESIDE[0] = -8.0; p.BESIDE[1] = 8.0; p.BESIDE[2] = 7.0;
+  p.MAX_RANGE = 90.0; p.SIG_DELETE_ABS = 4.0; p.SIG_DELETE_REL = 0.25; p.DUP_D2 = 6.0; p.MERGE_D2 = 3.0;
+  p.MERGE_N = 3; p.POS_FLOOR = 0.0; p.OUT_POS_FLOOR = 0.55; p.OUT_VEL_SCALE = 1.25;
+
+  pt_rect_tracker_config& r = c->rect;
+  r.v0_abs = 1; r.assoc_rect = 1; r.kp_gate = 9.0; r.kp_w = 1.0; r.line2 = 1; r.pre_m = 4.0; r.pre_rel = 0.3;
+  r.slave = 0; r.kp_fallback = 0; r.longveh = 1; r.long_share = 0.25; r.long_extent = 5.8; r.long_n = 1; r.dedup_guard = 0;
+  r.rect.fixed_size = 0; r.rect.no_dh = 1; r.rect.sig_scale = 3.0; r.rect.size_anchor = 0.3;
+
+  pt_lane_config& l = c->lane;
+  l.r_max = 20.0; l.sig0 = 0.12; l.sig_r = 0.03; l.gate = 0.8; l.edge_gate = 1.0; l.edge_min = 1.0; l.edge_max = 15.0;
+  l.min_score = 0.0; l.band_top = 272.0; l.spacing = 1.0; l.carry_info = 1; l.confirm = 3; l.q_miss = 0.01;
+  l.lane_max_gap = 8.0; l.lane_max_extrap = 2.0; l.edge_max_gap = 8.0; l.edge_max_extrap = 2.0; l.edges = 1; l.c1 = 1;
+  l.c1_sig_deg = 4.0; l.c1_gate_deg = 10.0; l.c1_max_r = 25.0; l.comma_pmin = 0.5; l.comma_xmin = 3.0; l.comma_cam_x = 0.5;
+  l.comma_p1 = 0.005;
+
+  pt_zone_config& z = c->zone;
+  z.ego_front = 2.6; z.ego_rear = -2.6; z.ego_half_width = 1.0; z.lat_min = 0.5; z.lat_max = 3.0; z.bsz_behind = 3.0;
+  z.p_on = 0.3; z.hold_s = 0.3; z.hold_tol_s = 0.05; z.warmup_s = 0.5; z.scale = 1.0;
+
+  c->plane_enabled = 1; c->plane_imu = 1; c->plane_scene = 1;
+  c->kconf = 0.3; c->use_rect_img = 1; c->min_score = 0.1; c->imu_window_s = 5.0;
+  c->has_frame_dt = 1; c->frame_dt = 0.1; c->view_max_age_s = 0.35;
+}
+
+PT_API void pt_calib_finish(pt_camera_calib* c) {
+  if (!c || c->has_plane) return;
+  for (int j = 0; j < 3; j++) c->plane_n[j] = -c->T_cam_to_vehicle[8 + j];  // T[:, :3].T @ [0, 0, -1]
+  c->plane_h = c->T_cam_to_vehicle[11];
+  c->has_plane = 1;
+}
+
+PT_API pt_tracker* pt_create(const pt_config* cfg, const pt_camera_calib* calib, int n_calib) {
+  g_create_error[0] = 0;
+  if (!cfg || (!calib && n_calib > 0) || n_calib < 0 || n_calib > PT_MAX_CAMERAS) {
+    set_err(g_create_error, sizeof g_create_error, "pt_create: bad argument (null pointer or camera count out of range)");
+    return nullptr;
+  }
+  const pt_lane_config& L = cfg->lane;
+  double st = L.spacing;
+  if (!(st >= 0.25) || std::fabs(std::nearbyint(4.0 / st) * st - 4.0) > 1e-9) {
+    set_err(g_create_error, sizeof g_create_error, "pt_create: lane spacing must be >= 0.25 m and divide 4 m");
+    return nullptr;
+  }
+  if (cfg->params.n_tau_inview < 1 || cfg->params.n_tau_inview > 4) {
+    set_err(g_create_error, sizeof g_create_error, "pt_create: n_tau_inview must be 1..4");
+    return nullptr;
+  }
+  for (int i = 0; i < n_calib; i++)
+    if (!calib[i].has_plane) {
+      set_err(g_create_error, sizeof g_create_error, "pt_create: call pt_calib_finish() on every calibration first");
+      return nullptr;
+    }
+  try {
+    pt_tracker* t = new pt_tracker();
+    if (!t->core.init(cfg, calib, n_calib)) {
+      set_err(g_create_error, sizeof g_create_error, "pt_create: initialisation failed (lane station grid)");
+      delete t;
+      return nullptr;
+    }
+    return t;
+  } catch (const std::exception& e) {
+    set_err(g_create_error, sizeof g_create_error, e.what());
+  } catch (...) {
+    set_err(g_create_error, sizeof g_create_error, "pt_create: unknown exception");
+  }
+  return nullptr;
+}
+
+PT_API void pt_destroy(pt_tracker* t) { delete t; }
+
+PT_API int pt_reset(pt_tracker* t) {
+  if (!t) return PT_ERR_ARG;
+  try {
+    t->core.reset();
+    return PT_OK;
+  } catch (...) {
+    set_err(t->core.err, sizeof t->core.err, "pt_reset: exception");
+    return PT_ERR_INTERNAL;
+  }
+}
+
+PT_API int pt_step(pt_tracker* t, double time, const pt_measurements* meas, const pt_ego_sample* ego, int n_ego,
+                   const pt_output** out) {
+  if (!t) return PT_ERR_ARG;
+  pt::Core& c = t->core;
+  c.err[0] = 0;
+  if (!meas || n_ego < 0 || (n_ego > 0 && !ego) || meas->n_frames < 0 || (meas->n_frames > 0 && !meas->frames)) {
+    set_err(c.err, sizeof c.err, "pt_step: bad argument");
+    return PT_ERR_ARG;
+  }
+  for (int i = 0; i < meas->n_frames; i++) {
+    const pt_camera_frame& f = meas->frames[i];
+    if (f.n_det < 0 || (f.n_det > 0 && !f.det) || (f.n_lane > 0 && !f.lanes)) {
+      set_err(c.err, sizeof c.err, "pt_step: bad frame (detections / lanes)");
+      return PT_ERR_ARG;
+    }
+    for (int k = 0; k < f.n_lane; k++)
+      if (f.lanes[k].n_pts < 0 || (f.lanes[k].n_pts > 0 && !f.lanes[k].pts)) {
+        set_err(c.err, sizeof c.err, "pt_step: bad lane line");
+        return PT_ERR_ARG;
+      }
+  }
+  if (meas->has_comma && (meas->comma.n_lines < 0 || meas->comma.n_lines > 4)) {
+    set_err(c.err, sizeof c.err, "pt_step: comma lane report with more than 4 lines");
+    return PT_ERR_RANGE;
+  }
+  try {
+    int rc = c.step(time, meas, ego, n_ego);
+    if (rc == PT_OK && out) *out = c.out;
+    return rc;
+  } catch (const std::exception& e) {
+    set_err(c.err, sizeof c.err, e.what());
+  } catch (...) {
+    set_err(c.err, sizeof c.err, "pt_step: unknown exception");
+  }
+  return PT_ERR_INTERNAL;
+}
+
+PT_API const char* pt_version(void) { return "podtrack 1.0.0 (port of sidepod/track @2008bf0801)"; }
+PT_API int pt_abi_version(void) { return PT_ABI_VERSION; }
+PT_API const char* pt_last_error(const pt_tracker* t) { return t ? t->core.err : g_create_error; }
+
+PT_API int pt_sizeof(int which) {
+  switch (which) {
+    case 0: return static_cast<int>(sizeof(pt_config));
+    case 1: return static_cast<int>(sizeof(pt_camera_calib));
+    case 2: return static_cast<int>(sizeof(pt_detection));
+    case 3: return static_cast<int>(sizeof(pt_camera_frame));
+    case 4: return static_cast<int>(sizeof(pt_ego_sample));
+    case 5: return static_cast<int>(sizeof(pt_output));
+    default: return -1;
+  }
+}
+
+PT_API void pt_lane_station_names(char names[6][4]) {
+  static const char* const n[6] = {"L2", "L1", "R1", "R2", "EL", "ER"};
+  for (int i = 0; i < 6; i++) std::snprintf(names[i], 4, "%s", n[i]);
+}
+
+}  // extern "C"

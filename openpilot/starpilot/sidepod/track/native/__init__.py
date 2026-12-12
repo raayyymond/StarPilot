@@ -1,0 +1,419 @@
+"""ctypes binding of the native (C++17) tracker core: `NativePodTracker` = `PodTracker` with the same constructor, `step`
+signature and output dataclasses (including the `debug` records used by the replay test).
+
+    from openpilot.starpilot.sidepod.track.native import NativePodTracker
+    tracker = NativePodTracker(TrackerConfig(), [CameraCalib(...), ...])
+    out = tracker.step(t, Measurements(...), ego_samples)
+
+The library `libpodtrack.so` is built by SCons (host + device builds), or standalone with `make` in this directory; the
+`PODTRACK_LIB` environment variable names an explicit path.  Importing this module without a built library raises
+`NativeTrackerUnavailable` (an ImportError) with the build instructions.
+"""
+import ctypes as C
+import math
+import os
+from pathlib import Path
+
+import numpy as np
+
+from ..ego import EgoSample  # noqa: F401
+from ..pod_tracker import kp_box  # noqa: F401
+from ..types import (CameraCalib, Health, LaneBoundaryOut, SideZoneOut, TrackerConfig, TrackerOutput, TrackOut)
+
+MAX_CAMERAS, MAX_TRACKS, MAX_STATIONS, MAX_CLASSES, MAX_STATS = 8, 128, 256, 8, 48
+NAME_LEN, REASON_LEN = 32, 96
+KEYS, EKEYS = ('L2', 'L1', 'R1', 'R2'), ('EL', 'ER')
+STATE_NAMES = ('tentative', 'confirmed', 'coasting')
+ZONE_STATES = ('occupied', 'free', 'unknown')
+KNOWN_VAR = 0.3 ** 2
+
+
+class NativeTrackerUnavailable(ImportError):
+  pass
+
+
+def _find_lib():
+  cands = []
+  if os.environ.get('PODTRACK_LIB'):
+    cands.append(Path(os.environ['PODTRACK_LIB']))
+  here = Path(__file__).parent
+  cands += [here / 'libpodtrack.so', here / 'build' / 'libpodtrack.so']
+  for c in cands:
+    if c.is_file():
+      return c
+  raise NativeTrackerUnavailable(
+    'libpodtrack.so not found (looked in ' + ', '.join(str(c) for c in cands) + '). Build it with `scons openpilot/starpilot/sidepod/track/native/'
+    'libpodtrack.so` (or `./dev python` which builds the host runtime), or standalone: `make -C ' + str(here) + '`; PODTRACK_LIB overrides the path.')
+
+
+# ======================================================================== ctypes mirror of podtrack.h
+D = C.c_double
+I = C.c_int
+
+
+class Params(C.Structure):
+  _fields_ = [('HIGH', D), ('LOW', D), ('GATE_D2', D), ('GATE_D2_LOW', D), ('GATE_COAST', D), ('BIAS_STATE', I), ('BIAS_AS_WHITE', I),
+              ('V0_EGO_FRAC', D), ('SIG_V0', D * 2), ('Q_OBS', D), ('IOU_RESCUE', D), ('IOU_W', D), ('ACC_GATE', D), ('N_CONFIRM', I),
+              ('N_CONFIRM_VEH', I), ('N_CONFIRM_VEH_BELOW', D), ('TENT_MAX_MISS', I), ('P_INIT', D), ('P_HIT', D), ('P_DELETE', D),
+              ('P_OUTPUT', D), ('n_tau_inview', I), ('TAU_INVIEW', (D * 2) * 4), ('TAU_OCCLUDED', D), ('TAU_BESIDE', D), ('TAU_OUTVIEW', D),
+              ('BESIDE', D * 3), ('MAX_RANGE', D), ('SIG_DELETE_ABS', D), ('SIG_DELETE_REL', D), ('DUP_D2', D), ('MERGE_D2', D),
+              ('MERGE_N', I), ('POS_FLOOR', D), ('OUT_POS_FLOOR', D), ('OUT_VEL_SCALE', D)]
+
+
+class RectKFConfig(C.Structure):
+  _fields_ = [('fixed_size', I), ('no_dh', I), ('sig_scale', D), ('size_anchor', D)]
+
+
+class RectTrackerConfig(C.Structure):
+  _fields_ = [('v0_abs', I), ('assoc_rect', I), ('kp_gate', D), ('kp_w', D), ('line2', I), ('pre_m', D), ('pre_rel', D), ('slave', I),
+              ('kp_fallback', I), ('longveh', I), ('long_share', D), ('long_extent', D), ('long_n', I), ('dedup_guard', I), ('rect', RectKFConfig)]
+
+
+class LaneConfig(C.Structure):
+  _fields_ = [('r_max', D), ('sig0', D), ('sig_r', D), ('gate', D), ('edge_gate', D), ('edge_min', D), ('edge_max', D), ('min_score', D),
+              ('band_top', D), ('spacing', D), ('carry_info', I), ('confirm', I), ('q_miss', D), ('lane_max_gap', D), ('lane_max_extrap', D),
+              ('edge_max_gap', D), ('edge_max_extrap', D), ('edges', I), ('c1', I), ('c1_sig_deg', D), ('c1_gate_deg', D), ('c1_max_r', D),
+              ('comma_pmin', D), ('comma_xmin', D), ('comma_cam_x', D), ('comma_p1', D)]
+
+
+class ZoneConfig(C.Structure):
+  _fields_ = [('ego_front', D), ('ego_rear', D), ('ego_half_width', D), ('lat_min', D), ('lat_max', D), ('bsz_behind', D), ('p_on', D),
+              ('hold_s', D), ('hold_tol_s', D), ('warmup_s', D), ('scale', D)]
+
+
+class Config(C.Structure):
+  _fields_ = [('params', Params), ('rect', RectTrackerConfig), ('lane', LaneConfig), ('zone', ZoneConfig), ('plane_enabled', I),
+              ('plane_imu', I), ('plane_scene', I), ('kconf', D), ('use_rect_img', I), ('min_score', D), ('imu_window_s', D),
+              ('has_frame_dt', I), ('frame_dt', D), ('view_max_age_s', D)]
+
+
+class CamCalib(C.Structure):
+  _fields_ = [('name', C.c_char * NAME_LEN), ('K', D * 9), ('T_cam_to_vehicle', D * 12), ('width', I), ('height', I), ('has_plane', I),
+              ('plane_n', D * 3), ('plane_h', D), ('has_ego_mask_row', I), ('ego_mask_row', D)]
+
+
+class Detection(C.Structure):
+  _fields_ = [('cls', I), ('score', D), ('kp', D * 15), ('has_box', I), ('box', D * 4)]
+
+
+class LaneLine(C.Structure):
+  _fields_ = [('kind', I), ('score', D), ('n_pts', I), ('pts', C.POINTER(D))]
+
+
+class CameraFrame(C.Structure):
+  _fields_ = [('cam', I), ('t', D), ('n_det', I), ('det', C.POINTER(Detection)), ('n_lane', I), ('lanes', C.POINTER(LaneLine)),
+              ('has_gravity', I), ('gravity_cam', D * 3), ('has_T', I), ('T_cam_to_vehicle', D * 12), ('has_noise', I),
+              ('imu_omega_noise', D * 2)]
+
+
+class CommaLanes(C.Structure):
+  _fields_ = [('n_lines', I), ('n_pts', I * 4), ('x', C.POINTER(D) * 4), ('y', C.POINTER(D) * 4), ('prob', D * 4), ('std', D * 4)]
+
+
+class Measurements(C.Structure):
+  _fields_ = [('n_frames', I), ('frames', C.POINTER(CameraFrame)), ('has_comma', I), ('comma', CommaLanes), ('unknown_left', C.c_char_p),
+              ('unknown_right', C.c_char_p)]
+
+
+class EgoSampleC(C.Structure):
+  _fields_ = [('t', D), ('speed', D), ('yaw_rate', D), ('has_accel', I), ('accel', D), ('has_gyro', I), ('gyro', D * 3), ('has_pose', I),
+              ('pose', D * 3)]
+
+
+class TrackOutC(C.Structure):
+  _fields_ = [('id', I), ('cls', I), ('n_class_probs', I), ('class_ids', I * MAX_CLASSES), ('class_probs', D * MAX_CLASSES), ('state', I),
+              ('p_exist', D), ('x', D), ('y', D), ('heading', D), ('length', D), ('width', D), ('speed', D), ('cov', D * 9), ('point', D * 4),
+              ('point_cov', D * 16), ('nearest', D * 2), ('has_rect', I), ('is_long', I), ('in_view', I), ('occluded', I), ('n_seen_by', I),
+              ('seen_by', I * MAX_CAMERAS), ('age', I), ('hits', I), ('miss', I), ('n_meas', I), ('has_yaw', I), ('yaw', D), ('t_update', D),
+              ('has_rect_state', I), ('rect', D * 7), ('rect_P', D * 9)]
+
+
+class AliveOutC(C.Structure):
+  _fields_ = [('id', I), ('state', I), ('cls', I), ('p_exist', D), ('x', D), ('y', D)]
+
+
+class BoundaryOutC(C.Structure):
+  _fields_ = [('n', I), ('y', D * MAX_STATIONS), ('var', D * MAX_STATIONS)]
+
+
+class ZoneOutC(C.Structure):
+  _fields_ = [('state', I), ('p_occupied', D), ('raw_on', I), ('on_hold', I), ('n_ids', I), ('ids', I * MAX_TRACKS), ('has_reason', I),
+              ('unknown_reason', C.c_char * REASON_LEN), ('lane_mode_rect', I), ('lane_occupied', I), ('has_strip', I), ('strip', (D * 3) * 4)]
+
+
+class HealthOutC(C.Structure):
+  _fields_ = [('t', D), ('cycle', I), ('n_tracks_alive', I), ('n_tracks_published', I), ('n_frames', I), ('n_camera_age', I),
+              ('camera_age_cam', I * MAX_CAMERAS), ('camera_age_s', D * MAX_CAMERAS), ('ego_age_s', D), ('warmup', I), ('n_stats', I),
+              ('stat_name', (C.c_char * NAME_LEN) * MAX_STATS), ('stat_value', D * MAX_STATS), ('ref_raise_cases', I), ('dropped_dets', I),
+              ('dropped_tracks', I), ('dropped_other', I)]
+
+
+class OutputC(C.Structure):
+  _fields_ = [('t', D), ('n_tracks', I), ('tracks', TrackOutC * MAX_TRACKS), ('n_alive', I), ('alive', AliveOutC * MAX_TRACKS),
+              ('n_stations', I), ('stations', D * MAX_STATIONS), ('n_lanes', I), ('lanes', BoundaryOutC * 4), ('n_edges', I),
+              ('edges', BoundaryOutC * 2), ('zones', ZoneOutC * 2), ('health', HealthOutC)]
+
+
+_lib = None
+
+
+def lib():
+  global _lib
+  if _lib is None:
+    L = C.CDLL(str(_find_lib()))
+    L.pt_config_default.argtypes = [C.POINTER(Config)]
+    L.pt_calib_finish.argtypes = [C.POINTER(CamCalib)]
+    L.pt_create.argtypes = [C.POINTER(Config), C.POINTER(CamCalib), I]
+    L.pt_create.restype = C.c_void_p
+    L.pt_destroy.argtypes = [C.c_void_p]
+    L.pt_reset.argtypes = [C.c_void_p]
+    L.pt_step.argtypes = [C.c_void_p, D, C.POINTER(Measurements), C.POINTER(EgoSampleC), I, C.POINTER(C.POINTER(OutputC))]
+    L.pt_version.restype = C.c_char_p
+    L.pt_last_error.argtypes = [C.c_void_p]
+    L.pt_last_error.restype = C.c_char_p
+    L.pt_sizeof.argtypes = [I]
+    for which, st in enumerate((Config, CamCalib, Detection, CameraFrame, EgoSampleC, OutputC)):
+      if L.pt_sizeof(which) != C.sizeof(st):
+        raise NativeTrackerUnavailable(f'ABI mismatch: sizeof #{which} native {L.pt_sizeof(which)} != binding {C.sizeof(st)} (rebuild the library)')
+    _lib = L
+  return _lib
+
+
+def version():
+  return lib().pt_version().decode()
+
+
+# ======================================================================== configuration
+def _fill(dst, src, names):
+  for n in names:
+    v = getattr(src, n)
+    cur = getattr(dst, n)
+    setattr(dst, n, int(v) if isinstance(cur, int) else float(v))
+
+
+def make_config(cfg):
+  """TrackerConfig -> pt_config."""
+  c = Config()
+  lib().pt_config_default(C.byref(c))
+  p = cfg.params
+  for f, _ in Params._fields_:
+    if f in ('SIG_V0', 'TAU_INVIEW', 'BESIDE', 'n_tau_inview', 'N_CONFIRM_VEH'):
+      continue
+    setattr(c.params, f, type(getattr(c.params, f))(getattr(p, f)))
+  for i in range(2):
+    c.params.SIG_V0[i] = float(p.SIG_V0[i])
+  for i in range(3):
+    c.params.BESIDE[i] = float(p.BESIDE[i])
+  if not 1 <= len(p.TAU_INVIEW) <= 4:
+    raise ValueError('TAU_INVIEW needs 1..4 entries')
+  c.params.n_tau_inview = len(p.TAU_INVIEW)
+  for i, (a, b) in enumerate(p.TAU_INVIEW):
+    c.params.TAU_INVIEW[i][0], c.params.TAU_INVIEW[i][1] = float(a), float(b)
+  c.params.N_CONFIRM_VEH = -1 if p.N_CONFIRM_VEH is None else int(p.N_CONFIRM_VEH)
+  r = cfg.rect
+  if r.v0 not in ('abs', 'old') or r.assoc not in ('rect', 'point'):
+    raise ValueError(f'unsupported rect config v0={r.v0!r} assoc={r.assoc!r}')
+  c.rect.v0_abs, c.rect.assoc_rect = int(r.v0 == 'abs'), int(r.assoc == 'rect')
+  for f in ('kp_gate', 'kp_w', 'line2', 'pre_m', 'pre_rel', 'slave', 'kp_fallback', 'longveh', 'long_share', 'long_extent', 'long_n', 'dedup_guard'):
+    setattr(c.rect, f, type(getattr(c.rect, f))(getattr(r, f)))
+  for f in ('fixed_size', 'no_dh', 'sig_scale', 'size_anchor'):
+    setattr(c.rect.rect, f, type(getattr(c.rect.rect, f))(getattr(r.rect, f)))
+  ln = cfg.lane
+  if ln.carry not in ('info', 'linear'):
+    raise ValueError(f'unsupported lane carry {ln.carry!r}')
+  for f, _ in LaneConfig._fields_:
+    if f == 'carry_info':
+      c.lane.carry_info = int(ln.carry == 'info')
+    else:
+      setattr(c.lane, f, type(getattr(c.lane, f))(getattr(ln, f)))
+  for f, _ in ZoneConfig._fields_:
+    setattr(c.zone, f, float(getattr(cfg.zone, f)))
+  mode = cfg.plane_mode or ''
+  c.plane_enabled, c.plane_imu, c.plane_scene = int(bool(mode)), int('imu' in mode), int('scene' in mode)
+  c.kconf, c.use_rect_img, c.min_score, c.imu_window_s = float(cfg.kconf), int(cfg.use_rect_img), float(cfg.min_score), float(cfg.imu_window_s)
+  c.has_frame_dt, c.frame_dt = int(cfg.frame_dt is not None), float(cfg.frame_dt or 0.0)
+  c.view_max_age_s = float(cfg.view_max_age_s)
+  return c
+
+
+def make_calib(cal):
+  c = CamCalib()
+  c.name = cal.name.encode()[:NAME_LEN - 1]
+  c.K[:] = np.asarray(cal.K, float).ravel()
+  c.T_cam_to_vehicle[:] = np.asarray(cal.T_cam_to_vehicle, float).ravel()
+  c.width, c.height = int(cal.width), int(cal.height)
+  c.has_plane = 1
+  c.plane_n[:] = np.asarray(cal.plane_n, float).ravel()
+  c.plane_h = float(cal.plane_h)
+  c.has_ego_mask_row = int(cal.ego_mask_row is not None)
+  c.ego_mask_row = 0.0 if cal.ego_mask_row is None else float(cal.ego_mask_row)
+  return c
+
+
+# ======================================================================== the tracker
+class NativePodTracker:
+  """same interface and outputs as `PodTracker`, run by the C++ core."""
+
+  def __init__(self, config=None, calib=()):
+    self.cfg = config or TrackerConfig()
+    self.cams = {c.name: c for c in calib}          # same de-duplication as PodTracker
+    self._names = list(self.cams)
+    self._index = {n: i for i, n in enumerate(self._names)}
+    self._cfg_c = make_config(self.cfg)
+    arr = (CamCalib * max(1, len(self._names)))()
+    for i, n in enumerate(self._names):
+      arr[i] = make_calib(self.cams[n])
+    L = lib()
+    self._h = L.pt_create(C.byref(self._cfg_c), arr, len(self._names))
+    if not self._h:
+      raise RuntimeError('pt_create failed: ' + (L.pt_last_error(None) or b'').decode())
+    self._sub = int(round(4.0 / self.cfg.lane.spacing))
+    self.raise_cases = 0                             # published point tracks for which the Python reference would raise (diagnostic)
+
+  def __del__(self):
+    h, self._h = getattr(self, '_h', None), None
+    if h and _lib is not None:
+      _lib.pt_destroy(h)
+
+  def reset(self):
+    if lib().pt_reset(self._h) != 0:
+      raise RuntimeError(lib().pt_last_error(self._h).decode())
+
+  # ------------------------------------------------------------ marshalling
+  def _marshal(self, meas, ego):
+    keep = []                                        # buffers that must outlive the call
+    nf = len(meas.frames)
+    frames = (CameraFrame * max(1, nf))()
+    for i, f in enumerate(meas.frames):
+      cf = frames[i]
+      cf.cam = self._index.get(f.cam, -1)
+      cf.t = float(f.t)
+      dets = (Detection * max(1, len(f.detections)))()
+      for j, d in enumerate(f.detections):
+        dd = dets[j]
+        dd.cls, dd.score = int(d.cls), float(d.score)
+        dd.kp[:] = np.asarray(d.kp, float).ravel()
+        if d.box is not None:
+          dd.has_box = 1
+          dd.box[:] = [float(v) for v in d.box]
+      keep.append(dets)
+      cf.n_det, cf.det = len(f.detections), C.cast(dets, C.POINTER(Detection))
+      if f.lanes is None:
+        cf.n_lane = -1
+      else:
+        lines = (LaneLine * max(1, len(f.lanes)))()
+        for j, ln in enumerate(f.lanes):
+          pts = np.ascontiguousarray(ln.pts, dtype=np.float64).reshape(-1, 2)
+          keep.append(pts)
+          lines[j].kind, lines[j].score, lines[j].n_pts = int(ln.kind), float(ln.score), len(pts)
+          lines[j].pts = pts.ctypes.data_as(C.POINTER(D))
+        keep.append(lines)
+        cf.n_lane, cf.lanes = len(f.lanes), C.cast(lines, C.POINTER(LaneLine))
+      if f.gravity_cam is not None:
+        cf.has_gravity = 1
+        cf.gravity_cam[:] = np.asarray(f.gravity_cam, float).ravel()
+      if f.T_cam_to_vehicle is not None:
+        cf.has_T = 1
+        cf.T_cam_to_vehicle[:] = np.asarray(f.T_cam_to_vehicle, float).ravel()
+      if f.imu_omega_noise is not None:
+        cf.has_noise = 1
+        cf.imu_omega_noise[:] = np.asarray(f.imu_omega_noise, float).ravel()
+    keep.append(frames)
+    m = Measurements()
+    m.n_frames, m.frames = nf, C.cast(frames, C.POINTER(CameraFrame))
+    if meas.comma_lanes is not None:
+      cl = meas.comma_lanes
+      m.has_comma = 1
+      n = min(len(cl.lane_lines), len(cl.probs), len(cl.stds), 4)
+      m.comma.n_lines = n
+      for k in range(n):
+        x = np.ascontiguousarray(cl.lane_lines[k]['x'], dtype=np.float64)
+        y = np.ascontiguousarray(cl.lane_lines[k]['y'], dtype=np.float64)
+        if len(x) != len(y):
+          raise ValueError('comma lane line: x and y differ in length')
+        keep += [x, y]
+        m.comma.n_pts[k] = len(x)
+        m.comma.x[k] = x.ctypes.data_as(C.POINTER(D))
+        m.comma.y[k] = y.ctypes.data_as(C.POINTER(D))
+        m.comma.prob[k], m.comma.std[k] = float(cl.probs[k]), float(cl.stds[k])
+    ul, ur = meas.unknown.get('left'), meas.unknown.get('right')
+    m.unknown_left = None if ul is None else ul.encode()
+    m.unknown_right = None if ur is None else ur.encode()
+    es = (EgoSampleC * max(1, len(ego)))()
+    for i, s in enumerate(ego):
+      e = es[i]
+      e.t, e.speed, e.yaw_rate = float(s.t), float(s.speed), float(s.yaw_rate)
+      if s.accel is not None:
+        e.has_accel, e.accel = 1, float(s.accel)
+      if s.gyro is not None:
+        e.has_gyro = 1
+        e.gyro[:] = [float(v) for v in s.gyro]
+      if s.pose is not None:
+        e.has_pose = 1
+        e.pose[:] = [float(v) for v in s.pose]
+    return m, es, keep
+
+  def step(self, t, meas, ego):
+    m, es, keep = self._marshal(meas, list(ego))
+    out = C.POINTER(OutputC)()
+    L = lib()
+    rc = L.pt_step(self._h, float(t), C.byref(m), es, len(ego), C.byref(out))
+    if rc != 0:
+      raise RuntimeError(f'pt_step failed ({rc}): ' + (L.pt_last_error(self._h) or b'').decode())
+    del keep
+    return self._convert(out.contents, float(t))
+
+  # ------------------------------------------------------------ output conversion
+  def _convert(self, O, t):
+    cam_names = self._names
+    outs, tracks = [], []
+    for i in range(O.n_tracks):
+      o = O.tracks[i]
+      state = STATE_NAMES[o.state]
+      rect = np.array(o.rect) if o.has_rect_state else None
+      rect_P = np.array(o.rect_P).reshape(3, 3) if o.has_rect_state else None
+      P4 = np.array(o.point_cov).reshape(4, 4)
+      outs.append(dict(id=o.id, cls=o.cls, x=np.array(o.point), yaw=float(o.yaw) if o.has_yaw else None, state=state, age=o.age,
+                       p_exist=o.p_exist, rect=rect, rect_P=rect_P, P2=P4[:2, :2].copy(), long=bool(o.is_long)))
+      tracks.append(TrackOut(
+        id=o.id, cls=o.cls, class_probs={o.class_ids[k]: o.class_probs[k] for k in range(o.n_class_probs)}, state=state, p_exist=o.p_exist,
+        x=o.x, y=o.y, heading=o.heading, length=o.length, width=o.width, speed=o.speed, cov=np.array(o.cov).reshape(3, 3), point=np.array(o.point),
+        point_cov=P4, nearest=(o.nearest[0], o.nearest[1]), has_rect=bool(o.has_rect), long=bool(o.is_long), in_view=bool(o.in_view),
+        occluded=bool(o.occluded), seen_by=tuple(cam_names[o.seen_by[k]] for k in range(o.n_seen_by)), age=o.age, hits=o.hits, miss=o.miss,
+        n_meas=o.n_meas, yaw=float(o.yaw) if o.has_yaw else None))
+    alive = [(a.id, STATE_NAMES[a.state], a.p_exist, a.x, a.y, a.cls) for a in (O.alive[i] for i in range(O.n_alive))]
+    ns = O.n_stations
+    xs = np.array(O.stations[:ns])
+    lanes = [self._boundary(O.lanes[k], xs, key) for k, key in enumerate(KEYS)]
+    edges = [self._boundary(O.edges[k], xs, key) for k, key in enumerate(EKEYS)] if O.n_edges else []
+    sub = self._sub
+    snap = dict(y={k.key: k.y[::sub].astype(np.float32) for k in lanes}, var={k.key: k.var[::sub].astype(np.float32) for k in lanes})
+    esnap = dict(y={k.key: k.y[::sub].astype(np.float32) for k in edges}, var={k.key: k.var[::sub].astype(np.float32) for k in edges}) if edges else None
+    zones, lz, zraw = {}, {}, {}
+    for zi, (sd, name) in enumerate(((1, 'left'), (-1, 'right'))):
+      z = O.zones[zi]
+      reason = z.unknown_reason.decode() if False else bytes(z.unknown_reason).split(b'\0')[0].decode() if z.has_reason else None
+      ids = tuple(z.ids[k] for k in range(z.n_ids))
+      zraw[sd] = dict(state=ZONE_STATES[z.state], p=z.p_occupied, raw_on=bool(z.raw_on), on_hold=bool(z.on_hold), ids=list(ids), unknown_reason=reason)
+      lz[sd] = dict(mode='rect' if z.lane_mode_rect else 'lane', occ=bool(z.lane_occupied),
+                    strip=np.array(z.strip) if z.has_strip else None)
+      zones[name] = SideZoneOut(side=name, state=ZONE_STATES[z.state], p_occupied=z.p_occupied, raw_on=bool(z.raw_on), occupying_ids=ids,
+                                unknown_reason=reason, lane_mode=lz[sd]['mode'], lane_occupied=lz[sd]['occ'])
+    H = O.health
+    stats = {H.stat_name[k].value.decode(): H.stat_value[k] for k in range(H.n_stats)}
+    health = Health(t=t, cycle=H.cycle, n_tracks_alive=H.n_tracks_alive, n_tracks_published=H.n_tracks_published, n_frames=H.n_frames,
+                    camera_age_s={cam_names[H.camera_age_cam[k]]: H.camera_age_s[k] for k in range(H.n_camera_age)}, ego_age_s=H.ego_age_s,
+                    warmup=bool(H.warmup), stats=stats)
+    self.raise_cases += H.ref_raise_cases
+    return TrackerOutput(t=t, tracks=tracks, lanes=lanes, edges=edges, zones=zones, health=health,
+                         debug=dict(outs=outs, alive=alive, lane=snap, edge=esnap, lzone=lz, zone=zraw,
+                                    native=dict(ref_raise_cases=H.ref_raise_cases, dropped_dets=H.dropped_dets, dropped_tracks=H.dropped_tracks,
+                                                dropped_other=H.dropped_other)))
+
+  @staticmethod
+  def _boundary(b, xs, key):
+    y, var = np.array(b.y[:b.n]), np.array(b.var[:b.n])
+    return LaneBoundaryOut(key=key, x=xs.copy(), y=y, var=var, known=var < KNOWN_VAR)
+
+
+__all__ = ['NativePodTracker', 'NativeTrackerUnavailable', 'make_config', 'version']
