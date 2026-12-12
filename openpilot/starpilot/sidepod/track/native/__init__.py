@@ -155,9 +155,8 @@ class OutputC(C.Structure):
 
 
 ABI_VERSION = 1       # PT_ABI_VERSION of podtrack.h this binding was written against
-# pt_sizeof(which) order.  0..5 are exported by the library today; 6..9 are answered -1 (unknown) by a library that does not export
-# them yet and are then skipped here (TrackOut is also covered by OutputC, which embeds it; the header-vs-binding check of
-# tests/test_track_native_abi.py covers all ten).
+# pt_sizeof(which) order, all ten exported by the library (0..5 since 1.0.0, 6..9 additive, no ABI_VERSION bump).  A library that answers -1
+# (an older build) for 6..9 is rejected as stale; tests/test_track_native_abi.py checks header-vs-binding for all ten at compile time.
 ABI_STRUCTS = ('Config', 'CamCalib', 'Detection', 'CameraFrame', 'EgoSampleC', 'OutputC', 'LaneLine', 'CommaLanes', 'Measurements', 'TrackOutC')
 _lib = None
 
@@ -182,7 +181,7 @@ def lib():
       raise NativeTrackerUnavailable(f'ABI mismatch: pt_abi_version native {L.pt_abi_version()} != binding {ABI_VERSION} (rebuild the library)')
     for which, name in enumerate(ABI_STRUCTS):
       size = L.pt_sizeof(which)
-      if size >= 0 and size != C.sizeof(globals()[name]):
+      if size != C.sizeof(globals()[name]):             # -1 (unknown number: a library older than the ten-struct export) is a mismatch too
         raise NativeTrackerUnavailable(f'ABI mismatch: sizeof {name} (#{which}) native {size} != binding {C.sizeof(globals()[name])} (rebuild the library)')
     _lib = L
   return _lib

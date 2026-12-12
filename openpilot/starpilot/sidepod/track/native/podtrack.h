@@ -288,7 +288,10 @@ PT_API const char* pt_version(void);
 PT_API int pt_abi_version(void);
 PT_API const char* pt_last_error(const pt_tracker* tr);  /* tr == NULL: error of the last failed pt_create */
 /* sizeof() of the public structs, so a binding can check its layout */
-PT_API int pt_sizeof(int which);       /* 0 pt_config 1 pt_camera_calib 2 pt_detection 3 pt_camera_frame 4 pt_ego_sample 5 pt_output */
+/* which: 0 pt_config 1 pt_camera_calib 2 pt_detection 3 pt_camera_frame 4 pt_ego_sample 5 pt_output
+   6 pt_lane_line 7 pt_comma_lanes 8 pt_measurements 9 pt_track_out; -1 for an unknown number.  Cases 6..9 were added without an
+   ABI change (additive: older bindings never ask for them), so PT_ABI_VERSION stays 1. */
+PT_API int pt_sizeof(int which);
 PT_API void pt_lane_station_names(char names[6][4]); /* L2 L1 R1 R2 EL ER */
 
 #ifdef __cplusplus

@@ -164,6 +164,10 @@ PT_API int pt_sizeof(int which) {
     case 3: return static_cast<int>(sizeof(pt_camera_frame));
     case 4: return static_cast<int>(sizeof(pt_ego_sample));
     case 5: return static_cast<int>(sizeof(pt_output));
+    case 6: return static_cast<int>(sizeof(pt_lane_line));
+    case 7: return static_cast<int>(sizeof(pt_comma_lanes));
+    case 8: return static_cast<int>(sizeof(pt_measurements));
+    case 9: return static_cast<int>(sizeof(pt_track_out));
     default: return -1;
   }
 }
