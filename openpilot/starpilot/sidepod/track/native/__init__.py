@@ -154,6 +154,11 @@ class OutputC(C.Structure):
               ('edges', BoundaryOutC * 2), ('zones', ZoneOutC * 2), ('health', HealthOutC)]
 
 
+ABI_VERSION = 1       # PT_ABI_VERSION of podtrack.h this binding was written against
+# pt_sizeof(which) order.  0..5 are exported by the library today; 6..9 are answered -1 (unknown) by a library that does not export
+# them yet and are then skipped here (TrackOut is also covered by OutputC, which embeds it; the header-vs-binding check of
+# tests/test_track_native_abi.py covers all ten).
+ABI_STRUCTS = ('Config', 'CamCalib', 'Detection', 'CameraFrame', 'EgoSampleC', 'OutputC', 'LaneLine', 'CommaLanes', 'Measurements', 'TrackOutC')
 _lib = None
 
 
@@ -172,9 +177,13 @@ def lib():
     L.pt_last_error.argtypes = [C.c_void_p]
     L.pt_last_error.restype = C.c_char_p
     L.pt_sizeof.argtypes = [I]
-    for which, st in enumerate((Config, CamCalib, Detection, CameraFrame, EgoSampleC, OutputC)):
-      if L.pt_sizeof(which) != C.sizeof(st):
-        raise NativeTrackerUnavailable(f'ABI mismatch: sizeof #{which} native {L.pt_sizeof(which)} != binding {C.sizeof(st)} (rebuild the library)')
+    L.pt_abi_version.restype = I
+    if L.pt_abi_version() != ABI_VERSION:       # a stale library: the factory falls back to the Python core and health says so
+      raise NativeTrackerUnavailable(f'ABI mismatch: pt_abi_version native {L.pt_abi_version()} != binding {ABI_VERSION} (rebuild the library)')
+    for which, name in enumerate(ABI_STRUCTS):
+      size = L.pt_sizeof(which)
+      if size >= 0 and size != C.sizeof(globals()[name]):
+        raise NativeTrackerUnavailable(f'ABI mismatch: sizeof {name} (#{which}) native {size} != binding {C.sizeof(globals()[name])} (rebuild the library)')
     _lib = L
   return _lib
 
@@ -392,7 +401,7 @@ class NativePodTracker:
     zones, lz, zraw = {}, {}, {}
     for zi, (sd, name) in enumerate(((1, 'left'), (-1, 'right'))):
       z = O.zones[zi]
-      reason = z.unknown_reason.decode() if False else bytes(z.unknown_reason).split(b'\0')[0].decode() if z.has_reason else None
+      reason = bytes(z.unknown_reason).split(b'\0')[0].decode() if z.has_reason else None
       ids = tuple(z.ids[k] for k in range(z.n_ids))
       zraw[sd] = dict(state=ZONE_STATES[z.state], p=z.p_occupied, raw_on=bool(z.raw_on), on_hold=bool(z.on_hold), ids=list(ids), unknown_reason=reason)
       lz[sd] = dict(mode='rect' if z.lane_mode_rect else 'lane', occ=bool(z.lane_occupied),
