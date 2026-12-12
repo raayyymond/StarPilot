@@ -1,0 +1,16 @@
+{
+  "generic": {
+    "frontEdgeFromFrontAxleM": 0.90, "frontEdgeStdM": 0.12,
+    "rearEdgeFromRearAxleM": 1.05, "rearEdgeStdM": 0.15,
+    "bodyWidthAtPodM": 1.84, "bodyWidthStdM": 0.12,
+    "source": "assumed (POD_CALIBRATION_DESIGN.md 3.6)",
+    "version": 1
+  },
+  "TO_FILL_OWNER_CAR_FINGERPRINT": {
+    "frontEdgeFromFrontAxleM": null,
+    "rearEdgeFromRearAxleM": null,
+    "bodyWidthAtPodM": null,
+    "source": "to fill",
+    "version": 1
+  }
+}
