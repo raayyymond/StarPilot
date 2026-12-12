@@ -1,0 +1,13 @@
+{
+  "msg": "BW_DATA",
+  "msg_type": 19,
+  "seq": 6,
+  "t_tx_ns": 13,
+  "pad": 0,
+  "payload": {
+    "struct_version": 1,
+    "reserved": 0,
+    "chunk_index": 9,
+    "data_hex": "ffeeddccbbaa99887766554433221100"
+  }
+}

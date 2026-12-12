@@ -1,0 +1,14 @@
+{
+  "msg": "ACK",
+  "msg_type": 4,
+  "seq": 7,
+  "t_tx_ns": 2000000000,
+  "pad": 0,
+  "payload": {
+    "struct_version": 1,
+    "acked_type": 288,
+    "acked_seq": 12,
+    "status": 4,
+    "reserved": 0
+  }
+}

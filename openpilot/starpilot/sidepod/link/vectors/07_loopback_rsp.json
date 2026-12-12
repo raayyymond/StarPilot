@@ -1,0 +1,10 @@
+{
+  "msg": "LOOPBACK_RSP",
+  "msg_type": 17,
+  "seq": 4,
+  "t_tx_ns": 11,
+  "pad": 0,
+  "payload": {
+    "data_hex": "00010203"
+  }
+}

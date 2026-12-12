@@ -1,0 +1,41 @@
+{
+  "msg": "LANE",
+  "msg_type": 529,
+  "seq": 32,
+  "t_tx_ns": 4000200000,
+  "pad": 1,
+  "payload": {
+    "struct_version": 1,
+    "cam": 0,
+    "record_size": 8,
+    "count": 3,
+    "flags": 1,
+    "frame_id": 123456,
+    "model_id": 3735928559,
+    "t_sof_ns": 3999000000,
+    "t_done_ns": 4000050000,
+    "lines": [
+      {
+        "kind": 0,
+        "flags": 0,
+        "n_pts": 3,
+        "score": 0.9375,
+        "points": [100.0, 1000.0, 120.5, 900.5, 141.0, 801.0]
+      },
+      {
+        "kind": 1,
+        "flags": 2,
+        "n_pts": 2,
+        "score": 0.5,
+        "points": [300.25, 1070.0, 310.75, 960.0]
+      },
+      {
+        "kind": 0,
+        "flags": 0,
+        "n_pts": 0,
+        "score": 0.25,
+        "points": []
+      }
+    ]
+  }
+}

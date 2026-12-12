@@ -1,0 +1,15 @@
+{
+  "msg": "BW_START",
+  "msg_type": 18,
+  "seq": 5,
+  "t_tx_ns": 12,
+  "pad": 0,
+  "payload": {
+    "struct_version": 1,
+    "direction": 1,
+    "pattern": 2,
+    "chunk_bytes": 1048576,
+    "chunk_count": 100,
+    "flags": 3
+  }
+}

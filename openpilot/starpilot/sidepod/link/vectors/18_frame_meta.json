@@ -1,0 +1,21 @@
+{
+  "msg": "FRAME_META",
+  "msg_type": 512,
+  "seq": 30,
+  "t_tx_ns": 4000000000,
+  "pad": 0,
+  "payload": {
+    "struct_version": 1,
+    "cam": 1,
+    "flags": 10,
+    "frame_id": 123456,
+    "t_sof_ns": 3999000000,
+    "t_isp_ns": 3999900000,
+    "exposure_us": 8000,
+    "gain_q8": 512,
+    "reserved0": 0,
+    "width": 1920,
+    "height": 1080,
+    "reserved1": 0
+  }
+}

@@ -1,0 +1,129 @@
+{
+  "msg": "HELLO",
+  "msg_type": 1,
+  "seq": 0,
+  "t_tx_ns": 1000000000,
+  "pad": 0,
+  "payload": {
+    "struct_version": 1,
+    "role": 1,
+    "proto_version": 2,
+    "session_id": 3405691582,
+    "tlvs": [
+      {
+        "tag": 1,
+        "name": "NAME",
+        "text": "pppilot side pod"
+      },
+      {
+        "tag": 2,
+        "name": "SW_VERSION",
+        "text": "podd 0.1.0"
+      },
+      {
+        "tag": 3,
+        "name": "FEATURES",
+        "value": {
+          "features": 3711
+        }
+      },
+      {
+        "tag": 4,
+        "name": "MAX_PAYLOAD",
+        "value": {
+          "rt": 16384,
+          "bulk": 1048576
+        }
+      },
+      {
+        "tag": 5,
+        "name": "USB_SPEED",
+        "value": {
+          "usb_speed": 3
+        }
+      },
+      {
+        "tag": 8,
+        "name": "PROTO_MINOR",
+        "value": {
+          "proto_minor": 0
+        }
+      },
+      {
+        "tag": 9,
+        "name": "SERIAL",
+        "text": "0123456789abcdef"
+      },
+      {
+        "tag": 10,
+        "name": "HW",
+        "value": {
+          "hw_rev": 1,
+          "reserved": "000000",
+          "boot_count": 42,
+          "app_sha256_head": "0102030405060708"
+        }
+      },
+      {
+        "tag": 11,
+        "name": "SENSOR",
+        "value": {
+          "cam": 0,
+          "position": 0,
+          "width": 1920,
+          "height": 1080,
+          "fps": 20,
+          "line_time_ns": 14800,
+          "sof_to_row0_ns": 1500,
+          "rows_per_output_row_q8": 512,
+          "reserved": 0,
+          "name": "imx415"
+        }
+      },
+      {
+        "tag": 11,
+        "name": "SENSOR",
+        "value": {
+          "cam": 1,
+          "position": 1,
+          "width": 1920,
+          "height": 1080,
+          "fps": 20,
+          "line_time_ns": 14800,
+          "sof_to_row0_ns": 1600,
+          "rows_per_output_row_q8": 512,
+          "reserved": 0,
+          "name": "imx415"
+        }
+      },
+      {
+        "tag": 12,
+        "name": "MODEL",
+        "value": {
+          "kind": 0,
+          "reserved": 0,
+          "in_w": 832,
+          "in_h": 480,
+          "sha256_head": "a1a2a3a4a5a6a7a8",
+          "name": "detector.rknn"
+        }
+      },
+      {
+        "tag": 12,
+        "name": "MODEL",
+        "value": {
+          "kind": 1,
+          "reserved": 0,
+          "in_w": 512,
+          "in_h": 320,
+          "sha256_head": "b1b2b3b4b5b6b7b8",
+          "name": "lane.rknn"
+        }
+      },
+      {
+        "tag": 32767,
+        "hex": "deadbeef"
+      }
+    ]
+  }
+}

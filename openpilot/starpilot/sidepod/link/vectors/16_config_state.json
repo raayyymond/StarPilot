@@ -1,0 +1,43 @@
+{
+  "msg": "CONFIG_STATE",
+  "msg_type": 257,
+  "seq": 21,
+  "t_tx_ns": 3000000100,
+  "pad": 0,
+  "payload": {
+    "struct_version": 1,
+    "status": 2,
+    "bad_offset": 28,
+    "state": 3,
+    "reserved": 0,
+    "applied_seq": 4,
+    "fault_bits": 32,
+    "effective": {
+      "struct_version": 1,
+      "size": 64,
+      "config_seq": 4,
+      "mode": 1,
+      "streams": 15,
+      "ml_cam_mask": 3,
+      "ml_every": 2,
+      "cam_fps": 20,
+      "video_codec": 2,
+      "video_rc": 1,
+      "det_dedup": 1,
+      "video_kbps": [4000, 4000],
+      "video_gop": 20,
+      "lane_max_pts": 512,
+      "det_conf": 0.25,
+      "det_max": 32,
+      "imu_gyro_fs": 2,
+      "imu_accel_fs": 2,
+      "flicker": 0,
+      "imu_odr_hz": 240,
+      "imu_batch_ms": 10,
+      "exposure_max_us": 0,
+      "host_timeout_ms": 2000,
+      "side": 2,
+      "reserved": "00000000000000000000000000000000000000"
+    }
+  }
+}

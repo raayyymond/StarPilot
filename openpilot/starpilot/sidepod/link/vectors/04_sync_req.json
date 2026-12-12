@@ -1,0 +1,12 @@
+{
+  "msg": "SYNC_REQ",
+  "msg_type": 8,
+  "seq": 100,
+  "t_tx_ns": 123456789012,
+  "pad": 0,
+  "payload": {
+    "token": 16909060,
+    "reserved": 0,
+    "t1_ns": 123456789012
+  }
+}

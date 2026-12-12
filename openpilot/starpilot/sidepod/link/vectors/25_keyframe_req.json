@@ -1,0 +1,11 @@
+{
+  "msg": "KEYFRAME_REQ",
+  "msg_type": 769,
+  "seq": 23,
+  "t_tx_ns": 3000000300,
+  "pad": 0,
+  "payload": {
+    "cam_mask": 3,
+    "reserved": "000000"
+  }
+}

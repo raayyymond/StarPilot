@@ -1,0 +1,13 @@
+{
+  "msg": "BLOB_CHUNK",
+  "msg_type": 49,
+  "seq": 1,
+  "t_tx_ns": 16,
+  "pad": 0,
+  "payload": {
+    "struct_version": 1,
+    "reserved": 0,
+    "offset": 65536,
+    "data_hex": "4142434445464748"
+  }
+}

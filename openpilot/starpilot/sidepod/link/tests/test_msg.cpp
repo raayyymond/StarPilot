@@ -1,0 +1,404 @@
+// Unit tests: message builders / parsers and configuration validation (every field's limits).
+#include <math.h>
+
+#include <functional>
+#include <vector>
+
+#include "../msg.hpp"
+#include "test.hpp"
+
+using namespace pl;
+
+TEST(sync_exact_bytes) {
+    uint8_t b[64];
+    CHECK_EQ(build_sync_req(b, sizeof b, 0x01020304u, 0x1112131415161718ull), 16u);
+    const uint8_t want[16] = {4, 3, 2, 1, 0, 0, 0, 0, 0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11};
+    CHECK(memcmp(b, want, 16) == 0);
+    pl_sync_req rq;
+    CHECK(parse_sync_req(b, 16, &rq));
+    uint8_t r[64];
+    CHECK_EQ(build_sync_rsp(r, sizeof r, rq, 0x2122232425262728ull), 24u);
+    pl_sync_rsp rs;
+    CHECK(parse_sync_rsp(r, 24, &rs));
+    CHECK_EQ(rs.token, 0x01020304u);
+    CHECK_EQ(rs.t1_ns, 0x1112131415161718ull);
+    CHECK_EQ(rs.t2_ns, 0x2122232425262728ull);
+    CHECK(!parse_sync_rsp(r, 23, &rs));
+    CHECK_EQ(build_sync_req(b, 15, 1, 2), 0u);
+}
+
+TEST(hello_roundtrip_tlvs) {
+    HelloInfo h;
+    h.role = PL_ROLE_POD; h.session_id = 0xCAFEF00D;
+    strcpy(h.name, "pppilot side pod"); strcpy(h.sw, "podd 0.1"); strcpy(h.serial, "0123456789abcdef");
+    h.has_features = true; h.features = PL_FEAT_DET | PL_FEAT_LANE | PL_FEAT_H265 | PL_FEAT_IMU | PL_FEAT_INTR_RT;
+    h.has_max = true; h.max.rt = 16384; h.max.bulk = 1 << 20;
+    h.has_speed = true; h.usb_speed = 3; h.has_minor = true; h.proto_minor = 1;
+    h.has_hw = true; h.hw.hw_rev = 2; h.hw.boot_count = 17; memcpy(h.hw.app_sha256_head, "\x01\x02\x03\x04\x05\x06\x07\x08", 8);
+    h.n_sensors = 2;
+    for (unsigned i = 0; i < 2; i++) {
+        h.sensors[i].cam = static_cast<uint8_t>(i); h.sensors[i].position = static_cast<uint8_t>(i);
+        h.sensors[i].width = 1920; h.sensors[i].height = 1080; h.sensors[i].fps = 20;
+        h.sensors[i].line_time_ns = 14800; strcpy(h.sensors[i].name, "imx415");
+    }
+    h.n_models = 1; h.models[0].kind = 1; h.models[0].in_w = 512; h.models[0].in_h = 320; strcpy(h.models[0].name, "lane.rknn");
+    uint8_t buf[1024];
+    const size_t n = build_hello(buf, sizeof buf, h);
+    CHECK(n > 8);
+    HelloInfo g;
+    CHECK(parse_hello(buf, n, &g));
+    CHECK_EQ(g.role, PL_ROLE_POD);
+    CHECK_EQ(g.proto_version, 2);
+    CHECK_EQ(g.session_id, 0xCAFEF00Du);
+    CHECK(strcmp(g.name, h.name) == 0 && strcmp(g.sw, h.sw) == 0 && strcmp(g.serial, h.serial) == 0);
+    CHECK(g.has_features && g.features == h.features);
+    CHECK(g.has_max && g.max.rt == 16384 && g.max.bulk == (1u << 20));
+    CHECK(g.has_speed && g.usb_speed == 3 && g.has_minor && g.proto_minor == 1);
+    CHECK(g.has_hw && g.hw.boot_count == 17 && g.hw.app_sha256_head[7] == 8);
+    CHECK_EQ(g.n_sensors, 2);
+    CHECK_EQ(g.sensors[1].cam, 1);
+    CHECK(strcmp(g.sensors[0].name, "imx415") == 0);
+    CHECK_EQ(g.n_models, 1);
+    CHECK_EQ(g.models[0].in_w, 512);
+    // unknown TLVs are ignored and counted; a TLV running past the end is an error
+    std::vector<uint8_t> x(buf, buf + n);
+    const uint8_t unk[] = {0xFE, 0x7F, 3, 0, 9, 9, 9};
+    x.insert(x.end(), unk, unk + sizeof unk);
+    CHECK(parse_hello(x.data(), x.size(), &g));
+    CHECK_EQ(g.unknown_tlvs, 1);
+    x.push_back(1);  // dangling byte
+    CHECK(!parse_hello(x.data(), x.size(), &g));
+    CHECK(!parse_hello(buf, 7, &g));
+    CHECK_EQ(build_hello(buf, 30, h), 0u);  // too small
+}
+
+TEST(det_build_parse_and_record_stride) {
+    uint8_t buf[2000];
+    DetBuilder b(buf, sizeof buf, 1, 4242, 0xAABBCCDD, 1000, 2000);
+    for (int i = 0; i < 3; i++) {
+        pl_det d = {};
+        d.score = 0.9f - 0.1f * static_cast<float>(i); d.cls = static_cast<uint8_t>(i); d.anchor = static_cast<uint16_t>(100 + i);
+        for (int k = 0; k < 5; k++) { d.kp[k][0] = static_cast<float>(k); d.kp[k][1] = static_cast<float>(10 * k); d.kp[k][2] = 1.0f; }
+        CHECK(b.add(d));
+    }
+    const size_t n = b.finish();
+    CHECK_EQ(n, 32u + 3 * 68);
+    ListView v;
+    CHECK(parse_det(buf, n, &v));
+    CHECK_EQ(v.h.count, 3);
+    CHECK_EQ(v.h.record_size, 68);
+    CHECK_EQ(v.h.frame_id, 4242u);
+    CHECK_EQ(v.h.model_id, 0xAABBCCDDu);
+    CHECK_EQ(v.h.t_done_ns, 2000);
+    const pl_det d2 = det_at(v, 2);
+    CHECK_EQ(d2.cls, 2);
+    CHECK_EQ(d2.anchor, 102);
+    CHECK_EQ(d2.kp[4][1], 40.0f);
+    // a newer sender with 80-byte records: stride by record_size, ignore the tail
+    std::vector<uint8_t> big(32 + 2 * 80, 0);
+    pl_list_hdr h = {};
+    h.struct_version = 1; h.record_size = 80; h.count = 2;
+    memcpy(big.data(), &h, 32);
+    pl_det a = {}; a.score = 0.5f; a.cls = 3;
+    memcpy(big.data() + 32, &a, 68);
+    memset(big.data() + 32 + 68, 0xEE, 12);
+    a.score = 0.25f; a.cls = 4;
+    memcpy(big.data() + 32 + 80, &a, 68);
+    CHECK(parse_det(big.data(), big.size(), &v));
+    CHECK_EQ(det_at(v, 1).cls, 4);
+    CHECK_EQ(det_at(v, 1).score, 0.25f);
+    // an older sender with 60-byte records: zero-extended
+    big.assign(32 + 60, 0x11);
+    h.record_size = 60; h.count = 1;
+    memcpy(big.data(), &h, 32);
+    CHECK(parse_det(big.data(), big.size(), &v));
+    CHECK_EQ(det_at(v, 0).kp[4][1], 0.0f);
+    // count larger than the data is rejected
+    h.count = 5;
+    memcpy(big.data(), &h, 32);
+    CHECK(!parse_det(big.data(), big.size(), &v));
+    // buffer too small for a record
+    uint8_t tiny[100];
+    DetBuilder t(tiny, 90, 0, 1, 2, 3, 4);
+    pl_det d = {};
+    CHECK(t.add(d) == false);
+    CHECK_EQ(t.finish(), 0u);
+}
+
+TEST(lane_build_iterate) {
+    uint8_t buf[4000];
+    LaneBuilder b(buf, sizeof buf, 0, 9, 7, 100, 200, 1);
+    pl_lane_pt p1[3] = {{1, 2}, {3, 4}, {5, 6}}, p2[1] = {{7, 8}};
+    CHECK(b.add_line(PL_LANE_LANE, 0, 0.5f, p1, 3));
+    CHECK(b.add_line(PL_LANE_ROAD_EDGE, 2, 0.25f, p2, 1));
+    CHECK(b.add_line(PL_LANE_LANE, 0, 0.75f, nullptr, 0));
+    const size_t n = b.finish();
+    CHECK_EQ(n, 32u + 8 + 24 + 8 + 8 + 8);
+    ListView v;
+    CHECK(parse_list_hdr(buf, n, &v));
+    CHECK_EQ(v.h.record_size, 8);  // line_hdr_size
+    CHECK_EQ(v.h.count, 3);
+    CHECK_EQ(v.h.flags, 1);
+    LaneIter it(v);
+    pl_lane_line l;
+    const uint8_t* pts;
+    CHECK(it.next(&l, &pts));
+    CHECK_EQ(l.n_pts, 3);
+    CHECK_EQ(lane_pt(pts, 2).y, 6.0f);
+    CHECK(it.next(&l, &pts));
+    CHECK_EQ(l.kind, PL_LANE_ROAD_EDGE);
+    CHECK_EQ(lane_pt(pts, 0).x, 7.0f);
+    CHECK(it.next(&l, &pts));
+    CHECK_EQ(l.n_pts, 0);
+    CHECK(!it.next(&l, &pts));
+    CHECK(!it.bad());
+    // truncated payload: iterator reports bad
+    CHECK(parse_list_hdr(buf, n - 10, &v));
+    LaneIter it2(v);
+    int k = 0;
+    while (it2.next(&l, &pts)) k++;
+    CHECK(it2.bad());
+    CHECK(k < 3);
+}
+
+TEST(imu_video_event_log_roundtrip) {
+    uint8_t buf[600];
+    pl_imu_hdr base = {};
+    base.sensor = 0; base.gyro_fs = 2; base.accel_fs = 2; base.batch_seq = 8; base.tick_int = 123456; base.t_int_ns = 777;
+    base.tick_period_ps = 21180000; base.group_delay_us = 800;
+    ImuBuilder ib(buf, sizeof buf, base);
+    for (uint32_t i = 0; i < 5; i++) { pl_imu_rec r = {}; r.tick = 1000 + 197 * i; r.gyro[0] = static_cast<int16_t>(-i); r.accel[2] = 4096; CHECK(ib.add(r)); }
+    const size_t n = ib.finish();
+    CHECK_EQ(n, 32u + 80);
+    ImuView iv;
+    CHECK(parse_imu(buf, n, &iv));
+    CHECK_EQ(iv.h.count, 5);
+    CHECK_EQ(imu_at(iv, 3).tick, 1000u + 591);
+    CHECK_EQ(imu_at(iv, 4).gyro[0], -4);
+    CHECK(!parse_imu(buf, n - 1, &iv));
+
+    pl_video_au h = {};
+    h.cam = 1; h.codec = 2; h.flags = PL_AU_KEY | PL_AU_PARAMS; h.frame_id = 5; h.au_seq = 6; h.width = 1920; h.height = 1080;
+    const uint8_t au[] = {0, 0, 0, 1, 0x40, 1, 2, 3};
+    const size_t m = build_video_au(buf, sizeof buf, h, au, sizeof au);
+    CHECK_EQ(m, 40u + 8);
+    AuView av;
+    CHECK(parse_video_au(buf, m, &av));
+    CHECK_EQ(av.h.au_seq, 6u);
+    CHECK_EQ(av.len, 8u);
+    CHECK(memcmp(av.data, au, 8) == 0);
+    CHECK_EQ(build_video_au(buf, 44, h, au, sizeof au), 0u);
+
+    const size_t e = build_event(buf, sizeof buf, 3, 4, 5, "crc error");
+    EventView ev;
+    CHECK(parse_event(buf, e, &ev));
+    CHECK(ev.e.code == 3 && ev.e.arg == 4 && ev.e.t_ns == 5 && ev.text_len == 9 && memcmp(ev.text, "crc error", 9) == 0);
+    const size_t lg = build_log(buf, sizeof buf, PL_LOG_WARN, "hi");
+    LogView lv;
+    CHECK(parse_log(buf, lg, &lv));
+    CHECK(lv.l.level == PL_LOG_WARN && lv.text_len == 2);
+}
+
+TEST(small_messages_roundtrip) {
+    uint8_t b[256];
+    pl_ack a;
+    CHECK(parse_ack(b, build_ack(b, sizeof b, PL_MSG_COMMAND, 12, PL_ST_BUSY), &a));
+    CHECK(a.acked_type == PL_MSG_COMMAND && a.acked_seq == 12 && a.status == PL_ST_BUSY);
+    pl_command c;
+    CHECK(parse_command(b, build_command(b, sizeof b, PL_CMD_CLEAR_FAULTS, 99), &c));
+    CHECK(c.cmd == 4 && c.arg == 99);
+    pl_keyframe_req k;
+    CHECK(parse_keyframe_req(b, build_keyframe_req(b, sizeof b, 3), &k));
+    CHECK_EQ(k.cam_mask, 3);
+    pl_frame_meta m = {};
+    m.struct_version = 1; m.cam = 1; m.frame_id = 1234; m.t_sof_ns = 5; m.exposure_us = 8000; m.width = 1920;
+    pl_frame_meta m2;
+    CHECK(parse_frame_meta(b, build_frame_meta(b, sizeof b, m), &m2));
+    CHECK(m2.frame_id == 1234 && m2.exposure_us == 8000);
+    pl_health h = {};
+    h.struct_version = 1; h.state = PL_STATE_ACTIVE; h.rt_dropped[4] = 7; h.adjtimex_freq = -3;
+    pl_health h2;
+    uint8_t hb[200];
+    CHECK(parse_health(hb, build_health(hb, sizeof hb, h), &h2));
+    CHECK(h2.rt_dropped[4] == 7 && h2.adjtimex_freq == -3);
+    CHECK(!parse_health(hb, 111, &h2));
+}
+
+TEST(bw_pattern_fill_check) {
+    for (uint8_t pat : {PL_PAT_ZERO, PL_PAT_COUNTER, PL_PAT_LCG}) {
+        uint8_t buf[300];
+        bw_fill(pat, 17, buf, sizeof buf);
+        CHECK(bw_check(pat, 17, buf, sizeof buf));
+        if (pat != PL_PAT_ZERO) CHECK(!bw_check(pat, 18, buf, sizeof buf));
+        buf[150] ^= 1;
+        CHECK(!bw_check(pat, 17, buf, sizeof buf));
+    }
+}
+
+// ---- configuration validation ----------------------------------------------------------------------------------
+
+namespace {
+struct Field {
+    const char* name;
+    unsigned off;
+    double lo, hi;
+    std::function<void(pl_config&, double)> set;
+};
+pl_config good() {
+    pl_config c = config_default();
+    c.config_seq = 10;
+    c.side = 1;
+    return c;
+}
+}  // namespace
+
+TEST(config_defaults_are_valid_and_match_table) {
+    const pl_config c = config_default();
+    CHECK(config_validate(c, Caps(), 0, false).ok());
+    CHECK_EQ(c.mode, 0); CHECK_EQ(c.streams, 0); CHECK_EQ(c.ml_cam_mask, 3); CHECK_EQ(c.ml_every, 1); CHECK_EQ(c.cam_fps, 20);
+    CHECK_EQ(c.video_codec, 2); CHECK_EQ(c.video_rc, 1); CHECK_EQ(c.det_dedup, 1); CHECK_EQ(c.video_kbps[0], 4000);
+    CHECK_EQ(c.video_kbps[1], 4000); CHECK_EQ(c.video_gop, 20); CHECK_EQ(c.lane_max_pts, 1024); CHECK_EQ(c.det_conf, 0.10f);
+    CHECK_EQ(c.det_max, 64); CHECK_EQ(c.imu_gyro_fs, 2); CHECK_EQ(c.imu_accel_fs, 2); CHECK_EQ(c.flicker, 0);
+    CHECK_EQ(c.imu_odr_hz, 240); CHECK_EQ(c.imu_batch_ms, 20); CHECK_EQ(c.exposure_max_us, 0); CHECK_EQ(c.host_timeout_ms, 2000);
+    CHECK_EQ(c.side, 0);
+}
+
+TEST(config_every_field_limits) {
+    const Caps caps;
+    const std::vector<Field> fields = {
+        {"mode", 8, 0, 1, [](pl_config& c, double v) { c.mode = static_cast<uint8_t>(v); }},
+        {"ml_cam_mask", 10, 0, 3, [](pl_config& c, double v) { c.ml_cam_mask = static_cast<uint8_t>(v); }},
+        {"ml_every", 11, 1, 4, [](pl_config& c, double v) { c.ml_every = static_cast<uint8_t>(v); }},
+        {"cam_fps", 12, 10, 30, [](pl_config& c, double v) { c.cam_fps = static_cast<uint8_t>(v); }},
+        {"video_rc", 14, 0, 1, [](pl_config& c, double v) { c.video_rc = static_cast<uint8_t>(v); }},
+        {"det_dedup", 15, 0, 1, [](pl_config& c, double v) { c.det_dedup = static_cast<uint8_t>(v); }},
+        {"video_kbps0", 16, 250, 40000, [](pl_config& c, double v) { c.video_kbps[0] = static_cast<uint32_t>(v); }},
+        {"video_kbps1", 20, 250, 40000, [](pl_config& c, double v) { c.video_kbps[1] = static_cast<uint32_t>(v); }},
+        {"video_gop", 24, 5, 300, [](pl_config& c, double v) { c.video_gop = static_cast<uint16_t>(v); }},
+        {"lane_max_pts", 26, 64, 1024, [](pl_config& c, double v) { c.lane_max_pts = static_cast<uint16_t>(v); }},
+        {"det_max", 32, 1, 64, [](pl_config& c, double v) { c.det_max = static_cast<uint8_t>(v); }},
+        {"imu_gyro_fs", 33, 0, 4, [](pl_config& c, double v) { c.imu_gyro_fs = static_cast<uint8_t>(v); }},
+        {"imu_accel_fs", 34, 0, 3, [](pl_config& c, double v) { c.imu_accel_fs = static_cast<uint8_t>(v); }},
+        {"flicker", 35, 0, 2, [](pl_config& c, double v) { c.flicker = static_cast<uint8_t>(v); }},
+        {"imu_batch_ms", 38, 5, 100, [](pl_config& c, double v) { c.imu_batch_ms = static_cast<uint16_t>(v); }},
+        {"host_timeout_ms", 42, 500, 10000, [](pl_config& c, double v) { c.host_timeout_ms = static_cast<uint16_t>(v); }},
+        {"side", 44, 0, 2, [](pl_config& c, double v) { c.side = static_cast<uint8_t>(v); }},
+    };
+    for (const auto& f : fields) {
+        pl_config c = good();
+        f.set(c, f.lo);
+        CHECK(config_validate(c, caps, 0, false).ok());
+        f.set(c, f.hi);
+        CHECK(config_validate(c, caps, 0, false).ok());
+        for (double bad : {f.lo - 1, f.hi + 1}) {
+            if (bad < 0) continue;  // unsigned field cannot hold it
+            pl_config d = good();
+            f.set(d, bad);
+            const CfgCheck r = config_validate(d, caps, 0, false);
+            if (r.ok() || r.status != PL_ST_BAD_ARG || r.bad_offset != f.off) {
+                printf("  field %s value %g: status %u offset %u (want BAD_ARG at %u)\n", f.name, bad, r.status, r.bad_offset, f.off);
+                CHECK(false);
+            } else {
+                CHECK(true);
+            }
+        }
+    }
+    // 8-bit / 16-bit wrap-around cannot hide an out-of-range value: spot checks at the type limits
+    pl_config c = good();
+    c.ml_every = 255; CHECK_EQ(config_validate(c, caps, 0, false).bad_offset, 11);
+    c = good(); c.video_kbps[0] = 0xFFFFFFFFu; CHECK_EQ(config_validate(c, caps, 0, false).bad_offset, 16);
+    c = good(); c.video_gop = 0; CHECK_EQ(config_validate(c, caps, 0, false).bad_offset, 24);
+}
+
+TEST(config_special_fields) {
+    const Caps caps;
+    pl_config c = good();
+    // det_conf: floats, boundaries, NaN
+    c.det_conf = PL_CFG_DET_CONF_MIN; CHECK(config_validate(c, caps, 0, false).ok());
+    c.det_conf = PL_CFG_DET_CONF_MAX; CHECK(config_validate(c, caps, 0, false).ok());
+    for (float v : {0.049f, 0.901f, 0.0f, 1.0f, -0.1f, NAN, INFINITY}) {
+        c.det_conf = v;
+        const CfgCheck r = config_validate(c, caps, 0, false);
+        CHECK(!r.ok());
+        CHECK_EQ(r.bad_offset, 28);
+    }
+    // video_codec: 1 and 2 only
+    c = good();
+    for (unsigned v : {1u, 2u}) { c.video_codec = static_cast<uint8_t>(v); CHECK(config_validate(c, caps, 0, false).ok()); }
+    for (unsigned v : {0u, 3u, 255u}) { c.video_codec = static_cast<uint8_t>(v); CHECK_EQ(config_validate(c, caps, 0, false).bad_offset, 13); }
+    // imu_odr: the listed rates only
+    c = good();
+    for (unsigned v : {15u, 30u, 60u, 120u, 240u, 480u, 960u}) { c.imu_odr_hz = static_cast<uint16_t>(v); CHECK(config_validate(c, caps, 0, false).ok()); }
+    for (unsigned v : {0u, 14u, 16u, 100u, 241u, 1000u, 65535u}) { c.imu_odr_hz = static_cast<uint16_t>(v); CHECK_EQ(config_validate(c, caps, 0, false).bad_offset, 36); }
+    // exposure: 0 or 100-33000
+    c = good();
+    for (unsigned v : {0u, 100u, 33000u}) { c.exposure_max_us = static_cast<uint16_t>(v); CHECK(config_validate(c, caps, 0, false).ok()); }
+    for (unsigned v : {1u, 99u, 33001u, 65535u}) { c.exposure_max_us = static_cast<uint16_t>(v); CHECK_EQ(config_validate(c, caps, 0, false).bad_offset, 40); }
+    // streams: reserved bits 5 and 7 -> BAD_ARG at 9; TRACKS (bit 6) -> UNSUPPORTED at 9
+    c = good();
+    for (unsigned v : {0x00u, 0x03u, 0x0Cu, 0x0Fu, 0x1Fu}) { c.streams = static_cast<uint8_t>(v); CHECK(config_validate(c, caps, 0, false).ok()); }
+    for (unsigned v : {0x20u, 0x80u, 0xA0u}) { c.streams = static_cast<uint8_t>(v); const CfgCheck r = config_validate(c, caps, 0, false); CHECK(r.status == PL_ST_BAD_ARG && r.bad_offset == 9); }
+    c.streams = PL_STREAM_TRACKS; { const CfgCheck r = config_validate(c, caps, 0, false); CHECK(r.status == PL_ST_UNSUPPORTED && r.bad_offset == 9); }
+    // LANE needs a side
+    c = good(); c.streams = PL_STREAM_LANE; c.side = 0;
+    { const CfgCheck r = config_validate(c, caps, 0, false); CHECK(r.status == PL_ST_BAD_ARG && r.bad_offset == 44); }
+    c.side = 2; CHECK(config_validate(c, caps, 0, false).ok());
+    c.streams = PL_STREAM_DET; c.side = 0; CHECK(config_validate(c, caps, 0, false).ok());
+    // reserved bytes must be zero, error points at the first non-zero one
+    c = good(); c.reserved[5] = 1; CHECK_EQ(config_validate(c, caps, 0, false).bad_offset, 50);
+    c = good(); c.reserved[18] = 1; CHECK_EQ(config_validate(c, caps, 0, false).bad_offset, 63);
+    // struct_version / size
+    c = good(); c.struct_version = 2; CHECK_EQ(config_validate(c, caps, 0, false).bad_offset, 0);
+    c = good(); c.size = 65; CHECK_EQ(config_validate(c, caps, 0, false).bad_offset, 2);
+    // strictly increasing config_seq
+    c = good(); c.config_seq = 5;
+    CHECK(config_validate(c, caps, 4, true).ok());
+    CHECK_EQ(config_validate(c, caps, 5, true).bad_offset, 4);
+    CHECK_EQ(config_validate(c, caps, 6, true).bad_offset, 4);
+    CHECK(config_validate(c, caps, 99, false).ok());
+    c.config_seq = 0; CHECK(config_validate(c, caps, 0xFFFFFFFFu, true).ok());  // wrap-around
+    // first failing field in offset order wins
+    c = good(); c.cam_fps = 99; c.det_max = 0;
+    CHECK_EQ(config_validate(c, caps, 0, false).bad_offset, 12);
+}
+
+TEST(config_capabilities_unsupported) {
+    Caps caps;
+    pl_config c = good();
+    caps.features = PL_FEAT_DET | PL_FEAT_H265;
+    c.streams = PL_STREAM_LANE; { const CfgCheck r = config_validate(c, caps, 0, false); CHECK(r.status == PL_ST_UNSUPPORTED && r.bad_offset == 9); }
+    c.streams = PL_STREAM_IMU; { const CfgCheck r = config_validate(c, caps, 0, false); CHECK(r.status == PL_ST_UNSUPPORTED && r.bad_offset == 9); }
+    c.streams = PL_STREAM_DET; CHECK(config_validate(c, caps, 0, false).ok());
+    c = good(); c.video_codec = PL_CODEC_H264; { const CfgCheck r = config_validate(c, caps, 0, false); CHECK(r.status == PL_ST_UNSUPPORTED && r.bad_offset == 13); }
+    caps.num_cams = 1;
+    c = good(); c.streams = PL_STREAM_VIDEO1; { const CfgCheck r = config_validate(c, caps, 0, false); CHECK(r.status == PL_ST_UNSUPPORTED && r.bad_offset == 9); }
+    c = good(); c.ml_cam_mask = 2; CHECK_EQ(config_validate(c, caps, 0, false).bad_offset, 10);
+}
+
+TEST(config_payload_checks_and_helpers) {
+    const Caps caps;
+    uint8_t b[128];
+    pl_config c = good();
+    c.streams = 0x0F;
+    CHECK_EQ(build_config_set(b, sizeof b, c), 64u);
+    pl_config out;
+    CHECK(config_check_payload(b, 64, caps, 0, false, &out).ok());
+    CHECK_EQ(out.streams, 0x0F);
+    CHECK_EQ(config_check_payload(b, 63, caps, 0, false, &out).bad_offset, 0);  // short payload rejected whole
+    memset(b + 64, 0xAA, 16);
+    CHECK(config_check_payload(b, 80, caps, 0, false, &out).ok());  // longer payload: tail ignored
+    // CONFIG_STATE carries status, offset and the effective configuration
+    uint8_t s[100];
+    CHECK_EQ(build_config_state(s, sizeof s, PL_ST_BAD_ARG, 28, PL_STATE_STANDBY, 7, PL_FAULT_IMU, c), 80u);
+    pl_config_state st;
+    CHECK(parse_config_state(s, 80, &st));
+    CHECK(st.status == PL_ST_BAD_ARG && st.bad_offset == 28 && st.applied_seq == 7 && st.fault_bits == PL_FAULT_IMU);
+    CHECK_EQ(st.effective.streams, 0x0F);
+    // cameras that run
+    c.streams = PL_STREAM_VIDEO0; c.ml_cam_mask = 2; CHECK_EQ(cameras_running(c), 1);
+    c.streams = PL_STREAM_VIDEO0 | PL_STREAM_DET; CHECK_EQ(cameras_running(c), 3);
+    c.streams = PL_STREAM_IMU; CHECK_EQ(cameras_running(c), 0);
+    c.host_timeout_ms = 500;
+    CHECK_EQ(effective_host_timeout_ms(c, 60), 500u);
+    CHECK_EQ(effective_host_timeout_ms(c, 1100), 3300u);
+}

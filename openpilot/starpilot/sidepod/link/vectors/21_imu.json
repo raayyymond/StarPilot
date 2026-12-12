@@ -1,0 +1,38 @@
+{
+  "msg": "IMU",
+  "msg_type": 544,
+  "seq": 33,
+  "t_tx_ns": 4000300000,
+  "pad": 0,
+  "payload": {
+    "struct_version": 1,
+    "sensor": 0,
+    "record_size": 16,
+    "count": 3,
+    "gyro_fs": 2,
+    "accel_fs": 2,
+    "batch_seq": 99,
+    "tick_int": 4294967000,
+    "t_int_ns": 4000290000,
+    "tick_period_ps": 21180000,
+    "fifo_overruns": 0,
+    "group_delay_us": 800,
+    "records": [
+      {
+        "tick": 4294966500,
+        "gyro": [10, -20, 30],
+        "accel": [0, 0, 4096]
+      },
+      {
+        "tick": 4294966700,
+        "gyro": [-32768, 32767, 0],
+        "accel": [-1, 1, 4095]
+      },
+      {
+        "tick": 100,
+        "gyro": [1, 2, 3],
+        "accel": [4, 5, 6]
+      }
+    ]
+  }
+}

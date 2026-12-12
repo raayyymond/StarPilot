@@ -1,0 +1,13 @@
+{
+  "msg": "COMMAND",
+  "msg_type": 288,
+  "seq": 22,
+  "t_tx_ns": 3000000200,
+  "pad": 0,
+  "payload": {
+    "struct_version": 1,
+    "cmd": 4,
+    "reserved": 0,
+    "arg": 0
+  }
+}

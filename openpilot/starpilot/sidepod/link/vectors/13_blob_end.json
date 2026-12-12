@@ -1,0 +1,12 @@
+{
+  "msg": "BLOB_END",
+  "msg_type": 50,
+  "seq": 2,
+  "t_tx_ns": 17,
+  "pad": 0,
+  "payload": {
+    "struct_version": 1,
+    "reserved": 0,
+    "total_bytes": 6815744
+  }
+}

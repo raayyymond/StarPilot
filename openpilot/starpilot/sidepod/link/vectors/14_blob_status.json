@@ -1,0 +1,15 @@
+{
+  "msg": "BLOB_STATUS",
+  "msg_type": 51,
+  "seq": 9,
+  "t_tx_ns": 18,
+  "pad": 0,
+  "payload": {
+    "struct_version": 1,
+    "state": 4,
+    "status": 0,
+    "bytes_received": 6815744,
+    "total_bytes": 6815744,
+    "text": "ok"
+  }
+}

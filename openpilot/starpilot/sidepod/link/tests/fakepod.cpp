@@ -1,0 +1,598 @@
+// fakepod - a small test fixture: a pod speaking protocol v2 over the Unix-socket transport, built on the link core.
+// Answers HELLO and SYNC (pod clock with a known offset and drift), validates and applies CONFIG_SET, and, when
+// ACTIVE, emits synthetic FRAME_META / DET / LANE / IMU / VIDEO_AU / HEALTH at the configured rates. Also echoes
+// LOOPBACK_REQ and runs the BW test. The real simulator (podd --sim) is another package.
+//
+//   fakepod --socket PREFIX [--serial S] [--session-id N] [--offset-ns N] [--drift-ppm P] [--delay-us N] [--jitter-us N]
+//           [--down-delay-us N] [--beat-us A --beat-ms T] [--seconds S] [--truth-file F] [--step-at-ms T --step-ns N]
+//           [--corrupt-ppm N] [--features HEX] [--det-count N] [--lane-lines N] [--lane-pts N] [--once]
+//
+// By default the pod behaves like a real one: when the host goes away it listens again (a new ENABLE) until
+// killed; --once exits instead. Runtime faults are read from stdin, one command per line:
+//   delay US [JITTER_US]     extra delay on every pod -> host write          down US     extra delay on the host -> pod path
+//   corrupt PPM              flip a byte of one write in a million           stall MS    block all writes for MS
+//   disconnect               pull the cable (the pod then listens again)     step NS     step the pod clock
+//   restart [OFFSET_NS]      pod process restart: new session id, flushed queues, clock origin moved by OFFSET_NS
+//   drop HEXTYPE N           discard the next N RT messages of that type (ffff = any) after their seq is taken
+//   drop-au N                discard the next N VIDEO_AU after their seq is taken
+//   skip-det N, skip-lane N  do not produce the next N DET / LANE messages (no seq gap: a model that skipped a frame)
+//   reject N [STATUS [OFF]]  answer the next N CONFIG_SET with that error (default BAD_ARG at offset 12)
+//   quit
+// stdout: READY (listening), CONNECTED, DISCONNECTED, and one line per command that was understood.
+// The truth file holds "origin_ns offset_ns drift_ppm" then one "S comma_ns delta_ns" line per clock step / restart.
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <atomic>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "../frame.hpp"
+#include "../msg.hpp"
+#include "../stats.hpp"
+#include "../sync.hpp"
+#include "../transport_unix.hpp"
+#include "../txq.hpp"
+
+using namespace pl;
+
+namespace {
+
+struct Options {
+    std::string socket, truth_file, serial = "FAKE0001";
+    uint32_t session_id = 0xFA4E0001u;
+    int64_t offset_ns = 5000ll * 1000000000ll;
+    double drift_ppm = 30;
+    int64_t delay_us = 0, jitter_us = 0, down_delay_us = 0, beat_us = 0, beat_ms = 7000;
+    double seconds = 0;
+    int64_t step_at_ms = -1, step_ns = 0;
+    uint32_t corrupt_ppm = 0;
+    uint32_t features = PL_FEAT_LOOPBACK | PL_FEAT_BW_TEST | PL_FEAT_BLOB | PL_FEAT_DET | PL_FEAT_LANE | PL_FEAT_H264 |
+                        PL_FEAT_H265 | PL_FEAT_IMU | PL_FEAT_INTR_RT | PL_FEAT_STANDBY;
+    int det_count = 9, lane_lines = 7, lane_pts = 42;
+    bool once = false;
+};
+
+void say(const char* s) { printf("%s\n", s); fflush(stdout); }
+
+struct Pod {
+    Options opt;
+    BootClock base;
+    std::unique_ptr<SkewClock> clk;
+    std::mutex truth_mu;
+    FILE* truth = nullptr;
+
+    // state that survives a session (a pod process restart changes it through restart_pod())
+    std::atomic<uint32_t> session_id{0};
+    std::atomic<uint32_t> epoch{0};       // bumped by restart: the generator restarts its counters
+    std::atomic<int64_t> down_extra_ns{0}, base_delay_ns{0}, base_jitter_ns{0};
+    std::atomic<int> reject_left{0}, reject_status{PL_ST_BAD_ARG}, reject_off{12};
+    std::atomic<int> drop_type{-1}, drop_left{0}, drop_au_left{0}, skip_det{0}, skip_lane{0};
+    std::atomic<uint32_t> corrupt_ppm{0};
+    std::atomic<bool> quit{false};
+
+    // ---- one connection -------------------------------------------------------------------------------------
+    struct Session {
+        std::unique_ptr<UnixTransport> tp;
+        RtQueue rtq;
+        VideoQueue vq;
+        std::atomic<bool> stop{false};
+        std::mutex mu;  // config state
+        pl_config cfg = config_default();
+        uint8_t state = PL_STATE_STANDBY;
+        uint32_t applied_seq = 0, last_seq = 0, fault_bits = 0, host_session = 0;
+        bool have_seq = false, have_host = false;
+        std::atomic<uint8_t> force_key{0};
+        std::mutex sidemu;
+        std::deque<std::pair<uint16_t, std::vector<uint8_t>>> side;
+        pl_bw_start bw = {};
+        bool bw_active = false;
+        uint32_t bw_next = 0, bw_ok = 0, bw_bad = 0, bw_missing = 0;
+        uint64_t bw_bytes = 0, bw_t0 = 0, bw_t1 = 0;
+        std::vector<std::thread> workers;
+    };
+    Session* ss = nullptr;
+    Caps caps;
+
+    void truth_line(const char* fmt, long long a, long long b) {
+        std::lock_guard<std::mutex> lk(truth_mu);
+        if (!truth) return;
+        fprintf(truth, fmt, a, b);
+        fflush(truth);
+    }
+    void clock_step(int64_t delta) {
+        clk->step(delta);
+        truth_line("S %lld %lld\n", static_cast<long long>(base.now_ns()), static_cast<long long>(delta));
+    }
+
+    void rt_push(Session& s, uint16_t type, const void* p, size_t n) { s.rtq.push(type, p, n, clk->now_ns()); }
+    void side_push(Session& s, uint16_t type, const void* p, size_t n) {
+        std::lock_guard<std::mutex> lk(s.sidemu);
+        const uint8_t* b = static_cast<const uint8_t*>(p);
+        s.side.emplace_back(type, std::vector<uint8_t>(b, b + n));
+    }
+
+    void send_hello(Session& s) {
+        HelloInfo h;
+        h.role = PL_ROLE_POD;
+        h.session_id = session_id;
+        strcpy(h.name, "fakepod");
+        strcpy(h.sw, "fakepod 1");
+        snprintf(h.serial, sizeof h.serial, "%s", opt.serial.c_str());
+        h.has_features = true;
+        h.features = opt.features;
+        h.has_max = true; h.max.rt = PL_MAX_MSG_RT_IN; h.max.bulk = PL_MAX_MSG_BULK_IN;
+        h.has_speed = true; h.usb_speed = 3;
+        h.has_minor = true; h.proto_minor = PL_PROTO_MINOR;
+        h.has_hw = true; h.hw.hw_rev = 2; h.hw.boot_count = 7; memcpy(h.hw.app_sha256_head, "\xde\xad\xbe\xef\x01\x02\x03\x04", 8);
+        h.n_sensors = 2;
+        for (unsigned i = 0; i < 2; i++) {
+            h.sensors[i].cam = static_cast<uint8_t>(i); h.sensors[i].position = static_cast<uint8_t>(i);
+            h.sensors[i].width = 1920; h.sensors[i].height = 1080; h.sensors[i].fps = 20; h.sensors[i].line_time_ns = 14800;
+            h.sensors[i].sof_to_row0_ns = 1500; h.sensors[i].rows_per_output_row_q8 = 512; strcpy(h.sensors[i].name, "fake");
+        }
+        h.n_models = 2;
+        h.models[0].kind = 0; h.models[0].in_w = 832; h.models[0].in_h = 480; strcpy(h.models[0].name, "det.fake");
+        h.models[1].kind = 1; h.models[1].in_w = 512; h.models[1].in_h = 320; strcpy(h.models[1].name, "lane.fake");
+        uint8_t buf[1024];
+        const size_t n = build_hello(buf, sizeof buf, h);
+        rt_push(s, PL_MSG_HELLO, buf, n);
+    }
+
+    void send_config_state(Session& s, const CfgCheck& r) {
+        uint8_t buf[128];
+        const size_t n = build_config_state(buf, sizeof buf, r.status, r.bad_offset, s.state, s.applied_seq, s.fault_bits, s.cfg);
+        rt_push(s, PL_MSG_CONFIG_STATE, buf, n);
+    }
+    void send_ack(Session& s, uint16_t type, uint32_t seq, uint16_t status) {
+        uint8_t buf[32];
+        rt_push(s, PL_MSG_ACK, buf, build_ack(buf, sizeof buf, type, seq, status));
+    }
+
+    // ---- RT receive ---------------------------------------------------------------------------------------------
+    void rt_rx(Session& s) {
+        std::vector<uint8_t> buf(PL_MAX_MSG_BULK_IN + 64);
+        while (!s.stop && s.tp->connected()) {
+            RxMsg m;
+            const int rc = s.tp->recv(&m, buf.data(), buf.size(), 100);
+            if (rc == 0) continue;
+            if (rc < 0) break;
+            if (m.ep == Ep::BulkOut) { Frame bf; bf.h = m.h; bf.payload = m.payload; bf.wire_len = m.wire_len; on_bulk_frame(s, bf); continue; }
+            // pod clock, first statement after the transport read, plus any injected host -> pod delay
+            const int64_t t2 = m.t_rx_ns + down_extra_ns.load();
+            Frame f;
+            f.h = m.h; f.payload = m.payload; f.wire_len = m.wire_len;
+            switch (f.h.msg_type) {
+                case PL_MSG_HELLO: {
+                    HelloInfo hi;
+                    if (parse_hello(f.payload, f.h.payload_len, &hi)) {
+                        std::lock_guard<std::mutex> lk(s.mu);
+                        if (!s.have_host || hi.session_id != s.host_session) {  // a new host session: drop the applied config
+                            s.have_host = true; s.host_session = hi.session_id;
+                            s.cfg = config_default(); s.state = PL_STATE_STANDBY; s.have_seq = false; s.applied_seq = 0;
+                        }
+                    }
+                    send_hello(s);
+                    break;
+                }
+                case PL_MSG_LOOPBACK_REQ: rt_push(s, PL_MSG_LOOPBACK_RSP, f.payload, f.h.payload_len); break;
+                case PL_MSG_SYNC_REQ: {
+                    pl_sync_req rq;
+                    uint8_t r[32];
+                    if (parse_sync_req(f.payload, f.h.payload_len, &rq)) rt_push(s, PL_MSG_SYNC_RSP, r, build_sync_rsp(r, sizeof r, rq, static_cast<uint64_t>(t2)));
+                    break;
+                }
+                case PL_MSG_CONFIG_SET: {
+                    std::lock_guard<std::mutex> lk(s.mu);
+                    pl_config c;
+                    CfgCheck r = config_check_payload(f.payload, f.h.payload_len, caps, s.last_seq, s.have_seq, &c);
+                    if (r.ok() && reject_left.load() > 0) {
+                        reject_left--;
+                        r.status = static_cast<uint16_t>(reject_status.load());
+                        r.bad_offset = static_cast<uint16_t>(reject_off.load());
+                    }
+                    if (r.ok()) {
+                        s.cfg = c; s.have_seq = true; s.last_seq = s.applied_seq = c.config_seq;
+                        s.state = c.mode == PL_MODE_ACTIVE ? PL_STATE_ACTIVE : PL_STATE_STANDBY;
+                    }
+                    char cl[200];
+                    snprintf(cl, sizeof cl, "config seq=%u status=%u mode=%u streams=%u codec=%u kbps=%u,%u gop=%u fps=%u side=%u", c.config_seq,
+                             static_cast<unsigned>(r.status), c.mode, c.streams, c.video_codec, c.video_kbps[0], c.video_kbps[1], c.video_gop, c.cam_fps, c.side);
+                    say(cl);
+                    send_config_state(s, r);
+                    break;
+                }
+                case PL_MSG_COMMAND: {
+                    pl_command c;
+                    if (parse_command(f.payload, f.h.payload_len, &c)) {
+                        if (c.cmd == PL_CMD_CLEAR_FAULTS) { std::lock_guard<std::mutex> lk(s.mu); s.fault_bits = 0; }
+                        send_ack(s, PL_MSG_COMMAND, f.h.seq, c.cmd >= 1 && c.cmd <= 4 ? PL_ST_OK : PL_ST_BAD_ARG);
+                        if (c.cmd == PL_CMD_RESTART_PODD) { say("restart-command"); restart_pod(0); }
+                    }
+                    break;
+                }
+                case PL_MSG_KEYFRAME_REQ: {
+                    pl_keyframe_req k;
+                    if (parse_keyframe_req(f.payload, f.h.payload_len, &k)) {
+                        s.force_key |= k.cam_mask;
+                        send_ack(s, PL_MSG_KEYFRAME_REQ, f.h.seq, PL_ST_OK);
+                        char kl[40];
+                        snprintf(kl, sizeof kl, "keyframe-req mask=%u", k.cam_mask);
+                        say(kl);
+                    }
+                    break;
+                }
+                default: break;
+            }
+        }
+    }
+
+    // ---- RT transmit --------------------------------------------------------------------------------------------
+    void rt_tx(Session& s) {
+        std::vector<uint8_t> buf(PL_MAX_MSG_RT_IN + 64);
+        while (!s.stop && s.tp->connected()) {
+            const size_t n = s.rtq.pop_frame(buf.data(), buf.size(), 100);
+            if (!n) continue;
+            const int dt = drop_type.load();
+            if (dt >= 0 && drop_left.load() > 0 && (dt == 0xFFFF || dt == rd16(buf.data() + 6))) { drop_left--; continue; }  // seq already taken: a gap
+            if (s.tp->send(Ep::RtIn, buf.data(), n, 1000) < 0 && !s.tp->connected()) break;  // the transport stamps t_tx
+        }
+    }
+
+    // ---- bulk ---------------------------------------------------------------------------------------------------
+    void bulk_tx(Session& s) {
+        std::vector<uint8_t> buf(PL_MAX_MSG_BULK_IN + 64);
+        while (!s.stop && s.tp->connected()) {
+            std::pair<uint16_t, std::vector<uint8_t>> sd;
+            bool have = false;
+            {
+                std::lock_guard<std::mutex> lk(s.sidemu);
+                if (!s.side.empty()) { sd = std::move(s.side.front()); s.side.pop_front(); have = true; }
+            }
+            size_t n = 0;
+            if (have) n = frame_encode(buf.data(), buf.size(), sd.first, s.vq.take_seq(), sd.second.data(), sd.second.size());
+            else n = s.vq.pop_frame(buf.data(), buf.size(), 2);
+            if (!n) continue;
+            if (!have && drop_au_left.load() > 0) { drop_au_left--; continue; }
+            if (s.tp->send(Ep::BulkIn, buf.data(), n, 5000) < 0 && !s.tp->connected()) break;
+        }
+    }
+
+    void bw_report(Session& s, uint8_t dir, uint32_t ok, uint32_t bad, uint32_t missing, uint64_t bytes, uint64_t elapsed) {
+        pl_bw_report r = {};
+        r.struct_version = 1; r.direction = dir; r.chunks_ok = ok; r.chunks_bad = bad; r.chunks_missing = missing; r.bytes = bytes; r.elapsed_ns = elapsed;
+        side_push(s, PL_MSG_BW_REPORT, &r, sizeof r);
+    }
+
+    void bw_generate(Session& s, pl_bw_start b) {
+        const uint64_t t0 = static_cast<uint64_t>(clk->now_ns());
+        uint64_t bytes = 0;
+        std::vector<uint8_t> pl(b.chunk_bytes);
+        for (uint32_t i = 0; i < b.chunk_count && !s.stop; i++) {
+            pl_bw_data d = {};
+            d.struct_version = 1; d.chunk_index = i;
+            memcpy(pl.data(), &d, sizeof d);
+            bw_fill(b.pattern, i, pl.data() + sizeof d, b.chunk_bytes - sizeof d);
+            while (!s.stop) { std::lock_guard<std::mutex> lk(s.sidemu); if (s.side.size() < 4) break; std::this_thread::sleep_for(std::chrono::microseconds(200)); }
+            side_push(s, PL_MSG_BW_DATA, pl.data(), pl.size());
+            bytes += b.chunk_bytes;
+        }
+        while (!s.stop) { { std::lock_guard<std::mutex> lk(s.sidemu); if (s.side.empty()) break; } std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+        bw_report(s, PL_BW_DEV_TO_HOST, b.chunk_count, 0, 0, bytes, static_cast<uint64_t>(clk->now_ns()) - t0);
+    }
+
+    void on_bulk_frame(Session& s, const Frame& f) {
+        switch (f.h.msg_type) {
+            case PL_MSG_LOOPBACK_REQ: side_push(s, PL_MSG_LOOPBACK_RSP, f.payload, f.h.payload_len); break;
+            case PL_MSG_BW_START: {
+                pl_bw_start b;
+                if (!parse_fixed(f.payload, f.h.payload_len, &b) || b.chunk_bytes < sizeof(pl_bw_data) || b.chunk_bytes > PL_MAX_MSG_BULK_IN - 64) {
+                    send_ack(s, PL_MSG_BW_START, f.h.seq, PL_ST_BAD_ARG);
+                    break;
+                }
+                send_ack(s, PL_MSG_BW_START, f.h.seq, PL_ST_OK);
+                if (b.direction == PL_BW_DEV_TO_HOST) s.workers.emplace_back([this, &s, b] { bw_generate(s, b); });
+                else { s.bw = b; s.bw_active = true; s.bw_next = s.bw_ok = s.bw_bad = s.bw_missing = 0; s.bw_bytes = s.bw_t0 = s.bw_t1 = 0; }
+                break;
+            }
+            case PL_MSG_BW_DATA: {
+                pl_bw_data d;
+                if (!s.bw_active || !parse_fixed(f.payload, f.h.payload_len, &d)) break;
+                const uint64_t now = static_cast<uint64_t>(clk->now_ns());
+                if (!s.bw_t0) s.bw_t0 = now;
+                s.bw_t1 = now;
+                if (d.chunk_index > s.bw_next) s.bw_missing += d.chunk_index - s.bw_next;
+                s.bw_next = d.chunk_index + 1;
+                bool ok = f.h.payload_len == s.bw.chunk_bytes;
+                if (ok && (s.bw.flags & PL_BW_F_VERIFY)) ok = bw_check(s.bw.pattern, d.chunk_index, f.payload + sizeof d, f.h.payload_len - sizeof d);
+                if (ok) { s.bw_ok++; s.bw_bytes += f.h.payload_len; } else s.bw_bad++;
+                if (d.chunk_index + 1 >= s.bw.chunk_count) {
+                    s.bw_active = false;
+                    bw_report(s, PL_BW_HOST_TO_DEV, s.bw_ok, s.bw_bad, s.bw_missing + (s.bw_next < s.bw.chunk_count ? s.bw.chunk_count - s.bw_next : 0), s.bw_bytes, s.bw_t1 - s.bw_t0);
+                }
+                break;
+            }
+            default: break;
+        }
+    }
+
+    // ---- synthetic data -----------------------------------------------------------------------------------------
+    // Access unit content: Annex-B NAL prefixes (parameter sets + IDR for a keyframe) then bytes (i*31 + frame_id).
+    static size_t make_au(uint8_t* au, size_t len, bool key, uint8_t codec, uint32_t fid) {
+        static const uint8_t h265_key[] = {0, 0, 0, 1, 0x40, 1, 0xAA, 0xBB, 0, 0, 0, 1, 0x42, 1, 0xCC, 0xDD, 0, 0, 0, 1, 0x44, 1, 0xEE, 0xFF, 0, 0, 0, 1, 0x26, 1};
+        static const uint8_t h265_p[] = {0, 0, 0, 1, 0x02, 1};
+        static const uint8_t h264_key[] = {0, 0, 0, 1, 0x67, 0xAA, 0xBB, 0, 0, 0, 1, 0x68, 0xCC, 0, 0, 0, 1, 0x65, 0x88};
+        static const uint8_t h264_p[] = {0, 0, 0, 1, 0x41, 0x9A};
+        const uint8_t* hd = codec == PL_CODEC_H264 ? (key ? h264_key : h264_p) : (key ? h265_key : h265_p);
+        const size_t hn = codec == PL_CODEC_H264 ? (key ? sizeof h264_key : sizeof h264_p) : (key ? sizeof h265_key : sizeof h265_p);
+        if (len < hn) len = hn;
+        memcpy(au, hd, hn);
+        for (size_t i = hn; i < len; i++) au[i] = static_cast<uint8_t>(i * 31 + fid);
+        return len;
+    }
+
+    void generator(Session& s) {
+        pl_config c;
+        int64_t next_frame[2] = {0, 0}, next_imu = 0, next_health = 0;
+        uint32_t frame_id[2] = {0, 0}, au_seq[2] = {0, 0}, frames_since_key[2] = {1u << 30, 1u << 30}, batch_seq = 0, tick = 1000;
+        uint32_t my_epoch = epoch.load();
+        int64_t active_since = 0;
+        std::vector<uint8_t> pl(65536), au(1 << 20), payload;
+        while (!s.stop && s.tp->connected()) {
+            if (epoch.load() != my_epoch) {  // the pod process restarted: counters start again
+                my_epoch = epoch.load();
+                frame_id[0] = frame_id[1] = au_seq[0] = au_seq[1] = batch_seq = 0;
+                frames_since_key[0] = frames_since_key[1] = 1u << 30;
+                tick = 1000;
+                active_since = 0;
+            }
+            const int64_t now = clk->now_ns();
+            uint8_t st;
+            { std::lock_guard<std::mutex> lk(s.mu); c = s.cfg; st = s.state; }
+            const bool active = st == PL_STATE_ACTIVE;
+            if (!active) active_since = 0;
+            else if (!active_since) { active_since = now; next_frame[0] = now + 5000000; next_frame[1] = now + 5000000 + 1000000000 / c.cam_fps / 2; next_imu = now + 10000000; }
+            const uint8_t cams = cameras_running(c);
+            if (active) {
+                for (unsigned cam = 0; cam < 2; cam++) {
+                    if (!(cams & (1u << cam)) || now < next_frame[cam]) continue;
+                    next_frame[cam] += 1000000000ll / c.cam_fps;
+                    const uint32_t fid = ++frame_id[cam];
+                    const int64_t t_sof = now - 12000000, t_isp = now;
+                    pl_frame_meta m = {};
+                    m.struct_version = 1; m.cam = static_cast<uint8_t>(cam); m.flags = PL_META_AE_CONVERGED; m.frame_id = fid;
+                    m.t_sof_ns = static_cast<uint64_t>(t_sof); m.t_isp_ns = static_cast<uint64_t>(t_isp); m.exposure_us = 8000; m.gain_q8 = 512;
+                    m.width = 1920; m.height = 1080;
+                    uint8_t mb[64];
+                    rt_push(s, PL_MSG_FRAME_META, mb, build_frame_meta(mb, sizeof mb, m));
+                    const bool ml = (c.ml_cam_mask & (1u << cam)) && (fid % c.ml_every == 0);
+                    if (ml && (c.streams & PL_STREAM_DET)) {
+                        if (skip_det.load() > 0) skip_det--;
+                        else {
+                            DetBuilder b(pl.data(), pl.size(), static_cast<uint8_t>(cam), fid, 0xFA4E0001u, static_cast<uint64_t>(t_sof),
+                                         static_cast<uint64_t>(clk->now_ns()), c.det_dedup ? PL_DET_DEDUP : 0);
+                            for (int i = 0; i < opt.det_count && i < c.det_max; i++) {
+                                pl_det d = {};
+                                d.score = 0.9f - 0.01f * static_cast<float>(i); d.cls = static_cast<uint8_t>(i % 5);
+                                for (int k = 0; k < 5; k++) { d.kp[k][0] = static_cast<float>(100 + 10 * i + k); d.kp[k][1] = static_cast<float>(200 + k); d.kp[k][2] = 1.0f; }
+                                b.add(d);
+                            }
+                            rt_push(s, PL_MSG_DET, pl.data(), b.finish());
+                        }
+                    }
+                    if (ml && (c.streams & PL_STREAM_LANE)) {
+                        if (skip_lane.load() > 0) skip_lane--;
+                        else {
+                            LaneBuilder b(pl.data(), pl.size(), static_cast<uint8_t>(cam), fid, 0xFA4E0002u, static_cast<uint64_t>(t_sof),
+                                          static_cast<uint64_t>(clk->now_ns()));
+                            std::vector<pl_lane_pt> pts(static_cast<size_t>(opt.lane_pts));
+                            for (int line = 0; line < opt.lane_lines; line++) {
+                                for (int k = 0; k < opt.lane_pts; k++) { pts[static_cast<size_t>(k)].x = static_cast<float>(100 * line + k); pts[static_cast<size_t>(k)].y = static_cast<float>(1000 - 10 * k); }
+                                b.add_line(line == 6 ? PL_LANE_ROAD_EDGE : PL_LANE_LANE, 0, 0.8f, pts.data(), static_cast<unsigned>(opt.lane_pts));
+                            }
+                            rt_push(s, PL_MSG_LANE, pl.data(), b.finish());
+                        }
+                    }
+                    if (c.streams & (1u << cam)) {
+                        const bool key = frames_since_key[cam] >= c.video_gop || (s.force_key & (1u << cam));
+                        if (key) { frames_since_key[cam] = 0; s.force_key &= static_cast<uint8_t>(~(1u << cam)); }
+                        frames_since_key[cam]++;
+                        const size_t want = static_cast<size_t>(c.video_kbps[cam]) * 125u / c.cam_fps * (key ? 6u : 1u);
+                        const size_t len = make_au(au.data(), want, key, c.video_codec, fid);
+                        pl_video_au h = {};
+                        h.cam = static_cast<uint8_t>(cam); h.codec = c.video_codec; h.flags = static_cast<uint16_t>(key ? PL_AU_KEY | PL_AU_PARAMS : 0); h.frame_id = fid;
+                        h.au_seq = ++au_seq[cam]; h.t_sof_ns = static_cast<uint64_t>(t_sof); h.t_enc_ns = static_cast<uint64_t>(clk->now_ns());
+                        h.width = 1920; h.height = 1080;
+                        payload.resize(sizeof h + len);
+                        build_video_au(payload.data(), payload.size(), h, au.data(), len);
+                        s.vq.push(payload.data(), payload.size());
+                    }
+                }
+                if ((c.streams & PL_STREAM_IMU) && now >= next_imu) {
+                    next_imu += static_cast<int64_t>(c.imu_batch_ms) * 1000000;
+                    pl_imu_hdr h = {};
+                    h.gyro_fs = c.imu_gyro_fs; h.accel_fs = c.imu_accel_fs; h.batch_seq = batch_seq++;
+                    h.tick_period_ps = 21180000; h.group_delay_us = 800;
+                    const uint32_t n = c.imu_odr_hz * c.imu_batch_ms / 1000u;
+                    const uint32_t step = static_cast<uint32_t>(1e12 / c.imu_odr_hz / 21180000.0);
+                    h.tick_int = tick + n * step;
+                    h.t_int_ns = static_cast<uint64_t>(now - 20000);
+                    uint8_t ib[1024];
+                    ImuBuilder ib_(ib, sizeof ib, h);
+                    for (uint32_t i = 0; i < n; i++) { pl_imu_rec r = {}; r.tick = tick + (i + 1) * step; r.accel[2] = 4096; ib_.add(r); }
+                    tick += n * step;
+                    rt_push(s, PL_MSG_IMU, ib, ib_.finish());
+                }
+            }
+            if (now >= next_health) {
+                next_health = now + (active ? 1000000000ll : 5000000000ll);
+                pl_health h = {};
+                h.struct_version = 1; h.state = st; h.usb_speed = 3; h.uptime_s = static_cast<uint32_t>(now / 1000000000ll);
+                h.cpu_temp_c10 = 550; h.mem_available_kb = 600000; h.cam_fps_c10[0] = h.cam_fps_c10[1] = static_cast<uint16_t>(c.cam_fps * 10);
+                const RtQueueStats rs = s.rtq.stats();
+                for (int i = 0; i < 5; i++) h.rt_dropped[i] = rs.dropped[i];
+                h.crc_errors = static_cast<uint32_t>(s.tp->stats(Ep::RtOut).bad_frames + s.tp->stats(Ep::BulkOut).bad_frames);
+                uint8_t hb[128];
+                rt_push(s, PL_MSG_HEALTH, hb, build_health(hb, sizeof hb, h));
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(500));
+        }
+    }
+
+    // A pod process restart: new session id, flushed queues, endpoint sequences from 0, STANDBY, a new clock origin.
+    void restart_pod(int64_t clock_jump_ns) {
+        Session* s = ss;
+        if (!s) return;
+        session_id = session_id.load() + 1;
+        epoch++;
+        if (clock_jump_ns) clock_step(clock_jump_ns);
+        else truth_line("S %lld %lld\n", static_cast<long long>(base.now_ns()), 0LL);
+        {
+            std::lock_guard<std::mutex> lk(s->mu);
+            s->cfg = config_default(); s->state = PL_STATE_STANDBY; s->have_seq = false; s->applied_seq = 0; s->have_host = false;
+        }
+        s->rtq.reset();
+        s->vq.reset();
+        send_hello(*s);
+    }
+
+    // ---- one connection, start to finish -------------------------------------------------------------------------
+    // Returns false when the pod should exit.
+    bool serve() {
+        std::string err;
+        Session s;
+        s.tp = UnixTransport::listen(opt.socket, *clk, &err);
+        if (!s.tp) { fprintf(stderr, "fakepod: %s\n", err.c_str()); return false; }
+        apply_faults(s);
+        say("READY");
+        bool accepted = false;
+        while (!quit && !(accepted = s.tp->accept(200))) {}
+        if (!accepted) return false;
+        say("CONNECTED");
+        ss = &s;
+        send_hello(s);
+        std::thread t1([&] { rt_rx(s); }), t2([&] { rt_tx(s); }), t3([&] { bulk_tx(s); }), t5([&] { generator(s); });
+        const int64_t t_start = base.now_ns();
+        bool stepped = false, beat_on = opt.beat_us > 0;
+        while (s.tp->connected() && !quit) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            const int64_t el = base.now_ns() - t_start;
+            if (opt.seconds > 0 && static_cast<double>(el) > opt.seconds * 1e9) { quit = true; break; }
+            if (!stepped && opt.step_at_ms >= 0 && el > opt.step_at_ms * 1000000ll) { clock_step(opt.step_ns); stepped = true; }
+            if (beat_on) {  // a slow common-mode delay pattern on both directions
+                const double ph = 2.0 * M_PI * static_cast<double>(el) / (static_cast<double>(opt.beat_ms) * 1e6);
+                const int64_t extra = static_cast<int64_t>(static_cast<double>(opt.beat_us) * 1000.0 * (0.5 + 0.5 * sin(ph)));
+                s.tp->faults().delay_ns = base_delay_ns.load() + extra;
+                down_extra_ns = opt.down_delay_us * 1000 + extra;
+            }
+            apply_faults(s);
+        }
+        s.stop = true;
+        ss = nullptr;
+        s.rtq.close();
+        s.vq.close();
+        s.tp->close();
+        t1.join(); t2.join(); t3.join(); t5.join();
+        for (auto& w : s.workers) w.join();
+        say("DISCONNECTED");
+        return !quit && !opt.once;
+    }
+    void apply_faults(Session& s) {
+        if (opt.beat_us <= 0) s.tp->faults().delay_ns = base_delay_ns.load();
+        s.tp->faults().jitter_ns = base_jitter_ns.load();
+        s.tp->faults().corrupt_ppm = corrupt_ppm.load();
+    }
+
+    // ---- stdin commands -------------------------------------------------------------------------------------------
+    void command(const std::string& line) {
+        char cmd[32] = {};
+        long long a = 0, b = 0, c = 0;
+        const int n = sscanf(line.c_str(), "%31s %lli %lli %lli", cmd, &a, &b, &c);
+        if (n < 1) return;
+        const std::string k = cmd;
+        Session* s = ss;
+        if (k == "delay" && n >= 2) { base_delay_ns = a * 1000; base_jitter_ns = n >= 3 ? b * 1000 : 0; }
+        else if (k == "down" && n >= 2) down_extra_ns = a * 1000;
+        else if (k == "corrupt" && n >= 2) corrupt_ppm = static_cast<uint32_t>(a);
+        else if (k == "stall" && n >= 2) { if (s) s->tp->stall_ms(static_cast<int>(a)); }
+        else if (k == "disconnect") { if (s) s->tp->disconnect(); }
+        else if (k == "step" && n >= 2) clock_step(a);
+        else if (k == "restart") restart_pod(n >= 2 ? a : 0);
+        else if (k == "drop" && n >= 3) { drop_left = static_cast<int>(b); drop_type = static_cast<int>(a); }
+        else if (k == "drop-au" && n >= 2) drop_au_left = static_cast<int>(a);
+        else if (k == "skip-det" && n >= 2) skip_det = static_cast<int>(a);
+        else if (k == "skip-lane" && n >= 2) skip_lane = static_cast<int>(a);
+        else if (k == "reject" && n >= 2) { reject_status = n >= 3 ? static_cast<int>(b) : PL_ST_BAD_ARG; reject_off = n >= 4 ? static_cast<int>(c) : 12; reject_left = static_cast<int>(a); }
+        else if (k == "quit") { quit = true; if (s) s->tp->close(); }
+        else { fprintf(stderr, "fakepod: bad command '%s'\n", line.c_str()); return; }
+        say(("ok " + k).c_str());
+    }
+};
+
+bool parse_args(int argc, char** argv, Options* o) {
+    for (int i = 1; i < argc; i++) {
+        const std::string a = argv[i];
+        auto val = [&](const char* name, std::string* out) {
+            if (a == name && i + 1 < argc) { *out = argv[++i]; return true; }
+            return false;
+        };
+        std::string v;
+        if (val("--socket", &o->socket) || val("--truth-file", &o->truth_file) || val("--serial", &o->serial)) continue;
+        if (val("--session-id", &v)) { o->session_id = static_cast<uint32_t>(strtoul(v.c_str(), nullptr, 0)); continue; }
+        if (val("--features", &v)) { o->features = static_cast<uint32_t>(strtoul(v.c_str(), nullptr, 16)); continue; }
+        if (val("--offset-ns", &v)) { o->offset_ns = atoll(v.c_str()); continue; }
+        if (val("--drift-ppm", &v)) { o->drift_ppm = atof(v.c_str()); continue; }
+        if (val("--delay-us", &v)) { o->delay_us = atoll(v.c_str()); continue; }
+        if (val("--jitter-us", &v)) { o->jitter_us = atoll(v.c_str()); continue; }
+        if (val("--down-delay-us", &v)) { o->down_delay_us = atoll(v.c_str()); continue; }
+        if (val("--beat-us", &v)) { o->beat_us = atoll(v.c_str()); continue; }
+        if (val("--beat-ms", &v)) { o->beat_ms = atoll(v.c_str()); continue; }
+        if (val("--seconds", &v)) { o->seconds = atof(v.c_str()); continue; }
+        if (val("--step-at-ms", &v)) { o->step_at_ms = atoll(v.c_str()); continue; }
+        if (val("--step-ns", &v)) { o->step_ns = atoll(v.c_str()); continue; }
+        if (val("--corrupt-ppm", &v)) { o->corrupt_ppm = static_cast<uint32_t>(atoll(v.c_str())); continue; }
+        if (val("--det-count", &v)) { o->det_count = atoi(v.c_str()); continue; }
+        if (val("--lane-lines", &v)) { o->lane_lines = atoi(v.c_str()); continue; }
+        if (val("--lane-pts", &v)) { o->lane_pts = atoi(v.c_str()); continue; }
+        if (a == "--once") { o->once = true; continue; }
+        fprintf(stderr, "fakepod: unknown option %s\n", a.c_str());
+        return false;
+    }
+    return !o->socket.empty();
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    Pod pod;
+    if (!parse_args(argc, argv, &pod.opt)) {
+        fprintf(stderr, "usage: fakepod --socket PREFIX [--serial S] [--session-id N] [--offset-ns N] [--drift-ppm P] [--delay-us N] [--jitter-us N]\n"
+                        "               [--down-delay-us N] [--beat-us A --beat-ms T] [--seconds S] [--truth-file F] [--step-at-ms T --step-ns N]\n"
+                        "               [--corrupt-ppm N] [--features HEX] [--det-count N] [--lane-lines N] [--lane-pts N] [--once]\n");
+        return 2;
+    }
+    const int64_t origin = pod.base.now_ns();
+    pod.clk.reset(new SkewClock(pod.base, origin + pod.opt.offset_ns, pod.opt.drift_ppm));
+    pod.session_id = pod.opt.session_id;
+    pod.base_delay_ns = pod.opt.delay_us * 1000;
+    pod.base_jitter_ns = pod.opt.jitter_us * 1000;
+    pod.down_extra_ns = pod.opt.down_delay_us * 1000;
+    pod.corrupt_ppm = pod.opt.corrupt_ppm;
+    if (!pod.opt.truth_file.empty()) {  // theta(t) = offset + drift * (t - t_origin), t in comma (BOOTTIME) time
+        pod.truth = fopen(pod.opt.truth_file.c_str(), "w");
+        if (pod.truth) { fprintf(pod.truth, "%lld %lld %.6f\n", static_cast<long long>(origin), static_cast<long long>(pod.opt.offset_ns), pod.opt.drift_ppm); fflush(pod.truth); }
+    }
+    std::thread cmd([&] {
+        char line[256];
+        while (fgets(line, sizeof line, stdin)) pod.command(line);
+    });
+    cmd.detach();
+    while (!pod.quit && pod.serve()) {}
+    fflush(stdout);
+    _exit(0);  // the detached stdin reader may still be blocked in fgets
+}

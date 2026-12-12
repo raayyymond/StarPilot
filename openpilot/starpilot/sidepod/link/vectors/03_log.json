@@ -1,0 +1,13 @@
+{
+  "msg": "LOG",
+  "msg_type": 5,
+  "seq": 8,
+  "t_tx_ns": 2000000001,
+  "pad": 0,
+  "payload": {
+    "struct_version": 1,
+    "level": 1,
+    "reserved": 0,
+    "text": "thermal throttle level 1"
+  }
+}

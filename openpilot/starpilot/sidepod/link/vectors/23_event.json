@@ -1,0 +1,14 @@
+{
+  "msg": "EVENT",
+  "msg_type": 561,
+  "seq": 35,
+  "t_tx_ns": 4000500000,
+  "pad": 0,
+  "payload": {
+    "struct_version": 1,
+    "code": 3,
+    "arg": 77,
+    "t_ns": 4000499000,
+    "text": "crc error on rt_out"
+  }
+}

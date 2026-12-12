@@ -1,0 +1,32 @@
+{
+  "msg": "HEALTH",
+  "msg_type": 560,
+  "seq": 34,
+  "t_tx_ns": 4000400000,
+  "pad": 0,
+  "payload": {
+    "struct_version": 1,
+    "state": 3,
+    "usb_speed": 3,
+    "uptime_s": 3600,
+    "fault_bits": 512,
+    "cpu_temp_c10": -153,
+    "cpu_load_pct": 40,
+    "npu_load_pct": 25,
+    "mem_available_kb": 600000,
+    "cma_free_kb": 50000,
+    "cam_fps_c10": [200, 199],
+    "isp_gaps": [0, 1],
+    "ml_replaced": [0, 0, 2, 0],
+    "video_kbps_now": [3900, 4100],
+    "video_dropped": [0, 3],
+    "rt_dropped": [0, 0, 1, 2, 3],
+    "rt_queue_peak": 12000,
+    "video_queue_peak": 900000,
+    "imu_overruns": 0,
+    "crc_errors": 0,
+    "adjtimex_freq": -5,
+    "throttle_level": 1,
+    "reserved": "000000"
+  }
+}

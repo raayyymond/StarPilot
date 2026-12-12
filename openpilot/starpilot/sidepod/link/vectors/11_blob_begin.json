@@ -1,0 +1,16 @@
+{
+  "msg": "BLOB_BEGIN",
+  "msg_type": 48,
+  "seq": 0,
+  "t_tx_ns": 15,
+  "pad": 0,
+  "payload": {
+    "struct_version": 1,
+    "flags": 513,
+    "total_bytes": 6815744,
+    "chunk_bytes": 65536,
+    "version": 7,
+    "sha256": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+    "name": "lane_v6.rknn"
+  }
+}

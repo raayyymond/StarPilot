@@ -1,0 +1,22 @@
+{
+  "msg": "VIDEO_AU",
+  "msg_type": 768,
+  "seq": 5,
+  "t_tx_ns": 4000600000,
+  "pad": 0,
+  "payload": {
+    "struct_version": 1,
+    "cam": 0,
+    "codec": 2,
+    "flags": 3,
+    "reserved0": 0,
+    "frame_id": 123456,
+    "au_seq": 600,
+    "t_sof_ns": 3999000000,
+    "t_enc_ns": 4000550000,
+    "width": 1920,
+    "height": 1080,
+    "reserved1": 0,
+    "data_hex": "000000014001"
+  }
+}
