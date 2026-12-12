@@ -7,7 +7,7 @@ from collections import OrderedDict, defaultdict
 
 import numpy as np
 
-from openpilot.starpilot.sidepod.podinspect.analyze import BIN_NS, STAGES, Analysis, jitter, qstats
+from openpilot.starpilot.sidepod.podinspect.analyze import BIN_NS, CONVERTED, STAGES, SYNC_SENTINEL, Analysis, jitter, qstats
 from openpilot.starpilot.sidepod.podinspect.store import (CAMS, KIND_NAMES, SCHEMA_VERSION, InspectError, _log_file, cam_name,
                                                        list_routes, load_segment, log_root, route_t0, select)
 
@@ -69,7 +69,27 @@ def _has_pod_data(path):
   return _PROBE[key]
 
 
-def cmd_routes(root=None, route=None, health=False, limit=20, all_routes=False):
+_HEALTH = OrderedDict()    # route signature -> (per-segment health, finding count, duration): a route is analysed once
+HEALTH_CACHE = 256
+
+
+def _route_health(name, root):
+  sel = select(name, root)
+  key = sel.signature()
+  if key not in _HEALTH:
+    a = analysis(sel)
+    t_first = min(i["t_first"] or 1 << 62 for i in a.seg_info.values())
+    _HEALTH[key] = ({h["segment"]: h for h in a.segment_health()}, len(a.events),
+                    round((max(i["t_last"] or 0 for i in a.seg_info.values()) - t_first) / 1e9, 3))
+    while len(_HEALTH) > HEALTH_CACHE:
+      _HEALTH.popitem(last=False)
+  _HEALTH.move_to_end(key)
+  return _HEALTH[key]
+
+
+def cmd_routes(root=None, route=None, health=False, limit=20, all_routes=False, health_budget=None):
+  """health_budget: at most this many routes that are not in the health cache are analysed in this call (None: all, the CLI).
+  The others are listed with `health_pending: true` and fill in on a later call, so one request never analyses a whole disk."""
   root = log_root(root)
   routes = list_routes(root)
 
@@ -93,15 +113,18 @@ def cmd_routes(root=None, route=None, health=False, limit=20, all_routes=False):
       continue
     entry = {"route": name, "segment_count": len(segs), "pod_data": pod_data, "cameras": sorted(cams), "segments": segs}
     if health and pod_data:
-      a = analysis(select(name, root))
-      by_seg = {h["segment"]: h for h in a.segment_health()}
-      for s in segs:
-        h = by_seg.get(s["segment"])
-        if h:
-          s.update(health=h["health"], counts=h["counts"])
-      entry["findings"] = len(a.events)
-      entry["duration_s"] = round((max(i["t_last"] or 0 for i in a.seg_info.values()) -
-                                   min(i["t_first"] or 1 << 62 for i in a.seg_info.values())) / 1e9, 3)
+      cached = select(name, root).signature() in _HEALTH
+      if cached or health_budget is None or health_budget > 0:
+        if not cached and health_budget is not None:
+          health_budget -= 1
+        by_seg, n_findings, duration = _route_health(name, root)
+        for s in segs:
+          h = by_seg.get(s["segment"])
+          if h:
+            s.update(health=h["health"], counts=h["counts"])
+        entry["findings"], entry["duration_s"] = n_findings, duration
+      else:
+        entry["health_pending"] = True
     out.append(entry)
   return _doc("routes", root=root, routes=out, truncated=bool(limit and len(out) >= limit))
 
@@ -112,7 +135,8 @@ def _stream_doc(a, s, limit, full=False):
   dur = sum(t1 - t0 for t0, t1 in s.presence) / 1e9   # time the stream was present (gaps of silence excluded)
   d = {"pod": s.pod, "side": s.side, "kind": KIND_NAMES[s.kind], "cam": cam_name(s.side, s.cam) if s.cam >= 0 else None,
        "cam_index": s.cam, "count": s.count, "rate_hz": round((s.count - len(s.presence)) / dur, 3) if dur else None,
-       "lost": dict(s.lost), "unconverted": s.unconverted}
+       "lost": dict(s.lost), "unconverted": s.unconverted,
+       "unconverted_before_first_lock": s.unconverted_prelock}   # information: no clock model yet, expected
   if not full:
     return d
   d.update(t_first=a.rel(s.t_first), t_last=a.rel(s.t_last), sync_states=dict(s.sync_counts),
@@ -144,7 +168,10 @@ def cmd_summary(spec, root=None, limit=DEFAULT_LIMIT):
                  "calibration_present": p.info.get("calibrationPresent"), "sessions": p.sessions, "link_ups": p.link_ups,
                  "cameras": p.cameras, "states": [{"state": s, "t0": a.rel(t0), "t1": a.rel(t1)} for s, t0, t1 in _bounded(p.states, limit)],
                  "state_share": {k: round(v / total, 4) for k, v in p.shares.items()},
-                 "sync_max_bound_us": round(p.max_bound / 1e3, 1), "loss_online": dict(p.loss_total), "streams": streams})
+                 "sync_max_bound_us": round(p.max_bound / 1e3, 1) if p.rows_connected > p.rows_unconverted else None,
+                 "sync_rows_unconverted_share": round(p.rows_unconverted / p.rows_connected, 4) if p.rows_connected else None,
+                 "first_lock_s": None if p.first_lock is None else a.rel(p.first_lock),
+                 "unconverted_before_first_lock": sum(x.unconverted_prelock for x in a.streams.values() if x.pod == slot), "loss_online": dict(p.loss_total), "streams": streams})
   findings = [_finding_view(a, f) for f in a.findings()]
   return _doc("summary", route=sel.route, segments=sel.segs, t0_ns=a.t0, duration_s=round((a.t_end - t_first) / 1e9, 3),
               segment_health=a.segment_health(), pods=pods, findings=_bounded(findings, limit), n_findings=len(findings),
@@ -228,13 +255,16 @@ def cmd_sync(spec, root=None, window_s=10.0, limit=DEFAULT_LIMIT):
     rows = [r for r in p.series if r[1] != "init"]   # init rows carry no model yet
     if not rows:
       continue
+    # statistics of bound / sigma / drift over the rows that have a model: locked or holdover, and a bound that is not the sentinel
+    good_rows = [r for r in rows if r[1] in CONVERTED and r[5] != SYNC_SENTINEL]
+    unconverted_share = round(1 - len(good_rows) / len(rows), 4)
     st = defaultdict(float)
     for r0, r1 in zip(p.series, p.series[1:]):
       st[r0[1]] += min(r1[0] - r0[0], 2e9)
     tot = sum(st.values()) or 1
-    bound = np.array([r[5] for r in rows], float)
-    sigma = np.array([r[6] for r in rows], float)
-    drift = np.array([r[3] for r in rows], float)
+    bound = np.array([r[5] for r in good_rows], float)
+    sigma = np.array([r[6] for r in good_rows], float)
+    drift = np.array([r[3] for r in good_rows], float)
     # bins of raw up-samples -> refit
     ks = sorted(p.bins)
     xs = np.array([(k * BIN_NS + BIN_NS // 2 - a.t0) / 1e9 for k in ks])
@@ -266,7 +296,7 @@ def cmd_sync(spec, root=None, window_s=10.0, limit=DEFAULT_LIMIT):
         diff = f[1] + f[0] * (xt - f[2]) - online
         diffs.append((xt, diff, r[1]))
       series.append({"t": round(xt, 3), "state": r[1], "offset_us": round((online - first_online) / 1e3, 2),
-                     "bound_us": round(r[5] / 1e3, 1), "sigma_us": round(r[6] / 1e3, 1),
+                     "bound_us": round(r[5] / 1e3, 1) if r[5] != SYNC_SENTINEL else None, "sigma_us": round(r[6] / 1e3, 1),
                      "refit_minus_online_us": None if diff is None else round(diff / 1e3, 2)})
     refit = {"window_s": window_s, "sessions": sessions, "bins": len(ks)}
     if diffs:
@@ -282,11 +312,12 @@ def cmd_sync(spec, root=None, window_s=10.0, limit=DEFAULT_LIMIT):
         by_state[state].append(abs(dv - float(np.median(d))))
       refit["diff_vs_online"]["centred_max_abs_us_by_state"] = {k: round(max(v) / 1e3, 2) for k, v in by_state.items()}
     step = max(1, len(series) // limit) if limit else 1
+    def spread(x, scale=1e3, digits=1):
+      return {"min": round(x.min() / scale, digits), "p50": round(float(np.median(x)) / scale, digits), "max": round(x.max() / scale, digits)} if len(x) else None
     pods.append({**_pod_label(a, slot), "online": {
-      "state_share": {k: round(v / tot, 4) for k, v in st.items()},
-      "bound_us": {"min": round(bound.min() / 1e3, 1), "p50": round(float(np.median(bound)) / 1e3, 1), "max": round(bound.max() / 1e3, 1)},
-      "sigma_us": {"min": round(sigma.min() / 1e3, 1), "p50": round(float(np.median(sigma)) / 1e3, 1), "max": round(sigma.max() / 1e3, 1)},
-      "drift_ppb": {"min": round(drift.min(), 1), "max": round(drift.max(), 1), "mean": round(float(drift.mean()), 1)},
+      "state_share": {k: round(v / tot, 4) for k, v in st.items()}, "unconverted_share": unconverted_share,
+      "bound_us": spread(bound), "sigma_us": spread(sigma),
+      "drift_ppb": {"min": round(drift.min(), 1), "max": round(drift.max(), 1), "mean": round(float(drift.mean()), 1)} if len(drift) else None,
       "holdover_episodes": [{"t": a.rel(e["t"]), "duration_s": e.get("duration_s")} for e in a.events
                             if e["pod"] == slot and e["code"] == "sync_holdover"]},
       "refit": refit, "series": series[::step]})

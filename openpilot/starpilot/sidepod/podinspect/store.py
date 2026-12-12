@@ -1,4 +1,5 @@
 """Routes, segments and one pass over a segment's log: pod messages become plain dicts, in log order."""
+import contextvars
 import os
 import re
 from collections import OrderedDict
@@ -70,11 +71,16 @@ class Selection:
     return (self.route, tuple(sig))
 
 
+# The CLI accepts the path of a segment directory as a route spec; a network request must not (the spec is then looked up relative to
+# the server's working directory): the HTTP adapter runs its requests with this switched off.
+ALLOW_PATHS = contextvars.ContextVar("podinspect_allow_paths", default=True)
+
+
 def select(spec, root=None):
-  """`route`, `route/N`, `route/A:B` (B excluded), or the path of a route / segment directory."""
+  """`route`, `route/N`, `route/A:B` (B excluded), or (unless ALLOW_PATHS is off) the path of a route / segment directory."""
   root = log_root(root)
   spec = spec.rstrip("/")
-  if os.path.isdir(spec):  # segment directory or a directory holding segment directories
+  if ALLOW_PATHS.get() and os.path.isdir(spec):  # segment directory or a directory holding segment directories
     path = os.path.abspath(spec)
     m = SEG_DIR.match(os.path.basename(path))
     if m and _log_file(path) is not None:

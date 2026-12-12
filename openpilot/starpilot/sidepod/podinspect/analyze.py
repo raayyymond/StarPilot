@@ -14,7 +14,10 @@ from openpilot.starpilot.sidepod.podinspect.store import KIND_NAMES, cam_name, l
 BIN_NS = 500_000_000            # 5.3: bins of 0.5 s
 GRACE_NS = 250_000_000          # frames this close to the end of the data may still lack their DET / LANE
 PRESENCE_GAP_S = {"frame": 0.25, "det": 0.25, "lane": 0.25, "video": 0.25, "imu": 0.1}
-SEVERITY = {"frame_id_gap": "error", "missing_detections": "error", "missing_lanes": "error", "au_seq_gap": "error",
+SYNC_SENTINEL = (1 << 64) - 1   # boundNs of a pod that has no clock model yet (UINT64_MAX): not a bound
+CONVERTED = ("locked", "holdover")   # sync states whose bound means something and whose messages carry comma-clock times
+RESOLVE_NS = 5_000_000_000      # a frame older than this (log time) without its DET / LANE part is missing for good
+SEVERITY = {"sync_never_locked": "error", "frame_id_gap": "error", "missing_detections": "error", "missing_lanes": "error", "au_seq_gap": "error",
             "batch_seq_gap": "error", "tick_discontinuity": "error", "rt_seq_gap": "error", "crc_errors": "error",
             "pod_disconnect": "error", "stream_stale": "error", "fault": "error", "sync_lost": "error",
             "sync_holdover": "warn", "sync_step": "warn", "video_not_written": "warn", "writer_dropped": "warn",
@@ -39,6 +42,7 @@ class Stream:
     self.epoch = 0
     self.dt = None   # imu: ticks per sample
     self.last_tick = None
+    self.unconverted_prelock = 0   # of `unconverted`: before the pod's first lock (expected, reported as information)
 
   @property
   def name(self):
@@ -88,7 +92,10 @@ class Pod:
     self.recovery = None
     self.stale = {}           # (kind, cam) -> since
     self.link_ups = 0
-    self.max_bound = 0
+    self.max_bound = 0        # over rows whose state is locked / holdover and whose bound is not the sentinel
+    self.first_lock = None    # log time of the first link-state row with sync state locked
+    self.rows_connected = 0   # link-state rows while connected
+    self.rows_unconverted = 0 # ... of which not locked / holdover or with the sentinel bound
 
 
 class Analysis:
@@ -100,8 +107,9 @@ class Analysis:
     self.events = []
     self.seg_info = {}        # seg -> {"t_first", "t_last", "messages"}
     self.fr = defaultdict(OrderedDict)    # (pod, cam) -> {(epoch, fid): (isp, conv)}
-    self.frames = defaultdict(list)       # (pod, cam) -> [(key, t, seg)]
-    self.det_seen = defaultdict(set)      # (kind, pod, cam) -> {(epoch, fid)}
+    self.queues = {}                      # (pod, cam) -> FrameQueue: frames not yet checked for their DET / LANE part
+    self.runs = {}                        # (kind, pod, cam) -> the open run of missing frames [t, seg, n, first frame id]
+    self.det_seen = defaultdict(set)      # (kind, pod, cam) -> {(epoch, fid)} of parts whose frame is not resolved yet
     self.t_end = 0
     self.n_rows = 0
     for seg in sel.segs:
@@ -147,6 +155,12 @@ class Analysis:
       cur[0] = max(cur[0], u)
       cur[1] += 1
 
+  def _unconverted(self, s, r):
+    s.unconverted += 1
+    first = self.pod(r["pod"]).first_lock
+    if first is None or r["t"] < first:
+      s.unconverted_prelock += 1
+
   def _epoch_check(self, s, ident, seg, t, code):
     """Advance the id of a stream; returns the number of ids lost (a decrease is a restart: new epoch, nothing lost)."""
     lost = 0
@@ -170,7 +184,11 @@ class Analysis:
     s.flagged += r["flags"] & 1
     self._epoch_check(s, r["fid"], seg, r["t"], "frame_id_gap")
     key = (s.epoch, r["fid"])
-    self.frames[(r["pod"], r["cam"])].append((key, r["t"], seg))
+    q = self.queues.get((r["pod"], r["cam"]))
+    if q is None:
+      q = self.queues[(r["pod"], r["cam"])] = FrameQueue()
+    q.add(s.epoch, r["fid"], r["t"], seg)
+    self._resolve(r["pod"], r["cam"], r["t"] - RESOLVE_NS)
     fr = self.fr[(r["pod"], r["cam"])]
     fr[key] = (r["isp"], r["conv"])
     if len(fr) > 600:
@@ -181,7 +199,7 @@ class Analysis:
       s.stage("publish", r["pub"] - r["rx"], r["t"])
       s.stage("total", r["pub"] - r["mid"], r["t"])
     else:
-      s.unconverted += 1
+      self._unconverted(s, r)
     self._up_sample(r)
 
   def _model(self, r, seg, kind):
@@ -191,7 +209,7 @@ class Analysis:
     key = (fs.epoch if fs else 0, r["fid"])
     self.det_seen[(kind, r["pod"], r["cam"])].add(key)
     if not r["conv"]:
-      s.unconverted += 1
+      self._unconverted(s, r)
       return
     fr = self.fr[(r["pod"], r["cam"])].get(key)
     if fr and fr[1]:
@@ -219,7 +237,7 @@ class Analysis:
       self.event("video_not_written", r["pod"], r["cam"], seg, r["t"], 1, frame_id=r["fid"])
     s.keyframes += r["flags"] & 1
     if not r["conv"]:
-      s.unconverted += 1
+      self._unconverted(s, r)
       return
     fs = self.streams.get(("frame", r["pod"], r["cam"]))
     fr = self.fr[(r["pod"], r["cam"])].get((fs.epoch if fs else 0, r["fid"]))
@@ -248,7 +266,7 @@ class Analysis:
       s.stage("publish", r["pub"] - r["rx"], r["t"])
       s.stage("total", r["pub"] - r["ns1"], r["t"])
     else:
-      s.unconverted += 1
+      self._unconverted(s, r)
     self._up_sample(r)
 
   def _tracks(self, r, seg):
@@ -298,9 +316,16 @@ class Analysis:
       # sync
       sstate = sync.get("state", "init")
       if conn:
+        bound = sync.get("boundNs", 0)
         p.series.append((t, sstate, sync.get("offsetNs", 0), sync.get("driftPpb", 0.0), sync.get("tRefNs", 0),
-                         sync.get("boundNs", 0), sync.get("sigmaNs", 0.0), len(p.sessions) - 1))
-        p.max_bound = max(p.max_bound, sync.get("boundNs", 0))
+                         bound, sync.get("sigmaNs", 0.0), len(p.sessions) - 1))
+        p.rows_connected += 1
+        if sstate in CONVERTED and bound != SYNC_SENTINEL:   # an unconverted row has no bound: the sentinel is not a number to take a maximum of
+          p.max_bound = max(p.max_bound, bound)
+        else:
+          p.rows_unconverted += 1
+        if sstate == "locked" and p.first_lock is None:
+          p.first_lock = t
       self._episode(p, "holdover_since", conn and sstate == "holdover", "sync_holdover", seg, t)
       if conn and sstate == "lost" and (len(p.series) < 2 or p.series[-2][1] != "lost"):
         self.event("sync_lost", p.slot, None, seg, t, 1, bound_ns=sync.get("boundNs", 0))
@@ -344,6 +369,39 @@ class Analysis:
       self.event(code, p.slot, None, seg, since, 1, duration_s=round((t - since) / 1e9, 3))
       setattr(p, attr, None)
 
+  # ---- frames without their detection / lane part, checked as the data streams past ------------------------------------
+  def _flush(self, run_key, run):
+    kind, pod, cam = run_key
+    self.event("missing_detections" if kind == "det" else "missing_lanes", pod, cam, run[1], run[0], run[2], first_frame_id=run[3])
+    del self.runs[run_key]
+
+  def _resolve(self, pod, cam, upto):
+    """Decide, for the frames of one camera that are older than `upto` (log time; None = end of the data, where frames in the last
+    GRACE_NS may still lack their parts and are not counted), whether their DET / LANE part arrived.  A model that never produced
+    anything on this camera is absent, not lost: its frames wait (compact arrays) until its first message shows it exists."""
+    q = self.queues[(pod, cam)]
+    for kind in ("det", "lane"):
+      sk = (kind, pod, cam)
+      if sk not in self.streams:
+        continue
+      seen, s = self.det_seen[sk], self.streams[sk]
+      head = q.head[kind]
+      while head < len(q.t) and (upto is None or q.t[head] <= upto):
+        key, t, seg = (q.epoch[head], q.fid[head]), q.t[head], q.seg[head]
+        head += 1
+        if (upto is None and t > self.t_end - GRACE_NS) or key in seen:
+          seen.discard(key)
+          if sk in self.runs:
+            self._flush(sk, self.runs[sk])
+          continue
+        s.lost["missing"] += 1
+        if sk in self.runs:
+          self.runs[sk][2] += 1
+        else:
+          self.runs[sk] = [t, seg, 1, key[1]]
+      q.head[kind] = head
+    q.trim()
+
   # ---- end of data ------------------------------------------------------------------------------------------
   def _finalize(self):
     for p in self.pods.values():   # episodes still open at the end of the data
@@ -356,30 +414,17 @@ class Analysis:
         self.event("fault", p.slot, None, seg, p.fault_since, 1, bits=p.fault_bits, open=True)
       for key, since in p.stale.items():
         self.event("stream_stale", p.slot, key[1] if key[1] >= 0 else None, seg, since, 1, stream=key[0], open=True)
-    for (pod, cam), frames in self.frames.items():   # FRAME_META without DET / LANE (3.5)
-      for kind, code in (("det", "missing_detections"), ("lane", "missing_lanes")):
-        if (kind, pod, cam) not in self.streams:
-          continue   # that model never produced anything on this camera (disabled in the settings?): absent, not lost
-        seen = self.det_seen[(kind, pod, cam)]
-        s = self.streams[(kind, pod, cam)]
-        run = None
-        for key, t, seg in frames:
-          if t > self.t_end - GRACE_NS or key in seen:
-            if run:
-              self.event(code, pod, cam, run[1], run[0], run[2], first_frame_id=run[3])
-              run = None
-            continue
-          s.lost["missing"] += 1
-          if run:
-            run[2] += 1
-          else:
-            run = [t, seg, 1, key[1]]
-        if run:
-          self.event(code, pod, cam, run[1], run[0], run[2], first_frame_id=run[3])
+    for (pod, cam) in self.queues:   # FRAME_META without DET / LANE (3.5): what the streaming check could not decide yet
+      self._resolve(pod, cam, None)
+    for run_key, run in list(self.runs.items()):
+      self._flush(run_key, run)
     for (pod, p) in self.pods.items():
-      n = sum(s.unconverted for s in self.streams.values() if s.pod == pod)
+      # messages before the pod's first lock are expected (no clock model yet): information, not a finding; findings start after it
+      n = sum(s.unconverted - s.unconverted_prelock for s in self.streams.values() if s.pod == pod)
       if n:
         self.event("times_not_converted", pod, None, self.sel.segs[0], self.t_end, n)
+      if p.rows_connected and p.first_lock is None:
+        self.event("sync_never_locked", pod, None, self.sel.segs[0], p.series[0][0], 1, rows=p.rows_connected)
     self.events.sort(key=lambda e: e["t"])
 
   # ---- views ------------------------------------------------------------------------------------------------
@@ -411,6 +456,28 @@ class Analysis:
     names = ("ok", "warn", "bad")
     return [{"segment": s, "health": names[worst[s]], "counts": dict(counts[s]), **{k: v for k, v in self.seg_info[s].items()
              if k == "messages"}} for s in self.sel.segs]
+
+
+class FrameQueue:
+  """frame ids of one camera in arrival order, as typed arrays (about 24 bytes a frame), with a read position per checked kind.
+  The checked prefix is dropped as soon as every kind that exists has passed it."""
+
+  def __init__(self):
+    self.epoch, self.fid, self.t, self.seg = array("i"), array("q"), array("q"), array("i")
+    self.head = {"det": 0, "lane": 0}
+
+  def add(self, epoch, fid, t, seg):
+    self.epoch.append(epoch)
+    self.fid.append(fid)
+    self.t.append(t)
+    self.seg.append(seg)
+
+  def trim(self, min_drop=4096):
+    n = min(self.head.values())
+    if n >= min_drop:
+      for a in (self.epoch, self.fid, self.t, self.seg):
+        del a[:n]
+      self.head = {k: v - n for k, v in self.head.items()}
 
 
 def qstats(arr_ns):

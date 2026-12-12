@@ -10,7 +10,8 @@ Defects are injected on a schedule and their ground truth is returned in `FakeRo
 dropped frames (frame_id gaps), RT sequence gaps (online counter), frames without DET / LANE, video queue drops (au_seq
 gap) and an unwritten unit, an IMU batch gap and a tick discontinuity, a sync holdover, a pod disconnect + reconnect
 (session change, frame ids restart, one second with unconverted stamps), a stale lane stream. `defects=False` makes a
-clean route. The picture of every frame carries its pod, camera and frame id as 8x8 pixel bit blocks in the top rows
+clean route; `prelock_s` starts both pods without a clock model for that many seconds (state init, bound = UINT64_MAX, unconverted
+stamps), as before the first lock of a real route. The picture of every frame carries its pod, camera and frame id as 8x8 pixel bit blocks in the top rows
 (`read_barcode`), so tests can prove that the frame found for a time is the frame it claims to be.
 """
 import json
@@ -31,6 +32,7 @@ CAM_NAME = {(0, 0): "lf", (0, 1): "lr", (1, 0): "rf", (1, 1): "rr"}
 CLOCK = {0: {"A": 5_000_000_000_000, "B": 23_000.0, "C": 9.0}, 1: {"A": 7_300_000_000_000, "B": -17_000.0, "C": -6.0}}
 ONLINE_BIAS_NS = {0: 30_000.0, 1: 20_000.0}          # the online estimate's constant error (asymmetry)
 ONLINE_SIGMA_NS, ONLINE_DRIFT_SIGMA_PPB = 12_000.0, 300.0
+SYNC_SENTINEL = (1 << 64) - 1                          # boundNs while there is no clock model
 UP_MIN_NS = 160_000                                    # the link's minimum up delay (the refit cannot see it)
 LINE_NS, ROW0_NS, ROWS = 15_000, 2_000_000, 1
 F_PX = 80.0
@@ -171,7 +173,7 @@ def encode_group(frames, codec, w, h):
 # ---- the route ------------------------------------------------------------------------------------------------------
 
 def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=10.0, seed=7, video=True, codec="h265",
-                    defects=True, led_frames=None, width=320, height=208, hz=20):
+                    defects=True, led_frames=None, width=320, height=208, hz=20, prelock_s=0.0):
   rng = np.random.default_rng(seed)
   os.makedirs(root, exist_ok=True)
   D, per = n_segments * segment_s, int(round(1e9 / hz))
@@ -211,10 +213,10 @@ def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=
       disc = S["disc"][0] <= ts < S["disc"][1] and pod == 1
       init = pod == 1 and S["disc"][1] <= ts < S["disc"][1] + S["init_s"]
       hold = pod == 0 and S["holdover"][0] <= ts < S["holdover"][1]
-      if disc:
+      if ts < prelock_s or init:      # no clock model yet: unconverted stamps and the UINT64_MAX sentinel as the bound
+        models[(pod, j)] = {"state": "init", "a": 0, "b": 0.0, "tref": 0, "bound": SYNC_SENTINEL, "sigma": 0.0, "conv": False}
+      elif disc:
         models[(pod, j)] = {**last, "state": "lost"}
-      elif init:
-        models[(pod, j)] = {"state": "init", "a": 0, "b": 0.0, "tref": 0, "bound": 0, "sigma": 0.0, "conv": False}
       elif hold:
         models[(pod, j)] = {**last, "state": "holdover", "bound": last["bound"] + int(20_000 * (ts - S["holdover"][0] + 0.5)), "conv": True}
       else:

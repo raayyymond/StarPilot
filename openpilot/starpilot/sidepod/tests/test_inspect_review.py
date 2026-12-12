@@ -1,0 +1,146 @@
+"""Findings of the independent review of the inspector: sync statistics and the sentinel, messages before the first lock, bounded
+work per HTTP request, no filesystem paths from the network, bounded per-frame memory.  Each test says what the code did before."""
+import io
+import json
+import shutil
+from contextlib import redirect_stderr, redirect_stdout
+
+import pytest
+
+from openpilot.starpilot.galaxy import sidepod_http as H
+from openpilot.starpilot.sidepod.podinspect import analyze, cli, store
+from openpilot.starpilot.sidepod.podinspect import commands as C
+from openpilot.starpilot.sidepod.tests.make_fake_route import make_fake_route
+from openpilot.starpilot.sidepod.tests.test_inspect_http import Handler
+
+
+@pytest.fixture(scope="module")
+def prelock(tmp_path_factory):
+  # both pods start without a clock model: state init, bound UINT64_MAX, unconverted stamps, for the first second
+  return make_fake_route(tmp_path_factory.mktemp("prelock") / "root", n_segments=1, segment_s=6.0, defects=False, video=False, prelock_s=1.0)
+
+
+@pytest.fixture(scope="module")
+def neverlock(tmp_path_factory):
+  return make_fake_route(tmp_path_factory.mktemp("never") / "root", n_segments=1, segment_s=3.0, defects=False, video=False, prelock_s=100.0)
+
+
+def run_cli(*argv):
+  out, err = io.StringIO(), io.StringIO()
+  with redirect_stdout(out), redirect_stderr(err):
+    code = cli.main([str(a) for a in argv])
+  return code, out.getvalue(), err.getvalue()
+
+
+# ---------------------------------------------------------------- M7
+def test_sync_statistics_ignore_the_sentinel_and_unconverted_rows(prelock):
+  doc = C.cmd_summary(prelock.route, prelock.root)
+  for pod in doc["pods"]:
+    assert pod["sync_max_bound_us"] is not None and pod["sync_max_bound_us"] < 1000      # before: ~1.8e13 (UINT64_MAX in microseconds)
+    assert 0 < pod["sync_rows_unconverted_share"] < 0.5
+  sync = C.cmd_sync(prelock.route, prelock.root)
+  assert sync["pods"] == [] or all(p["online"]["bound_us"]["max"] < 1000 for p in sync["pods"])
+  for p in sync["pods"]:
+    assert 0 <= p["online"]["unconverted_share"] < 0.5 and all(r["bound_us"] is None or r["bound_us"] < 1000 for r in p["series"])
+
+
+def test_sync_statistics_exclude_rows_that_are_not_locked_or_holdover():
+  assert analyze.SYNC_SENTINEL == (1 << 64) - 1 and analyze.CONVERTED == ("locked", "holdover")
+  a = analyze.Pod(0)
+  assert a.max_bound == 0 and a.first_lock is None
+
+
+def test_messages_before_the_first_lock_are_information_not_a_finding(prelock):
+  # before: times_not_converted (warn) from the first second -> exit code 1 on a perfectly healthy route
+  doc = C.cmd_summary(prelock.route, prelock.root)
+  assert doc["findings"] == []
+  assert all(p["unconverted_before_first_lock"] > 0 and p["first_lock_s"] >= 1.0 for p in doc["pods"])
+  assert all(s["unconverted_before_first_lock"] == s["unconverted"] for p in doc["pods"] for s in p["streams"])
+  code, out, err = run_cli("summary", prelock.route, "--root", prelock.root, "--json")
+  assert code == 0 and err == "" and json.loads(out)["findings"] == []
+
+
+def test_a_pod_that_never_locks_is_a_finding(neverlock):
+  doc = C.cmd_summary(neverlock.route, neverlock.root)
+  codes = {(f["code"], f["pod"]) for f in doc["findings"]}
+  assert codes == {("sync_never_locked", 0), ("sync_never_locked", 1)}          # and its unconverted messages are not extra findings
+  assert run_cli("summary", neverlock.route, "--root", neverlock.root, "--json")[0] == 1
+
+
+def test_unconverted_messages_after_the_first_lock_are_still_findings():
+  # the fake route's reconnect second (state init, unconverted stamps) comes after pod 1's first lock: reported as before
+  a = analyze.Analysis.__new__(analyze.Analysis)
+  a.pods = {0: analyze.Pod(0)}
+  a.pods[0].first_lock = 1_000
+  s = analyze.Stream("frame", 0, 0, "left")
+  a.pod = lambda slot: a.pods[slot]
+  a._unconverted(s, {"pod": 0, "t": 500})
+  a._unconverted(s, {"pod": 0, "t": 2_000})
+  assert s.unconverted == 2 and s.unconverted_prelock == 1
+
+
+# ---------------------------------------------------------------- per-frame memory
+def test_frame_queue_is_compact_and_trimmed():
+  q = analyze.FrameQueue()
+  for i in range(10_000):
+    q.add(0, i, 1000 + i, 0)
+  assert q.fid.itemsize + q.t.itemsize + q.epoch.itemsize + q.seg.itemsize <= 24
+  q.head = {"det": 9000, "lane": 8500}
+  q.trim()
+  assert len(q.t) == 10_000 - 8500 and q.head == {"det": 500, "lane": 0} and q.fid[q.head["det"]] == 9000
+  q.head = {"det": 100, "lane": 0}
+  q.trim()                                                     # a kind that has not started pins nothing beyond what it has read
+  assert len(q.t) == 10_000 - 8500
+
+
+def test_analysis_keeps_no_tuple_per_frame(prelock):
+  a = C.analysis(store.select(prelock.route, prelock.root))
+  assert not hasattr(a, "frames") and a.queues and all(len(q.t) <= 6 * 20 + 5 for q in a.queues.values())
+  assert not any(a.det_seen.values()) or all(len(v) < 5 for v in a.det_seen.values())     # resolved frames leave the set
+
+
+# ---------------------------------------------------------------- HTTP
+def test_http_request_does_not_accept_filesystem_paths(prelock, tmp_path, monkeypatch):
+  # before: a spec that names a directory relative to the server's working directory was read as a route
+  seg = tmp_path / "cwd" / "elsewhere--0"
+  seg.mkdir(parents=True)
+  shutil.copy(next(d for d in prelock.dirs).rstrip("/") + "/rlog.zst", seg / "rlog.zst")
+  monkeypatch.chdir(tmp_path / "cwd")
+  monkeypatch.setattr(store.Paths, "log_root", lambda: prelock.root)
+  assert C.cmd_summary("elsewhere--0", prelock.root)["route"] == "elsewhere"      # the CLI keeps the convenience
+  path = H.PREFIX + "summary"
+  h = Handler(path + "?route=elsewhere--0")
+  H.get(h, path)
+  assert h.sent[0] == 404 and h.sent[1]["code"] == "route_not_found"
+  assert store.ALLOW_PATHS.get() is True                                         # restored after the request
+  h = Handler(path + "?route=" + prelock.route)
+  H.get(h, path)
+  assert h.sent[0] == 200
+
+
+def test_routes_health_request_does_bounded_work_and_fills_in_over_requests(tmp_path_factory, monkeypatch):
+  root = tmp_path_factory.mktemp("many") / "root"
+  names = [f"0000000{i}a--0123456789" for i in range(5)]
+  for n in names:
+    make_fake_route(root, route=n, n_segments=1, segment_s=2.0, defects=False, video=False)
+  monkeypatch.setattr(store.Paths, "log_root", lambda: str(root))
+  built = []
+
+  class Counting(analyze.Analysis):
+    def __init__(self, sel):
+      built.append(sel.route)
+      super().__init__(sel)
+  monkeypatch.setattr(C, "Analysis", Counting)
+  C._ACACHE.clear()
+  C._HEALTH.clear()
+  query = {"health": ["1"], "limit": ["1000"], "all": ["1"]}
+  doc = H.answer("routes", query)[0]
+  assert len(built) == H.HEALTH_BUDGET                                           # before: all five, with the global lock held
+  assert sum(1 for r in doc["routes"] if r.get("health_pending")) == len(names) - H.HEALTH_BUDGET
+  assert all("findings" in r for r in doc["routes"] if not r.get("health_pending"))
+  doc = H.answer("routes", query)[0]
+  assert len(built) == len(names) and not any(r.get("health_pending") for r in doc["routes"])
+  assert all(r["segments"][0]["health"] in ("ok", "warn", "bad") for r in doc["routes"])
+  H.answer("routes", query)
+  assert len(built) == len(names)                                                # cached: no more analysis
+  assert C.cmd_routes(None, None, True, 1000, True)["routes"][0].get("health_pending") is None   # the CLI is not budgeted

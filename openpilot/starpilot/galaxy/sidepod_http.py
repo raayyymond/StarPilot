@@ -4,19 +4,21 @@ Thin adapters: every JSON answer is the document the CLI prints for the same com
 (`starpilot/sidepod/podinspect/commands.py`), the picture is the CLI's frame decoded to JPEG. Local connections with a
 Galaxy session only, like the route and replay endpoints. The log root is the device's (`LOG_ROOT`), never a request
 parameter. One request runs at a time: the inspector's caches are not shared between threads.
+A request does the same bounded work whatever the disk holds: `routes?health=1` analyses at most HEALTH_BUDGET routes that are not cached yet.
 """
 import re
 import threading
 from urllib.parse import parse_qs, urlsplit
 
 from openpilot.starpilot.sidepod.podinspect import commands as C
-from openpilot.starpilot.sidepod.podinspect.store import InspectError
+from openpilot.starpilot.sidepod.podinspect.store import ALLOW_PATHS, InspectError
 
 PREFIX = '/api/sidepod/'
 ROUTE = re.compile(r'[A-Za-z0-9_.-]+(--[A-Za-z0-9_.-]+)*(/[0-9]+(:[0-9]*)?)?\Z')
 NAME = re.compile(r'[A-Za-z]{1,16}\Z')
 OVERLAYS = {'dets', 'lanes', 'tracks'}
 _LOCK = threading.Lock()
+HEALTH_BUDGET = 3     # routes analysed per `routes?health=1` request; the rest report health_pending and fill in on later requests
 STATUS = {'route_not_found': 404, 'no_logs': 404, 'no_frames': 404, 'no_video': 404, 'no_root': 404}
 
 
@@ -60,7 +62,8 @@ def answer(name, q):
     route = _arg(q, 'route')
     if route is not None and not ROUTE.fullmatch(route):
       raise BadRequest('Invalid route')
-    return C.cmd_routes(None, route, _arg(q, 'health', int, 0) == 1, _arg(q, 'limit', int, 20, 0, 1000), _arg(q, 'all', int, 0) == 1), None
+    return C.cmd_routes(None, route, _arg(q, 'health', int, 0) == 1, _arg(q, 'limit', int, 20, 0, 1000), _arg(q, 'all', int, 0) == 1,
+                        health_budget=HEALTH_BUDGET), None
   if name == 'summary':
     return C.cmd_summary(_route(q), None, limit), None
   if name == 'streams':
@@ -91,7 +94,11 @@ def get(handler, path):
   query = parse_qs(urlsplit(handler.path).query, keep_blank_values=False)
   try:
     with _LOCK:
-      document, picture = answer(path[len(PREFIX):], query)
+      token = ALLOW_PATHS.set(False)      # a request names routes under the device's log root, never a filesystem path
+      try:
+        document, picture = answer(path[len(PREFIX):], query)
+      finally:
+        ALLOW_PATHS.reset(token)
   except BadRequest as error:
     handler.json(400, {'error': str(error), 'code': 'bad_request'})
     return
