@@ -22,9 +22,10 @@ def car(**changes):
 
 
 class FakeSM:
-  def __init__(self, left, right, age_ns):
-    self.data = {"podTracks": SimpleNamespace(left=SimpleNamespace(state=left), right=SimpleNamespace(state=right))}
-    self.logMonoTime = {"podTracks": 0 if age_ns is None else NOW - age_ns}
+  def __init__(self, left, right, age_ns, measured=True, now=NOW):
+    zone = lambda state: SimpleNamespace(state=state, calibrationMeasured=measured)   # noqa: E731
+    self.data = {"podTracks": SimpleNamespace(left=zone(left), right=zone(right))}
+    self.logMonoTime = {"podTracks": 0 if age_ns is None else now - age_ns}
 
   def __getitem__(self, k):
     return self.data[k]
@@ -132,3 +133,53 @@ def test_random_sequences_with_hook_off_are_bit_identical_to_the_unhooked_call()
       c.update(cs, True, prob, pod_blindspot=(False, False), **kw)
       keys = ("lane_change_state", "lane_change_direction", "lane_change_timer", "pre_lane_change_timer", "desire", "auto_status", "prev_one_blinker")
       assert [getattr(a, k) for k in keys] == [getattr(b, k) for k in keys] == [getattr(c, k) for k in keys]
+
+
+# ---------------------------------------------------------------- review findings
+def test_unmeasured_calibration_can_neither_add_nor_remove_a_block():
+  # M6: nominal / example calibrations are published for inspection, the hook ignores their zones (before: no such flag, they blocked)
+  pb = blindspot.PodBlindspot(None, read=lambda _p: True)
+  assert pb.sample(FakeSM("occupied", "occupied", 20_000_000, measured=False), NOW) == (False, False)
+  assert pb.sample(FakeSM("occupied", "occupied", 20_000_000, measured=True), NOW) == (True, True)
+  assert attempt(True, True, pb.sample(FakeSM("free", "free", 20_000_000, measured=False), NOW))[0]    # the car's own flag still blocks
+  assert not attempt(True, False, pb.sample(FakeSM("occupied", "free", 20_000_000, measured=False), NOW))[0]
+  # an old message without the field reads false: not measured
+  assert blindspot.pod_zone_blocks(SimpleNamespace(left=SimpleNamespace(state="occupied"), right=SimpleNamespace(state="occupied")),
+                                   NOW - 10_000_000, NOW) == (False, False)
+
+
+def test_age_is_compared_on_the_clock_the_message_was_stamped_with():
+  # M2a: cereal Python stamps logMonoTime with CLOCK_MONOTONIC; the boot clock is ahead of it (here by 5 s).  modeld passes mono_now_ns.
+  boot_offset = 5_000_000_000
+  mono_now = NOW
+  boot_now = NOW + boot_offset
+  pb = blindspot.PodBlindspot(None, read=lambda _p: True)
+  sm = FakeSM("occupied", "free", 20_000_000, now=mono_now)          # a message stamped 20 ms ago on the monotonic clock
+  assert pb.sample(sm, mono_now) == (True, False)
+  assert pb.sample(sm, boot_now) == (False, False)                    # with the boot clock the pod would silently never block
+
+
+def _modeld_tree():
+  import ast
+  from pathlib import Path
+  path = Path(__file__).parents[3] / "selfdrive" / "modeld" / "modeld.py"
+  return ast.parse(path.read_text())
+
+
+def test_modeld_passes_the_monotonic_now_to_the_hook():
+  import ast
+  calls = [n for n in ast.walk(_modeld_tree()) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "sample"
+           and isinstance(n.func.value, ast.Name) and n.func.value.id == "pod_blindspot"]
+  assert len(calls) == 1 and isinstance(calls[0].args[1], ast.Name) and calls[0].args[1].id == "mono_now_ns"
+
+
+def test_modeld_submaster_keeps_podtracks_out_of_alive_valid_and_frequency_checks():
+  import ast
+  subs = [n for n in ast.walk(_modeld_tree()) if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "SubMaster"]
+  assert len(subs) == 1
+  call = subs[0]
+  names = lambda node: {e.value for e in node.elts if isinstance(e, ast.Constant)}   # noqa: E731
+  assert "podTracks" in names(call.args[0])
+  kw = {k.arg: names(k.value) for k in call.keywords}
+  for check in ("ignore_alive", "ignore_avg_freq", "ignore_valid"):
+    assert "podTracks" in kw[check], check
