@@ -11,7 +11,7 @@ DESIGN = {
   "podFrame": (155, True, 80., None, QueueSize.SMALL),
   "podDetections": (156, True, 80., None, QueueSize.MEDIUM),
   "podLanes": (157, True, 80., None, QueueSize.BIG),
-  "podImu": (158, True, 200., None, QueueSize.MEDIUM),
+  "podImu": (158, True, 100., None, QueueSize.MEDIUM),
   "podEncodeIdx": (159, True, 80., None, QueueSize.SMALL),
   "podTracks": (160, True, 20., 20, QueueSize.MEDIUM),
 }
