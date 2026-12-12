@@ -1686,6 +1686,48 @@ struct PodLinkState @0x84af66a5a77e60f1 {
     cameras @25 :List(Camera);
     streams @26 :List(Stream);
     loss @27 :Loss;
+    # Appended (append-only schema): what the pod actually runs, the last CONFIG_STATE verdict, the comma's recording and
+    # whether the two sides speak the same protocol.
+    effectiveConfig @28 :EffectiveConfig;
+    configBadOffset @29 :UInt16;         # byte offset of the first field the pod rejected in the last CONFIG_SET (0 when status is ok)
+    recording @30 :Recording;
+    protocolMismatch @31 :Bool;          # the pod's protocol version is not the one podlinkd speaks: it is left in STANDBY, update needed
+    daemonProtoVersion @32 :UInt8;       # protocol version podlinkd speaks (compare with protoVersion)
+
+    # The pl_config the pod reported in its last CONFIG_STATE (valid false until one arrived this session).
+    struct EffectiveConfig {
+      valid @0 :Bool;
+      configSeq @1 :UInt32;
+      mode @2 :UInt8;                    # 0 standby, 1 active
+      streams @3 :UInt8;                 # PL_STREAM_* bits
+      mlCamMask @4 :UInt8;
+      mlEvery @5 :UInt8;
+      camFps @6 :UInt8;
+      videoCodec @7 :UInt8;              # 1 h264, 2 h265
+      videoKbps @8 :List(UInt32);        # per camera
+      detConf @9 :Float32;
+      detMax @10 :UInt8;
+      imuOdrHz @11 :UInt16;
+      imuBatchMs @12 :UInt16;
+      hostTimeoutMs @13 :UInt16;
+      side @14 :UInt8;                   # 1 left, 2 right
+    }
+
+    # Recording of this pod's video into the comma's segment directories (docs section 7.3). Counters are cumulative
+    # since podlinkd started.
+    struct Recording {
+      active @0 :Bool;                   # a target segment directory is set
+      segment @1 :Int32;                 # its number, -1 none
+      directory @2 :Text;                # "<route>--<segment>"
+      files @3 :List(Text);              # file open per camera ("" none)
+      queueDepth @4 :UInt32;             # access units waiting for the writer thread now
+      queuePeak @5 :UInt32;
+      dropped @6 :UInt64;                # refused because the queue was full
+      diskErrors @7 :UInt64;             # failed opens and writes
+      partialWrites @8 :UInt64;          # writes cut short: file truncated back to the last good unit, unit marked not written
+      backoffSkipped @9 :UInt64;         # keyframes on which no open was tried because of the disk-error back-off
+      backingOff @10 :Bool;              # waiting out a disk error now
+    }
 
     enum State {
       unknown @0;                        # never reported since link-up
@@ -1737,7 +1779,7 @@ struct PodLinkState @0x84af66a5a77e60f1 {
       offsetNs @1 :Int64;                # a
       driftPpb @2 :Float64;              # b * 1e9
       tRefNs @3 :UInt64;                 # comma time
-      boundNs @4 :UInt64;                # largest deviation of accepted bins over the last 5 s (+ holdover growth)
+      boundNs @4 :UInt64;                # bound on |converted - true| for a stamp taken now (see PodFrame.syncBoundNs); UINT64_MAX while the estimate is not valid
       sigmaNs @5 :Float32;               # RMS of the mid-points about the line
       asymmetryNs @6 :Int64;             # per-host constant in force (default 0)
       exchanges @7 :UInt32;              # SYNC exchanges completed this session
@@ -1799,6 +1841,8 @@ struct PodLinkState @0x84af66a5a77e60f1 {
       sofJitterMaxNs @12 :Float32;
       rxJitterStdNs @13 :Float32;        # successive t_rx differences about the nominal period
       rxJitterMaxNs @14 :Float32;
+      totalValid @15 :Bool;              # false: no sample (or no converted stamps) in the window; `total` is then not data
+      linkValid @16 :Bool;               # same for `link`. Readers must show an invalid latency as absent, never as 0 ms
 
       enum Kind {
         frameMeta @0;
@@ -1858,7 +1902,11 @@ struct PodFrame @0xb6dba5068e02457d {
   width @19 :UInt16;
   height @20 :UInt16;
   syncState @21 :PodSyncState;
-  syncBoundNs @22 :UInt64;               # bound in force when the stamps were converted
+  # Bound on |converted - true| of the OLDEST stamp this message converts, in ns (the bound grows into the past: the
+  # estimate was fitted on later data). CONVENTION used by every stamped message: when the times could not be converted
+  # (timesConverted == false) syncBoundNs is UINT64_MAX; timesConverted is false whenever syncBoundNs is UINT64_MAX.
+  syncBoundNs @22 :UInt64;
+  midExposureValid @23 :Bool;            # midExposureNs was computed (the row geometry and exposure were known and the times converted)
 }
 
 # One per processed frame (DET). Records sorted by score, highest first.
@@ -1883,6 +1931,7 @@ struct PodDetections @0x8020f3d1408e640d {
   rxNs @17 :UInt64;
   pubNs @18 :UInt64;
   syncState @19 :PodSyncState;
+  # Bound on the conversion error of the oldest stamp of this message, ns; UINT64_MAX with timesConverted == false (see PodFrame).
   syncBoundNs @20 :UInt64;
   detections @21 :List(Detection);
 
@@ -1928,6 +1977,7 @@ struct PodLanes @0xcd87d6c8719b1fd5 {
   rxNs @17 :UInt64;
   pubNs @18 :UInt64;
   syncState @19 :PodSyncState;
+  # Bound on the conversion error of the oldest stamp of this message, ns; UINT64_MAX with timesConverted == false (see PodFrame).
   syncBoundNs @20 :UInt64;
   lines @21 :List(Line);
 
@@ -1969,6 +2019,7 @@ struct PodImu @0x81037f030f0a633d {
   rxNs @17 :UInt64;
   pubNs @18 :UInt64;
   syncState @19 :PodSyncState;
+  # Bound on the conversion error of the oldest stamp of this message, ns; UINT64_MAX with timesConverted == false (see PodFrame).
   syncBoundNs @20 :UInt64;
   # Parallel lists, n samples each; gyro and accel hold 3 * n values (x, y, z per sample).
   sampleTicks @21 :List(UInt32);
@@ -2006,6 +2057,7 @@ struct PodEncodeIdx @0xbf18a11f4f96b5d5 {
   rxNs @24 :UInt64;
   writtenNs @25 :UInt64;                 # comma, write to the file returned
   syncState @26 :PodSyncState;
+  # Bound on the conversion error of the oldest stamp of this message, ns; UINT64_MAX with timesConverted == false (see PodFrame).
   syncBoundNs @27 :UInt64;
   pubNs @28 :UInt64;
 

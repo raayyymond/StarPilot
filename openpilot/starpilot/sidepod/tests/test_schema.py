@@ -126,3 +126,25 @@ def test_loss_counters_and_stream_statistics_exist():
   assert {"offsetNs", "driftPpb", "tRefNs", "boundNs", "sigmaNs", "state", "bins"} <= sync
   bins = set(custom.PodLinkState.Pod.Sync.Bin.schema.fields)
   assert {"tBinNs", "downMinNs", "downT1Ns", "downCount", "upMaxNs", "upRxNs", "upCount", "accepted"} <= bins
+
+
+def test_review_fields_are_appended_with_their_conventions():
+  pod = custom.PodLinkState.Pod.schema.fields
+  assert {"effectiveConfig", "configBadOffset", "recording", "protocolMismatch", "daemonProtoVersion"} <= set(pod)
+  assert pod["loss"].proto.ordinal.explicit == 27
+  assert pod["effectiveConfig"].proto.ordinal.explicit == 28 and pod["daemonProtoVersion"].proto.ordinal.explicit == 32
+  assert "midExposureValid" in custom.PodFrame.schema.fields and custom.PodFrame.schema.fields["midExposureValid"].proto.ordinal.explicit == 23
+  stream = custom.PodLinkState.Pod.Stream.schema.fields
+  assert {"totalValid", "linkValid"} <= set(stream)
+  rec = set(custom.PodLinkState.Pod.Recording.schema.fields)
+  assert {"active", "segment", "directory", "files", "queueDepth", "queuePeak", "dropped", "diskErrors", "partialWrites"} <= rec
+  msg = messaging.new_message("podLinkState")
+  st = msg.podLinkState.init("pods", 1)[0]
+  assert not st.effectiveConfig.valid and not st.protocolMismatch and not st.recording.active
+
+
+def test_absent_latency_and_unconverted_defaults():
+  st = messaging.new_message("podLinkState").podLinkState.init("pods", 1)[0].init("streams", 1)[0]
+  assert not st.totalValid and not st.linkValid      # a stream with no sample says so; readers must not show 0 ms
+  frame = messaging.new_message("podFrame").podFrame
+  assert not frame.timesConverted and not frame.midExposureValid          # unconverted until a publisher says otherwise
