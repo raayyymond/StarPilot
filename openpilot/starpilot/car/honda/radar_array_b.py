@@ -13,7 +13,7 @@ replayed on these tracks over the four drives of that day (56 min) it left 133 s
 flipped radar/vision 316 times, openpilot's 57 s and 239, and openpilot's with the `kept` rule below 36 s and 85
 (range jumps over 3 m: 127, 181, 105; standstill upward steps: 43, 38, 20).
 
-Two rules make the slots tracks, one keeps the lead on its track, four hold it to vision, and one keeps far-class
+Two rules make the slots tracks, one keeps the lead on its track, five hold it to vision, and one keeps far-class
 slots from standing in for it:
 
   unread   A slot missing from the snapshot (its read is over 200 ms old) stays for COAST_S at its last speed.
@@ -45,6 +45,14 @@ slots from standing in for it:
            low-speed override at 4.8 m (-0.60). Vision read 1.4-3.8 m/s. A measured Doppler speed, a jumping
            vision range (route a3 at 68019 s: 7.5 to 17 m past a car at 6 m) or speed above SPEED_V_EGO_MPS leave
            radard's rules as they were.
+  fell     A track that sat on vision's lead and then comes FELL_M nearer than it within FELL_S, while reading
+           FELL_DV_MPS slower, has left the car: it is not chosen or kept for either lead until its speed is vision's
+           again. Vision must be sure, under FELL_SEEN_M and unbroken (no step over FELL_VISION_STEP_M), and the track
+           must not have come from the side. On route 000000a9 (2026-12-11, bookmark at 63465 s, 14 m/s) the radar's
+           own measured track of a lead 26 m out, slowing at 1 m/s^2, swung to a 6 m/s^2 fall in 0.9 s and 6 m short;
+           the radar then coasted it 0.3 s and dropped it, and `unread` carried it 1 s more to 12 m at -8.6 m/s
+           closing. Vision held the car at 25 m and 12 m/s throughout. The planner asked -3.5 for 1 s; the car
+           reached -4.9 m/s^2 and lost 8 m/s. A lead that really brakes takes vision's range down with it.
 
 The CAN tracks are still kept, as the feed gives them, for the adjacent-lane labels (radard reads them from
 RadarD.tracks); nothing that reaches long control reads them.
@@ -88,6 +96,11 @@ SPEED_DV_MPS = 1.0             # a track this far off vision's lead speed is not
 SPEED_V_EGO_MPS = 4.0          # radard's V_EGO_STATIONARY: where its low-speed override takes a stopped track
 SPEED_STEADY_M = 2.0           # vision's range spread over FLOOR_LOW_S: more and it moved to another car
 SPEED_NEAR_M = 3.0             # a coasting track this much nearer than vision is another car (route a3: 2.7 m at most)
+FELL_S = 1.0                   # how far back a track's range is held against vision's
+FELL_M = 1.5                   # nearer than vision by this much more than it was (route a9: 1.7 m 0.45 s in, 6 m at the end)
+FELL_DV_MPS = 3.0              # and this much slower than vision's lead (route a9: 3.1 m/s at the same frame)
+FELL_SEEN_M = 40.0             # vision's range holds to about a metre this far out
+FELL_VISION_STEP_M = 1.5       # a vision range stepping more than this between frames moved to another car
 
 
 def usable(target: dict) -> bool:
@@ -118,6 +131,8 @@ class ArrayTrack(Track):
     self.far_class = False
     self.coasted = False           # the radar is holding this slot's speed (array_b_recorder.radar_coasted)
     self.vouched = False           # vision, sure and under FLOOR_SEEN_M, once put it within the floor's margin
+    self.gap: deque[float] = deque(maxlen=round(FELL_S / DT_MDL) + 1)   # its range less vision's, while vision is unbroken
+    self.fell = False              # it left the car vision still sees (`fell`)
     self.sideways: deque[float] = deque(maxlen=round(CUT_IN_S / DT_MDL))
 
   def potential_low_speed_lead(self, v_ego: float):
@@ -248,15 +263,38 @@ class ArrayBLeadPolicy(BoschALeadPolicy):
             if (track.coasted or not track.direct) and abs(track.vLead - vision_v) > SPEED_DV_MPS and
             abs(track.dRel - seen) <= SPEED_NEAR_M}
 
+  def fallen(self, vision, v_ego: float, model_v_ego: float) -> set[int]:
+    """The `fell` rule: tracks that were on vision's lead and dropped away from it, nearer and slower."""
+    seen = float(vision.x[0]) - RADAR_TO_CAMERA
+    last = self.seen[-1] if self.seen else None
+    sure = float(vision.prob) > FLOOR_PROB
+    unbroken = sure and seen < FELL_SEEN_M and last is not None and abs(seen - last) <= FELL_VISION_STEP_M
+    vision_v = v_ego + float(vision.v[0]) - model_v_ego
+    for track in self.array_tracks.values():
+      if not unbroken:
+        track.gap.clear()
+        track.fell = track.fell and sure
+        continue
+      track.gap.append(track.dRel - seen)
+      if (len(track.gap) > round(FLOOR_LOW_S / DT_MDL) and abs(track.gap[0]) <= SPEED_NEAR_M and
+          track.gap[-1] - track.gap[0] < -FELL_M and track.vLead < vision_v - FELL_DV_MPS and
+          all(abs(y) <= CUT_IN_DY_M for y in track.sideways)):
+        track.fell = True
+      elif track.fell and abs(track.vLead - vision_v) <= SPEED_DV_MPS:
+        track.fell = False
+    return {identifier for identifier, track in self.array_tracks.items() if track.fell}
+
   def leads(self, sm, radar, model_v_ego):
     from openpilot.selfdrive.controls.radard import get_lead
     self.tracks = self.array_tracks            # update_tracks points it at the CAN tracks again next cycle
     model_leads = sm['modelV2'].leadsV3
-    hidden = self.contradicted(model_leads[0], radar.v_ego, model_v_ego)
+    # Hidden from both leads: the planner brakes for either, and vision's two are the same car nearly always. Hidden
+    # from the first only, the coasting slot of route 000000a3 at 68707 s stayed the second lead down to 2.8 m.
+    hidden = self.fallen(model_leads[0], radar.v_ego, model_v_ego) | self.contradicted(model_leads[0], radar.v_ego, model_v_ego)
+    tracks = {k: t for k, t in self.array_tracks.items() if k not in hidden} if hidden else self.array_tracks
     output = []
     for index in range(2):
       probability = float(radar.lead_prob_filters[index].x)
-      tracks = {k: t for k, t in self.array_tracks.items() if k not in hidden} if index == 0 and hidden else self.array_tracks
       lead = get_lead(radar.v_ego, radar.ready, tracks, model_leads[index], model_v_ego, probability,
                       low_speed_override=index == 0, match=match_beside)
       chosen = int(lead['radarTrackId']) if lead.get('present', False) and lead.get('radar', False) else -1

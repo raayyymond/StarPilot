@@ -319,3 +319,72 @@ def test_at_speed_a_measured_track_off_visions_speed_stays_the_lead():
   drive = Drive(speed=9.3, seen=7.0, lead_speed=9.9)            # route a3 at 68202 s: Doppler 8.6 m/s, vision 9.9
   lead = drive.step([slot(REAR, 7.0, v_rel=-0.7)], cycles=10)
   assert lead.radar and lead.radarTrackId == TRACK_ID + REAR and lead.vLead == pytest.approx(8.6, abs=0.05)
+
+
+def falling(drive, slot_number, d, v_rel, cycles, decel=8.0, **more):
+  """The slot's Doppler speed falls at `decel` and its range follows it, read anew each cycle. Returns leadOne."""
+  for _ in range(cycles):
+    v_rel -= decel * DT_MDL
+    d += v_rel * DT_MDL
+    lead = drive.step([slot(slot_number, d, v_rel=v_rel, **more)])
+  return lead, d, v_rel
+
+
+def test_a_measured_track_that_falls_away_from_a_steady_vision_lead_is_left_for_vision():
+  # Route 000000a9 at 63459 s: 14 m/s behind a car 25 m out; its track swung to -8.7 m/s and 6 m short in 0.9 s.
+  drive = Drive(speed=14.1, seen=24.7, lead_speed=12.5)
+  assert drive.step([slot(22, 24.7, v_rel=-1.6)], cycles=30).radarTrackId == TRACK_ID + 22
+  lead, d, v_rel = falling(drive, 22, 24.7, -1.6, cycles=12)
+  assert d < 24.7 - 2.0 and v_rel < -6.0
+  assert lead.present and not lead.radar and lead.vLead == pytest.approx(12.5, abs=0.05)
+  assert lead.dRel == pytest.approx(24.7, abs=0.01)
+  second = drive.radar.radar_state.leadTwo
+  assert not second.radar, 'the second vision lead is the same car'
+  lead = drive.step([slot(22, d, v_rel=v_rel, coasted=True)], cycles=5)   # the radar coasts it,
+  assert not lead.radar
+  for _ in range(round(radar_array_b.COAST_S / DT_MDL)):                 # drops it, and `unread` carries it on
+    lead = drive.step([])
+    assert not lead.radar and lead.dRel == pytest.approx(24.7, abs=0.01)
+
+
+def test_a_lead_that_really_brakes_takes_visions_range_with_it_and_stays_the_radar_lead():
+  drive = Drive(speed=14.1, seen=24.7, lead_speed=12.5)
+  drive.step([slot(22, 24.7, v_rel=-1.6)], cycles=30)
+  d, v_rel = 24.7, -1.6
+  for _ in range(16):
+    v_rel -= 8.0 * DT_MDL
+    d += v_rel * DT_MDL
+    drive.seen = d + 0.3                                        # vision follows the car, a frame or two behind
+    lead = drive.step([slot(22, d, v_rel=v_rel)])               # and still reads its speed as it was
+    assert lead.radar and lead.radarTrackId == TRACK_ID + 22
+  assert lead.vLead < 12.5 - 5.0 and lead.dRel == pytest.approx(d, abs=0.5)
+
+
+def test_a_track_vision_left_for_the_car_beyond_is_not_one_that_fell():
+  # The lead slows to turn off and vision moves on to the car ahead of it: the track is nearer and slower, and stays.
+  drive = Drive(speed=14.1, seen=24.7, lead_speed=12.5)
+  drive.step([slot(22, 24.7, v_rel=-1.6)], cycles=30)
+  drive.seen, drive.lead_speed = 45.0, 14.0
+  lead, d, v_rel = falling(drive, 22, 24.7, -1.6, cycles=16)
+  assert lead.radar and lead.radarTrackId == TRACK_ID + 22 and lead.dRel == pytest.approx(d, abs=0.5)
+
+
+def test_a_fallen_track_is_the_lead_again_once_its_speed_is_visions():
+  drive = Drive(speed=14.1, seen=24.7, lead_speed=12.5)
+  drive.step([slot(22, 24.7, v_rel=-1.6)], cycles=30)
+  lead, d, v_rel = falling(drive, 22, 24.7, -1.6, cycles=12)
+  assert not lead.radar
+  drive.seen, drive.lead_speed = d, 14.1 + v_rel                # vision comes to where the track is, at its speed
+  lead = drive.step([slot(22, d, v_rel=v_rel)], cycles=8)
+  assert lead.radar and lead.radarTrackId == TRACK_ID + 22
+
+
+def test_a_coasted_slot_hidden_from_the_lead_is_not_the_second_lead_either():
+  # Route 000000a3 at 68707 s: hidden from leadOne only, the coasting slot was leadTwo down to 2.8 m; the planner brakes for both.
+  drive = Drive(speed=3.0, seen=6.0, lead_speed=3.0)
+  drive.step([slot(REAR, 6.0)], cycles=10)
+  assert drive.radar.radar_state.leadTwo.radarTrackId == TRACK_ID + REAR
+  drive.lead_speed = 2.5
+  drive.step([slot(REAR, 6.0, v_rel=-3.1, coasted=True)], cycles=5)
+  second = drive.radar.radar_state.leadTwo
+  assert not second.radar and (not second.present or second.vLead == pytest.approx(2.5, abs=0.05))
