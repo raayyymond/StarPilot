@@ -1629,3 +1629,450 @@ struct LiveTrackingResponseWitness @0xdaa1a9f0d8968e31 {
  residualRmse @6 :Float64; validUntilMonoTime @7 :UInt64;
 }
 
+# ---- Side pods (starpilot/sidepod; design: POD_LINK_DESIGN.md sections 5, 7.2, 7.4) ----
+# Time conventions: "...PodNs" is the pod's CLOCK_MONOTONIC exactly as it travelled on the wire; "...Ns" is the
+# same instant converted once by podlinkd to the comma's CLOCK_BOOTTIME (the clock of logMonoTime) with the sync
+# estimate in force. Raw stamps are always kept so the inspector can refit and re-stamp offline. When no estimate
+# exists yet (timesConverted false) every converted field is 0 and only the raw stamps are meaningful.
+# Pod identity: `pod` is podlinkd's slot (0 or 1, stable for a pod serial while podlinkd runs), `side` the side the
+# comma configured for that serial; serials are in PodLinkState. `cam`: 0 or 1 as on the wire (SENSOR position
+# 0 forward, 1 rear).
+
+enum PodSide {
+  unassigned @0;
+  left @1;
+  right @2;
+}
+
+enum PodSyncState {
+  init @0;
+  locked @1;
+  holdover @2;
+  lost @3;
+}
+
+struct PodLinkState @0x84af66a5a77e60f1 {
+  version @0 :UInt16;
+  # Kernel `freq` of adjtimex on the comma (ppm with 16 fractional bits): the comma disciplines its own clock.
+  commaAdjtimexFreq @1 :Int64;
+  pods @2 :List(Pod);
+
+  struct Pod {
+    slot @0 :UInt8;
+    connected @1 :Bool;
+    serial @2 :Text;
+    side @3 :PodSide;
+    listedInPreferences @4 :Bool;
+    calibrationPresent @5 :Bool;
+    name @6 :Text;
+    swVersion @7 :Text;
+    protoVersion @8 :UInt8;
+    protoMinor @9 :UInt8;
+    sessionId @10 :UInt32;
+    hwRev @11 :UInt8;
+    bootCount @12 :UInt32;
+    appSha256Head @13 :Data;
+    features @14 :UInt32;                # HELLO FEATURES bits
+    usbSpeed @15 :UInt8;                 # 3 = high
+    state @16 :State;
+    faultBits @17 :UInt32;               # wire fault bits (0 cam0 .. 9 clock adjusted)
+    appliedConfigSeq @18 :UInt32;
+    configStatus @19 :UInt16;            # last CONFIG_STATE status: 0 ok, 2 bad argument, 3 unsupported, 4 busy
+    recoveryStep @20 :RecoveryStep;
+    linkUpCount @21 :UInt32;             # connections since podlinkd started
+    lastRxNs @22 :UInt64;                # comma time of the last message of any kind from this pod
+    health @23 :Health;
+    sync @24 :Sync;
+    cameras @25 :List(Camera);
+    streams @26 :List(Stream);
+    loss @27 :Loss;
+
+    enum State {
+      unknown @0;                        # never reported since link-up
+      boot @1;
+      standby @2;
+      starting @3;
+      active @4;
+      stopping @5;
+      fault @6;
+      update @7;
+    }
+
+    # 4.4 ladder; the step the comma is on now.
+    enum RecoveryStep {
+      none @0;
+      resendConfig @1;                   # 1 s without RT_IN: HELLO + CONFIG_SET again
+      restartCommand @2;                 # 3 s: COMMAND restart podd
+      usbReset @3;                       # 6 s: libusb_reset_device
+      waitingForPod @4;                  # pod's own watchdogs; retrying with back-off, reported down
+    }
+
+    # Last HEALTH message (1 Hz; 0.2 Hz in STANDBY). `valid` false until one arrived in this session.
+    struct Health {
+      valid @0 :Bool;
+      rxNs @1 :UInt64;
+      uptimeS @2 :UInt32;
+      cpuTempC @3 :Float32;
+      cpuLoadPct @4 :UInt8;
+      npuLoadPct @5 :UInt8;
+      memAvailableKb @6 :UInt32;
+      cmaFreeKb @7 :UInt32;
+      camFps @8 :List(Float32);          # per camera
+      ispGaps @9 :List(UInt32);          # per camera
+      mlReplaced @10 :List(UInt32);      # index = cam * 2 + model (0 detector, 1 lane)
+      videoKbpsNow @11 :List(UInt32);    # per camera
+      videoDropped @12 :List(UInt32);    # per camera
+      rtDropped @13 :List(UInt32);       # per RT priority class (5)
+      rtQueuePeak @14 :UInt32;
+      videoQueuePeak @15 :UInt32;
+      imuOverruns @16 :UInt32;
+      crcErrors @17 :UInt32;             # counted on the pod
+      adjtimexFreq @18 :Int32;           # pod clock frequency correction; must be 0
+      throttleLevel @19 :UInt8;
+    }
+
+    # Estimator of 5.3: pod clock - comma clock = offsetNs + driftPpb * 1e-9 * (t - tRefNs), t in comma time.
+    struct Sync {
+      state @0 :PodSyncState;
+      offsetNs @1 :Int64;                # a
+      driftPpb @2 :Float64;              # b * 1e9
+      tRefNs @3 :UInt64;                 # comma time
+      boundNs @4 :UInt64;                # largest deviation of accepted bins over the last 5 s (+ holdover growth)
+      sigmaNs @5 :Float32;               # RMS of the mid-points about the line
+      asymmetryNs @6 :Int64;             # per-host constant in force (default 0)
+      exchanges @7 :UInt32;              # SYNC exchanges completed this session
+      acceptedBins @8 :UInt16;           # bins accepted in the 60 s window
+      rejectedBins @9 :UInt16;
+      stepCount @10 :UInt32;             # steps declared (return to init)
+      lastAcceptedNs @11 :UInt64;        # comma time of the newest accepted bin
+    }
+
+    # One per SENSOR TLV of HELLO; line time for the row correction of the mid-exposure.
+    struct Camera {
+      cam @0 :UInt8;
+      position @1 :Position;
+      running @2 :Bool;
+      width @3 :UInt16;
+      height @4 :UInt16;
+      fps @5 :UInt16;
+      lineTimeNs @6 :UInt32;
+      sofToRow0Ns @7 :UInt32;
+      rowsPerOutputRowQ8 @8 :UInt16;
+      name @9 :Text;
+
+      enum Position {
+        forward @0;
+        rear @1;
+      }
+    }
+
+    # 5.5: statistics over the last windowS seconds, per stream. Latencies in ns, may be negative if sync is off.
+    struct Stream {
+      kind @0 :Kind;
+      cam @1 :Int8;                      # -1 for pod-wide streams (imu)
+      stale @2 :Bool;                    # 4.4: should run, no message for 300 ms
+      windowS @3 :Float32;
+      count @4 :UInt32;                  # messages in the window
+      lost @5 :UInt32;                   # lost in the window, by the marks of 3.5
+      totalCount @6 :UInt64;             # since session start
+      totalLost @7 :UInt64;
+      measuredHz @8 :Float32;
+      total @9 :Quantiles;               # glass to comma: tPub - mid-exposure (imu: tPub - sample time of the batch end)
+      link @10 :Quantiles;               # tRx - tTx on the pod clock converted (the link stage)
+      sofJitterStdNs @11 :Float32;       # successive t_sof differences about the nominal period; 0 for imu
+      sofJitterMaxNs @12 :Float32;
+      rxJitterStdNs @13 :Float32;        # successive t_rx differences about the nominal period
+      rxJitterMaxNs @14 :Float32;
+
+      enum Kind {
+        frameMeta @0;
+        detections @1;
+        lanes @2;
+        imu @3;
+        video @4;
+      }
+
+      struct Quantiles {
+        p50Ns @0 :Int64;
+        p95Ns @1 :Int64;
+        p99Ns @2 :Int64;
+        maxNs @3 :Int64;
+      }
+    }
+
+    # Cumulative loss marks of 3.5 since the pod's session started (cleared by a new session id).
+    struct Loss {
+      rtSeqGaps @0 :UInt64;              # messages dropped by the sender on the RT endpoint
+      bulkSeqGaps @1 :UInt64;
+      frameIdGaps @2 :UInt64;            # frames lost before podd (FRAME_META)
+      missingDetections @3 :UInt64;      # FRAME_META without DET for a frame the settings asked for
+      missingLanes @4 :UInt64;
+      auSeqGaps @5 :UInt64;              # access units dropped in the pod's video queue
+      batchSeqGaps @6 :UInt64;           # IMU
+      tickDiscontinuities @7 :UInt64;
+      crcErrors @8 :UInt64;              # counted on the comma
+      resyncs @9 :UInt64;                # stream parser resynchronisations
+      videoBeforeKeyframe @10 :UInt64;   # units dropped before the first keyframe with parameter sets
+      writerDropped @11 :UInt64;         # dropped by the comma's writer queue (video first)
+    }
+  }
+}
+
+# One per captured frame (FRAME_META). Sent before any model or encoder work.
+struct PodFrame @0xb6dba5068e02457d {
+  version @0 :UInt16;
+  pod @1 :UInt8;
+  side @2 :PodSide;
+  cam @3 :UInt8;
+  frameId @4 :UInt32;
+  flags @5 :UInt8;                       # wire flags: 0 frames missing before, 1 AE converged, 2 t_sof estimated, 3 exposure frame-accurate
+  seq @6 :UInt32;                        # RT endpoint sequence of the message
+  sofPodNs @7 :UInt64;
+  ispPodNs @8 :UInt64;
+  txPodNs @9 :UInt64;                    # header t_tx_ns
+  timesConverted @10 :Bool;
+  sofNs @11 :UInt64;
+  ispNs @12 :UInt64;
+  txNs @13 :UInt64;
+  midExposureNs @14 :UInt64;             # centre row, 5.2: sof + sofToRow0 + r * lineTime * rowsPerOutputRow - exposure / 2
+  rxNs @15 :UInt64;                      # comma, first statement of the transfer-completion callback
+  pubNs @16 :UInt64;                     # comma, just before the msgq send
+  exposureUs @17 :UInt32;
+  gain @18 :Float32;                     # total gain (wire gain_q8 / 256)
+  width @19 :UInt16;
+  height @20 :UInt16;
+  syncState @21 :PodSyncState;
+  syncBoundNs @22 :UInt64;               # bound in force when the stamps were converted
+}
+
+# One per processed frame (DET). Records sorted by score, highest first.
+struct PodDetections @0x8020f3d1408e640d {
+  version @0 :UInt16;
+  pod @1 :UInt8;
+  side @2 :PodSide;
+  cam @3 :UInt8;
+  frameId @4 :UInt32;
+  modelId @5 :UInt32;                    # first 4 bytes of the model's sha256
+  flags @6 :UInt16;                      # wire flags: 0 truncated at det_max, 1 duplicate suppression on
+  seq @7 :UInt32;
+  sofPodNs @8 :UInt64;
+  donePodNs @9 :UInt64;                  # decode finished
+  txPodNs @10 :UInt64;
+  timesConverted @11 :Bool;
+  midExposureValid @12 :Bool;            # false if no PodFrame for this frameId was seen: midExposureNs is then 0
+  sofNs @13 :UInt64;
+  midExposureNs @14 :UInt64;
+  doneNs @15 :UInt64;
+  txNs @16 :UInt64;
+  rxNs @17 :UInt64;
+  pubNs @18 :UInt64;
+  syncState @19 :PodSyncState;
+  syncBoundNs @20 :UInt64;
+  detections @21 :List(Detection);
+
+  # Coordinates: full-resolution sensor pixels, pixel i covers [i, i+1). Keypoints: 4 footprint corners + centre.
+  struct Detection {
+    score @0 :Float32;
+    cls @1 :Class;
+    flags @2 :UInt8;
+    anchor @3 :UInt16;
+    kpX @4 :List(Float32);               # 5
+    kpY @5 :List(Float32);               # 5
+    kpVisibility @6 :List(Float32);      # 5, 0-1
+
+    enum Class {
+      car @0;
+      largeVehicle @1;
+      rider @2;
+      pedestrian @3;
+      parkedTwoWheeler @4;
+    }
+  }
+}
+
+# One per processed frame (LANE). Header as PodDetections.
+struct PodLanes @0xcd87d6c8719b1fd5 {
+  version @0 :UInt16;
+  pod @1 :UInt8;
+  side @2 :PodSide;
+  cam @3 :UInt8;
+  frameId @4 :UInt32;
+  modelId @5 :UInt32;
+  flags @6 :UInt16;                      # wire flags: 0 truncated at lane_max_pts
+  seq @7 :UInt32;
+  sofPodNs @8 :UInt64;
+  donePodNs @9 :UInt64;
+  txPodNs @10 :UInt64;
+  timesConverted @11 :Bool;
+  midExposureValid @12 :Bool;
+  sofNs @13 :UInt64;
+  midExposureNs @14 :UInt64;
+  doneNs @15 :UInt64;
+  txNs @16 :UInt64;
+  rxNs @17 :UInt64;
+  pubNs @18 :UInt64;
+  syncState @19 :PodSyncState;
+  syncBoundNs @20 :UInt64;
+  lines @21 :List(Line);
+
+  # Points in the decoder's order along the line, full-resolution sensor pixels. No line types exist.
+  struct Line {
+    kind @0 :Kind;
+    flags @1 :UInt8;
+    score @2 :Float32;
+    xs @3 :List(Float32);
+    ys @4 :List(Float32);
+
+    enum Kind {
+      lane @0;
+      roadEdge @1;
+    }
+  }
+}
+
+# One per IMU batch. Samples in sensor axes. Sample times: the sensor tick mapped to pod time by the one-sided
+# fit of 3.4, group delay subtracted, then converted to comma time.
+struct PodImu @0x81037f030f0a633d {
+  version @0 :UInt16;
+  pod @1 :UInt8;
+  side @2 :PodSide;
+  sensor @3 :UInt8;
+  batchSeq @4 :UInt32;                   # gap = lost batch
+  seq @5 :UInt32;
+  gyroFs @6 :UInt8;                      # codes in force: 0-4 = 125, 250, 500, 1000, 2000 deg/s
+  accelFs @7 :UInt8;                     # 0-3 = 2, 4, 8, 16 g
+  tickInt @8 :UInt32;                    # tick of the sample that raised the FIFO watermark
+  intPodNs @9 :UInt64;                   # kernel time of that INT1 edge
+  tickPeriodPs @10 :UInt32;
+  fifoOverruns @11 :UInt16;
+  groupDelayUs @12 :UInt16;
+  txPodNs @13 :UInt64;
+  timesConverted @14 :Bool;
+  intNs @15 :UInt64;
+  txNs @16 :UInt64;
+  rxNs @17 :UInt64;
+  pubNs @18 :UInt64;
+  syncState @19 :PodSyncState;
+  syncBoundNs @20 :UInt64;
+  # Parallel lists, n samples each; gyro and accel hold 3 * n values (x, y, z per sample).
+  sampleTicks @21 :List(UInt32);
+  sampleNs @22 :List(UInt64);
+  gyro @23 :List(Float32);               # rad/s
+  accel @24 :List(Float32);              # m/s^2
+}
+
+# One per video access unit written (or dropped) by podlinkd; names where it is in the pod_*.hevc files.
+struct PodEncodeIdx @0xbf18a11f4f96b5d5 {
+  version @0 :UInt16;
+  pod @1 :UInt8;
+  side @2 :PodSide;
+  cam @3 :UInt8;
+  frameId @4 :UInt32;
+  auSeq @5 :UInt32;                      # per camera; gap = dropped in the pod's video queue
+  seq @6 :UInt32;                        # bulk endpoint sequence
+  codec @7 :Codec;
+  flags @8 :UInt16;                      # wire flags: 0 keyframe, 1 carries parameter sets, 2 units dropped before this one
+  written @9 :Bool;                      # false: dropped (before the first keyframe, or by the writer queue); no file position
+  segmentNum @10 :Int32;                 # loggerd segment directory number of the file, -1 if not written
+  fileOffset @11 :UInt64;
+  length @12 :UInt32;
+  width @13 :UInt16;
+  height @14 :UInt16;
+  sofPodNs @15 :UInt64;
+  encPodNs @16 :UInt64;
+  txPodNs @17 :UInt64;
+  timesConverted @18 :Bool;
+  midExposureValid @19 :Bool;
+  sofNs @20 :UInt64;
+  midExposureNs @21 :UInt64;
+  encNs @22 :UInt64;
+  txNs @23 :UInt64;
+  rxNs @24 :UInt64;
+  writtenNs @25 :UInt64;                 # comma, write to the file returned
+  syncState @26 :PodSyncState;
+  syncBoundNs @27 :UInt64;
+  pubNs @28 :UInt64;
+
+  enum Codec {
+    h264 @0;
+    h265 @1;
+  }
+}
+
+# podtrackd output, 20 Hz. Frame: vehicle, x forward, y left, origin at the rear-axle centre on the ground, metres.
+# Time: comma CLOCK_BOOTTIME. A zone that is not provably known is `unknown`; nothing may read it as `free`.
+struct PodTracks @0xc679046b2570d6f8 {
+  version @0 :UInt16;
+  validTimeNs @1 :UInt64;                # the time the state refers to
+  tracks @2 :List(Track);
+  laneStationsM @3 :List(Float32);       # x of the fixed stations shared by every lane boundary
+  laneBoundaries @4 :List(LaneBoundary);
+  left @5 :Zone;
+  right @6 :Zone;
+  health @7 :Health;
+
+  struct Track {
+    id @0 :UInt32;
+    classProbs @1 :List(Float32);        # in PodDetections.Detection.Class order
+    existence @2 :Float32;
+    x @3 :Float32;
+    y @4 :Float32;
+    heading @5 :Float32;                 # rad, 0 = +x, counter-clockwise
+    length @6 :Float32;
+    width @7 :Float32;
+    speed @8 :Float32;                   # m/s along the heading
+    covariance @9 :List(Float32);        # row-major 4 x 4 over (x, y, heading, speed)
+    nearestX @10 :Float32;               # point of the rectangle nearest to the ego
+    nearestY @11 :Float32;
+    flags @12 :UInt32;                   # bit 0 coasting (no measurement this cycle), 1 parked, 2 newly confirmed
+    seenByMask @13 :UInt8;               # bit = side * 2 + cam, side 0 left, 1 right, cam as on the wire
+    lastMeasurementNs @14 :UInt64;
+  }
+
+  struct LaneBoundary {
+    id @0 :UInt32;
+    kind @1 :Kind;
+    existence @2 :Float32;
+    y @3 :List(Float32);                 # lateral position at each station; NaN where not estimated
+    variance @4 :List(Float32);
+
+    enum Kind {
+      lane @0;
+      roadEdge @1;
+    }
+  }
+
+  struct Zone {
+    state @0 :State;
+    probability @1 :Float32;             # of occupied; 0 when unknown
+    occupyingIds @2 :List(UInt32);
+    reason @3 :UnknownReason;            # why unknown; none unless state is unknown
+    sinceNs @4 :UInt64;                  # comma time the current state began
+
+    enum State {
+      unknown @0;                        # first value: an unset or old message reads as unknown
+      free @1;
+      occupied @2;
+    }
+
+    enum UnknownReason {
+      none @0;
+      disconnected @1;
+      stale @2;
+      unsynced @3;
+      uncalibrated @4;
+      fault @5;
+      warmup @6;                         # first 0.5 s after (re)start
+    }
+  }
+
+  struct Health {
+    measurementsUsed @0 :UInt32;         # since start
+    refusedSyncBound @1 :UInt32;         # syncBoundNs > 5 ms
+    refusedAge @2 :UInt32;               # older than 300 ms
+    reorderDelayMs @3 :Float32;
+    cycleMs @4 :Float32;
+    podsUsed @5 :UInt8;                  # bit per side: 0 left, 1 right
+  }
+}
+

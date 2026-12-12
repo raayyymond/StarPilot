@@ -2675,6 +2675,13 @@ struct Event {
     mapdExtendedOut @143 :Custom.MapdExtendedOut;
     mapdIn @144 :Custom.MapdIn;
     mapdOut @145 :Custom.MapdOut;
+    podLinkState @154 :Custom.PodLinkState;
+    podFrame @155 :Custom.PodFrame;
+    podDetections @156 :Custom.PodDetections;
+    podLanes @157 :Custom.PodLanes;
+    podImu @158 :Custom.PodImu;
+    podEncodeIdx @159 :Custom.PodEncodeIdx;
+    podTracks @160 :Custom.PodTracks;
 
     # *********** legacy + deprecated ***********
     model @9 :Deprecated.ModelData; # TODO: rename modelV2 and mark this as deprecated

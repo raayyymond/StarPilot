@@ -1,0 +1,170 @@
+"""Strict default-off saved side-pod settings; unknown or malformed documents never activate and are never rewritten."""
+
+from dataclasses import dataclass
+import hashlib
+import json
+import re
+from typing import Any
+
+from openpilot.starpilot.saved_source import read_saved
+
+
+KEY = "SidePodPreferences"
+VERSION = 1
+MAX_BYTES = 8192
+CALIBRATION_DIR = "/data/sidepod/calibration"
+
+MODES = ("auto", "standby", "active")
+VIDEO_PRESETS = ("off", "record", "high", "max")
+CODECS = ("h264", "h265")
+SIDES = ("left", "right")
+MAX_PODS = 8
+LINK_BUDGET_KBPS = (1000, 320000)  # the shared 480 Mb/s path carries about 40 MB/s
+MAX_ASYMMETRY_NS = 1_000_000
+
+_SERIAL = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_CALIBRATION = re.compile(r"[A-Za-z0-9_-]{1,64}\.json")
+_KEYS = {"version", "enabled", "mode", "video", "codec", "ml", "imu", "linkBudgetKbps", "blockLaneChange",
+         "asymmetryNs", "pods"}
+
+
+@dataclass(frozen=True)
+class PodEntry:
+  side: str
+  # File name inside CALIBRATION_DIR, or None when the pod has no calibration (the tracker then reports unknown).
+  calibration: str | None = None
+
+
+@dataclass(frozen=True)
+class Preferences:
+  enabled: bool = False
+  mode: str = "auto"  # auto: ACTIVE while onroad, STANDBY offroad
+  video: str = "record"
+  codec: str = "h265"
+  ml: bool = True
+  imu: bool = True
+  link_budget_kbps: int = 120000
+  block_lane_change: bool = False
+  asymmetry_ns: int = 0
+  pods: tuple[tuple[str, PodEntry], ...] = ()  # sorted by serial; a pod not listed is connected and kept in STANDBY
+
+  def pod(self, serial: str) -> PodEntry | None:
+    return dict(self.pods).get(serial)
+
+
+@dataclass(frozen=True)
+class SavedPreferences:
+  raw: bytes | None
+  readable: bool
+  valid: bool
+  preferences: Preferences = Preferences()
+
+  @property
+  def fingerprint(self) -> str:
+    return hashlib.sha256(self.raw or b"").hexdigest() if self.valid else ""
+
+
+def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+  result: dict[str, object] = {}
+  for key, value in pairs:
+    if key in result:
+      raise ValueError("duplicate side-pod preference")
+    result[key] = value
+  return result
+
+
+def _nonfinite(_: str) -> object:
+  raise ValueError("nonfinite")
+
+
+def _int(value: object, low: int, high: int) -> bool:
+  return type(value) is int and low <= value <= high
+
+
+def _valid(p: Preferences) -> bool:
+  if type(p) is not Preferences or type(p.enabled) is not bool or type(p.ml) is not bool or \
+     type(p.imu) is not bool or type(p.block_lane_change) is not bool:
+    return False
+  if p.mode not in MODES or p.video not in VIDEO_PRESETS or p.codec not in CODECS:
+    return False
+  if not _int(p.link_budget_kbps, *LINK_BUDGET_KBPS) or not _int(p.asymmetry_ns, -MAX_ASYMMETRY_NS, MAX_ASYMMETRY_NS):
+    return False
+  if type(p.pods) is not tuple or len(p.pods) > MAX_PODS:
+    return False
+  sides = []
+  serials = []
+  for item in p.pods:
+    if type(item) is not tuple or len(item) != 2:
+      return False
+    serial, entry = item
+    if type(serial) is not str or not _SERIAL.fullmatch(serial) or type(entry) is not PodEntry or entry.side not in SIDES:
+      return False
+    if entry.calibration is not None and (type(entry.calibration) is not str or not _CALIBRATION.fullmatch(entry.calibration)):
+      return False
+    serials.append(serial)
+    sides.append(entry.side)
+  # One pod per side: two serials claiming the same side would put two sets of lane windows on one side.
+  return serials == sorted(serials) and len(set(sides)) == len(sides)
+
+
+def decode(raw: bytes) -> Preferences | None:
+  if type(raw) is not bytes or len(raw) > MAX_BYTES:
+    return None
+  try:
+    data = json.loads(raw, object_pairs_hook=_unique, parse_constant=_nonfinite)
+    if type(data) is not dict or set(data) != _KEYS or type(data["version"]) is not int or data["version"] != VERSION:
+      return None
+    pods = data["pods"]
+    if type(pods) is not dict:
+      return None
+    entries = []
+    for serial in sorted(pods):
+      entry = pods[serial]
+      if type(entry) is not dict or set(entry) != {"side", "calibration"}:
+        return None
+      entries.append((serial, PodEntry(entry["side"], entry["calibration"])))
+    preferences = Preferences(data["enabled"], data["mode"], data["video"], data["codec"], data["ml"], data["imu"],
+                              data["linkBudgetKbps"], data["blockLaneChange"], data["asymmetryNs"], tuple(entries))
+  except (UnicodeDecodeError, ValueError, TypeError, OverflowError, RecursionError):
+    return None
+  return preferences if _valid(preferences) else None
+
+
+def encode(preferences: Preferences) -> bytes:
+  if not _valid(preferences):
+    raise ValueError("Invalid side-pod preferences")
+  raw = json.dumps({"version": VERSION, "enabled": preferences.enabled, "mode": preferences.mode,
+                    "video": preferences.video, "codec": preferences.codec, "ml": preferences.ml,
+                    "imu": preferences.imu, "linkBudgetKbps": preferences.link_budget_kbps,
+                    "blockLaneChange": preferences.block_lane_change, "asymmetryNs": preferences.asymmetry_ns,
+                    "pods": {serial: {"side": entry.side, "calibration": entry.calibration}
+                             for serial, entry in preferences.pods}},
+                   sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+  if len(raw) > MAX_BYTES:
+    raise ValueError("Oversized side-pod preferences")
+  return raw
+
+
+def read_preferences(params: Any) -> SavedPreferences:
+  raw, readable = read_saved(params, KEY, MAX_BYTES)
+  if not readable:
+    return SavedPreferences(raw, False, False)
+  if raw is None:
+    return SavedPreferences(None, True, True)
+  preferences = decode(raw)
+  return SavedPreferences(raw, True, preferences is not None, preferences or Preferences())
+
+
+def effective(params: Any) -> Preferences:
+  """What may run: the saved document if valid, otherwise the disabled defaults."""
+  saved = read_preferences(params)
+  return saved.preferences if saved.readable and saved.valid else Preferences()
+
+
+def enabled(params: Any) -> bool:
+  return effective(params).enabled
+
+
+def block_lane_change(params: Any) -> bool:
+  preferences = effective(params)
+  return preferences.enabled and preferences.block_lane_change

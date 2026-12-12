@@ -1,0 +1,122 @@
+"""Strict saved side-pod owner; malformed bytes never activate and are never rewritten."""
+
+import json
+
+import pytest
+
+from openpilot.starpilot.sidepod.preferences import PodEntry, Preferences, block_lane_change, decode, effective, \
+  enabled, encode, read_preferences
+
+
+class FakeParams:
+  def __init__(self, path):
+    self.path = path
+
+  def get_param_path(self, key):
+    assert key == "SidePodPreferences"
+    return str(self.path)
+
+
+def _valid_document():
+  return json.loads(encode(Preferences(
+    True, "active", "max", "h264", False, True, 80000, True, -40000,
+    (("0123abcd", PodEntry("left", "0123abcd.json")), ("9f9f", PodEntry("right"))))))
+
+
+def test_safe_defaults_are_disabled_and_do_not_block():
+  defaults = Preferences()
+  assert not defaults.enabled and not defaults.block_lane_change and defaults.pods == ()
+  assert defaults.mode == "auto" and defaults.asymmetry_ns == 0
+  assert json.loads(encode(defaults)) == {
+    "version": 1, "enabled": False, "mode": "auto", "video": "record", "codec": "h265", "ml": True, "imu": True,
+    "linkBudgetKbps": 120000, "blockLaneChange": False, "asymmetryNs": 0, "pods": {}}
+  assert decode(encode(defaults)) == defaults
+
+
+def test_absent_document_is_valid_and_disabled(tmp_path):
+  params = FakeParams(tmp_path / "SidePodPreferences")
+  saved = read_preferences(params)
+  assert saved.readable and saved.valid and saved.raw is None and saved.fingerprint != ""
+  assert not enabled(params) and not block_lane_change(params)
+
+
+def test_roundtrip_through_file_and_pod_lookup(tmp_path):
+  path = tmp_path / "SidePodPreferences"
+  preferences = decode(json.dumps(_valid_document()).encode())
+  assert preferences is not None
+  assert preferences.pod("0123abcd") == PodEntry("left", "0123abcd.json")
+  assert preferences.pod("9f9f") == PodEntry("right", None)
+  assert preferences.pod("unknown-serial") is None
+  path.write_bytes(encode(preferences))
+  params = FakeParams(path)
+  saved = read_preferences(params)
+  assert saved.valid and saved.preferences == preferences and len(saved.fingerprint) == 64
+  assert enabled(params) and block_lane_change(params)
+
+
+def test_block_lane_change_needs_enabled(tmp_path):
+  path = tmp_path / "SidePodPreferences"
+  path.write_bytes(encode(Preferences(enabled=False, block_lane_change=True)))
+  assert not block_lane_change(FakeParams(path))
+
+
+@pytest.mark.parametrize("change", [
+  {"version": 2}, {"version": True}, {"version": 1.0}, {"enabled": 1}, {"enabled": "true"}, {"mode": "AUTO"},
+  {"mode": None}, {"video": "ultra"}, {"codec": "av1"}, {"ml": 0}, {"imu": None}, {"linkBudgetKbps": 999},
+  {"linkBudgetKbps": 320001}, {"linkBudgetKbps": 1e5}, {"linkBudgetKbps": True}, {"blockLaneChange": "no"},
+  {"asymmetryNs": 1_000_001}, {"asymmetryNs": 1.5}, {"asymmetryNs": False}, {"pods": []}, {"pods": None},
+  {"pods": {"a": {"side": "left"}}},
+  {"pods": {"a": {"side": "centre", "calibration": None}}},
+  {"pods": {"a": {"side": "left", "calibration": "../x.json"}}},
+  {"pods": {"a": {"side": "left", "calibration": "x.txt"}}},
+  {"pods": {"a": {"side": "left", "calibration": 5}}},
+  {"pods": {"a": {"side": "left", "calibration": None, "extra": 1}}},
+  {"pods": {"bad serial": {"side": "left", "calibration": None}}},
+  {"pods": {"": {"side": "left", "calibration": None}}},
+  {"pods": {"a": {"side": "left", "calibration": None}, "b": {"side": "left", "calibration": None}}},
+  {"pods": {str(i): {"side": "left" if i % 2 else "right", "calibration": None} for i in range(9)}},
+  {"unexpected": 1},
+])
+def test_invalid_documents_rejected(change):
+  raw = json.dumps({**_valid_document(), **change}).encode()
+  assert decode(raw) is None
+
+
+def test_missing_key_unknown_nested_key_and_malformed_bytes_rejected(tmp_path):
+  document = _valid_document()
+  del document["codec"]
+  assert decode(json.dumps(document).encode()) is None
+  for raw in (b"", b"[]", b"null", b"{", b'{"version":1,"version":1}', b"\xff\xfe",
+              json.dumps(_valid_document()).replace("80000", "NaN").encode(),
+              json.dumps(_valid_document()).replace("80000", "Infinity").encode(),
+              b" " * 9000, "x".encode()):
+    assert decode(raw) is None
+  duplicate_pod = json.dumps(_valid_document()).replace('"9f9f"', '"0123abcd"').encode()
+  assert decode(duplicate_pod) is None
+  for value in (None, "text", bytearray(b"{}")):
+    assert decode(value) is None
+
+
+def test_corrupt_file_is_kept_unreadable_or_invalid_and_stays_disabled(tmp_path):
+  path = tmp_path / "SidePodPreferences"
+  params = FakeParams(path)
+  bad = json.dumps({**_valid_document(), "unexpected": 1}).encode()
+  path.write_bytes(bad)
+  saved = read_preferences(params)
+  assert saved.readable and not saved.valid and saved.raw == bad and saved.fingerprint == ""
+  assert effective(params) == Preferences()
+  assert not enabled(params) and not block_lane_change(params)
+  assert path.read_bytes() == bad  # never rewritten
+  path.write_bytes(b"x" * 9000)
+  saved = read_preferences(params)
+  assert not saved.readable and not saved.valid
+  assert not enabled(params)
+
+
+def test_encode_refuses_invalid():
+  for bad in (Preferences(mode="x"), Preferences(link_budget_kbps=5), Preferences(asymmetry_ns=2_000_000),
+              Preferences(pods=(("a", PodEntry("left")), ("b", PodEntry("left")))),
+              Preferences(pods=(("b", PodEntry("left")), ("a", PodEntry("right")))),
+              Preferences(pods=(("a", PodEntry("up")),)), Preferences(enabled=1)):
+    with pytest.raises(ValueError):
+      encode(bad)

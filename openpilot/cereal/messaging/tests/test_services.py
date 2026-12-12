@@ -13,7 +13,8 @@ class TestServices(OpenpilotTestCase):
   @parameterized.expand(SERVICE_LIST.keys())
   def test_services(self, s):
     service = SERVICE_LIST[s]
-    assert service.frequency <= 104
+    # podImu is the total over two pods at 100 batches/s each (starpilot/sidepod)
+    assert service.frequency <= (200 if s == "podImu" else 104)
     assert service.decimation != 0
 
   def test_generated_header(self):
