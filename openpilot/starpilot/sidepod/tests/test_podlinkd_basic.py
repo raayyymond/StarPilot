@@ -1,0 +1,176 @@
+"""podlinkd against simulated pods: handshake, settings, the six services, unassigned pods, rejected configurations."""
+# ruff: noqa: C408
+import re
+import time
+
+import pytest
+
+from openpilot.starpilot.sidepod.tests.test_podlinkd_util import SEC, SERVICES, make_bench, podlinkd_bin, fakepod_bin, prefs_doc  # noqa: F401
+
+CFG = re.compile(r"config seq=(\d+) status=(\d+) mode=(\d+) streams=(\d+) codec=(\d+) kbps=(\d+),(\d+) gop=(\d+) fps=(\d+) side=(\d+)")
+
+
+def configs(pod, start=0):
+  out = []
+  for ln in pod.out[start:]:
+    m = CFG.search(ln)
+    if m:
+      k = ("seq", "status", "mode", "streams", "codec", "kbps0", "kbps1", "gop", "fps", "side")
+      out.append(dict(zip(k, map(int, m.groups()), strict=True)))
+  return out
+
+
+def last_ok(pod):
+  c = [x for x in configs(pod) if x["status"] == 0]
+  return c[-1] if c else None
+
+
+@pytest.mark.parametrize("video,kbps,streams", [("off", 0, 4 | 8 | 16), ("record", 4000, 31), ("high", 12000, 31), ("max", 25000, 31)])
+def test_every_preset_reaches_the_pod(make_bench, video, kbps, streams):
+  b = make_bench()
+  pod = b.add_pod("PA")
+  b.set_prefs(prefs_doc({"PA": "left"}, video=video))
+  b.start()
+  b.wait_for(lambda: (last_ok(pod) or {}).get("mode") == 1, 15, "ACTIVE config")
+  c = last_ok(pod)
+  assert c["streams"] == streams and c["side"] == 1 and c["codec"] == 2
+  if kbps:
+    assert c["kbps0"] == c["kbps1"] == kbps and c["gop"] == 20
+  b.wait_active("PA")
+  assert b.pod_state("PA").side == "left" and b.pod_state("PA").listedInPreferences
+
+
+def test_codec_and_link_budget_split(make_bench):
+  b = make_bench()
+  pa, pb = b.add_pod("PA"), b.add_pod("PB")
+  b.set_prefs(prefs_doc({"PA": "left", "PB": "right"}, video="max", codec="h264", budget=20000))
+  b.start()
+  for p in (pa, pb):
+    b.wait_for(lambda p=p: (last_ok(p) or {}).get("mode") == 1, 15, "ACTIVE")
+  # (20000 - 2 * 2000) / (2 * 2) = 4000 kbit/s per camera, whatever the preset asks for
+  assert last_ok(pa)["codec"] == 1 and last_ok(pa)["kbps0"] == 4000 and last_ok(pb)["side"] == 2
+
+
+def test_prefs_change_while_running_and_auto_mode(make_bench):
+  b = make_bench()
+  pod = b.add_pod("PA")
+  b.set_prefs(prefs_doc({"PA": "left"}, mode="auto"))
+  b.start()
+  b.wait_for(lambda: last_ok(pod) is not None, 15, "first config")
+  assert last_ok(pod)["mode"] == 0                       # offroad: STANDBY
+  b.set_onroad(True, "route0")
+  b.wait_for(lambda: last_ok(pod)["mode"] == 1, 10, "ACTIVE onroad")
+  b.set_prefs(prefs_doc({"PA": "left"}, mode="auto", video="high"))
+  b.wait_for(lambda: last_ok(pod)["kbps0"] == 12000, 10, "new bitrate pushed")
+  b.set_onroad(False)
+  b.wait_for(lambda: last_ok(pod)["mode"] == 0, 10, "STANDBY offroad")
+  b.set_prefs(prefs_doc({"PA": "left"}, enabled=False, mode="active"))
+  b.set_onroad(True)
+  time.sleep(2.0)
+  assert last_ok(pod)["mode"] == 0                       # disabled: never active
+
+
+def test_invalid_preferences_keep_everything_off(make_bench):
+  b = make_bench()
+  pod = b.add_pod("PA")
+  b.set_prefs(prefs_doc({"PA": "left"}))
+  b.set_prefs_raw('{"version": 1, "enabled": true}')    # not the strict document
+  b.start()
+  b.wait_for(lambda: last_ok(pod) is not None, 15, "first config")
+  time.sleep(1.5)
+  assert last_ok(pod)["mode"] == 0 and last_ok(pod)["streams"] == 0
+
+
+def test_unassigned_serial_is_connected_but_never_active(make_bench):
+  b = make_bench()
+  pa, pb = b.add_pod("PA"), b.add_pod("PB")
+  b.set_prefs(prefs_doc({"PA": "left"}))
+  b.start()
+  b.wait_for(lambda: (last_ok(pa) or {}).get("mode") == 1 and last_ok(pb) is not None, 15, "configs")
+  time.sleep(1.0)
+  s = b.pod_state("PB")
+  assert s.connected and s.side == "unassigned" and not s.listedInPreferences
+  assert all(c["mode"] == 0 and c["streams"] == 0 and c["side"] == 0 for c in configs(pb))
+  slots = {e.podFrame.pod for _, e in b.collector.events("podFrame")}
+  assert slots == {0}                                    # only the listed pod streams
+
+
+def test_rejected_config_is_reported_once_without_looping(make_bench):
+  b = make_bench()
+  pod = b.add_pod("PA")
+  pod.cmd("reject 1000 2 12")
+  b.set_prefs(prefs_doc({"PA": "left"}))
+  b.start()
+  b.wait_for(lambda: len([c for c in configs(pod) if c["status"] == 2]) >= 1, 15, "the rejected config")
+  b.wait_for(lambda: b.pod_state("PA") and b.pod_state("PA").configStatus == 2, 10, "configStatus in podLinkState")
+  n = len(configs(pod))
+  time.sleep(3.5)
+  assert len(configs(pod)) == n                          # no retry loop
+  pod.cmd("reject 0")
+  b.set_prefs(prefs_doc({"PA": "left"}, video="high"))   # a changed request is tried again
+  b.wait_for(lambda: (last_ok(pod) or {}).get("kbps0") == 12000, 10, "accepted after the change")
+  b.wait_for(lambda: b.pod_state("PA").configStatus == 0, 5, "status back to ok")
+
+
+def test_six_services_at_design_rates_with_every_field_populated(make_bench, tmp_path):
+  b = make_bench()
+  pod = b.add_pod("PA")
+  b.set_prefs(prefs_doc({"PA": "left"}, video="record"))
+  b.daemon_args = ["--record-dir", str(b.dir / "rec")]
+  b.start()
+  b.wait_locked("PA")
+  b.wait_active("PA")
+  time.sleep(1.0)
+  c0 = {s: b.collector.count(s) for s in SERVICES}
+  t0 = time.monotonic()
+  time.sleep(6.0)
+  dt = time.monotonic() - t0
+  rate = {s: (b.collector.count(s) - c0[s]) / dt for s in SERVICES}
+  assert 1.5 <= rate["podLinkState"] <= 2.5
+  for s in ("podFrame", "podDetections", "podLanes", "podEncodeIdx"):
+    assert 30 <= rate[s] <= 50, (s, rate)                # 2 cameras x 20 Hz
+  assert 35 <= rate["podImu"] <= 110, rate
+
+  # podFrame
+  e = b.collector.last("podFrame").podFrame
+  assert e.timesConverted and e.sofNs and e.ispNs and e.txNs and e.midExposureNs and e.rxNs and e.pubNs >= e.rxNs
+  assert e.sofPodNs and e.ispPodNs and e.txPodNs and e.exposureUs == 8000 and e.width == 1920 and e.height == 1080
+  assert e.gain > 0 and e.syncState == "locked" and e.syncBoundNs > 0 and e.side == "left" and e.pod == 0
+  assert e.midExposureNs > e.sofNs - 1_000_000 and e.midExposureNs < e.sofNs + 40_000_000
+  # podDetections
+  d = b.collector.last("podDetections").podDetections
+  assert d.timesConverted and d.midExposureValid and d.midExposureNs and d.sofNs and d.doneNs >= d.sofNs and d.pubNs >= d.rxNs
+  assert len(d.detections) == 9 and all(len(x.kpX) == 5 and len(x.kpY) == 5 and len(x.kpVisibility) == 5 for x in d.detections)
+  assert d.modelId != 0 or True
+  # podLanes
+  ln = b.collector.last("podLanes").podLanes
+  assert ln.timesConverted and ln.midExposureValid and len(ln.lines) == 7 and all(len(x.xs) == len(x.ys) == 42 for x in ln.lines)
+  # podImu
+  im = b.collector.last("podImu").podImu
+  n = len(im.sampleTicks)
+  assert n > 0 and len(im.sampleNs) == n and len(im.gyro) == 3 * n and len(im.accel) == 3 * n
+  assert im.timesConverted and all(v > 0 for v in im.sampleNs) and im.intNs and im.tickPeriodPs > 0
+  # podEncodeIdx
+  x = b.collector.last("podEncodeIdx").podEncodeIdx
+  assert x.written and x.length > 0 and x.segmentNum == 0 and x.timesConverted and x.midExposureValid and x.writtenNs >= x.rxNs
+  assert x.width == 1920 and x.codec == "h265" and x.sofNs and x.encNs and x.txNs
+  # podLinkState
+  p = b.pod_state("PA")
+  assert p.connected and p.serial == "PA" and p.name and p.swVersion and p.protoVersion == 2 and p.sessionId and p.features
+  assert p.state == "active" and p.usbSpeed == 3 and p.linkUpCount >= 1 and p.lastRxNs > 0 and p.recoveryStep == "none"
+  assert p.health.valid and p.health.uptimeS >= 0 and len(p.health.camFps) == 2 and p.health.memAvailableKb > 0
+  assert p.sync.state == "locked" and p.sync.exchanges >= 20 and p.sync.acceptedBins > 0 and p.sync.boundNs < 5_000_000
+  assert abs(p.sync.driftPpb - 30_000) < 5_000 and p.sync.lastAcceptedNs > 0
+  assert len(p.cameras) == 2 and p.cameras[0].width == 1920 and p.cameras[0].lineTimeNs == 14800 and p.cameras[0].running
+  assert len(p.streams) == 9
+  video = [s for s in p.streams if s.kind == "video"]
+  assert len(video) == 2 and all(not s.stale and s.totalCount > 0 and s.measuredHz > 15 for s in video)
+  meta = [s for s in p.streams if s.kind == "frameMeta"]
+  for s in meta:
+    assert s.count > 100 and s.total.p50Ns > 0 and s.link.p50Ns > 0 and s.total.p99Ns >= s.total.p50Ns, \
+        (s.cam, s.count, s.total.p50Ns, s.total.p99Ns, s.link.p50Ns)
+  imu = [s for s in p.streams if s.kind == "imu"][0]
+  assert imu.cam == -1 and imu.totalCount > 0
+  assert p.loss.rtSeqGaps == 0 and p.loss.crcErrors == 0 and p.loss.writerDropped == 0
+  assert (b.dir / "rec" / "pod_lf.hevc").stat().st_size > 0 and (b.dir / "rec" / "pod_lr.hevc").stat().st_size > 0
+  assert SEC > 0

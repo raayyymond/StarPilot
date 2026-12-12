@@ -1,0 +1,378 @@
+"""Helpers and fixtures of the podlinkd tests (no tests in here).
+
+Every test runs the real podlinkd binary against simulated pods (the vendored core's fakepod) over Unix sockets, on a
+msgq bus isolated by OPENPILOT_PREFIX, with a temporary params root and log root.  Set PODLINKD_BIN / FAKEPOD_BIN to use
+prebuilt binaries; otherwise podlinkd is built with scons in BASEDIR and fakepod with g++ from the vendored sources.
+"""
+# ruff: noqa: C408
+import fcntl
+import itertools
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+import pytest
+
+from openpilot.cereal import log, messaging
+from openpilot.common.basedir import BASEDIR
+from openpilot.common.params import Params
+
+SIDEPOD = Path(BASEDIR) / "openpilot" / "starpilot" / "sidepod"
+LINK_DIR = SIDEPOD / "link"
+PODLINKD_DIR = SIDEPOD / "podlinkd"
+SERVICES = ["podLinkState", "podFrame", "podDetections", "podLanes", "podImu", "podEncodeIdx"]
+MS = 1_000_000
+SEC = 1_000_000_000
+_counter = itertools.count()
+
+
+# ---------------------------------------------------------------- binaries
+def _build_lock():
+  f = open(Path(tempfile.gettempdir()) / "podlinkd_build.lock", "w")
+  fcntl.flock(f, fcntl.LOCK_EX)
+  return f
+
+
+@pytest.fixture(scope="session")
+def podlinkd_bin():
+  env = os.environ.get("PODLINKD_BIN")
+  if env:
+    return env
+  lock = _build_lock()
+  try:
+    target = "openpilot/starpilot/sidepod/podlinkd/podlinkd"
+    r = subprocess.run([sys.executable, "-m", "SCons", "-j12", target], cwd=BASEDIR, capture_output=True, text=True)
+    assert r.returncode == 0, f"scons failed:\n{r.stdout[-4000:]}\n{r.stderr[-4000:]}"
+  finally:
+    lock.close()
+  path = PODLINKD_DIR / "podlinkd"
+  assert path.exists(), "scons did not produce podlinkd"
+  return str(path)
+
+
+@pytest.fixture(scope="session")
+def fakepod_bin(tmp_path_factory):
+  env = os.environ.get("FAKEPOD_BIN")
+  if env:
+    return env
+  out = tmp_path_factory.mktemp("fakepod") / "fakepod"
+  r = subprocess.run(["g++", "-std=c++17", "-O2", "-pthread", "-o", str(out), str(LINK_DIR / "tests" / "fakepod.cpp")],
+                     capture_output=True, text=True)
+  assert r.returncode == 0, f"fakepod build failed:\n{r.stderr[-4000:]}"
+  return str(out)
+
+
+# ---------------------------------------------------------------- preferences
+def prefs_doc(pods=None, enabled=True, mode="active", video="record", codec="h265", ml=True, imu=True, budget=120000,
+              asym=0, block=False):
+  """pods: {serial: "left"|"right"} or {serial: ("left", "cal.json")}."""
+  out = {}
+  for serial, v in (pods or {}).items():
+    side, cal = (v, None) if isinstance(v, str) else v
+    out[serial] = {"side": side, "calibration": cal}
+  return {"version": 1, "enabled": enabled, "mode": mode, "video": video, "codec": codec, "ml": ml, "imu": imu,
+          "linkBudgetKbps": budget, "blockLaneChange": block, "asymmetryNs": asym, "pods": out}
+
+
+# ---------------------------------------------------------------- simulated pod
+class Truth:
+  """The simulator's clock truth: theta(t) = pod - comma = offset + drift * (t - origin) + steps."""
+
+  def __init__(self, path):
+    self.path = Path(path)
+
+  def _load(self):
+    lines = self.path.read_text().splitlines()
+    origin, offset, drift = lines[0].split()
+    steps = []
+    for ln in lines[1:]:
+      p = ln.split()
+      if len(p) == 3 and p[0] == "S":
+        steps.append((int(p[1]), int(p[2])))
+    return int(origin), int(offset), float(drift) * 1e-6, steps
+
+  def theta(self, t):
+    origin, offset, drift, steps = self._load()
+    return offset + drift * (t - origin) + sum(d for ts, d in steps if t >= ts)
+
+  def pod_to_comma(self, pod):
+    origin, offset, drift, steps = self._load()
+    t = pod - offset
+    for _ in range(4):
+      t = pod - (offset + drift * (t - origin) + sum(d for ts, d in steps if t >= ts))
+    return t
+
+
+class SimPod:
+  def __init__(self, bench, idx, serial, **opts):
+    self.bench, self.idx, self.serial = bench, idx, serial
+    self.prefix = str(bench.dir / f"pod{idx}")
+    self.truth_path = bench.dir / f"truth{idx}.txt"
+    self.opts = dict(opts)
+    self.proc = None
+    self.out = []
+    self.truth = Truth(self.truth_path)
+
+  def start(self):
+    args = ["stdbuf", "-oL", self.bench.fakepod_bin, "--socket", self.prefix, "--serial", self.serial, "--truth-file", str(self.truth_path)]
+    for k, v in self.opts.items():
+      args += [f"--{k.replace('_', '-')}", str(v)]
+    self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    threading.Thread(target=self._read, daemon=True).start()
+    self.wait_out("READY")
+
+  def _read(self):
+    for ln in self.proc.stdout:
+      self.out.append(ln.strip())
+
+  def wait_out(self, word, timeout=10.0, start=0):
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout:
+      if any(word in ln for ln in self.out[start:]):
+        return True
+      time.sleep(0.02)
+    raise AssertionError(f"pod {self.serial}: no '{word}' in {self.out[-10:]}")
+
+  def cmd(self, line, wait=True):
+    n = len(self.out)
+    self.proc.stdin.write(line + "\n")
+    self.proc.stdin.flush()
+    if wait:
+      self.wait_out("ok", start=n)
+
+  def stop(self):
+    if self.proc and self.proc.poll() is None:
+      try:
+        self.proc.stdin.write("quit\n")
+        self.proc.stdin.flush()
+      except (BrokenPipeError, ValueError):
+        pass
+      try:
+        self.proc.wait(3)
+      except subprocess.TimeoutExpired:
+        self.proc.kill()
+        self.proc.wait()
+
+
+class Collector(threading.Thread):
+  """Drains the six services into memory (raw bytes with the receive time); parsing happens on demand."""
+
+  def __init__(self):
+    super().__init__(daemon=True)
+    self.socks = {}
+    self.raw = {s: [] for s in SERVICES}
+    self.lock = threading.Lock()
+    self.stop_ev = threading.Event()
+    self.start()
+
+  def run(self):
+    while not self.stop_ev.is_set():
+      got = False
+      for s in SERVICES:       # a service exists once the daemon has created its publisher
+        if s not in self.socks:
+          try:
+            self.socks[s] = messaging.sub_sock(s)
+          except Exception:  # noqa: BLE001
+            pass
+      for s, sock in list(self.socks.items()):
+        msgs = messaging.drain_sock_raw(sock)
+        if msgs:
+          got = True
+          now = time.monotonic_ns()
+          with self.lock:
+            self.raw[s].extend((now, m) for m in msgs)
+      if not got:
+        time.sleep(0.004)
+
+  def count(self, s):
+    with self.lock:
+      return len(self.raw[s])
+
+  def events(self, s, start=0):
+    with self.lock:
+      items = self.raw[s][start:]
+    return [(t, messaging.log_from_bytes(m)) for t, m in items]
+
+  def last(self, s):
+    with self.lock:
+      if not self.raw[s]:
+        return None
+      return messaging.log_from_bytes(self.raw[s][-1][1])
+
+  def close(self):
+    self.stop_ev.set()
+    self.join(2)
+
+
+class Daemon:
+  def __init__(self, bench):
+    self.bench = bench
+    self.proc = None
+    self.log = None
+
+  def start(self, extra=()):
+    b = self.bench
+    prefixes = ",".join(f"unix:{p.prefix}" for p in b.pods)
+    args = [b.podlinkd_bin, "--transport", prefixes, "--log-root", str(b.logroot), "--calibration-dir", str(b.dir / "cal"), *extra, *b.daemon_args]
+    self.log = open(b.dir / "daemon.log", "ab")
+    self.proc = subprocess.Popen(args, stdout=self.log, stderr=subprocess.STDOUT, env=dict(os.environ))
+
+  def stop(self, sig=signal.SIGTERM, timeout=10):
+    if self.proc and self.proc.poll() is None:
+      self.proc.send_signal(sig)
+      try:
+        self.proc.wait(timeout)
+      except subprocess.TimeoutExpired:
+        self.proc.kill()
+        self.proc.wait()
+    if self.log:
+      self.log.close()
+      self.log = None
+
+  def alive(self):
+    return self.proc is not None and self.proc.poll() is None
+
+  def rss_kb(self):
+    for ln in Path(f"/proc/{self.proc.pid}/status").read_text().splitlines():
+      if ln.startswith("RssAnon:"):          # private heap and stacks; the msgq shared-memory queues fill on first use and are not growth
+        return int(ln.split()[1])
+    return 0
+
+  def cpu_seconds(self):
+    parts = Path(f"/proc/{self.proc.pid}/stat").read_text().rsplit(")", 1)[1].split()
+    return (int(parts[11]) + int(parts[12])) / os.sysconf("SC_CLK_TCK")
+
+
+class Bench:
+  def __init__(self, podlinkd_bin, fakepod_bin):
+    self.podlinkd_bin, self.fakepod_bin = podlinkd_bin, fakepod_bin
+    self.dir = Path(tempfile.mkdtemp(prefix="plb", dir="/tmp"))
+    self.logroot = self.dir / "logs"
+    self.logroot.mkdir()
+    (self.dir / "cal").mkdir()
+    self.prefix = f"plb{os.getpid()}x{next(_counter)}"
+    self._env = {k: os.environ.get(k) for k in ("OPENPILOT_PREFIX", "PARAMS_ROOT", "LOG_ROOT")}
+    os.environ["OPENPILOT_PREFIX"] = self.prefix
+    os.environ["PARAMS_ROOT"] = str(self.dir / "params")
+    os.environ["LOG_ROOT"] = str(self.logroot)
+    self.shm = Path("/dev/shm") / f"msgq_{self.prefix}"
+    self.shm.mkdir(exist_ok=True)
+    self.params = Params()
+    self.pods = []
+    self.daemon = Daemon(self)
+    self.daemon_args = []
+    self.collector = Collector()
+
+  # -- setup
+  def add_pod(self, serial, **opts):
+    pod = SimPod(self, len(self.pods), serial, **opts)
+    self.pods.append(pod)
+    pod.start()
+    return pod
+
+  def set_prefs(self, doc):
+    self.params.put("SidePodPreferences", doc, block=True)
+
+  def set_prefs_raw(self, text):
+    Path(self.params.get_param_path("SidePodPreferences")).write_text(text)
+
+  def set_onroad(self, onroad, route=None):
+    self.params.put_bool("IsOffroad", not onroad, block=True)
+    if route is not None:
+      self.params.put("CurrentRoute", route, block=True)
+
+  def start(self, extra=()):
+    self.daemon.start(extra)
+
+  # -- reading
+  def state(self):
+    e = self.collector.last("podLinkState")
+    return e.podLinkState if e is not None else None
+
+  def pod_state(self, serial):
+    st = self.state()
+    if st is None:
+      return None
+    for p in st.pods:
+      if p.serial == serial:
+        return p
+    return None
+
+  def wait_for(self, fn, timeout=15.0, msg="condition", interval=0.05):
+    t0 = time.monotonic()
+    last = None
+    while time.monotonic() - t0 < timeout:
+      try:
+        last = fn()
+      except Exception as ex:  # noqa: BLE001  (a message that is not there yet)
+        last = ex
+        time.sleep(interval)
+        continue
+      if last:
+        return last
+      time.sleep(interval)
+    raise AssertionError(f"timed out after {timeout}s waiting for {msg} (last: {last!r})")
+
+  def wait_locked(self, serial, timeout=20.0):
+    return self.wait_for(lambda: self.pod_state(serial) and self.pod_state(serial).sync.state == "locked", timeout, f"{serial} locked")
+
+  def wait_active(self, serial, timeout=20.0):
+    return self.wait_for(lambda: self.pod_state(serial) and self.pod_state(serial).state == "active", timeout, f"{serial} active")
+
+  def settle(self, seconds):
+    time.sleep(seconds)
+
+  def close(self):
+    self.daemon.stop()
+    for p in self.pods:
+      p.stop()
+    self.collector.close()
+    for k, v in self._env.items():
+      if v is None:
+        os.environ.pop(k, None)
+      else:
+        os.environ[k] = v
+    shutil.rmtree(self.dir, ignore_errors=True)
+    shutil.rmtree(self.shm, ignore_errors=True)
+
+
+@pytest.fixture
+def make_bench(podlinkd_bin, fakepod_bin):
+  made = []
+
+  def factory():
+    b = Bench(podlinkd_bin, fakepod_bin)
+    made.append(b)
+    return b
+
+  yield factory
+  for b in made:
+    b.close()
+
+
+# ---------------------------------------------------------------- checks shared by several test files
+def conversion_errors(bench, truth, serial_slot, service="podFrame", fields=("sof",), start=0):
+  """For every message of one pod with timesConverted: (field, error_ns, bound_ns) against the simulator's truth."""
+  res = []
+  for _, e in bench.collector.events(service, start):
+    m = getattr(e, service)
+    if m.pod != serial_slot or not m.timesConverted:
+      continue
+    for f in fields:
+      raw = getattr(m, f"{f}PodNs")
+      conv = getattr(m, f"{f}Ns")
+      res.append((f, conv - truth.pod_to_comma(raw), m.syncBoundNs))
+  return res
+
+
+def seg_dir(logroot, route, n):
+  d = Path(logroot) / f"{route}--{n}"
+  d.mkdir(parents=True, exist_ok=True)
+  return d

@@ -1,0 +1,107 @@
+"""podlinkd time conversion against the simulator's truth: offset and drift, asymmetry, clock step, pod restart, sync.bins."""
+import time
+
+from openpilot.starpilot.sidepod.tests.test_podlinkd_util import make_bench, podlinkd_bin, fakepod_bin, prefs_doc, conversion_errors  # noqa: F401
+
+HOUR_NS = 3600 * 10**9
+
+
+def _run_two_pods(make_bench, seconds=8.0, **extra):
+  b = make_bench()
+  b.add_pod("PA", offset_ns=3 * HOUR_NS + 123456789, drift_ppm=50.0, delay_us=200, down_delay_us=200, jitter_us=60, **extra)
+  b.add_pod("PB", offset_ns=-1500 * 10**9 - 987654321, drift_ppm=-50.0, delay_us=350, down_delay_us=350, jitter_us=100, beat_us=137)
+  b.set_prefs(prefs_doc({"PA": "left", "PB": "right"}, video="off"))
+  b.start()
+  b.wait_locked("PA")
+  b.wait_locked("PB")
+  t0 = b.collector.count("podFrame")
+  time.sleep(seconds)
+  return b, t0
+
+
+def test_two_pods_with_hours_of_offset_and_drift_stay_inside_the_published_bound(make_bench):
+  b, t0 = _run_two_pods(make_bench)
+  # the first seconds after lock carry the widest published bound; the check is on every converted message
+  for slot, pod in enumerate(b.pods):
+    errs = conversion_errors(b, pod.truth, slot, "podFrame", ("sof", "isp", "tx"), t0)
+    assert len(errs) > 150, len(errs)
+    bad = [(f, e, bd) for f, e, bd in errs if abs(e) > bd]
+    assert not bad, (pod.serial, len(bad), len(errs), bad[:3])
+    worst = max(abs(e) for _, e, _ in errs)
+    assert worst < 300_000, worst                      # far below the 1 ms design bound on a quiet loopback
+    # the estimator found the injected drift
+    p = b.pod_state(pod.serial)
+    assert abs(p.sync.driftPpb - (50_000 if slot == 0 else -50_000)) < 8_000
+
+
+def test_detections_and_lanes_use_the_same_conversion(make_bench):
+  b, t0 = _run_two_pods(make_bench, seconds=5.0)
+  for svc in ("podDetections", "podLanes"):
+    n = 0
+    for slot, pod in enumerate(b.pods):
+      errs = conversion_errors(b, pod.truth, slot, svc, ("sof",), 0)
+      n += len(errs)
+      assert all(abs(e) <= bd for _, e, bd in errs), svc
+    assert n > 100, (svc, n)
+
+
+def test_forward_clock_step_is_detected_and_never_published_converted_wrongly(make_bench):
+  b = make_bench()
+  pod = b.add_pod("PA", offset_ns=HOUR_NS, delay_us=200, down_delay_us=200, jitter_us=50)
+  b.set_prefs(prefs_doc({"PA": "left"}, video="off"))
+  b.start()
+  b.wait_locked("PA")
+  time.sleep(3.0)
+  n0 = b.collector.count("podFrame")
+  pod.cmd("step 40000000")                                    # the pod clock jumps forward by 40 ms
+  time.sleep(6.0)
+  assert b.pod_state("PA").sync.stepCount >= 1
+  errs = conversion_errors(b, pod.truth, 0, "podFrame", ("sof",), n0)
+  assert errs
+  assert all(abs(e) <= bd for _, e, bd in errs), [x for x in errs if abs(x[1]) > x[2]][:3]
+  # messages in the disturbed window were published unconverted, the stream is converted again afterwards
+  evs = [e.podFrame for _, e in b.collector.events("podFrame", n0)]
+  assert any(not m.timesConverted for m in evs)
+  assert evs[-1].timesConverted
+
+
+def test_pod_restart_gives_a_new_session_and_a_clean_conversion(make_bench):
+  b = make_bench()
+  pod = b.add_pod("PA", offset_ns=2 * HOUR_NS, delay_us=200, down_delay_us=200, jitter_us=50)
+  b.set_prefs(prefs_doc({"PA": "left"}, video="off"))
+  b.start()
+  b.wait_locked("PA")
+  sid0 = b.pod_state("PA").sessionId
+  pod.cmd("restart")
+  b.wait_for(lambda: b.pod_state("PA").sessionId != sid0 and b.pod_state("PA").sync.state == "locked", 20, "new session locked")
+  n0 = b.collector.count("podFrame")
+  time.sleep(4.0)
+  errs = conversion_errors(b, pod.truth, 0, "podFrame", ("sof",), n0)
+  assert errs and all(abs(e) <= bd for _, e, bd in errs)
+
+
+def test_sync_bins_are_raw_reported_once_and_consistent(make_bench):
+  b = make_bench()
+  pod = b.add_pod("PA", offset_ns=HOUR_NS, drift_ppm=20.0, delay_us=300, down_delay_us=300, jitter_us=80)
+  b.set_prefs(prefs_doc({"PA": "left"}, video="off"))
+  b.start()
+  b.wait_locked("PA")
+  time.sleep(8.0)
+  seen, acc = {}, 0
+  for _, e in b.collector.events("podLinkState"):
+    for p in e.podLinkState.pods:
+      if p.serial != "PA":
+        continue
+      for bn in p.sync.bins:
+        assert bn.tBinNs not in seen, "a bin must be reported once"
+        seen[bn.tBinNs] = bn
+        acc += bool(bn.accepted)
+        if bn.hasDown:
+          assert bn.downCount >= 1 and bn.downT1Ns >= bn.tBinNs
+          # d = t2 - t1 >= theta; raw (not detrended): offset one hour dominates
+          assert bn.downMinNs > HOUR_NS - 10_000_000
+        if bn.hasUp:
+          assert bn.upCount >= 1 and bn.upMaxNs < HOUR_NS + 10_000_000
+  assert len(seen) >= 8 and acc >= 6, (len(seen), acc)
+  keys = sorted(seen)
+  assert all(b2 > a for a, b2 in zip(keys, keys[1:], strict=False))

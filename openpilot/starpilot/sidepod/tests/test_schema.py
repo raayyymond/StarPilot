@@ -123,4 +123,6 @@ def test_loss_counters_and_stream_statistics_exist():
   stream = set(custom.PodLinkState.Pod.Stream.schema.fields)
   assert {"count", "lost", "total", "link", "sofJitterStdNs", "sofJitterMaxNs", "rxJitterStdNs", "rxJitterMaxNs"} <= stream
   sync = set(custom.PodLinkState.Pod.Sync.schema.fields)
-  assert {"offsetNs", "driftPpb", "tRefNs", "boundNs", "sigmaNs", "state"} <= sync
+  assert {"offsetNs", "driftPpb", "tRefNs", "boundNs", "sigmaNs", "state", "bins"} <= sync
+  bins = set(custom.PodLinkState.Pod.Sync.Bin.schema.fields)
+  assert {"tBinNs", "downMinNs", "downT1Ns", "downCount", "upMaxNs", "upRxNs", "upCount", "accepted"} <= bins
