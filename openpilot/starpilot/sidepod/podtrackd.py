@@ -22,6 +22,7 @@ Overload: cycles wait in a queue of at most MAX_BACKLOG; when the core is behind
 # ruff: noqa: C408
 from collections import defaultdict, deque
 from dataclasses import dataclass
+from bisect import bisect_right
 import math
 import os
 import threading
@@ -29,6 +30,7 @@ import time
 
 import numpy as np
 
+from openpilot.common.transformations.orientation import rot_from_euler
 from openpilot.starpilot.sidepod import calibration as calibration_module
 from openpilot.starpilot.sidepod import preferences as preferences_module
 from openpilot.starpilot.sidepod.track import CameraFrame, CommaLanes, EgoSample, Measurements, PodTracker, TrackerConfig
@@ -51,6 +53,12 @@ VALID_SYNC = ("locked", "holdover")
 STATE_FAULT, STATE_UPDATE, STATE_ACTIVE = "fault", "update", "active"
 STATION_COUNT = 61
 PREFERENCES_PERIOD_S = 1.0
+GYRO_STALE_NS = 200_000_000                             # gyroscope is ~104 Hz
+BIAS_ALPHA = 0.0005                                     # per gyro sample at standstill: time constant ~19 s at 104 Hz
+BIAS_GATE = 0.05                                        # rad/s: a standstill sample farther than this from the bias is not bias
+IMU_STALE_NS = 200_000_000                              # podImu gravity older than this at the frame time -> no IMU prior
+IMU_TAU_S = 0.05                                        # accel low-pass (the core itself subtracts a window mean, see pod_tracker)
+YAW_NONE, YAW_GYRO, YAW_CAR = 0, 1, 2
 
 
 def boot_ns():
@@ -141,6 +149,16 @@ class PodTrackDaemon:
     self.proc_ms = deque(maxlen=100)
     self.last_seen = {}
     self.seq = 0
+    self.car_ns = None               # arrival of the newest carState
+    self.standstill = False
+    self.gyro_ns, self.gyro_yaw = None, 0.0   # newest gyro yaw rate (left positive, vehicle frame, bias NOT removed)
+    self.bias = None                 # gyro yaw bias, rad/s, estimated at standstill; None until the first standstill sample
+    self.calib_from_device = np.eye(3)
+    self.mount_valid = False
+    self.yaw_source = YAW_NONE
+    self.imu = {s: ([], []) for s in SIDES}   # side -> (times ns, unit gravity vectors in the IMU frame)
+    self.imu_filt = dict.fromkeys(SIDES)
+    self.gravity_cams = {}           # camera name -> True when the last frame of it had gravity
     self.set_preferences(self.prefs)
 
   # ---------------------------------------------------------------- configuration
@@ -166,11 +184,75 @@ class PodTrackDaemon:
                                    bound=int(p.sync.boundNs))
       self.link = link
 
-  def on_car_state(self, msg):
-    cs = msg.carState
+  def on_extrinsics(self, msg):
+    """device -> calibrated (x forward, y right, z down) frame from the comma's calibration; identity until valid (flagged)."""
+    e = msg.extrinsicsCalibration
     with self.lock:
-      self.ego.append(EgoSample(msg.logMonoTime * 1e-9, speed=float(cs.vEgo), yaw_rate=float(cs.yawRate)))
+      if str(e.calStatus) == "calibrated" and len(e.rpyCalib) == 3 and np.all(np.isfinite(list(e.rpyCalib))):
+        self.calib_from_device = rot_from_euler(np.array(list(e.rpyCalib), np.float64)).T
+        self.mount_valid = True
+      else:
+        self.calib_from_device, self.mount_valid = np.eye(3), False
+
+  def on_gyro(self, msg, now_ns):
+    """raw gyroscope (device frame) -> yaw rate about the vehicle's up axis, left positive; bias learned only at standstill."""
+    v = list(msg.gyroscope.gyro.v)
+    if len(v) != 3 or not np.all(np.isfinite(v)):
+      return
+    with self.lock:
+      yaw = -float((self.calib_from_device @ np.array(v, np.float64))[2])    # calibrated frame has z down: left-positive = -z
+      self.gyro_ns, self.gyro_yaw = now_ns, yaw
+      car_fresh = self.car_ns is not None and now_ns - self.car_ns <= STALE_NS
+      if self.standstill and car_fresh:
+        if self.bias is None:
+          self.bias = yaw
+        elif abs(yaw - self.bias) < BIAS_GATE:
+          self.bias += BIAS_ALPHA * (yaw - self.bias)
+
+  def on_car_state(self, msg, now_ns=None):
+    cs = msg.carState
+    now_ns = int(msg.logMonoTime) if now_ns is None else now_ns
+    with self.lock:
+      self.car_ns = now_ns
+      self.standstill = bool(cs.standstill)
+      if self.gyro_ns is not None and now_ns - self.gyro_ns <= GYRO_STALE_NS:
+        yaw, self.yaw_source = self.gyro_yaw - (self.bias or 0.0), YAW_GYRO
+      else:
+        yaw, self.yaw_source = float(cs.yawRate), YAW_CAR          # only when the gyroscope is absent
+      self.ego.append(EgoSample(msg.logMonoTime * 1e-9, speed=float(cs.vEgo), yaw_rate=yaw))
       del self.ego[:-2000]
+
+  def on_imu(self, msg, now_ns):
+    """podImu -> low-passed unit gravity ('down') in the IMU frame: the accelerometer reads +g upward at rest, so down = -accel."""
+    b = msg.podImu
+    side = str(b.side)
+    if side not in SIDES or not b.timesConverted or str(b.syncState) not in VALID_SYNC or int(b.syncBoundNs) > SYNC_BOUND_NS:
+      return
+    ts, acc = list(b.sampleNs), list(b.accel)
+    if len(acc) != 3 * len(ts):
+      return
+    with self.lock:
+      times, gs = self.imu[side]
+      filt = self.imu_filt[side]
+      for i, t in enumerate(ts):
+        a = np.array(acc[3 * i:3 * i + 3], np.float64)
+        n = float(np.linalg.norm(a))
+        if not (1.0 < n < 40.0) or (times and t <= times[-1]):
+          continue
+        dt = (t - times[-1]) * 1e-9 if times else None
+        filt = a if filt is None or dt is None or dt > 0.1 else filt + dt / (IMU_TAU_S + dt) * (a - filt)
+        times.append(int(t))
+        gs.append(-filt / np.linalg.norm(filt))
+      del times[:-400], gs[:-400]
+      self.imu_filt[side] = filt
+
+  def _gravity(self, side, cam, mid_ns, model):
+    """unit gravity in the camera frame at the frame time, or None (no / stale pod IMU -> the core runs without its IMU prior)."""
+    times, gs = self.imu[side]
+    i = bisect_right(times, mid_ns) - 1
+    if i < 0 or mid_ns - times[i] > IMU_STALE_NS:
+      return None
+    return model.imu_to_camera @ gs[i]
 
   def on_model(self, msg):
     m = msg.modelV2
@@ -304,7 +386,9 @@ class PodTrackDaemon:
       if pf.lane is not None:
         for ln in pf.lane.lines:
           lines += model.convert_line(0 if str(ln.kind) == "lane" else 1, ln.score, list(ln.xs), list(ln.ys))
-      frames.append(CameraFrame(f"{pf.side[0]}{pf.cam}", pf.mid_ns * 1e-9, dets, lines))
+      g = self._gravity(pf.side, pf.cam, pf.mid_ns, model)
+      self.gravity_cams[f"{pf.side[0]}{pf.cam}"] = g is not None
+      frames.append(CameraFrame(f"{pf.side[0]}{pf.cam}", pf.mid_ns * 1e-9, dets, lines, gravity_cam=g))
     return Measurements(frames, cyc.comma)
 
   def process_one(self):
@@ -370,6 +454,8 @@ class PodTrackDaemon:
     last = self.last_proc_ns[side]
     if last is None or now_ns - last > STALE_NS or self.output is None:
       return "stale"
+    if self.car_ns is None or now_ns - self.car_ns > STALE_NS:      # no speed, and with it no usable yaw-rate source
+      return "ego"
     return None
 
   # ---------------------------------------------------------------- publish
@@ -424,6 +510,13 @@ class PodTrackDaemon:
       h.rightAgeMs = -1.0 if self.last_proc_ns["right"] is None else (now_ns - self.last_proc_ns["right"]) * 1e-6
       h.backlogCycles = len(self.cycles)
       h.core = 1 if self.core_name == "native" else 0
+      gyro_fresh = self.gyro_ns is not None and now_ns - self.gyro_ns <= GYRO_STALE_NS
+      car_fresh = self.car_ns is not None and now_ns - self.car_ns <= STALE_NS
+      h.yawSource = YAW_GYRO if gyro_fresh else (YAW_CAR if car_fresh else YAW_NONE)
+      h.yawBiasRadS = float(self.bias or 0.0)
+      h.mountIdentity = bool(h.yawSource == YAW_GYRO and not self.mount_valid)
+      names = [f"{s[0]}{c}" for s in SIDES for c in (0, 1)]
+      h.gravityMask = sum(1 << i for i, n in enumerate(names) if self.gravity_cams.get(n))
     return msg
 
   def _update_sides(self, now_ns):
@@ -489,7 +582,7 @@ def main():  # pragma: no cover - needs sockets
   from openpilot.common.params import Params
   params = Params()
   daemon = PodTrackDaemon(preferences_module.effective(params))
-  names = ["podDetections", "podLanes", "podLinkState", "carState", "modelV2"]
+  names = ["podDetections", "podLanes", "podLinkState", "podImu", "carState", "gyroscope", "extrinsicsCalibration", "modelV2"]
   socks = {n: messaging.sub_sock(n, conflate=False) for n in names}
   pm = messaging.PubMaster(["podTracks"])
   stop = threading.Event()
@@ -497,7 +590,9 @@ def main():  # pragma: no cover - needs sockets
   next_pub = daemon.clock()
   next_pref = time.monotonic()
   handlers = {"podDetections": lambda m, now: daemon.on_detections(m, now), "podLanes": lambda m, now: daemon.on_lanes(m, now),
-              "podLinkState": lambda m, now: daemon.on_link_state(m, now), "carState": lambda m, now: daemon.on_car_state(m),
+              "podLinkState": lambda m, now: daemon.on_link_state(m, now), "carState": lambda m, now: daemon.on_car_state(m, now),
+              "podImu": lambda m, now: daemon.on_imu(m, now), "gyroscope": lambda m, now: daemon.on_gyro(m, now),
+              "extrinsicsCalibration": lambda m, now: daemon.on_extrinsics(m),
               "modelV2": lambda m, now: daemon.on_model(m)}
   while True:
     now = daemon.clock()

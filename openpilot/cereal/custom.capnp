@@ -1745,6 +1745,22 @@ struct PodLinkState @0x84af66a5a77e60f1 {
       rejectedBins @9 :UInt16;
       stepCount @10 :UInt32;             # steps declared (return to init)
       lastAcceptedNs @11 :UInt64;        # comma time of the newest accepted bin
+      # Estimator bins closed since the previous podLinkState message, raw and not detrended, so an offline tool can
+      # redo the whole fit. Only bins that closed with at least one two-sided bin in the fit window are listed.
+      bins @12 :List(Bin);
+
+      struct Bin {
+        tBinNs @0 :UInt64;               # comma time of the start of the bin
+        hasDown @1 :Bool;
+        downMinNs @2 :Int64;             # lowest d = t2 - t1 of the bin (>= theta)
+        downT1Ns @3 :UInt64;             # comma time t1 of that sample
+        downCount @4 :UInt32;
+        hasUp @5 :Bool;
+        upMaxNs @6 :Int64;               # highest u = t_tx - t_rx of the bin (<= theta)
+        upRxNs @7 :UInt64;               # comma receive time of that sample
+        upCount @8 :UInt32;
+        accepted @9 :Bool;               # used by the fit
+      }
     }
 
     # One per SENSOR TLV of HELLO; line time for the row correction of the mid-exposure.
@@ -2063,6 +2079,7 @@ struct PodTracks @0xc679046b2570d6f8 {
       uncalibrated @4;
       fault @5;
       warmup @6;                         # first 0.5 s after (re)start
+      ego @7;                            # no usable ego motion source (no yaw rate / speed)
     }
   }
 
@@ -2082,6 +2099,10 @@ struct PodTracks @0xc679046b2570d6f8 {
     backlogCycles @12 :UInt8;            # cycles waiting for the core when this message was made
     refusedLate @13 :UInt32;             # arrived after its reorder slot was released
     core @14 :UInt8;                     # tracker core in use: 0 python reference, 1 native
+    yawSource @15 :UInt8;                # ego yaw rate: 0 none, 1 gyroscope, 2 carState.yawRate
+    yawBiasRadS @16 :Float32;            # gyro yaw bias estimated at standstill
+    mountIdentity @17 :Bool;             # gyro used with an identity device mount (no valid extrinsicsCalibration)
+    gravityMask @18 :UInt8;              # cameras fed with pod-IMU gravity: bit side*2+cam; others run without the IMU prior
   }
 }
 

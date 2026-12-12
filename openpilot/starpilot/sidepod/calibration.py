@@ -28,6 +28,10 @@ Extrinsics: the camera looks along +x of the vehicle when all three angles are 0
 yawDeg turns it to the left (counter-clockwise seen from above), pitchDownDeg tilts it towards the ground, rollDeg rotates it
 about its own optical axis (counter-clockwise seen from behind).  R = Rz(yaw) Ry(pitchDown) Rx(roll) R0.
 
+Pod IMU: each camera entry may carry "imuToCamera", a 3x3 row-major rotation (9 numbers) taking a vector in the pod IMU frame to
+the camera optical frame; absent = identity (so the version stays 1).  podtrackd turns the accelerometer into a unit gravity
+('down') direction in the camera frame with it.  Measured values belong in the calibration file; the example has none.
+
 Lens model: pixel (u, v) -> x_d = (u - cx) / fx, y_d = (v - cy) / fy, r_d = |(x_d, y_d)| = theta_d; theta from theta_d by Newton
 iteration (exact inverse of the polynomial); ray = (sin theta x_d / r_d, sin theta y_d / r_d, cos theta).  The virtual camera
 shares the optical axis and centre of the real one and is a plain pinhole with focal length f_v = (width / 2) / tan(hfov / 2) and
@@ -105,6 +109,7 @@ class CameraModel:
   yaw_deg: float
   pitch_down_deg: float
   roll_deg: float
+  imu_to_camera: np.ndarray = field(default_factory=lambda: np.eye(3))
   stats: AdapterStats = field(default_factory=AdapterStats)
 
   # ---- extrinsics
@@ -240,6 +245,19 @@ def camera_name(side, cam):
   return f"{side[0]}{int(cam)}"
 
 
+def _rotation(m):
+  """optional `imuToCamera`: 3x3 row-major rotation taking a vector in the pod IMU frame to the camera optical frame
+  (x right, y down, z forward).  Absent = identity.  Must be orthonormal with determinant +1."""
+  if m is None:
+    return np.eye(3)
+  if type(m) is not list or len(m) != 9:
+    raise CalibrationError("imuToCamera")
+  r = np.array([_num(v, -1.0001, 1.0001) for v in m]).reshape(3, 3)
+  if not (np.allclose(r @ r.T, np.eye(3), atol=1e-3) and abs(np.linalg.det(r) - 1) < 1e-3):
+    raise CalibrationError("imuToCamera not a rotation")
+  return r
+
+
 def parse(document):
   _keys(document, {"version", "serial", "cameras"})
   if document["version"] != VERSION or type(document["serial"]) is not str or not _SERIAL.fullmatch(document["serial"]):
@@ -249,7 +267,7 @@ def parse(document):
     raise CalibrationError("cameras")
   out = {}
   for c in cams:
-    _keys(c, {"cam", "width", "height", "lens", "extrinsics"}, {"virtual"})
+    _keys(c, {"cam", "width", "height", "lens", "extrinsics"}, {"virtual", "imuToCamera"})
     cam = c["cam"]
     if type(cam) is not int or cam not in (0, 1) or cam in out:
       raise CalibrationError("cam")
@@ -272,7 +290,8 @@ def parse(document):
     if type(pos) is not list or len(pos) != 3:
       raise CalibrationError("position")
     out[cam] = CameraModel(cam, w, h, lens_, hfov, tuple(_num(v, -20, 20) for v in pos), _num(e["yawDeg"], -360, 360),
-                           _num(e["pitchDownDeg"], -90, 90), _num(e.get("rollDeg", 0.0), -180, 180))
+                           _num(e["pitchDownDeg"], -90, 90), _num(e.get("rollDeg", 0.0), -180, 180),
+                           _rotation(c.get("imuToCamera")))
   return PodCalibration(document["serial"], out)
 
 

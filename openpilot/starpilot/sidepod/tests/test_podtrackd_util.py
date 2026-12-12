@@ -52,6 +52,35 @@ def link_msg(pods, now_ns=None):
   return m
 
 
+def gyro_msg(x=0.0, y=0.0, z=0.0):
+  m = messaging.new_message("gyroscope")
+  m.gyroscope.init("gyro").v = [float(x), float(y), float(z)]
+  return m
+
+
+def extrinsics_msg(rpy=None, calibrated=True):
+  m = messaging.new_message("extrinsicsCalibration")
+  m.extrinsicsCalibration.calStatus = "calibrated" if calibrated else "uncalibrated"
+  if rpy is not None:
+    m.extrinsicsCalibration.rpyCalib = [float(v) for v in rpy]
+  return m
+
+
+def imu_msg(side, sample_ns, accel):
+  """one batch: sample times (boot ns) and one accel vector per sample."""
+  m = messaging.new_message("podImu")
+  b = m.podImu
+  b.version = 1
+  b.pod = 0 if side == "left" else 1
+  b.side = side
+  b.timesConverted = True
+  b.syncState = "locked"
+  b.syncBoundNs = 100_000
+  b.sampleNs = list(sample_ns)
+  b.accel = [float(v) for a in accel for v in a]
+  return m
+
+
 def det_msg(side, cam, frame_id, mid_ns, dets=(), sync="locked", bound=100_000, converted=True, mid_valid=True):
   """dets: list of (cls name, score, [x]*5, [y]*5, [vis]*5)."""
   m = messaging.new_message("podDetections")
@@ -92,11 +121,12 @@ def lane_msg(side, cam, frame_id, mid_ns, lines=(), sync="locked", bound=100_000
   return m
 
 
-def car_msg(t_ns, v=10.0, yaw_rate=0.0):
+def car_msg(t_ns, v=10.0, yaw_rate=0.0, standstill=False):
   m = messaging.new_message("carState")
   m.logMonoTime = t_ns
   m.carState.vEgo = v
   m.carState.yawRate = yaw_rate
+  m.carState.standstill = standstill
   return m
 
 
@@ -110,7 +140,7 @@ def car_det(x_off=0.0):
 
 def feed_stream(daemon, t_start_ns, t_end_ns, step_ns=5 * MS, cameras=(("left", 0), ("left", 1), ("right", 0), ("right", 1)),
                 period_ns=50 * MS, latency_ns=15 * MS, dets=None, process=True, sync="locked", bound=100_000, on_tick=None,
-                car_hz_ns=10 * MS, link_every_ns=500 * MS, link_pods=None):
+                car_hz_ns=10 * MS, link_every_ns=500 * MS, link_pods=None, car=True, imu=None, imu_until=None, standstill=False):
   """drive the daemon on a simulated clock: cameras at 20 Hz (phase-shifted), car 100 Hz, link 2 Hz.  Returns the sim end time."""
   link_pods = link_pods if link_pods is not None else [dict(serial="LSER"), dict(serial="RSER")]
   frame_ids = dict.fromkeys(cameras, 0)
@@ -121,8 +151,11 @@ def feed_stream(daemon, t_start_ns, t_end_ns, step_ns=5 * MS, cameras=(("left", 
     if t >= next_link:
       daemon.on_link_state(link_msg(link_pods), t)
       next_link += link_every_ns
-    if t >= next_car:
-      daemon.on_car_state(car_msg(t))
+    if imu is not None and t % (10 * MS) < step_ns and (imu_until is None or t < imu_until):
+      for side in ("left", "right"):
+        daemon.on_imu(imu_msg(side, [t], [imu]), t)
+    if car and t >= next_car:
+      daemon.on_car_state(car_msg(t, standstill=standstill), t)
       next_car += car_hz_ns
     for c in cameras:
       mid = next_cam[c]
@@ -149,6 +182,7 @@ class FakeCore:
 
   def __init__(self, config=None, calibs=(), cost_s=0.0, zones=None):
     self.calls = []
+    self.gravity = []
     self.cost_s = cost_s
     self.zones = zones if zones is not None else {"left": "free", "right": "free"}
     self.cams = [c.name for c in calibs]
@@ -156,6 +190,7 @@ class FakeCore:
 
   def step(self, t, meas, ego):
     self.calls.append((t, [(f.cam, f.t, len(f.detections)) for f in meas.frames], len(ego)))
+    self.gravity.append([(f.cam, None if f.gravity_cam is None else np.asarray(f.gravity_cam)) for f in meas.frames])
     if self.cost_s:
       time.sleep(self.cost_s)
     zones = {s: SideZoneOut(s, st, 0.9 if st == "occupied" else 0.0, st == "occupied", (7,) if st == "occupied" else (), None, "lane", False)
