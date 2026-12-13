@@ -99,16 +99,18 @@ double p_overlap(const OutRec& o, double x0, double x1, double y0, double y1, do
     for (int i = 0; i < 2; i++)
       for (int j = 0; j < 2; j++) P[i][j] = (o.P2[i * 2 + j] * scale) * scale;
   }
+  // An INVALID covariance (not finite, indefinite beyond the floor below, or a position variance above 200^2 m^2) is no
+  // evidence that the zone is empty: a track whose centre is within the 8 m reach counts as overlapping with probability 1.
+  bool finite = true;
+  for (int i = 0; i < 3; i++)
+    for (int j = 0; j < 3; j++) finite = finite && std::isfinite(P[i][j]);
+  if (!(finite && std::max(P[0][0], P[1][1]) <= (200.0 * 200.0) * scale * scale)) return 1.0;
   const double r1 = radians(1.0);
   P[0][0] += 0.1 * 0.1;
   P[1][1] += 0.1 * 0.1;
   P[2][2] += r1 * r1;
   double L[3][3];
-  if (!cholesky3(P, L)) {
-    for (int i = 0; i < 3; i++)
-      for (int j = 0; j < 3; j++) L[i][j] = 0.0;
-    for (int i = 0; i < 3; i++) L[i][i] = std::sqrt(std::max(P[i][i], 1e-6));
-  }
+  if (!cholesky3(P, L)) return 1.0;
   int hit = 0;
   for (int zi = 0; zi < 48; zi++) {
     const double* z = Z_TABLE[zi];

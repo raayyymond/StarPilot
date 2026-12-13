@@ -154,6 +154,14 @@ TAPI int pt_test_p_overlap(const double* in, double* out) {
   return 0;
 }
 
+// rect_fit.cov_ok: in(42): P6x6 row-major (36) s6 | out(1): ok (1 = a rectangle filter may start / update from this covariance)
+TAPI int pt_test_cov_ok(const double* in, double* out) {
+  double P[6][6];
+  for (int i = 0; i < 36; i++) P[i / 6][i % 6] = in[i];
+  out[0] = rf_cov_ok(P, in + 36) ? 1.0 : 0.0;
+  return 0;
+}
+
 // in(35): P5x5 (25) R_last4 | OUT_VEL_SCALE OUT_POS_FLOOR (+ pad) | out(16): P4
 TAPI int pt_test_published_cov(const double* in, double* out) {
   pt_config cfg;

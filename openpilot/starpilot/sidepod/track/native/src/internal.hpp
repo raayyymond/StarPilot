@@ -146,6 +146,9 @@ struct FitOpts {
 };
 bool rf_fit(const double kpts[5][3], int cls, const CamGeom& cam, const double box[4], const FitOpts& o, FitResult& out);
 double sig_dh(double rng, double scale);
+// rect_fit.cov_ok: may a rectangle filter start / update from this covariance (inverse of a fit information matrix)?
+// Cholesky of the lower triangle succeeds AND trace(P[:3,:3]) <= max(100, |s[:2]|^2).  Exposed to the test API.
+bool rf_cov_ok(const double P[6][6], const double s[6]);
 
 struct RectKFConfigI {
   bool fixed_size, no_dh;

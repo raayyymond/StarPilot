@@ -96,6 +96,9 @@ class ZoneConfig:
     return (self.ego_rear - self.bsz_behind, self.ego_front, (y0, y1) if side > 0 else (-y1, -y0))
 
 
+POS_VAR_MAX = 200.0 ** 2     # m^2: a published position variance above this is not a position estimate (also podtrackd.valid_output)
+
+
 def p_overlap(o, zone, scale, Z=Z_TABLE):
   """probability that the track `o` (a published-track dict of RectPodTracker: x, rect, rect_P, P2, cls) overlaps the
   zone (x0, x1, y0, y1)."""
@@ -111,11 +114,17 @@ def p_overlap(o, zone, scale, Z=Z_TABLE):
   else:
     P = np.zeros((3, 3))
     P[:2, :2] = np.array(o.get('P2', np.eye(2) * 0.25), float) * scale * scale
+  # An INVALID covariance (not finite, indefinite beyond the floor below, or a position variance above POS_VAR_MAX: the
+  # track does not know where it is) is no evidence that the zone is empty: a track whose centre is within the 8 m reach
+  # counts as overlapping with probability 1 (zone state occupied, as for a confident car; the daemon also refuses to
+  # publish such a track).  Valid covariances are unchanged.
+  if not (np.isfinite(P).all() and max(P[0, 0], P[1, 1]) <= POS_VAR_MAX * scale * scale):
+    return 1.0
   P = P + np.diag([0.1 ** 2, 0.1 ** 2, math.radians(1.0) ** 2])
   try:
     Lc = np.linalg.cholesky(P)
   except np.linalg.LinAlgError:
-    Lc = np.diag(np.sqrt(np.maximum(np.diag(P), 1e-6)))
+    return 1.0
   hit = 0
   for z in Z:
     d = Lc @ z

@@ -1,6 +1,15 @@
 """Replay parity of the extracted tracker against the research pipeline.
 
-The fixture `track_parity.npz` holds, for three PandaSet validation sequences (042, 089, 119; 80 cycles of 5 cameras each),
+Two fixture files with the SAME inputs: `track_parity_research.npz` (outputs of the original research tracker) and `track_parity.npz`
+(outputs of the FIXED Python core, `native_golden/gen_parity_fixture.py`).  The research tracker, and this package until the fix, started a
+rectangle filter from a singular fit (a car cut by the image edges: no corner, 3-4 border keypoints, the position along the border
+unobservable) with a covariance of order 1e18 that is not even positive definite; `rect_fit.cov_ok` now refuses such starts and the track
+keeps its point state until a detection constrains the rectangle.  Replayed through the fixed core the published outputs are identical to the
+research ones EXCEPT for the (cycle, track) pairs of `FIX_DEVIATIONS` (sequence 0 track 212, sequence 2 tracks 21 and 13: a rectangle that
+starts 1-2 cycles later); no discrete value, zone probability, hold or lane value differs anywhere.  `test_replay_parity_vs_research`
+documents and pins that set; `test_replay_parity` is the regression reference of the fixed core.
+
+The fixture `track_parity_research.npz` holds, for three PandaSet validation sequences (042, 089, 119; 80 cycles of 5 cameras each),
 the inputs the package consumes (detections, lane pieces, per-image extrinsics, gravity, the emulated IMU noise, the
 emulated comma report, ego poses) and the outputs of the ORIGINAL research code (run of record `i_b640_comma`: tracks,
 rectangle states, lane / edge states, zone probability and hold).  Regenerate with
@@ -16,7 +25,10 @@ import pytest
 from openpilot.starpilot.sidepod.track import (CameraCalib, CameraFrame, CommaLanes, Detection, EgoSample, LaneLine, Measurements,
                                                PodTracker, TrackerConfig)
 
-FIXTURE = Path(__file__).parent / 'track_parity.npz'
+FIXTURE = Path(__file__).parent / 'track_parity.npz'                      # inputs + outputs of the fixed Python core
+RESEARCH = Path(__file__).parent / 'track_parity_research.npz'            # the same inputs + the outputs of the research tracker
+# published (cycle, track id) pairs whose floats differ from the research tracker BY THE DOCUMENTED BUG FIX (a refused singular rectangle start)
+FIX_DEVIATIONS = ({(ci, 212) for ci in range(36, 70)} | {(ci, 21) for ci in range(144, 152)} | {(ci, 13) for ci in range(155, 158)})
 STATES = ['tentative', 'confirmed', 'coasting']
 RTOL, ATOL = 1e-6, 1e-7
 
@@ -85,9 +97,10 @@ def replay(F, config=None, cycles=None, per_cycle=None):
     yield ci, out
 
 
-def compare(F, outs_by_cycle):
-  """-> dict of the worst deviations; raises AssertionError on any structural difference."""
-  worst = dict(tracks=0.0, lanes=0.0, zone_p=0.0)
+def compare(F, outs_by_cycle, deviations=()):
+  """-> dict of the worst deviations; raises AssertionError on any structural difference.  `deviations`: (cycle, track id) pairs whose float
+  values are NOT compared (the documented bug-fix deviations from the research tracker); worst['deviating'] = those among them that do differ."""
+  worst = dict(tracks=0.0, lanes=0.0, zone_p=0.0, deviating=set())
   ti, tf = F['e_tr_i'], F['e_tr_f']
   ai, af = F['e_al_i'], F['e_al_f']
   n_tracks = 0
@@ -104,6 +117,11 @@ def compare(F, outs_by_cycle):
       assert np.array_equal(np.isnan(mine), np.isnan(f)), (ci, o['id'])
       ok = ~np.isnan(f)
       dev = np.abs(mine[ok] - f[ok]) / np.maximum(np.abs(f[ok]), 1.0)
+      if (ci, o['id']) in deviations:
+        if (dev > RTOL).any():
+          worst['deviating'].add((ci, o['id']))
+        n_tracks += 1
+        continue
       worst['tracks'] = max(worst['tracks'], float(dev.max(initial=0.0)))
       np.testing.assert_allclose(mine[ok], f[ok], rtol=RTOL, atol=ATOL, err_msg=f'cycle {ci} track {o["id"]}')
       n_tracks += 1
@@ -134,15 +152,40 @@ def compare(F, outs_by_cycle):
   return worst
 
 
+_REPLAYED = {}
+
+
+def replayed():
+  """the full replay of the fixture inputs through the Python core, computed once per process (the two parity tests share it)."""
+  if 'got' not in _REPLAYED:
+    _REPLAYED['got'] = list(replay(load_fixture()))
+  return _REPLAYED['got']
+
+
 @pytest.mark.skipif(not FIXTURE.exists(), reason='fixture missing')
 def test_replay_parity():
+  """regression reference: the fixed Python core against its own recorded outputs (every float within 1e-6 relative)."""
   F = load_fixture()
-  got = list(replay(F))
+  got = replayed()
   assert len(got) == len(F['c_t'])
   worst = compare(F, got)
   print(f"parity: {len(got)} cycles, {worst['n_tracks']} published tracks, max relative deviation tracks {worst['tracks']:.3g}, "
         + f"lanes {worst['lanes']:.3g}, zone probability {worst['zone_p']:.3g}")
   assert worst['n_tracks'] > 100
+
+
+@pytest.mark.skipif(not RESEARCH.exists(), reason='research fixture missing')
+def test_replay_parity_vs_research():
+  """the fixed core against the RESEARCH tracker's outputs.  Everything is identical (discrete values, zone probability and hold, lanes) except
+  the floats of the (cycle, track) pairs in FIX_DEVIATIONS, which deviate BY A DOCUMENTED BUG FIX: the research tracker started their rectangle
+  filter from a singular fit (covariance ~1e18, indefinite) one or two cycles before the fixed core does (`rect_fit.cov_ok`).  The set is pinned
+  exactly: a fix regression that stops refusing the start, or a new deviation anywhere else, fails here."""
+  F = load_fixture(RESEARCH)
+  got = replayed()
+  worst = compare(F, got, deviations=FIX_DEVIATIONS)
+  print(f"parity vs research: {worst['n_tracks']} published tracks, max relative deviation outside the documented fix {worst['tracks']:.3g}, "
+        + f"{len(worst['deviating'])} (cycle, track) pairs deviate by the documented fix of {len(FIX_DEVIATIONS)} allowed")
+  assert worst['deviating'] == FIX_DEVIATIONS
 
 
 @pytest.mark.skipif(not FIXTURE.exists(), reason='fixture missing')

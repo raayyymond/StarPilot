@@ -118,7 +118,7 @@ class RectTracker(Tracker):
               P6 = np.linalg.inv(f['info'])
             except np.linalg.LinAlgError:
               continue
-            if np.all(np.isfinite(P6)):
+            if np.all(np.isfinite(P6)) and RF.cov_ok(P6, f['s']):      # else keep the point state, retry next detection
               tr.rect = self._new_rect(f['s'], P6, 0.0)
               self.stats['line_init'] += 1
           continue
@@ -193,7 +193,7 @@ class RectTracker(Tracker):
             P6 = np.linalg.inv(f['info'])
           except np.linalg.LinAlgError:
             continue
-          if np.all(np.isfinite(P6)):
+          if np.all(np.isfinite(P6)) and RF.cov_ok(P6, f['s']):      # else keep the point state, retry next detection
             tr.rect = self._new_rect(f['s'], P6, self._v0(f['s'][2]))
             self.stats['rect_init'] += 1
 

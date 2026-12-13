@@ -424,6 +424,26 @@ void RectKF::predict(double dt, const double d[2], double dpsi, const RectKFConf
   x[2] = wrap_pi(x[2]);
 }
 
+bool rf_cov_ok(const double P[6][6], const double s[6]) {
+  double L[6][6];
+  for (int i = 0; i < 6; i++)
+    for (int j = 0; j < 6; j++) L[i][j] = 0.0;
+  for (int j = 0; j < 6; j++) {
+    double d = P[j][j];
+    for (int k = 0; k < j; k++) d -= L[j][k] * L[j][k];
+    if (!(d > 0.0)) return false;
+    L[j][j] = std::sqrt(d);
+    for (int i = j + 1; i < 6; i++) {
+      double t = P[i][j];
+      for (int k = 0; k < j; k++) t -= L[i][k] * L[j][k];
+      L[i][j] = t / L[j][j];
+    }
+  }
+  double r2 = s[0] * s[0] + s[1] * s[1];
+  double tr = P[0][0] + P[1][1] + P[2][2];
+  return tr <= std::max(100.0, r2);
+}
+
 bool RectKF::update(const double kpts[5][3], int cls, const CamGeom& cam, const double box[4], const RectKFConfigI& cfg, bool line2) {
   double Pp[6][6], xp[6];
   for (int i = 0; i < 6; i++) {
@@ -465,6 +485,7 @@ bool RectKF::update(const double kpts[5][3], int cls, const CamGeom& cam, const 
   for (int i = 0; i < 6; i++)
     for (int j = 0; j < 6; j++) info.a[i][j] = f.info[i][j];
   if (!inv<6>(info, Pa)) return false;
+  if (!rf_cov_ok(Pa.a, f.s)) return false;  // singular fit (border-only view): no update, the prediction stands
   double Paa[36], col[6], Cg[6];
   for (int i = 0; i < 6; i++) {
     col[i] = P[i][6];

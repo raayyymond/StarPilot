@@ -96,7 +96,7 @@ def _flat(x):
 def test_native_vs_python_live():
   F = TP.load_fixture()
   py = dict(TP.replay(F))
-  worst, n_tracks = 0.0, 0
+  worst, worst_p2, n_tracks = 0.0, 0.0, 0
   for ci, no in native_replay(F):
     po = py[ci]
     assert [o['id'] for o in po.debug['outs']] == [o['id'] for o in no.debug['outs']], ci
@@ -109,7 +109,10 @@ def test_native_vs_python_live():
         assert np.array_equal(np.isnan(x), np.isnan(y))
         m = ~np.isnan(x)
         dev = float((np.abs(x[m] - y[m]) / np.maximum(np.abs(x[m]), 1.0)).max(initial=0.0))
-        worst = max(worst, dev)
+        if k == 'P2':      # the documented P2 exception of test_native_replay_fixture (cycle 27, track 138: 2.2e-6; bound 5e-6)
+          worst_p2 = max(worst_p2, dev)
+        else:
+          worst = max(worst, dev)
       n_tracks += 1
     assert [(a[0], a[1], a[5]) for a in po.debug['alive']] == [(a[0], a[1], a[5]) for a in no.debug['alive']], ci
     for sd in (1, -1):
@@ -124,8 +127,8 @@ def test_native_vs_python_live():
     for k in po.health.stats:
       if k != 'pregate_reject':      # diagnostic counter: see the report, numerically singular rectangle covariances (numpy LinAlgError vs LU)
         assert po.health.stats[k] == no.health.stats[k], (ci, k)
-  print(f'native vs python live: {len(py)} cycles, {n_tracks} published tracks, max relative float deviation {worst:.3g}')
-  assert worst < 1e-6
+  print(f'native vs python live: {len(py)} cycles, {n_tracks} published tracks, max relative float deviation {worst:.3g} (published point covariance P2: {worst_p2:.3g})')
+  assert worst < 1e-6 and worst_p2 < 5e-6
 
 
 @needs

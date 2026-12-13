@@ -572,7 +572,7 @@ void RectTracker::update(Meas* meas, int nm, int cam) {
           for (int a = 0; a < 6; a++)
             for (int c = 0; c < 6; c++) info.a[a][c] = f.info[a][c];
           if (!inv<6>(info, P6)) continue;
-          if (all_finite(&P6.a[0][0], 36)) {
+          if (all_finite(&P6.a[0][0], 36) && rf_cov_ok(P6.a, f.s)) {  // else keep the point state, retry next detection
             new_rect(trk, f.s, P6.a, 0.0);
             stat_add(S_line_init);
           }
@@ -682,7 +682,7 @@ void RectTracker::update(Meas* meas, int nm, int cam) {
         for (int a = 0; a < 6; a++)
           for (int c = 0; c < 6; c++) info.a[a][c] = f.info[a][c];
         if (!inv<6>(info, P6)) continue;
-        if (all_finite(&P6.a[0][0], 36)) {
+        if (all_finite(&P6.a[0][0], 36) && rf_cov_ok(P6.a, f.s)) {  // else keep the point state, retry next detection
           new_rect(trk, f.s, P6.a, v0(f.s[2]));
           stat_add(S_rect_init);
         }

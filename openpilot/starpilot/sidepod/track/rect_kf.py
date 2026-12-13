@@ -99,6 +99,8 @@ class RectKF:
       Pa = np.linalg.inv(f['info'])
     except np.linalg.LinAlgError:
       return False
+    if not RF.cov_ok(Pa, f['s']):       # singular fit (border-only view): no update, the prediction stands
+      return False
     a0, Paa = self.x[:6], self.P[:6, :6]
     Cg = np.linalg.solve(Paa, self.P[:6, 6])           # P_ba P_aa^-1  (row)
     da = f['s'] - a0

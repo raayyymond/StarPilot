@@ -182,6 +182,37 @@ def sig_dh(rng, scale=1.0):
   return scale * math.sqrt(SIG_DH0 ** 2 + (SIG_DH_R * rng) ** 2)
 
 
+COV_MIN_BOUND = 100.0      # m^2: the position bound never goes below this (a start at 0 m)
+
+
+def cov_ok(P, s):
+  """Is the 6x6 rectangle covariance `P` (the inverse of a fit information matrix) fit to START or UPDATE a rectangle
+  filter at the fitted state `s`?  Both conditions, in this order, identical in the native core (rf_cov_ok):
+    1. P is positive definite: a plain Cholesky of its LOWER triangle (the same loop in both cores, no library routine);
+       a singular information matrix (a border-only view: the position along the border is unobservable) inverts to an
+       indefinite matrix of order 1e18, which fails here.
+    2. trace(P[:3, :3]) <= max(100, r^2), r = |s[:2]| the range in m.  For a positive definite block the trace is
+       >= the largest eigenvalue, so this is a (slightly stricter) bound on it without an eigen-solver; normal starts
+       reach about 2e4 at 200 m, the singular ones 1e18.
+  A NaN fails (every comparison is written so that it does)."""
+  L = [[0.0] * 6 for _ in range(6)]
+  for j in range(6):
+    d = float(P[j, j])
+    for k in range(j):
+      d -= L[j][k] * L[j][k]
+    if not d > 0.0:
+      return False
+    L[j][j] = math.sqrt(d)
+    for i in range(j + 1, 6):
+      t = float(P[i, j])
+      for k in range(j):
+        t -= L[i][k] * L[j][k]
+      L[i][j] = t / L[j][j]
+  r2 = float(s[0]) * float(s[0]) + float(s[1]) * float(s[1])
+  tr = float(P[0, 0]) + float(P[1, 1]) + float(P[2, 2])
+  return bool(tr <= max(COV_MIN_BOUND, r2))
+
+
 def fit(kpts, cls, cam, box, init=None, fixed_size=False, free_dh=True, x_pred=None, P_pred=None,
         iso=None, sig_scale=1.0, unweighted=False, dh_scale=1.0, dh_fixed=None, W=None, H=None, prior=None):
   """single detection -> dict(s (6,), info (6x6), cost, n_corner, n_border, centre) or None.
