@@ -21,6 +21,7 @@ than the pinhole `K` the research code uses.
 # ruff: noqa: C408  (dict(...) calls kept as in the research code)
 import math
 from collections import defaultdict
+from dataclasses import replace
 
 import numpy as np
 
@@ -31,12 +32,19 @@ from .geometry import rect_gap, rect_state
 from .kalman import EgoMotion, bias_col
 from .lanes import (EKEYS, E_NOM, KEYS, NOMINAL, DetFrame, LaneMapState, MapR, comma_consume, edge_meas, lane_heading_update, lane_meas,
                     lane_zone, project_lines)
-from .measurement import CamGeom
+from .measurement import CamGeom, plane_basis
 from .rect_tracker import RectTracker
 from .tracker import CONFIRMED, TENTATIVE
 from .types import (CameraCalib, CameraFrame, Health, LaneBoundaryOut, SideZoneOut, TrackerConfig, TrackerOutput, TrackOut)
 from .views import CamView, make_fov_fn, make_vis_fn
 from .zone import SideZone
+
+MAX_CAMERAS = 8                    # PT_MAX_CAMERAS of the native core: set_camera refuses a ninth camera
+
+
+class CameraSlotsFull(ValueError):
+  """set_camera: no free camera slot (PT_ERR_FULL)."""
+
 
 SIDES = {1: 'left', -1: 'right'}
 KNOWN_VAR = 0.3 ** 2
@@ -58,6 +66,9 @@ class PodTracker:
   def __init__(self, config=None, calib=()):
     self.cfg = config or TrackerConfig()
     self.cams = {c.name: c for c in calib}
+    self.slots = {n: i for i, n in enumerate(self.cams)}     # camera name -> slot (stable while the camera exists)
+    self.calib_seq = 0               # successful set_camera / remove_camera calls (health; kept by reset)
+    self.reseat_retired = 0          # tracks retired by RESEAT / removal (health)
     self.reset()
 
   # ---------------------------------------------------------------- state
@@ -80,6 +91,76 @@ class PodTracker:
     self.t_start = None
     self.cycle = 0
     self.st = defaultdict(float)
+
+  # ---------------------------------------------------------------- live reconfiguration (POD_TRACKER_HANDOVER.md 3.2, 4.1, 5)
+  @staticmethod
+  def _checked_calib(calib):
+    """validated private copy of a calibration; ValueError (nothing changed) for what pt_set_camera refuses with PT_ERR_ARG."""
+    if not isinstance(calib, CameraCalib):
+      raise ValueError('set_camera: calibration missing')
+    nb = len(calib.name.encode()) if isinstance(calib.name, str) else 0
+    if not 1 <= nb < 32:
+      raise ValueError('set_camera: camera name must be 1..31 bytes')
+    c = replace(calib, K=np.array(calib.K, float), T_cam_to_vehicle=np.array(calib.T_cam_to_vehicle, float),
+                plane_n=np.array(calib.plane_n, float))
+    for what, v in (('K', c.K), ('T_cam_to_vehicle', c.T_cam_to_vehicle), ('plane_n', c.plane_n), ('plane_h', c.plane_h)):
+      if not np.all(np.isfinite(v)):
+        raise ValueError(f'set_camera: {what} not finite')
+    if c.ego_mask_row is not None and not math.isfinite(c.ego_mask_row):
+      raise ValueError('set_camera: ego_mask_row not finite')
+    if c.trusted_range_m is not None and math.isnan(c.trusted_range_m):
+      raise ValueError('set_camera: trusted_range_m is NaN')
+    R = c.T_cam_to_vehicle[:, :3]
+    if float(np.abs(R.T @ R - np.eye(3)).max()) > 1e-6:
+      raise ValueError('set_camera: rotation part not orthonormal')
+    if not (int(c.width) > 0 and int(c.height) > 0):
+      raise ValueError('set_camera: image size must be positive')
+    return c
+
+  def set_camera(self, calib, mode='refine'):
+    """Add a camera (unknown name; `mode` ignored, treated as 'reseat') or replace the calibration of the camera of this name,
+    between two steps.  'refine': the pod did not move: all tracks kept, the camera's plane filter re-based (4.1), K / image size
+    must not change.  'reseat': the pod moved: tracks last updated by the camera are retired, its boxes / plane filter / gravity
+    history / last view deleted (3.2).  -> the camera's slot (stable while it exists).  Raises ValueError (`CameraSlotsFull` when
+    all slots are in use) with the tracker unchanged."""
+    if mode not in ('refine', 'reseat'):
+      raise ValueError("set_camera: mode must be 'refine' or 'reseat'")
+    c = self._checked_calib(calib)
+    old = self.cams.get(c.name)
+    if old is None:
+      if len(self.slots) >= MAX_CAMERAS:
+        raise CameraSlotsFull('set_camera: no free camera slot')
+      slot = next(i for i in range(MAX_CAMERAS) if i not in self.slots.values())
+    else:
+      if mode == 'refine' and (not np.array_equal(old.K, c.K) or old.width != c.width or old.height != c.height):
+        raise ValueError('set_camera: a refinement must not change K or the image size')
+      slot = self.slots[c.name]
+    # ---- commit (nothing below can fail)
+    if old is None:
+      self.slots[c.name] = slot
+    elif mode == 'reseat':
+      self._drop_camera_state(c.name)
+    elif c.name in self.pe:
+      rt, fw = plane_basis(c.plane_n)
+      self.pe[c.name].rebase(c.plane_n, c.plane_h, rt, fw)
+    self.cams[c.name] = c
+    self.calib_seq += 1
+    return slot
+
+  def remove_camera(self, name):
+    """Remove a camera: RESEAT rules (3.2, 1-3), then free its slot.  ValueError (tracker unchanged) for an unknown name."""
+    if name not in self.cams:
+      raise ValueError(f'remove_camera: unknown camera {name!r}')
+    self._drop_camera_state(name)
+    del self.cams[name]
+    del self.slots[name]
+    self.calib_seq += 1
+
+  def _drop_camera_state(self, name):
+    self.reseat_retired += self.tracker.retire_source(name)
+    self.pe.pop(name, None)
+    self.ghist.pop(name, None)
+    self.last_frame.pop(name, None)
 
   # ---------------------------------------------------------------- measurements of one image
   def _cam_geom(self, calib, T, n=None, h=None):
@@ -275,7 +356,8 @@ class PodTracker:
       stats['lane_' + k] = float(v)
     health = Health(t=t, cycle=self.cycle, n_tracks_alive=len(tr.tracks), n_tracks_published=len(outs), n_frames=n_frames,
                     camera_age_s={c: t - tf for c, (tf, _) in self.last_frame.items()}, ego_age_s=self.ego.age(t),
-                    warmup=t - self.t_start < cfg.zone.warmup_s, stats=stats)
+                    warmup=t - self.t_start < cfg.zone.warmup_s, stats=stats, calib_seq=self.calib_seq,
+                    reseat_retired=self.reseat_retired)
     return TrackerOutput(t=t, tracks=tracks, lanes=lanes, edges=edges, zones=zones, health=health,
                          debug=dict(outs=outs, alive=alive, lane=snap, edge=esnap, lzone=lz, zone=zraw))
 

@@ -67,6 +67,20 @@ class CamPlaneEstimator:
     self.n_obs += 1
     return True
 
+  def rebase(self, n0, h, rt, fw):
+    """The pod did not move (REFINE): keep the estimated plane (`normal()`, `height()`) and express it against the new nominal
+    plane n0, h and basis rt, fw (first order in the change; the basis turn inside P is ignored).  P, t, n_obs, omega_imu kept."""
+    n0 = np.asarray(n0, float)
+    rt, fw = np.asarray(rt, float), np.asarray(fw, float)
+    if float(h) == self.h and np.array_equal(n0, self.n0) and np.array_equal(rt, self.rt) and np.array_equal(fw, self.fw):
+      return                                       # the nominal plane did not change: nothing to re-express
+    n, h_est = self.normal(), self.height()
+    om = np.cross(n0, n - n0)
+    self.w[0] = om @ rt - self.omega_imu[0]
+    self.w[1] = om @ fw - self.omega_imu[1]
+    self.w[2] = h_est - float(h)
+    self.n0, self.h, self.rt, self.fw = n0, float(h), rt, fw
+
   def omega(self):
     return self.omega_imu + self.w[:2]
 

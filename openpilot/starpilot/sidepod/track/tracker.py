@@ -290,6 +290,20 @@ class Tracker:
     alive = {tr.id for tr in self.tracks}
     self.distinct = {d for d in self.distinct if d[0] in alive and d[1] in alive}
 
+  def retire_source(self, cam):
+    """RESEAT / removal of camera `cam` (POD_TRACKER_HANDOVER.md 3.2, rules 1 and 2): tracks whose last update came from it are
+    deleted (reason 'reseat'; ids are never reused); the image-box entry of `cam` is deleted on every other track.  -> number retired."""
+    keep, n = [], 0
+    for tr in self.tracks:
+      if tr.kf.src == cam:
+        self._log_del(tr, 'reseat')
+        n += 1
+      else:
+        tr.boxes.pop(cam, None)
+        keep.append(tr)
+    self.tracks = keep
+    return n
+
   def _n_confirm(self, tr):
     """hits needed to confirm: N_CONFIRM, or N_CONFIRM_VEH for a vehicle track whose best score is below
     N_CONFIRM_VEH_BELOW (off while None)."""

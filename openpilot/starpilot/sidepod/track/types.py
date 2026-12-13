@@ -59,7 +59,8 @@ class CameraCalib:
   research tracker has no lens model; a fisheye sensor image must be rectified to such a pinhole view first, not part
   of the extraction).  T_cam_to_vehicle: 3x4 [R | t], camera axes (x right, y down, z forward) -> vehicle frame.
   plane_n / plane_h: the calibration road plane in the camera frame (n . p = h, n pointing down); default derived from
-  the extrinsics (vehicle ground z = 0).  ego_mask_row: rows of the lane image from here down show the car body."""
+  the extrinsics (vehicle ground z = 0).  ego_mask_row: rows of the lane image from here down show the car body.
+  trusted_range_m: range up to which this camera's calibration is trusted (stored only; POD_TRACKER_HANDOVER.md 5.1)."""
   name: str
   K: np.ndarray
   T_cam_to_vehicle: np.ndarray
@@ -68,6 +69,7 @@ class CameraCalib:
   plane_n: np.ndarray | None = None
   plane_h: float | None = None
   ego_mask_row: float | None = None
+  trusted_range_m: float | None = None     # None, <= 0 or +inf: no limit.  Stored with the calibration; the zone rule that uses it is not in the core yet
 
   def __post_init__(self):
     self.K = np.asarray(self.K, float).reshape(3, 3)
@@ -194,6 +196,8 @@ class Health:
   ego_age_s: float           # seconds since the newest ego sample
   warmup: bool
   stats: dict                # counters of the rectangle tracker / lane states (diagnostics)
+  calib_seq: int = 0         # successful set_camera / remove_camera calls so far (kept by reset())
+  reseat_retired: int = 0    # tracks retired by RESEAT / camera removal so far
 
 
 @dataclass
