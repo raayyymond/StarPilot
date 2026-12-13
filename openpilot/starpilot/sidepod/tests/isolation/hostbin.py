@@ -119,3 +119,25 @@ def podlinkd_binary() -> Path:
   finally:
     lock.close()
   return OP / "starpilot/sidepod/podlinkd/podlinkd"
+
+
+def cpp_canary_binary() -> Path:
+  """The marked C++ pod canary (helpers/cpp_canary.cc), built here, inside the harness, against the same logging code podlinkd links
+  (common/swaglog.cc, common/hardware/hw.h): never an edit of the podlinkd sources. Cached by the hash of its sources."""
+  import capnproto
+  import json11
+  src = Path(__file__).parent / "helpers" / "cpp_canary.cc"
+  rels = ("common/swaglog.cc", "common/swaglog.h", "common/hardware/hw.h", "common/pod_isolation_gen.h")
+  out = CACHE_ROOT / ("cppcanary-" + hashlib.sha256(src.read_bytes() + source_hash(rels).encode()).hexdigest()[:16]) / "cpp_canary"
+  lock = _lock()
+  try:
+    if not out.exists():
+      out.parent.mkdir(parents=True, exist_ok=True)
+      r = subprocess.run(["g++", "-std=c++17", "-O1", "-I", str(OP), "-I", str(OP.parent), "-I", json11.INCLUDE_DIR, "-I", capnproto.INCLUDE_DIR, "-I", str(OP / "cereal/gen/cpp"), "-o", str(out), str(src),
+                          str(OP / "common/swaglog.cc"), str(OP / "common/util.cc"), f"-L{json11.LIB_DIR}", "-ljson11", f"-L{capnproto.LIB_DIR}", "-lcapnp", "-lkj",
+                          "-pthread", f"-Wl,-rpath,{json11.LIB_DIR}", f"-Wl,-rpath,{capnproto.LIB_DIR}"],
+                         capture_output=True, text=True)
+      assert r.returncode == 0, f"cpp_canary build failed:\n{r.stderr[-3000:]}"
+    return out
+  finally:
+    lock.close()

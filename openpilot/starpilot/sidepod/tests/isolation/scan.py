@@ -14,17 +14,50 @@ import zstandard as zstd
 from openpilot.starpilot.sidepod.tests.isolation.tokens import FORBIDDEN, USB_PRODUCT, USB_VENDOR
 
 
+class UndecodableFile(Exception):
+  """A .zst / .bz2 file that does not decode to its end (truncated, corrupt, empty): a token could hide in it, so the scan must fail, never skip."""
+
+
 def read_decompressed(path: Path) -> bytes:
   data = path.read_bytes()
+  if path.suffix not in (".zst", ".bz2") or path.name.startswith(".cloud-"):
+    return data                                   # `.cloud-<id>.zst` is the stock cloud-provider marker (bootlog.cc), 5 bytes of plain text: scanned raw
+  if not data:
+    raise UndecodableFile(f"{path}: empty compressed file")
+  out, rest = [], data
   try:
-    if path.suffix == ".zst":
-      with zstd.ZstdDecompressor().stream_reader(data) as reader:
-        return reader.read()
-    if path.suffix == ".bz2":
-      return bz2.decompress(data)
-  except Exception:
-    pass                                   # an undecodable file is scanned as it is
-  return data
+    while rest:                                    # concatenated frames / streams are legal
+      if path.suffix == ".zst":
+        d = zstd.ZstdDecompressor().decompressobj()
+        out.append(d.decompress(rest))
+      else:
+        d = bz2.BZ2Decompressor()
+        out.append(d.decompress(rest))
+      if not d.eof:
+        raise UndecodableFile(f"{path}: truncated (the stream does not end)")
+      rest = d.unused_data
+  except UndecodableFile:
+    raise
+  except Exception as e:  # noqa: BLE001
+    raise UndecodableFile(f"{path}: {type(e).__name__}: {e}") from e
+  return b"".join(out)
+
+
+def tolerant_decode(path: Path) -> bytes:
+  """What decodes of a possibly truncated .zst / .bz2 file (the pod's own log, which its writer may have been killed in the middle of); used to LOOK
+  for a canary in the pod tree, never to clear a file for upload (that is `read_decompressed`, which fails on an undecodable file)."""
+  data = path.read_bytes()
+  out = []
+  try:
+    while data:
+      d = zstd.ZstdDecompressor().decompressobj() if path.suffix == ".zst" else bz2.BZ2Decompressor()
+      out.append(d.decompress(data))
+      if not d.eof:
+        break
+      data = d.unused_data
+  except Exception:  # noqa: BLE001
+    pass
+  return b"".join(out)
 
 
 def files_under(root: str | Path) -> dict[str, bytes]:

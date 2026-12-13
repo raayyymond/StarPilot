@@ -63,10 +63,11 @@ class World:
   words: stock log lines that contain pod words (C-BRANCH)."""
 
   def __init__(self, tmp: Path, *, pods: bool, branch: str = "release-stock", origin: str = "github.com/x/stock-fork", block_lane_change: bool = False,
-               missing: bool = False, words: bool = False, duration: float = 3 * SEG_S + 2, live_hook=None):
+               missing: bool = False, words: bool = False, nofilter: bool = False, duration: float = 3 * SEG_S + 2, live_hook=None):
     self.live_hook = live_hook
     self.tmp, self.pods, self.branch, self.origin = Path(tmp), pods, branch, origin
     self.block_lane_change, self.missing, self.words, self.duration = block_lane_change, missing, words, duration
+    self.nofilter = nofilter
     self.procs: list[subprocess.Popen] = []
     self.terminal = b""
     self.sdk_records: dict[str, str] = {}
@@ -91,6 +92,11 @@ class World:
       shim = self.tmp / "shim"
       shim.mkdir(exist_ok=True)
       (shim / "sitecustomize.py").write_text((HELPERS / "block_import.py").read_text())
+      os.environ["PYTHONPATH"] = f"{shim}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
+    if self.nofilter:
+      shim = self.tmp / "shim"
+      shim.mkdir(exist_ok=True)
+      (shim / "sitecustomize.py").write_text((HELPERS / "no_proc_filter.py").read_text())
       os.environ["PYTHONPATH"] = f"{shim}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
     for d in ("params", "realdata", "sysfs", "apport"):
       (self.tmp / d).mkdir(parents=True, exist_ok=True)
@@ -209,6 +215,8 @@ class World:
         self.popen(["stdbuf", "-oL", str(self.fakepod), "--socket", f"{self.tmp}/pod{i}", "--serial", serial, "--truth-file", str(self.tmp / f"truth{i}")],
                    out=self.tmp / f"fakepod{i}.out", stdin=subprocess.PIPE, env={"SIDEPOD_PROC": "1"})
       self.helper("pod_helper.py", str(self.duration), env={"SIDEPOD_PROC": "1"})
+      # a C++ pod process that logs through common/swaglog.cc, the path podlinkd uses (mutant X5): built here, podlinkd is not touched
+      self.popen([str(hostbin.cpp_canary_binary()), str(self.duration)], env={"SIDEPOD_PROC": "1"}, out=self.tmp / "cpp_canary.out")
     self._crashes()
     time.sleep(self.duration)
     self.wait("apport reports processed", lambda: not list((self.tmp / "apport").glob("*.crash")), 90)

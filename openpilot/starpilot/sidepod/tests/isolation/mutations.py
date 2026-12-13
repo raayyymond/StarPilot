@@ -27,6 +27,7 @@ OP = Path(BASEDIR) / "openpilot"
 S = "openpilot/starpilot/sidepod/tests/isolation/"
 ST, SK, RG, SU, BL, WD = (S + n for n in ("test_static.py", "test_sinks.py", "test_registry.py", "test_supervisor.py", "test_bootlog.py", "test_world.py"))
 SC = S + "test_scrub.py"
+LC, MH, SN = (S + n for n in ("test_lane_change_diff.py", "test_modeld_hook.py", "test_scan.py"))
 
 
 @dataclass
@@ -78,9 +79,9 @@ MUTATIONS = [
     [BL + "::test_bootlog_field_has_no_forbidden_token_and_keeps_the_stock_canary", "-k", "pstore"], world=True, design="W-BOOT"),
   M("M11a", "scrub without the port-session rule", [("common/pod_isolation.h", "      for (size_t k = start; k <= last; k++)\n        if (detail::names_port(low[k], port)) drop[k] = true;\n", "")],
     [SC], design="T-SCRUB"),
-  M("M11b", "scrub without the token rule", [("common/pod_isolation.h", "    for (size_t i = 0; i < n; i++) drop[i] = detail::token_line(lines[i], low[i]);\n", "")],
+  M("M11b", "scrub without the token rule", [("common/pod_isolation.h", "    for (size_t i = 0; i < n; i++) tok[i] = detail::token_line(lines[i], low[i]);\n", "")],
     [SC], design="T-SCRUB"),
-  M("M11c", "scrub without the orphan-identity rule", [("common/pod_isolation.h", "      else if (detail::starts_identity(low[i], port) && std::find(found.begin(), found.end(), port) == found.end()) drop[i] = true;\n", "")],
+  M("M11c", "scrub without the orphan-identity rule", [("common/pod_isolation.h", "      if (evidence) drop[i] = true;\n", "")],
     [SC], design="T-SCRUB"),
   M("M12", "pod log root inside the stock log root", [("common/pod_isolation.py", '"media", "0", "podlog")', '"media", "0", "realdata", "podlog")'),
                                                       ("starpilot/sidepod/podlog/paths.py", 'str(Path(Paths.comma_home()) / "media" / "0" / "podlog")', 'str(Path(Paths.comma_home()) / "media" / "0" / "realdata" / "podlog")')],
@@ -111,6 +112,33 @@ MUTATIONS = [
     [ST + "::test_flow_pod_aware_files_are_reviewed", WD + "::test_c_branch_a_pod_word_in_the_build_identity_changes_no_stock_logging"], design="C-BRANCH"),
   M("M23", "analytics collector without the SidePod skip", [("starpilot/analytics/settings.py", "if not _eligible(row) or pod_isolation.is_pod_param(row.key):", "if not _eligible(row):")],
     [SK + "::test_analytics_skips_the_pod_settings_and_keeps_stock_ones"], design="unit test of the collector"),
+  # ---- review 2 (second adversarial review of the upload isolation)
+  M("M1c", "swaglog_ipc() ignores the marker (C++): the WORLD must see it through a C++ pod canary (reviewer's X5)", [("common/hardware/hw.h", '    if (pod && std::string(pod) == "1") return std::string(pod_isolation_gen::kLogIpcBase) + Path::openpilot_prefix();\n', "")],
+    [WD + "::test_w_scan_a_cpp_pod_process_logs_to_the_pod_log_and_never_to_the_stock_logs"], world=True, design="W-SCAN (C++)"),
+  M("M24", "reap_orphans kills on an empty or unreadable environment again", [("starpilot/sidepod/supervisor.py", "pod_isolation.carries_marker(int(name)) is True", "pod_isolation.carries_marker(int(name)) is not False")],
+    [SU + "::test_reap_orphans_kills_only_processes_that_provably_carry_the_marker"], design="review 2 item 1"),
+  M("M25", "process identity is not remembered (a crashed pod process is a zombie that reads as stock)", [("common/pod_isolation.py", "  if key in _POD_PIDS:\n    return _POD_PIDS[key]\n", "")],
+    [RG + "::test_a_pod_process_that_crashes_stays_pod_after_it_was_seen_alive"], design="review 2 item 2"),
+  M("M26", "a zombie never seen alive is not pod by its parent", [("common/pod_isolation.py", ' or (ppid > 1 and _depth < 8 and pid_is_pod(ppid, "", _depth + 1))', "")],
+    [RG + "::test_a_pod_zombie_never_seen_alive_is_pod_by_its_parent"], design="review 2 item 2"),
+  M("M27", "a live process with an empty environment is pod again (the old rule)", [("common/pod_isolation.py", "        if _proc_stat(pid)[0] != \"Z\":\n          return False", "        if _proc_stat(pid)[0] != \"Z\":\n          return True")],
+    [RG + "::test_a_stock_zombie_and_a_stock_env_i_process_are_listed_as_stock_lists_them"], design="review 2 item 2"),
+  M("M28", "native library and executable names are not derived from the pod tree", [("common/pod_isolation.py", "  return tuple(sorted(n.lower() for n in names if len(n) >= 6))", "  return POD_EXE_NAMES")],
+    [ST + "::test_native_names_are_derived_from_the_pod_tree_and_cover_every_built_artifact", SC], design="review 2 item 3"),
+  M("M29", "scrub: an orphan identity line is dropped without pod evidence (the old rule)", [("common/pod_isolation.h", "      if (evidence) drop[i] = true;\n", "      drop[i] = true;\n")],
+    [SC], design="review 2 item 4"),
+  M("M30", "scrub: a new enumeration of the port does not end a pod session", [("common/pod_isolation.h", "        if (detail::is_enumeration(low[k])) { last = k - 1; break; }\n", "")],
+    [SC], design="review 2 item 4"),
+  M("M31", "modeld looks the hook up inside its frame loop again", [("selfdrive/modeld/modeld.py", "pod_blindspot=pod_blindspot_sample(sm, mono_now_ns))  # SIDEPOD", 'pod_blindspot=pod_isolation.call("blindspot_sample", None, sm, mono_now_ns))  # SIDEPOD')],
+    [MH], design="review 2 item 6"),
+  M("M32", "the scanner treats an undecodable file as empty", [(S[len("openpilot/"):] + "scan.py", "    raise UndecodableFile(f\"{path}: truncated (the stream does not end)\")", "    return b\"\"")],
+    [SN], design="review 2 item 5e"),
+  M("X14", "proclogd drops every row", [("system/proclogd.py", "procs = [r for r in _procs() if not pod_isolation.pid_is_pod(r['pid'])]", "procs = []")],
+    [WD + "::test_w_diff_the_stock_procLog_rows_are_the_same_with_and_without_a_pod"], world=True, design="review 2 item 5a"),
+  M("X15", "proclogd drops the rows of the stock daemons", [("system/proclogd.py", "if not pod_isolation.pid_is_pod(r['pid'])]", "if not pod_isolation.pid_is_pod(r['pid']) and 'logmessaged' not in r['name'] and 'proclogd' not in r['name']]")],
+    [WD + "::test_w_diff_the_stock_procLog_rows_are_the_same_with_and_without_a_pod"], world=True, design="review 2 item 5a"),
+  M("X16", "the lane-change hook blocks although the preference is off", [("starpilot/sidepod/blindspot.py", "    if not self.enabled:\n      return None\n", "")],
+    [LC], design="review 2 item 5f (W-DIFF lane-change scene)"),
 ]
 
 

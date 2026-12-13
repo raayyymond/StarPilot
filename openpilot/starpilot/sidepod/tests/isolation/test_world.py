@@ -17,6 +17,7 @@ from openpilot.starpilot.sidepod.tests.isolation.world import World
 from openpilot.tools.lib.logreader import LogReader
 
 CHANNELS = ("log_root/", "swaglog/")
+CONTENT_SERVICES = ("deviceState", "procLog", "initData", "managerState")      # stock services where a pod could plausibly alter CONTENT, not only the set
 
 
 @dataclass
@@ -43,6 +44,10 @@ class Result:
   processes_after: list = field(default_factory=list)
   proc_leaks: list = field(default_factory=list)     # procLog rows that name a pod (diagnostic only; the scan decides)
   git_branches: set = field(default_factory=set)
+  msgs: dict = field(default_factory=dict)           # (service, "rlog" | "qlog") -> [message as dict] for the services in CONTENT_SERVICES
+  swaglog_records: list = field(default_factory=list)  # parsed JSON records of the stock swaglog files
+  pod_log_text: bytes = b""                          # everything the pod tree holds, decoded as far as it decodes (read while the sandbox still exists)
+  tmp: str = ""                                      # the sandbox directory of this world (normalised away in content comparisons)
 
 
 ATHENA_NO_ARG = ("getVersion", "listDataDirectory", "listUploadQueue", "getPublicKey", "getSshAuthorizedKeys", "getGithubUsername", "getNotCar",
@@ -76,6 +81,8 @@ def summarize(w: World, res: Result):
       for e in _events(seg / name):
         which = e.which()
         res.event_types.add(which)
+        if which in CONTENT_SERVICES:
+          res.msgs.setdefault((which, name[:4]), []).append(getattr(e, which).to_dict())
         if which == "deviceState":
           res.usb_states.append([{"vendorId": d.vendorId, "productId": d.productId, "product": d.product, "manufacturer": d.manufacturer}
                                  for d in e.deviceState.usbState.devices])
@@ -106,6 +113,14 @@ def summarize(w: World, res: Result):
   res.journal = (w.tmp / "journal.txt").read_text() if (w.tmp / "journal.txt").exists() else ""
   from openpilot.starpilot.connect.provider import cloudlog_root
   res.swaglog_text = "".join(p.read_text(errors="replace") for p in sorted(Path(cloudlog_root()).glob("swaglog.*")))
+  for line in res.swaglog_text.splitlines():
+    try:
+      res.swaglog_records.append(json.loads(line))
+    except ValueError:
+      pass
+  res.tmp = str(w.tmp)
+  from openpilot.starpilot.sidepod.tests.isolation.scan import tolerant_decode
+  res.pod_log_text = b"".join(tolerant_decode(f) if f.suffix in (".zst", ".bz2") else f.read_bytes() for f in sorted(pod.rglob("*")) if f.is_file()) if pod.exists() else b""
 
 
 def collect_athena(w: World, res: Result):
@@ -180,6 +195,13 @@ def w_nopod(tmp_path_factory):
 @pytest.fixture(scope="session")
 def w_branch(tmp_path_factory):
   return build(tmp_path_factory, "branch", pods=True, branch="sidepod", origin="github.com/x/sp-sidepod", words=True)
+
+
+@pytest.fixture(scope="session")
+def w_nofilter(tmp_path_factory):
+  """The pods world with the proclogd identity check answering "stock" for every process (the row filter removed, by a sitecustomize shim of the
+  harness; no stock file is touched): the reference for what the filter takes out."""
+  return build(tmp_path_factory, "nofilter", pods=True, nofilter=True)
 
 
 @pytest.fixture(scope="session")
@@ -376,3 +398,114 @@ def test_t_athena_stream_bridge_names_no_pod_service():
   from openpilot.cereal.services import POD_SERVICES
   line = next(ln for ln in src.splitlines() if "post_stream_request(StreamRequestBody" in ln)
   assert not [s for s in POD_SERVICES if s in line]
+
+
+# ----------------------------------------------------------------------------------------------------------------- W-DIFF: content (review 2, 5a / 5c / 5d)
+# Normalisations of every content comparison below, all of them here, each with its reason. Anything not listed is compared as it is.
+#   <TMP>      the world's sandbox directory (differs per world): in command lines, texts and values
+#   DATE       a log / route date stamp (differs per run)
+#   swaglog lines `starting ...` / `killing ...` (the manager's process start and stop lines): logged at the edges of the run; whether they reach logmessaged's socket is a race
+#   digits     in swaglog texts: counters, pids, times (differ per run)
+#   devnum, busnum        of a stock USB device: the harness numbers its fake sysfs entries in creation order, so a pod entry before the panda shifts the number
+#                         (on a real bus the kernel does the same; it is hardware, not logging)
+#   initData.commands     output of `df -h`, `uptime`, ... of the machine at that second; initData.wallTimeNanos: the clock
+#   procLog "--pods" / "--words" flags: the stimulus helper is started with them in some worlds (the harness, not the stock stack)
+#   procLog rows: only PERSISTENT rows are compared (present in at least 90 % of the world's procLog messages, not a zombie), keyed by (name,
+#                 command line): pids, parents, times and memory differ per run; short-lived processes of the harness (crashers, shells) come and go
+STOCK_ROW_SHARE = 0.9
+
+
+def normalise(text: str, res: Result) -> str:
+  text = text.replace(res.tmp, "<TMP>")
+  text = re.sub(r"\d{4}-\d\d-\d\d--\d\d-\d\d-\d\d(--\d+)?", "DATE", text)
+  return re.sub(r" --(pods|words)\b", "", text)
+
+
+def persistent_rows(res: Result, file: str = "rlog"):
+  """Counter of (name, normalised command line) of the procLog rows that are present in nearly every procLog message of the world."""
+  from collections import Counter
+  msgs = res.msgs[("procLog", file)]
+  seen, first = Counter(), {}
+  for m in msgs:
+    for p in m.get("procs", []):
+      seen[p["pid"]] += 1
+      first.setdefault(p["pid"], p)
+  need = max(2, int(len(msgs) * STOCK_ROW_SHARE))
+  return Counter((p["name"], normalise(" ".join(p.get("cmdline", [])), res)[:120]) for pid, p in first.items()
+                 if seen[pid] >= need and chr(p["state"]) != "Z")
+
+
+POD_ROW = re.compile(r"pod|supervisor|cpp_canary|sleep")
+
+
+def test_w_diff_the_stock_procLog_rows_are_the_same_with_and_without_a_pod(w_pods, w_nopod):
+  """Review 2, mutants X14 (every row dropped) and X15 (stock daemon rows dropped): the set AND the count of stock rows are equal."""
+  a, b = persistent_rows(w_pods), persistent_rows(w_nopod)
+  assert sum(b.values()) >= 6, f"too few stock rows to prove anything: {dict(b)}"
+  assert any(name == "logmessaged" or "logmessaged" in cmd for name, cmd in b) and any("proclogd" in cmd for name, cmd in b)
+  assert a == b, f"only with pods: {dict(a - b)}; only without: {dict(b - a)}"
+
+
+def test_w_diff_a_run_without_the_row_filter_differs_only_by_pod_rows(w_pods, w_nofilter):
+  a, c = persistent_rows(w_pods), persistent_rows(w_nofilter)
+  extra = c - a
+  assert extra, "the filter-less run shows no extra row: the pod stack does not appear in procLog at all, so the filter is not exercised"
+  assert not (a - c), f"rows of the normal run that the filter-less run lacks: {dict(a - c)}"
+  assert all(POD_ROW.search(name + " " + cmd) for name, cmd in extra), f"the filter takes out more than pod rows: {dict(extra)}"
+  assert any("podlinkd" in name for name, _ in extra) and any("cpp_canary" in name for name, _ in extra)
+
+
+def stock_usb_content(res: Result):
+  last = res.msgs[("deviceState", "rlog")][-1]
+  devices = [{k: v for k, v in d.items() if k not in ("devnum", "busnum")} for d in last["usbState"]["devices"]]
+  return sorted(devices, key=lambda d: (d["vendorId"], d["productId"], d["product"]))
+
+
+def test_w_diff_deviceState_content_is_the_same_with_and_without_a_pod(w_pods, w_nopod):
+  assert normalise(json.dumps(stock_usb_content(w_pods), sort_keys=True), w_pods) == normalise(json.dumps(stock_usb_content(w_nopod), sort_keys=True), w_nopod)
+  for res in (w_pods, w_nopod):
+    assert any(STOCK_CANARY in d["product"] for d in stock_usb_content(res)), "the stock device is missing"
+  keep = lambda m: {k: v for k, v in m.items() if k not in ("usbState", "startedMonoTime")}  # noqa: E731
+  assert keep(w_pods.msgs[("deviceState", "rlog")][-1]) == keep(w_nopod.msgs[("deviceState", "rlog")][-1])
+
+
+def test_w_diff_initData_content_is_the_same_with_and_without_a_pod(w_pods, w_nopod):
+  a, b = w_pods.msgs[("initData", "rlog")][0], w_nopod.msgs[("initData", "rlog")][0]
+  drop = ("commands", "wallTimeNanos", "params")
+  assert {k: normalise(repr(v), w_pods) for k, v in a.items() if k not in drop} == {k: normalise(repr(v), w_nopod) for k, v in b.items() if k not in drop}
+  pa = {e["key"]: normalise(repr(e["value"]), w_pods) for e in a["params"]["entries"]}
+  pb = {e["key"]: normalise(repr(e["value"]), w_nopod) for e in b["params"]["entries"]}
+  assert pa == pb, {k: (pa.get(k), pb.get(k)) for k in set(pa) | set(pb) if pa.get(k) != pb.get(k)}
+  assert {e["key"] for e in a["commands"]["entries"]} == {e["key"] for e in b["commands"]["entries"]}
+
+
+def test_w_diff_managerState_content_is_the_same_with_and_without_a_pod(w_pods, w_nopod):
+  state = lambda r: sorted((p["name"], bool(p.get("shouldBeRunning")), bool(p.get("running"))) for p in r.msgs[("managerState", "rlog")][-1]["processes"])  # noqa: E731
+  assert state(w_pods) == state(w_nopod)
+  assert ("logmessaged", True, True) in state(w_pods)
+
+
+def swaglog_texts(res: Result) -> set:
+  out = set()
+  for rec in res.swaglog_records:
+    msg = rec.get("msg", rec.get("msg$s"))
+    if isinstance(msg, str) and msg.startswith(("starting ", "killing ")):
+      continue                 # the manager's "starting python <process>" line is logged when the process starts: whether it precedes logmessaged's socket is a startup race
+    text = re.sub(r"\d+(\.\d+)?", "#", normalise(msg if isinstance(msg, str) else json.dumps(msg, sort_keys=True, default=repr), res))
+    out.add((rec.get("levelnum"), rec.get("filename"), rec.get("funcName"), text))
+  return out
+
+
+def test_w_diff_stock_swaglog_texts_are_the_same_with_and_without_a_pod(w_pods, w_nopod):
+  """The design's comparison of the stock swaglog TEXTS (times, pids and counters removed): equal sets, so a pod changes neither a stock line nor adds one."""
+  a, b = swaglog_texts(w_pods), swaglog_texts(w_nopod)
+  assert len(b) >= 4 and any(STOCK_CANARY in t[3] for t in b)
+  assert a == b, f"only with pods: {sorted(a - b)}; only without: {sorted(b - a)}"
+
+
+# ---------------------------------------------------------------------------------------------------------------------- the C++ canary (X5)
+def test_w_scan_a_cpp_pod_process_logs_to_the_pod_log_and_never_to_the_stock_logs(w_pods):
+  """Review 2, mutant X5: a C++ pod process that logs through common/swaglog.cc (the path podlinkd uses). Positive control: its lines are in the pod
+  tree; the stock channels (swaglog files, rlog, qlog, terminal) have none of them."""
+  assert b"cpp canary" in w_pods.pod_log_text, "the C++ pod canary's lines are not in the pod log: the canary did not run or logged elsewhere"
+  assert not [k for k, v in w_pods.items.items() if b"cpp canary" in v], "a C++ pod log line reached an uploadable location"
