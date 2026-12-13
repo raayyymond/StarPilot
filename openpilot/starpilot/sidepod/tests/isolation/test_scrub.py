@@ -1,8 +1,8 @@
 """T-SCRUB: the bootlog text scrub (`pod_isolation::scrub`, design 4) on a corpus of real kernel text, through the `podscrub` command.
 
 Corpus files hold the text as the kernel prints it; a line that starts with `@@ ` is a pod line (or an accepted loss, see pstore_mid.txt:
-a ring that starts inside a device's attach cannot attribute the orphan `Product:` line): the prefix is stripped for the input and the line
-is absent from the expected output. Asserted: no forbidden token is left, every other line is present, byte-identical and in order, a text
+a ring that starts inside a device's attach: an orphan `Manufacturer:` / `SerialNumber:` line is a pod line only when an identity line of the SAME
+port in the same uninterrupted run shows pod evidence): the prefix is stripped for the input and the line is absent from the expected output. Asserted: no forbidden token is left, every other line is present, byte-identical and in order, a text
 without pod content comes back byte-identical. The device check D2 adds captured AGNOS text to the corpus.
 """
 import subprocess
@@ -59,8 +59,35 @@ def test_the_params_prefix_is_case_sensitive(podscrub):
 
 
 def test_unmatched_session_does_not_swallow_the_rest(podscrub):
-  """A pod attach whose disconnect line is lost (ring ends) must not drop lines of other ports afterwards."""
+  """A pod attach whose disconnect line is lost (ring ends) must not drop lines of other ports afterwards. Review 2: the first stock line
+  `usb 1-1.3: Product: panda` (an orphan of a ring that starts mid-attach, no pod evidence on its port) is kept too: the earlier expectation dropped it."""
   inp = (b"usb 1-1.2: New USB device found, idVendor=2207, idProduct=0020\nusb 1-1.2: SerialNumber: X1\nusb 1-1.3: Product: panda\n"
          b"usb 1-1.3: New USB device found, idVendor=bbaa, idProduct=ddcc\nusb 1-1.3: Product: panda\n")
-  assert run(podscrub, inp) == b"usb 1-1.3: New USB device found, idVendor=bbaa, idProduct=ddcc\nusb 1-1.3: Product: panda\n"
+  assert run(podscrub, inp) == (b"usb 1-1.3: Product: panda\nusb 1-1.3: New USB device found, idVendor=bbaa, idProduct=ddcc\nusb 1-1.3: Product: panda\n")
   assert find_tokens({"x": run(podscrub, inp)}, FORBIDDEN) == []
+
+
+def test_corpora_without_pod_lines_come_back_byte_identical(podscrub):
+  """Review 2, over-blocking: with no pod anywhere the scrub changes nothing, including the panda's identity lines at the start of a ring."""
+  nopod = [n for n in FILES if not any(ln.startswith("@@ ") for ln in (CORPUS / n).read_text().splitlines())]
+  assert {"clean.txt", "nopod_ring_start.txt"} <= set(nopod)
+  for n in nopod:
+    inp, _ = split(n)
+    assert run(podscrub, inp) == inp, n
+
+
+def test_a_new_enumeration_of_a_port_ends_the_pod_session_there(podscrub):
+  """A pod session with no disconnect line: the next enumeration of the port is another device (stock unless it shows pod evidence itself)."""
+  stock = b"usb 1-1.2: new full-speed USB device number 4 using xhci-hcd\nusb 1-1.2: New USB device found, idVendor=bbaa, idProduct=ddcc\nusb 1-1.2: Product: panda\n"
+  pod = b"usb 1-1.2: new high-speed USB device number 3 using xhci-hcd\nusb 1-1.2: New USB device found, idVendor=2207, idProduct=0020\nusb 1-1.2: Manufacturer: x\n"
+  assert run(podscrub, pod + stock) == stock
+  assert run(podscrub, pod + stock.split(b"\n", 1)[1]) == stock.split(b"\n", 1)[1]        # the stock device's own "new ... number" line was lost
+  assert run(podscrub, stock + pod + stock) == stock + stock
+
+
+def test_an_orphan_identity_run_is_dropped_only_with_pod_evidence_on_its_port(podscrub):
+  panda = b"usb 1-1.3: Manufacturer: comma.ai\nusb 1-1.3: SerialNumber: 4a0036000c51303136383232\n"
+  assert run(podscrub, panda) == panda
+  pod = b"usb 1-1.2: Manufacturer: pppilot\nusb 1-1.2: SerialNumber: PODSN7F3A91C2\nusb 1-1.2: Product: pppilot side pod\n"
+  assert run(podscrub, pod + panda) == panda                  # evidence (the Product line) is later in the same run
+  assert run(podscrub, panda + pod) == panda

@@ -23,7 +23,7 @@ def boot(tmp_path_factory):
   binary = hostbin.loggerd_binaries(("loggerd", "bootlog"))["bootlog"]
   with OpenpilotPrefix():
     os.environ["PARAMS_ROOT"], os.environ["LOG_ROOT"] = str(tmp / "params"), str(tmp / "realdata")
-    journal = "".join(World._corpus_input(n, True) for n in ("attach_hub_hs.txt", "attach_ss.txt", "reset_and_two_pods.txt", "crash_lines.txt", "clean.txt"))
+    journal = "".join(World._corpus_input(n, True) for n in ("attach_hub_hs.txt", "attach_ss.txt", "reset_and_two_pods.txt", "crash_lines.txt", "nopod_ring_start.txt", "after_pod_session_without_disconnect.txt", "clean.txt"))
     journal += f"[   99.000] comma stock[1]: {STOCK_CANARY}journal\n"
     (tmp / "journal.txt").write_text(journal)
     fake = tmp / "fake"

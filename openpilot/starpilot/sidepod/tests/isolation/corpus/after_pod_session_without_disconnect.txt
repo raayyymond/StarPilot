@@ -1,0 +1,13 @@
+@@ [   50.000000] usb 1-1.2: new high-speed USB device number 3 using xhci-hcd
+@@ [   50.100000] usb 1-1.2: New USB device found, idVendor=2207, idProduct=0020, bcdDevice= 1.00
+@@ [   50.100100] usb 1-1.2: Product: pppilot side pod
+@@ [   50.100200] usb 1-1.2: SerialNumber: PODSN7F3A91C2
+[   60.000000] usb 1-1.2: new full-speed USB device number 4 using xhci-hcd
+[   60.100000] usb 1-1.2: New USB device found, idVendor=bbaa, idProduct=ddcc, bcdDevice= 2.01
+[   60.100100] usb 1-1.2: Product: panda
+[   60.100200] usb 1-1.2: SerialNumber: 4a0036000c51303136383232
+@@ [   70.000000] usb 1-1.5: New USB device found, idVendor=2207, idProduct=0020, bcdDevice= 1.00
+@@ [   70.100000] usb 1-1.5: SerialNumber: PODSN11D0E5B8
+[   80.000000] usb 1-1.5: New USB device found, idVendor=04e8, idProduct=4001, bcdDevice= 1.00
+[   80.100000] usb 1-1.5: Product: PSSD T7
+[   80.100100] usb 1-1.5: SerialNumber: S5SXNS0W123456A

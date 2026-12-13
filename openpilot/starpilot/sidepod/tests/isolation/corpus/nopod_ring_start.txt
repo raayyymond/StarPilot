@@ -1,0 +1,14 @@
+[    6.100000] usb 1-1.3: Product: panda
+[    6.100100] usb 1-1.3: Manufacturer: comma.ai
+[    6.100200] usb 1-1.3: SerialNumber: 4a0036000c51303136383232
+[    6.200000] usb 1-1.3: USB disconnect, device number 4
+[    7.000000] Kernel panic - not syncing: stock watchdog bark
+[   30.000000] usb 1-1.2: new high-speed USB device number 7 using xhci-hcd
+[   30.100000] usb 1-1.2: New USB device found, idVendor=bbaa, idProduct=ddcc, bcdDevice= 2.01
+[   30.100100] usb 1-1.2: Product: panda
+[   30.100200] usb 1-1.2: Manufacturer: comma.ai
+[   30.100300] usb 1-1.2: SerialNumber: 4a0036000c51303136383232
+[   31.000000] usb 1-1.2: reset high-speed USB device number 7 using xhci-hcd
+[   32.000000] usb 1-1.4: Product: PSSD T7
+[   32.000100] usb 1-1.4: Manufacturer: Samsung
+[   32.000200] usb 1-1.4: SerialNumber: S5SXNS0W123456A

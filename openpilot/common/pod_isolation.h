@@ -89,6 +89,13 @@ inline bool starts_identity(const std::string &low, const std::string &port) {  
   return rest.rfind("product:", 0) == 0 || rest.rfind("manufacturer:", 0) == 0 || rest.rfind("serialnumber:", 0) == 0;
 }
 
+// "usb P: new high-speed USB device number N", "usb P: New USB device found, ...": the start of an enumeration (not "reset ... device number")
+inline bool is_enumeration(const std::string &low) {
+  if (low.find("new usb device found") != std::string::npos) return true;
+  const size_t p = low.find("usb device number");
+  return p != std::string::npos && low.rfind(": new ", p) != std::string::npos;
+}
+
 }  // namespace detail
 
 // Bootlog scrub (docs 4): token rule, port session rule, orphan identity rule. Lines keep their endings; text without pod content is returned
@@ -104,10 +111,13 @@ inline std::string scrub(const std::string &text) {
       pos = end;
     }
     const size_t n = lines.size();
-    std::vector<bool> drop(n, false);
-    for (size_t i = 0; i < n; i++) drop[i] = detail::token_line(lines[i], low[i]);
+    std::vector<bool> tok(n, false);
+    for (size_t i = 0; i < n; i++) tok[i] = detail::token_line(lines[i], low[i]);
+    std::vector<bool> drop = tok;
 
-    // port sessions: from the "new ... USB device number" line before a pod's "New USB device found" up to the next disconnect of that port
+    // port sessions: from the "new ... USB device number" line before a pod's "New USB device found" up to the next disconnect of that port, or to
+    // the line before the port's next enumeration (a "new ... USB device number" or "New USB device found" line: whatever follows is another device,
+    // stock unless it shows pod evidence itself)
     for (size_t i = 0; i < n; i++) {
       if (low[i].find("new usb device found") == std::string::npos || !detail::has_pod_id_pair(low[i])) continue;
       const std::string port = detail::port_of(low[i]);
@@ -118,19 +128,36 @@ inline std::string scrub(const std::string &text) {
         if (detail::names_port(low[j], port) && low[j].find("usb device number") != std::string::npos) { start = j; break; }
       }
       size_t last = n - 1;
-      for (size_t k = i; k < n; k++)
-        if (detail::names_port(low[k], port) && low[k].find("usb disconnect") != std::string::npos) { last = k; break; }
+      for (size_t k = i + 1; k < n; k++) {
+        if (!detail::names_port(low[k], port)) continue;
+        if (low[k].find("usb disconnect") != std::string::npos) { last = k; break; }
+        if (detail::is_enumeration(low[k])) { last = k - 1; break; }
+      }
       for (size_t k = start; k <= last; k++)
         if (detail::names_port(low[k], port)) drop[k] = true;
     }
 
-    // orphan identity lines: a Product / Manufacturer / SerialNumber line whose port has no "New USB device found" earlier in this text
+    // orphan identity lines: a Product / Manufacturer / SerialNumber line whose port has no "New USB device found" earlier in this text (a ring that
+    // starts inside an attach). Dropped only on positive pod evidence: some line of the same uninterrupted run of identity lines of that port is a pod
+    // line (a pod string or id pair). The panda's identity lines at the start of a ring are stock and stay.
     std::vector<std::string> found;
     for (size_t i = 0; i < n; i++) {
       const std::string port = detail::port_of(low[i]);
       if (port.empty()) continue;
-      if (low[i].find("new usb device found") != std::string::npos) found.push_back(port);
-      else if (detail::starts_identity(low[i], port) && std::find(found.begin(), found.end(), port) == found.end()) drop[i] = true;
+      if (low[i].find("new usb device found") != std::string::npos) { found.push_back(port); continue; }
+      if (!detail::starts_identity(low[i], port) || std::find(found.begin(), found.end(), port) != found.end()) continue;
+      bool evidence = tok[i];
+      for (size_t j = i; j-- > 0 && !evidence;) {
+        if (!detail::names_port(low[j], port)) continue;
+        if (!detail::starts_identity(low[j], port)) break;
+        evidence = tok[j];
+      }
+      for (size_t j = i + 1; j < n && !evidence; j++) {
+        if (!detail::names_port(low[j], port)) continue;
+        if (!detail::starts_identity(low[j], port)) break;
+        evidence = tok[j];
+      }
+      if (evidence) drop[i] = true;
     }
 
     std::string out;

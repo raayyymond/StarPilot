@@ -249,7 +249,7 @@ class World:
     corpus = Path(__file__).parent / "corpus"
     fake = self.tmp / "bin"
     fake.mkdir(exist_ok=True)
-    journal = "".join(self._corpus_input(n, self.pods) for n in ("attach_hub_hs.txt", "attach_ss.txt", "reset_and_two_pods.txt", "crash_lines.txt", "clean.txt"))
+    journal = "".join(self._corpus_input(n, self.pods) for n in ("attach_hub_hs.txt", "attach_ss.txt", "reset_and_two_pods.txt", "crash_lines.txt", "nopod_ring_start.txt", "after_pod_session_without_disconnect.txt", "clean.txt"))
     (self.tmp / "journal.txt").write_text(journal)
     script = fake / "journalctl"
     script.write_text(f"#!/bin/sh\ncat {self.tmp}/journal.txt\n")
