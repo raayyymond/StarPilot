@@ -132,17 +132,21 @@ using LinkClock = RawClock;
 // 1 us); 4 s of readings are kept and to_boot() interpolates linearly between the two around the stamp.
 //   e_map <= bracket (<= 1 us) + 1000 ppm x gap / 4 (the worst case of the rate of BOOTTIME - RAW changing from -500 to
 //   +500 ppm between the two readings; 0.25 us at a 1 ms gap).
-// A stamp older than the ring, or newer than the last reading by more than 10 ms, is not convertible; a jump of
+// A stamp older than the ring, or newer than the last reading by more than 2 ms, is not convertible; a jump of
 // BOOTTIME - RAW above 1 ms between two readings (the comma was suspended, or the clock was stepped) empties the ring.
 // A stamp slightly newer than the last reading (a message received between two ticks) is extrapolated with the last
-// offset, error + 500 ppm x the distance. Not thread-safe: sample() and to_boot() belong to the one service thread.
+// offset, error + 500 ppm x the distance. convert() takes a reading on demand when the newest is older than 2 ms, so
+// a suspend between two ticks cannot hide behind the extrapolation. (Design assumption: the comma does not suspend
+// while onroad; a suspend is detected here, not tolerated.) Not thread-safe: sample() and to_boot() / convert() belong
+// to the one service thread.
 class BootMap {
  public:
     static constexpr size_t kRing = 4096;                 // 4 s of 1 ms ticks, with margin
     static constexpr int64_t kKeepNs = 4000000000ll;
     static constexpr int64_t kMaxBracketNs = 2000;
     static constexpr int64_t kJumpNs = 1000000;
-    static constexpr int64_t kMaxExtrapolateNs = 10000000;
+    static constexpr int64_t kMaxExtrapolateNs = 2000000;   // a stamp this far past the newest reading (a message between two ticks)
+    static constexpr int64_t kStaleNs = 2000000;            // convert(): a newest reading older than this is refreshed first
     BootMap() : raw_(&own_raw_), boot_(&own_boot_) {}
     BootMap(const Clock& raw, const Clock& boot) : raw_(&raw), boot_(&boot) {}
     BootMap(const BootMap&) = delete;
@@ -166,8 +170,16 @@ class BootMap {
         while (n_ > 2 && e.link - at(0).link > kKeepNs) { head_ = (head_ + 1) % kRing; n_--; }
         return true;
     }
+    // The conversion a consumer should use: like to_boot(), but first takes a reading on demand if the newest one is
+    // older than kStaleNs (so that extrapolation never spans more than that, and a suspend of the comma between two
+    // service ticks is seen before a stamp is converted with the pre-suspend offset: the jump empties the ring and a
+    // stamp from before the reading is then not convertible until the map has been re-read).
+    bool convert(int64_t t_link, int64_t* boot_ns, int64_t* e_map_ns) {
+        if (n_ == 0 || raw_->now_ns() - at(n_ - 1).link > kStaleNs) sample();
+        return to_boot(t_link, boot_ns, e_map_ns);
+    }
     // Convert a link-clock stamp to CLOCK_BOOTTIME; *e_map_ns = the error bound of the conversion (ns). False if the
-    // stamp cannot be converted (see above).
+    // stamp cannot be converted (see above). Does not read the clocks (see convert()).
     bool to_boot(int64_t t_link, int64_t* boot_ns, int64_t* e_map_ns) const {
         if (n_ == 0) return false;
         const Entry& newest = at(n_ - 1);
@@ -206,24 +218,39 @@ class BootMap {
 };
 
 // Pod-side clock health (design 5.1, fault bit 9). The pod keeps CLOCK_MONOTONIC and must never discipline it. The
-// difference MONOTONIC - MONOTONIC_RAW is constant on an undisciplined kernel; this remembers it at start() and
-// violated() reports a change of more than 2 us since then, or (Linux) adjtimex() reporting frequency, offset or tick
-// different from the defaults. The pod daemon calls start() once and violated() every 100 ms and sets fault bit 9 in
-// HEALTH while it returns true. Each reading is bracketed (MONO, RAW, MONO) and dropped if the two MONO reads are over
-// 2 us apart; a dropped reading is not a violation.
+// difference MONOTONIC - MONOTONIC_RAW is NOT exactly constant even on an undisciplined kernel: the two clocks use the
+// same counter with different (mult, shift) roundings, a rate difference of about 5e-10 (2 us after ~69 min). So the
+// check is on the RATE: violated() is true while the divergence of the difference over the last kWindowNs (10 s) exceeds
+// kTolNs (2 us = 0.2 ppm), i.e. while any reading of the last 10 s differs from the newest by more than 2 us. A 500 ppm
+// slew shows at the first check (100 ms: 50 us), a 1 ppm slew (what an NTP daemon would do) after 2 s, a step at once;
+// 5e-10 over 10 s is 5 ns. The history is refreshed continuously (a reading is kept every 100 ms for 10 s), there is no
+// fixed base: a step is reported for 10 s, then the window has moved past it and the flag clears (the pod's fault bit
+// is latched by the pod daemon / the comma holds the clock-model flag 60 s anyway). Also (Linux) adjtimex() reporting
+// frequency, offset or tick different from the defaults. The pod daemon calls start() once (optional) and violated()
+// every 100 ms (any rate from 1 ms to 1 s works) and sets fault bit 9 in HEALTH while it returns true. Each reading is
+// bracketed (MONO, RAW, MONO) and dropped if the two MONO reads are over 2 us apart; a dropped reading is not a violation.
 class ClockHealth {
  public:
     static constexpr int64_t kTolNs = 2000;
+    static constexpr int64_t kWindowNs = 10000000000ll;
+    static constexpr int64_t kKeepEveryNs = 100000000;
     ClockHealth() : mono_(&own_mono_), raw_(&own_raw_) {}
     // (the two-clock constructor is for tests: it does not ask the real kernel)
     ClockHealth(const Clock& mono, const Clock& raw) : mono_(&mono), raw_(&raw), use_adjtimex_(false) {}
     ClockHealth(const ClockHealth&) = delete;
     ClockHealth& operator=(const ClockHealth&) = delete;
-    bool start() { return read(&base_) ? (have_base_ = true) : false; }
+    bool start() { n_ = 0; head_ = 0; int64_t d, r; if (!read(&d, &r)) return false; push(r, d); return true; }
     bool violated() {
-        if (!have_base_ && !start()) return disciplined_ = use_adjtimex_ && adjtimex_disciplined();
-        int64_t d;
-        const bool diverged = read(&d) && (d - base_ > kTolNs || base_ - d > kTolNs);
+        if (n_ == 0 && !start()) return disciplined_ = use_adjtimex_ && adjtimex_disciplined();
+        int64_t d, r;
+        bool diverged = false;
+        if (read(&d, &r)) {
+            for (size_t i = 0; i < n_ && !diverged; i++) {
+                const Entry& e = at(i);
+                if (r - e.t <= kWindowNs && (d - e.d > kTolNs || e.d - d > kTolNs)) diverged = true;
+            }
+            push(r, d);
+        }
         return disciplined_ = diverged || (use_adjtimex_ && adjtimex_disciplined());
     }
     bool last() const { return disciplined_; }
@@ -240,18 +267,30 @@ class ClockHealth {
     }
 
  private:
-    bool read(int64_t* diff) const {
+    static constexpr size_t kRing = 160;                  // 10 s at one entry per 100 ms, with margin
+    struct Entry { int64_t t, d; };                       // raw time, MONO - RAW
+    const Entry& at(size_t i) const { return hist_[(head_ + i) % kRing]; }
+    bool read(int64_t* diff, int64_t* raw_time) const {
         const int64_t a = mono_->now_ns(), r = raw_->now_ns(), b = mono_->now_ns();
         if (b - a >= 2000 || b < a) return false;
         *diff = a + (b - a) / 2 - r;
+        *raw_time = r;
         return true;
+    }
+    void push(int64_t t, int64_t d) {
+        while (n_ > 0 && t - at(0).t > kWindowNs) { head_ = (head_ + 1) % kRing; n_--; }
+        if (n_ > 0 && t - at(n_ - 1).t < kKeepEveryNs) return;
+        if (n_ == kRing) { head_ = (head_ + 1) % kRing; n_--; }
+        hist_[(head_ + n_) % kRing] = Entry{t, d};
+        n_++;
     }
     MonoClock own_mono_;
     RawClock own_raw_;
     const Clock* mono_;
     const Clock* raw_;
-    int64_t base_ = 0;
-    bool have_base_ = false, disciplined_ = false, use_adjtimex_ = true;
+    Entry hist_[kRing];
+    size_t head_ = 0, n_ = 0;
+    bool disciplined_ = false, use_adjtimex_ = true;
 };
 
 }  // namespace pl

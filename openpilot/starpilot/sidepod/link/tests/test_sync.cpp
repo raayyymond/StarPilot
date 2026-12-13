@@ -329,6 +329,127 @@ TEST(sync_check_c_model_violation_flag_and_pair_slopes) {
     CHECK(e3.valid);
 }
 
+namespace {
+// A conversion as a consumer does it (PL_LEGACY_API: the pre-fix estimator, which has only pod_to_comma + bound_at: the repro run).
+bool conv_of(const SyncEstimate& e, int64_t pod, int64_t* t, int64_t* b) {
+#ifdef PL_LEGACY_API
+    *t = e.pod_to_comma(pod);
+    *b = e.bound_at(*t);
+    return *b != kBoundInvalid;
+#else
+    const SyncEstimate::Conversion c = e.convert(pod);
+    *t = c.t_comma; *b = c.bound_ns;
+    return c.ok;
+#endif
+}
+}  // namespace
+
+TEST(sync_old_stamps_convert_with_a_true_bound_up_to_the_window_and_are_invalid_beyond) {
+    // the reviewer's two cases: stamp 2 s old on a 10 / 10 us link (error 70.7 us, bound 11.1 us before the fix) and stamps up to 10 s old on 150 / 150
+    // (error 1.21 ms, bound 0.40 ms). Every age from 0.1 s to 59 s, at every 100 ms tick from 20 s on.
+    for (int tight = 0; tight < 2; tight++) {
+        Link L;
+        L.drift_ppm = -60; L.ramp_ppm_per_s = 2.0;
+        L.seed = 5 + static_cast<uint64_t>(tight);
+        if (tight) { L.down_min = L.up_min = 10 * kUs; L.down_noise = L.up_noise = 2 * kUs; }
+        SyncEstimator est;
+        long n = 0, bad = 0, invalid = 0;
+        double worst = 0;
+        replay(est, make_events(L, 80), 80, [&](int64_t now) {
+            if (now < 20 * kSec) return;
+            const SyncEstimate e = est.estimate(now);
+            if (!e.valid) return;
+            for (double age : {0.1, 1.0, 2.0, 3.0, 5.0, 7.0, 10.0, 20.0, 40.0, 59.0}) {
+                const int64_t ts = now - static_cast<int64_t>(age * 1e9);
+                int64_t t, b;
+                if (!conv_of(e, L.pod(ts), &t, &b)) { invalid++; continue; }
+                const double err = fabs(static_cast<double>(t - ts));
+                n++;
+                if (err > static_cast<double>(b)) bad++;
+                worst = std::max(worst, err / static_cast<double>(b));
+            }
+        });
+        printf("    old stamps (%s): %ld conversions, %ld outside the bound, worst error / bound %.3f, %ld published invalid\n", tight ? "10/10" : "150/150", n, bad, worst, invalid);
+        CHECK(n > 4000);
+        CHECK_EQ(bad, 0L);
+        CHECK_EQ(invalid, 0L);
+    }
+#ifndef PL_LEGACY_API
+    // beyond the window (60 s) and for absurd stamps: INVALID, never a number with a bound
+    Link L;
+    SyncEstimator est;
+    replay(est, make_events(L, 90), 90, [&](int64_t) {});
+    const SyncEstimate e = est.estimate(90 * kSec);
+    CHECK(e.valid);
+    CHECK(e.convert(L.pod(90 * kSec - 59 * kSec)).ok);
+    const SyncEstimate::Conversion old = e.convert(L.pod(90 * kSec - 61 * kSec));
+    CHECK(!old.ok && old.bound_ns == kBoundInvalid);
+    CHECK(!e.convert(INT64_MAX).ok);
+    CHECK(!e.convert(INT64_MIN).ok);
+    CHECK(!e.convert(L.pod(90 * kSec + 61 * kSec)).ok);
+    CHECK(!SyncEstimate().convert(5 * kSec).ok);
+    // the published bound includes the residual: at a normal stamp it is at most 2 ns of it
+    const SyncEstimate::Conversion c = e.convert(L.pod(90 * kSec - 300 * kMs));
+    CHECK(c.ok && fabs(c.residual_ns) <= SyncEstimate::kConvergedNs);
+    CHECK(c.bound_ns >= static_cast<int64_t>(ceil((fabs(c.residual_ns) + kBoundSlackNs) / (1.0 - e.F))));
+#endif
+}
+
+TEST(sync_check_a_sets_clock_model_violated_and_the_estimate_is_not_valid_for_60_s) {
+    Link L;
+    const std::vector<Ev> ev = make_events(L, 20);
+    SyncEstimator est;
+    replay(est, ev, 20, [&](int64_t) {});
+    CHECK(est.estimate(20 * kSec).valid && !est.estimate(20 * kSec).clock_model_violated);
+    est.add_up(20 * kSec + 10 * kMs, L.pod(20 * kSec + 9 * kMs) + 5 * kMs);   // a sample outside the limits: check a
+    SyncEstimate e = est.estimate(20 * kSec + 10 * kMs);
+    CHECK_EQ(e.violations, 1);
+    CHECK(e.clock_model_violated);
+    CHECK(!e.valid && e.bound_ns == kBoundInvalid);
+    CHECK(est.estimate(20 * kSec + 59 * kSec).clock_model_violated);
+    CHECK(!est.estimate(20 * kSec + 61 * kSec).clock_model_violated);
+    // limits that cross (an exchange that contradicts the others) are check a too
+    SyncEstimator est2;
+    replay(est2, ev, 20, [&](int64_t) {});
+    est2.add_down(20 * kSec + 10 * kMs, L.pod(20 * kSec + 10 * kMs + 150 * kUs) - 5 * kMs);
+    e = est2.estimate(20 * kSec + 11 * kMs);
+    CHECK_EQ(e.violations, 1);
+    CHECK(e.clock_model_violated && !e.valid);
+}
+
+TEST(sync_estimate_stays_invalid_while_the_model_is_broken_and_for_60_s_after_the_last_violation) {
+    // (1) a pod fault bit 9 at t0 on a healthy link: nothing is valid until t0 + 60 s, the first valid estimate is then built from a window that
+    // starts after the violation (every violation discards the window): the clearing rule is "60 s after the LAST violation", nothing shorter.
+    Link L;
+    const int64_t t0 = 15 * kSec;
+    SyncEstimator est;
+    bool noted = false;
+    int64_t first_valid = -1;
+    for (const Ev& e : make_events(L, 100)) {
+        if (!noted && e.t_arr >= t0) { est.note_model_violation(e.t_arr); noted = true; }
+        feed(est, e);
+        if (!noted) continue;
+        const SyncEstimate s = est.estimate(e.t_arr);
+        if (s.valid && first_valid < 0) first_valid = e.t_arr;
+    }
+    CHECK(first_valid >= t0 + 60 * kSec && first_valid <= t0 + 62 * kSec);
+    // (2) a constant 210 ppm offset on a 10 / 10 link (beyond F): once check c has fired, no estimate is valid for as long as the offset lasts
+    Link bad;
+    bad.drift_ppm = 210; bad.down_min = bad.up_min = 10 * kUs; bad.down_noise = bad.up_noise = 2 * kUs;
+    SyncEstimator est2;
+    long valid_after = 0, flagged = 0;
+    bool seen = false;
+    for (const Ev& e : make_events(bad, 90)) {
+        feed(est2, e);
+        const SyncEstimate s = est2.estimate(e.t_arr);
+        if (s.clock_model_violated) seen = true;
+        if (seen) { flagged++; if (s.valid) valid_after++; }
+    }
+    CHECK(seen);
+    CHECK(flagged > 1000);
+    CHECK_EQ(valid_after, 0L);
+}
+
 TEST(sync_memory_and_work_are_bounded) {
     Link L;
     L.cam_rate_hz = 300;
@@ -338,8 +459,8 @@ TEST(sync_memory_and_work_are_bounded) {
     CHECK(e.npairs <= SyncEstimate::kMaxPairs && e.nsingles <= SyncEstimate::kMaxSingles);
     CHECK(e.npairs > 0 && e.nsingles > 0);
     CHECK(e.bins_held <= 121);          // 120 bins of 0.5 s, whatever the message rate
-    CHECK(sizeof(SyncEstimate) < 2048);
-    CHECK(sizeof(SyncEstimator) < 24576);
+    CHECK(sizeof(SyncEstimate) < 2560);       // 24 pairs + 32 singles (singles carry the older sample of every pair)
+    CHECK(sizeof(SyncEstimator) < 26624);
     printf("    estimator %zu bytes, estimate %zu bytes, %d pairs + %d singles, %u bins\n", sizeof(SyncEstimator), sizeof(SyncEstimate), e.npairs,
            e.nsingles, e.bins_held);
 }

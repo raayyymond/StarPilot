@@ -47,9 +47,10 @@ Result run_checked(const Link& L, double seconds, int64_t asym = 0) {
         if (r.first_valid < 0) r.first_valid = e.t_arr;
         for (int64_t back : {int64_t(0), 50 * kMs, 300 * kMs, -5 * kMs}) {
             const int64_t ts = back == 0 ? e.tx : e.t_arr - back;
-            const int64_t conv = s.pod_to_comma(L.pod(ts));
+            const SyncEstimate::Conversion cv = s.convert(L.pod(ts));
+            const int64_t conv = cv.t_comma;
             const double err = fabs(static_cast<double>(conv - ts));
-            const double b = static_cast<double>(s.bound_at(conv));
+            const double b = static_cast<double>(cv.bound_ns);
             r.checked++;
             if (err > b) r.bad++;
             r.worst_ratio = std::max(r.worst_ratio, err / std::max(b, 1.0));
@@ -256,16 +257,17 @@ StepOut run_step(Link L, double seconds) {
         feed(est, e);
         const SyncEstimate s = est.estimate(e.t_arr);
         if (s.epoch != epoch) { epoch = s.epoch; if (e.t_arr >= L.step_at && !o.flagged) { o.flagged = true; o.flag_t = e.t_arr; } }
+        o.steps = s.steps;
+        o.valid_at_end = s.valid;     // invalid for 60 s after the discard (check a / c set clockModelViolated), valid again after one clean window
         if (!s.valid) continue;
         for (int64_t ts : {e.tx, e.t_arr - 50 * kMs}) {
             if (ts < L.step_at && e.t_arr >= L.step_at) continue;   // a stamp from before the step converted after it: meaningless
-            const int64_t conv = s.pod_to_comma(L.pod(ts));
-            const bool bad = fabs(static_cast<double>(conv - ts)) > static_cast<double>(s.bound_at(conv));
+            const SyncEstimate::Conversion cv = s.convert(L.pod(ts));
+            const int64_t conv = cv.t_comma;
+            const bool bad = fabs(static_cast<double>(conv - ts)) > static_cast<double>(cv.bound_ns);
             if (o.flagged && bad) o.late_bad++;
             if (!o.flagged && bad && e.t_arr < L.step_at) o.bad_before++;
         }
-        o.steps = s.steps;
-        o.valid_at_end = true;
     }
     return o;
 }
@@ -282,10 +284,10 @@ TEST(clock_steps_are_discarded_and_never_published_as_converted_afterwards) {
             a.seed = 100 + static_cast<uint64_t>(variant);
             a.drift_ppm = variant % 2 ? 40.0 : -20.0;
             a.step_ns = step;
-            a.step_at = static_cast<int64_t>((20.0 + rng.uni() * 40.0) * 1e9);
+            a.step_at = static_cast<int64_t>((10.0 + rng.uni() * 10.0) * 1e9);   // the estimate is invalid for 60 s after a violation: step early, run long
             // 200 us steps are only provable against a corridor narrower than the step: tight link; 3 ms against both
             if (step == 200 * kUs || step == -200 * kUs || variant >= 3) { a.down_min = a.up_min = 20 * kUs; a.down_noise = a.up_noise = 8 * kUs; }
-            const StepOut o = run_step(a, 80);
+            const StepOut o = run_step(a, 85);
             cases++;
             detected += o.flagged;
             CHECK_EQ(o.late_bad, 0);       // nothing published as converted with error > bound after the discard
@@ -404,7 +406,9 @@ TEST(syncclient_clock_step_resets_and_restarts_the_burst) {
     CHECK(h.sc.counters().resets == 1);
     CHECK(h.sent_burst > 40);    // burst cadence right after the violation (100 Hz) rather than 20 Hz
     h.run(21 * kSec, 30 * kSec, true);
-    CHECK(h.last.valid);
+    CHECK(!h.last.valid && h.last.clock_model_violated);   // check a is a model violation: nothing valid for 60 s after it
+    h.run(30 * kSec, 85 * kSec, true);
+    CHECK(h.last.valid && !h.last.clock_model_violated);   // then one clean window
     CHECK_EQ(h.bad, 0);
 }
 

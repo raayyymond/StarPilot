@@ -23,12 +23,20 @@
 // minus the configured asymmetry, bound(t) = half-width + |asymmetry| + 2 ns. No fit, no slope, no rho, no acceptance
 // threshold, no holdover constant: a loose sample loses the minimum, and ageing is inside the formulas.
 //
+// CONTINUITY. U(t) and L(t) are continuous in t: a pair term exists only on the side of its samples where the signs of
+// its weights fit the kinds, and at the edge of that region (t = t_p or t_q) it equals the single-sample limit of that
+// sample, so the term list also carries the single-sample limits of BOTH samples of every selected pair (not only of
+// the newest bins). Without them a pair term whose older sample is not among the newest bins vanished discontinuously
+// as t crossed that sample, est(t) jumped by up to 1.4 ms and a conversion of a stamp older than ~2 s landed where no
+// fixed point exists (error up to 35 x the bound).
+//
 // BOUNDED MEMORY AND WORK. Stored: 120 bins of 0.5 s x (1 down + 1 up sample) = at most 240 samples (+ 2 for the open
-// bin), one SyncEstimate (24 pairs + 8 singles), the 32 not yet drained BinRecords. About 20 KB in all, no allocation.
-// Per sample: one bin update + one evaluation of at most 32 terms. Per rebuild (every 20 ms and after every SYNC
+// bin), one SyncEstimate (24 pairs + 32 singles), the 32 not yet drained BinRecords. About 20 KB in all, no allocation.
+// Per sample: one bin update + one evaluation of at most 56 terms. Per rebuild (every 20 ms and after every SYNC
 // response): at most 8 x 240 = 1,920 pair candidates at each of 3 instants = 5,760 limit evaluations plus 1,920
-// slope checks, about 0.1 ms. Per estimate(t) / bound_at(t) / offset_at(t): at most 32 term evaluations; a conversion
-// (pod_to_comma, 3 fixed-point rounds) 96, bound_at one more 32; estimate() copies the term list (about 1.5 KB).
+// slope checks, about 0.1 ms. Per estimate(t) / bound_at(t) / offset_at(t): at most 56 term evaluations; a conversion
+// (convert(), at most 16 fixed-point rounds, normally 2 - 3) up to 112 per round; estimate() copies the term list
+// (about 2 KB).
 #ifndef PL_SYNC_HPP
 #define PL_SYNC_HPP
 
@@ -81,7 +89,7 @@ inline int sync_pair_limit(const SyncSample& p, const SyncSample& q, int64_t t, 
 // never used where it is not valid. bound_at is NOT convex in t: a consumer that converts several stamps takes the
 // maximum of bound_at over the stamps it converts, not over the two ends of their span.
 struct SyncEstimate {
-    static constexpr int kMaxPairs = 24, kMaxSingles = 8;
+    static constexpr int kMaxPairs = 24, kMaxSingles = 32;   // singles: the newest bins' samples (8) + the older sample of each pair
     using Sample = SyncSample;
     using Pair = SyncPair;
     SyncState state = SyncState::Init;
@@ -98,7 +106,9 @@ struct SyncEstimate {
     uint32_t tx_regressions = 0;  // check b: t_tx of a message below that of the message before it
     uint32_t garbage = 0;         // implausible stamps rejected since construction
     uint32_t epoch = 0;           // bumped whenever the estimate is discarded (reset, step, loss): never compare conversions of different epochs
-    bool clock_model_violated = false;   // check c fired within the last 60 s (timeFlags.clockModelViolated)
+    bool clock_model_violated = false;   // check a or c fired within the last 60 s (timeFlags.clockModelViolated). While it is set the
+                                         // estimate is NOT valid: it clears 60 s after the last violation (every violation discards
+                                         // the window, so what is trusted afterwards is exactly one clean window) or on reset()
     uint32_t bins_held = 0;       // bins of the window holding at least one sample
     int64_t last_sample_ns = 0;   // comma time of the newest sample (0 = none yet)
     int64_t as_of_ns = 0;         // the time estimate() was taken for (starting point of the conversion's fixed point)
@@ -146,14 +156,51 @@ struct SyncEstimate {
         const double b = (std::max(0.5 * (U - L), 0.0) + fabs(asym) + kBoundSlackNs) / (1.0 - F);
         return b < 1e18 ? static_cast<int64_t>(ceil(b)) : kBoundInvalid;
     }
-    // Pod time -> comma time: the fixed point t = t_pod - est(t), from t = as_of (3 rounds; each shrinks the error by
-    // the slope, <= 2e-4, so a stamp up to about 100 s from as_of is exact to < 1 ns).
-    // Saturating, so that absurd stamps cannot overflow.
-    int64_t pod_to_comma(int64_t t_pod) const {
+    // Pod time -> comma time with its published bound. The conversion is the fixed point t* = t_pod - est(t*) of the
+    // true map t = t_pod - theta(t). Start at t = as_of; each round sets t = t_pod - round(est(t)); stop when the
+    // RESIDUAL r = t - t_pod + est(t) (exact, in ns, rounding included) is within kConvergedNs (2 ns), after at most
+    // kMaxRounds (16) rounds (each round shrinks the distance to the fixed point by the slope of est, normally 2e-4:
+    // 2 - 3 rounds). The error against the true time t of the event:
+    //   t* - t = [theta(t) - theta(t*)] + [theta(t*) - est(t*)] + r  =>  |t* - t| <= (halfwidth(t*) + |asym| + 2 + |r|) / (1 - F)
+    // and that is the published bound_ns (rounded up), so it stays a bound whatever r is. The conversion is INVALID
+    // (ok = false, bound_ns = kBoundInvalid) if: the estimate is not valid; there is no limit on one side at a time
+    // visited; |r| does not reach kConvergedNs in kMaxRounds rounds; or t* is more than kMaxStampAgeNs (60 s, the window
+    // the estimate is built from) from as_of. Stamps older than that are not converted: the window holds no samples
+    // there. Saturating, so that absurd stamps cannot overflow.
+    static constexpr double kConvergedNs = 2.0;
+    static constexpr int kMaxRounds = 16;
+    static constexpr int64_t kMaxStampAgeNs = 60000000000ll;
+    struct Conversion {
+        bool ok = false;
+        int64_t t_comma = 0;            // t* (best effort also when !ok)
+        double residual_ns = 0;         // r at t*
+        int64_t bound_ns = kBoundInvalid;
+    };
+    Conversion convert(int64_t t_pod) const {
+        Conversion c;
         int64_t t = as_of_ns;
-        for (int i = 0; i < 3; i++) t = sat_add(t_pod, -rounded_offset(t));
-        return t;
+        c.t_comma = sat_add(t_pod, -rounded_offset(t));          // best effort for an invalid result
+        if (!valid) return c;
+        double U = 0, L = 0, r = 0;
+        bool done = false;
+        for (int i = 0; i < kMaxRounds && !done; i++) {
+            const int64_t tn = sat_add(t_pod, -rounded_offset(t));
+            c.t_comma = tn;
+            int64_t age, dd;
+            if (__builtin_sub_overflow(tn, as_of_ns, &age) || age > kMaxStampAgeNs || age < -kMaxStampAgeNs) return c;
+            if (__builtin_sub_overflow(tn, t_pod, &dd) || !limits(tn, &U, &L)) return c;
+            r = static_cast<double>(dd) + base + 0.5 * (U + L) - asym;
+            t = tn;
+            done = fabs(r) <= kConvergedNs;
+        }
+        if (!done) return c;
+        const double b = (std::max(0.5 * (U - L), 0.0) + fabs(asym) + kBoundSlackNs + fabs(r)) / (1.0 - F);
+        if (!(b < 1e18)) return c;
+        c.ok = true; c.residual_ns = r; c.bound_ns = static_cast<int64_t>(ceil(b));
+        return c;
     }
+    // The converted time alone (see convert(); says nothing about validity: use convert() whenever a bound is needed).
+    int64_t pod_to_comma(int64_t t_pod) const { return convert(t_pod).t_comma; }
     // Comma time -> pod time.
     int64_t comma_to_pod(int64_t t_comma) const { return sat_add(t_comma, rounded_offset(t_comma)); }
 
@@ -294,7 +341,8 @@ class SyncEstimator {
             if (lost_at(now) || (have && b > p_.lost_bound_ns)) st = SyncState::Lost;
         }
         r.state = st;
-        r.valid = (st == SyncState::Locked || st == SyncState::Holdover) && have && b != kBoundInvalid;
+        // while the model is known to be broken (check a or c within the last 60 s) the estimate must not look valid
+        r.valid = (st == SyncState::Locked || st == SyncState::Holdover) && have && b != kBoundInvalid && !r.clock_model_violated;
         r.bound_ns = r.valid ? b : kBoundInvalid;
         return r;
     }
@@ -357,6 +405,7 @@ class SyncEstimator {
                 const double tol = static_cast<double>(p_.violation_tol_ns);
                 if (down ? y < L - tol : y > U + tol) {
                     violations_++;
+                    model_until_ = std::max(model_until_, t + p_.model_flag_ns);   // check a is a model violation like check c
                     discard();
                     base_ = raw; have_base_ = true; cur_.base = static_cast<double>(base_); y = 0;
                 }
@@ -493,6 +542,15 @@ class SyncEstimator {
                 }
             }
         }
+        // continuity: the single-sample limits of both samples of every selected pair (see the header comment)
+        for (int k = 0, np = next.npairs; k < np; k++) {
+            for (int e = 0; e < 2; e++) {
+                const SyncSample& s = e ? next.pairs[k].q : next.pairs[k].p;
+                bool have = false;
+                for (int j = 0; j < next.nsingles; j++) if (next.singles[j].t == s.t && next.singles[j].down == s.down) { have = true; break; }
+                if (!have && next.nsingles < SyncEstimate::kMaxSingles) next.singles[next.nsingles++] = s;
+            }
+        }
         if (have_ls[0] || have_ls[1]) {
             const double sl = have_ls[0] && have_ls[1] ? 0.5 * (ls[0] + ls[1]) : have_ls[0] ? ls[0] : ls[1];
             bsel_ = sl;
@@ -507,6 +565,7 @@ class SyncEstimator {
         double U, L;
         if (next.limits(now, &U, &L) && L > U + kBoundSlackNs) {   // check a: limits that cross
             violations_++;
+            model_until_ = now + p_.model_flag_ns;
             discard();
             return;
         }
