@@ -37,6 +37,8 @@ TILT_RETRACK_DEG = 1.0               # an applied tilt change above this re-crea
 LINK_TILT_MOVED_DEG = 1.5            # M1: gravity change at rest against the stored reference after a counted link-up
 LINK_GAP_S = 3.0                     # M1: a link outage longer than this, or one that contained a standstill
 HANDLING_MOVED_DEG, HANDLING_WINDOW_S, BIN_S = 5.0, 2.0, 0.1       # M3
+HANDLING_MAX_SPEED = 2.0             # m/s: M3 runs while the car moves at walking pace or less (the SPEED, not the standstill flag)
+HANDLING_SAME_S = 10.0               # M3 triggers within this long of the previous one are the SAME event (one handling is one event)
 PEER_SAME_DEG = 0.3                  # both pods show the same tilt change: the comma moved
 HEADING_AGREE_DEG = 20.0             # A1 against A2 for sideConfirmed
 COMMA_LANE_MAX_AGE_S = 0.5
@@ -85,6 +87,8 @@ class PodCalibrator:
     self.applied_side, self.applied_known = None, False
     self.moved_log = []                            # (t, trigger) of every "moved" event: M1 / M2 / M3 only (kept across resets)
     self.tilt_log_max = 0.0                        # largest A3 tilt change seen (published as tiltMaxDeg)
+    self.handling_max_deg = 0.0                    # largest 2 s integral of the pod-over-comma rotation seen (published as handlingMaxDeg)
+    self.m3_last_t = -1e9
     self._full_reset()
 
   # ================================================================== state
@@ -372,16 +376,30 @@ class PodCalibrator:
       self._on_heading_bin(hb, b.t)
 
   def _handling(self, b):
-    """M3 (design 7.3): at standstill the pod's gyro, integrated against the comma's, turns by more than 5 deg within 2 s: the pod is being
-    handled (a door slam is a shock of under 0.5 deg).  Rotation-invariant: only the excess of the pod's rate NORM over the comma's counts"""
-    if not self.connected or not self.standstill or self.v > MOVING_SPEED:
+    """M3 (design 7.3): while the car moves at 2.0 m/s or less the pod's gyro, integrated against the comma's, turns by more than 5 deg within
+    2 s: the pod is being handled (a door slam is a shock of under 0.5 deg).  Rotation-invariant: only the excess of the pod's rate NORM over
+    the comma's counts.  One handling is one event: a trigger within 10 s of the previous one drops what was learned in between without a
+    new event"""
+    if not self.connected or self.v > HANDLING_MAX_SPEED:
       self.handling.clear()
       return
     self.handling.append((b.t, max(0.0, float(np.linalg.norm(b.g_b)) - float(np.linalg.norm(b.g_w))) * BIN_S))
     while self.handling and b.t - self.handling[0][0] > HANDLING_WINDOW_S:
       self.handling.popleft()
-    if sum(x for _, x in self.handling) > HANDLING_MOVED_DEG * D:
+    tot = sum(x for _, x in self.handling)
+    if len(self.handling) >= 10:
+      self.handling_max_deg = max(self.handling_max_deg, tot / D)
+    if tot > HANDLING_MOVED_DEG * D:
       self.handling.clear()
+      if b.t - self.m3_last_t <= HANDLING_SAME_S:
+        self.m3_last_t = b.t
+        mevents = self.fusion.mount_events
+        self._relearn(False)                              # the same handling: what was learned meanwhile is dropped, nothing is counted
+        self.fusion.mount_events = mevents
+        self.tilt.ref = None
+        self.est_dirty = True
+        return
+      self.m3_last_t = b.t
       self._moved(b.t, "M3")
 
   def _lever(self):
