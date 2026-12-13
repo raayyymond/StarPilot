@@ -25,7 +25,8 @@ import numpy as np
 
 from . import budget, frames, lane_direction as ld, mount, rot, side as sd
 from .fusion import NEED, Fusion
-from .imu_align import A1_MIN_SPEED, A2_CLOSE, COMMA_POS_V, Aligner, Gravity, GyroBlock, HeadingBinner, HeadingBlock, TiltTracker, wrap
+from .imu_align import (A1_MIN_SPEED, A2_CLOSE, COMMA_POS_V, A1Gate, Aligner, Gravity, GravityRoll, GyroBlock, HeadingBinner, HeadingBlock,
+                        TiltTracker, wrap)
 from .lens import Lens
 from .msg import MOUNT_FULL, MOUNT_INVALID, MOUNT_REDUCED, Camera, Pod, Reason, Req, Requirement, SideSource, Source, Status
 from .store import PodRecord
@@ -47,6 +48,7 @@ CLOCK_AHEAD_S, CLOCK_BACK_S = 2.0, 5.0
 MAX_SPEED, MAX_STEER_DEG = 100.0, 2000.0         # m/s, deg: beyond this a carState value is garbage
 MAX_ACCEL, MAX_GYRO = 200.0, 35.0                # m/s^2, rad/s
 ROLE_MISMATCH_FRAMES, ROLE_OK_FRAMES, APPLIED_WAIT_S = 100, 40, 10.0
+G_MIN_SPEED = 6.7                                # m/s: the gravity roll only above this (design 3.4)
 
 WAITING_REASON = {Req.headingEvents: Reason.needAcceleration, Req.rotation: Reason.needTurns, Req.commaReady: Reason.commaNotCalibrated}
 GATE_REASONS = {"speed", "curvature", "vertical", "blinker", "heading", "spacing", "block_geometry", "block_residual"}
@@ -80,7 +82,8 @@ class PodCalibrator:
     self.fusion = Fusion(design_lens=self.factory_source == "design")
     self.gyro_block, self.heading_block, self.hbinner = GyroBlock(), HeadingBlock(), HeadingBinner()
     self.tilt, self.gravity = TiltTracker(), Gravity()
-    self.decider, self.check = sd.SideDecider(), sd.SideCheck()
+    self.decider, self.check, self.lever = sd.SideDecider(), sd.SideCheck(), sd.LeverFit()
+    self.a1_gate, self.gravity_roll = A1Gate(), GravityRoll()
     self.acc = {r: ld.LaneAccumulator(self.lens) for r in (frames.ROLE_FORWARD, frames.ROLE_REAR)}
     self.bands = {r: mount.BandState() for r in self.acc}
     self.steer = {r: mount.WindowSteer() for r in self.acc}
@@ -127,7 +130,8 @@ class PodCalibrator:
     self.connected = True
     self.al = Aligner(self.body_from_imu)
     self.gyro_block, self.heading_block, self.hbinner = GyroBlock(), HeadingBlock(), HeadingBinner()
-    self.decider, self.check = sd.SideDecider(), sd.SideCheck()
+    self.decider, self.check, self.lever = sd.SideDecider(), sd.SideCheck(), sd.LeverFit()
+    self.a1_gate = A1Gate()
     self.side_confirmed = False
     self.tilt.win = []
     self.psi_a1 = None
@@ -299,12 +303,14 @@ class PodCalibrator:
       if not self.gyro_block.add(b.g_b, b.g_w):
         self._count("a1Dropped")
       elif self.gyro_block.ready:
-        r, observed = self.gyro_block.solve()
+        r, observed, residual = self.gyro_block.solve()
         self.gyro_block = GyroBlock()
-        if observed:
-          self._block_result(self.fusion.add_a1(r), "a1")
-        else:
+        if not observed:
           self._count("a1Unobserved")
+        elif not self.a1_gate.accept(residual):
+          self._count("a1Residual")                       # an episode: the pod-against-comma gyro mismatch is far above its norm
+        else:
+          self._block_result(self.fusion.add_a1(r), "a1")
     hb = self.hbinner.add(b, self.v)
     if hb is not None:
       self._on_heading_bin(hb, b.t)
@@ -315,14 +321,30 @@ class PodCalibrator:
     pos = self._position()[0]
     return np.array([pos[0] - COMMA_POS_V[0], s * abs(pos[1]) - COMMA_POS_V[1], pos[2] - COMMA_POS_V[2]])
 
+  def _lever_bin(self, hb):
+    """form 2 of the side check: one 0.5 s bin of the lever-arm fit, with the pod's rotation from the evidence so far (A1 / A2 blocks:
+    the pod's specific force is turned into V with it, so a half turn in either chain shows in the sign of r)"""
+    side = self.decider.side
+    if side is None or not self.connected:
+      return
+    est = self._estimate()
+    if est.r_wb is None or (est.source == "prelim" and self.fusion.a2.count < 1):
+      return
+    r_vw = self.r_vw
+    self.lever.add(r_vw @ hb.dw_w, r_vw @ hb.w_w, (r_vw @ est.r_wb) @ hb.a_b, r_vw @ hb.a_w)
+    self.lever.evaluate(side)
+
   def _on_heading_bin(self, hb, t):
     self.tilt.add_bin(hb, self._steady(t) and self.v * float(np.linalg.norm(hb.w_w)) < STEADY_LAT)
     self.gravity.add_bin(hb, self.r_vw)
     self._tilt_step(t)
+    if self.connected and self.v > G_MIN_SPEED and self._steady(t) and self.v * float(np.linalg.norm(hb.w_w)) < STEADY_LAT:
+      self.gravity_roll.add_bin(hb.a_b, self.v * 0.5)      # steady straight driving only, never at a standstill
     if self.v > MOVING_SPEED and self.connected:
       self.heading_block.add(hb)
     fit = self.heading_block.fit(self.r_vw, self._lever(), self.gravity.vectors())
     self.last_fit = fit
+    self._lever_bin(hb)
     if fit is None:
       return
     self.tilt_deg = fit.tilt_deg
@@ -514,7 +536,7 @@ class PodCalibrator:
 
   def _estimate(self):
     if self.est is None or self.est_dirty:
-      self.est = self.fusion.estimate(self.r_vw, self.last_fit.r_wb if self.last_fit is not None else None)
+      self.est = self.fusion.estimate(self.r_vw, self.last_fit.r_wb if self.last_fit is not None else None, self.gravity_roll.vector())
       self.est_dirty = False
       if self.fusion.a1.count >= NEED["a1"]:
         self.psi_a1 = rot.to_euler(self.r_vw @ rot.chordal_mean(self.fusion.a1.items))[2]
@@ -580,7 +602,8 @@ class PodCalibrator:
     invalid = set()
     if bad == Reason.upsideDown:
       invalid.add(Reason.upsideDown)
-    if self.check.contradicted_any:
+    contradicted = self.check.contradicted_any or self.lever.contradicted
+    if contradicted:
       invalid.add(Reason.sideContradicted)
     c = sd.conflict_reason(detected, self.peer_side, self.preference)
     if c is not None:
@@ -594,8 +617,8 @@ class PodCalibrator:
     if self.role_mismatch or not_applied:
       invalid.add(Reason.roleMismatch)
     a_agree = self.psi_a1 is not None and self.fusion.a2.count >= 1 and abs(wrap(self.psi_a1 - self._a2_yaw())) <= HEADING_AGREE_DEG * D
-    self.side_confirmed = sd.confirmation(detected, a_agree, self.check.passed, False, self.fresh_blocks, self.lines_seen_since_link,
-                                          est.vision_disagrees, self.check.contradicted_any, bad) and not invalid
+    self.side_confirmed = sd.confirmation(detected, a_agree, self.check.passed, self.lever.passed, self.fresh_blocks, self.lines_seen_since_link,
+                                          est.vision_disagrees, contradicted, bad) and not invalid
     if self.not_mounted or bad == Reason.notMounted:
       reasons.add(Reason.notMounted)
     reasons |= invalid
@@ -623,7 +646,8 @@ class PodCalibrator:
     reasons |= wanted_reasons
 
     # ---- requirements, progress, waiting
-    sc_have, sc_need = self.check.progress()
+    f1, f2 = self.check.progress(), self.lever.progress                        # the better of form 1 (samples) and form 2 (sigmas)
+    sc_have, sc_need = f1 if f1[0] / f1[1] >= f2[0] / f2[1] else f2
     reqs = [Requirement(Req.headingEvents, counts["a2"], NEED["a2"]), Requirement(Req.rotation, counts["a1"], NEED["a1"]),
             Requirement(Req.laneFront, counts["bf"], NEED["b"]), Requirement(Req.laneRear, counts["br"], NEED["b"]),
             Requirement(Req.sideCheck, sc_have, sc_need), Requirement(Req.commaReady, int(self.comma_ready), 1)]

@@ -23,10 +23,12 @@ from .imu_align import wrap
 D = math.pi / 180.0
 # ---- thresholds (deg unless said)
 A1_INNOV, A2_INNOV, B_INNOV = 4.0, 4.0, 0.5      # innovation tests; A1's 4 deg is PROVISIONAL (the design names 0.5 for lane, 4 for heading blocks)
-FLOOR = {"roll_a1": 0.9, "pitch_a1": 0.9, "yaw_a": 1.0, "pitch_b": 0.5, "yaw_b": 0.6, "prelim": 5.0, "design_lens": 1.0}
+FLOOR = {"roll_a1": 1.5, "roll_g": 1.25, "roll_fused": 1.0, "pitch_a1": 0.9, "yaw_a": 1.0, "pitch_b": 0.5, "yaw_b": 0.6, "prelim": 5.0,
+         "design_lens": 1.0}
+ROLL_SOURCES_DISAGREE_DEG = 3.0 * math.hypot(1.5, 1.25)       # |roll_A1 - roll_G| beyond this: `sourcesDisagree` (design 3.4: 5.9 deg)
 YAW_UNVERIFIED_DEG = 45.0
 VISION_DISAGREE_DEG = 12.0
-NEED = {"a1": 3, "a2": 2, "b": 6}
+NEED = {"a1": 2, "a2": 1, "b": 6}
 KEEP = {"a1": 20, "a2": 20, "b": 50}
 REMOUNT_B_NEED, REMOUNT_B_AGREE_DEG = 3, 1.0
 TIER_LOOSE = (2, 4.0)                            # (blocks, tolerance deg) -> sigma 4 deg
@@ -81,6 +83,8 @@ class Estimate:
   b_active: bool = False
   vision_disagrees: bool = False
   yaw_tier: str = ""
+  g_active: bool = False             # the gravity roll G is fused in
+  roll_disagree: bool = False        # A1 and G differ by more than 3 sigma
 
 
 class Fusion:
@@ -195,7 +199,9 @@ class Fusion:
       return rot.chordal_mean(self.a1.items), "a1"
     return None, "none"
 
-  def estimate(self, r_vw, prelim_wb=None):
+  def estimate(self, r_vw, prelim_wb=None, g_b=None):
+    """g_b: the pod's gravity direction in B from `GravityRoll.vector()` (None until it has its 10 blocks): roll is the inverse-variance
+    mean of A1 and G (design 3.4)"""
     est = Estimate()
     r_wb0, src = self._r_wb0()
     if r_wb0 is None:
@@ -210,7 +216,7 @@ class Fusion:
     if src == "a1" and self.a1.count >= NEED["a1"]:
       sc = rot.spread_rad(self.a1.items, r_wb0) / D
       k = sc / math.sqrt(self.a1.count)
-      roll, pitch, yaw = math.hypot(FLOOR["roll_a1"], k), math.hypot(FLOOR["pitch_a1"], k), math.hypot(FLOOR["yaw_a"], k)
+      roll, pitch, yaw = math.hypot(FLOOR["roll_a1"], k), math.hypot(FLOOR["pitch_a1"], k), math.hypot(FLOOR["yaw_a"], k)   # replaced in step 5
     elif src == "base":
       roll, pitch, _ = np.degrees(self.base["sigma"])
       yaw, est.yaw_tier = self._yaw_tier()
@@ -236,6 +242,18 @@ class Fusion:
         k = math.degrees(math.sqrt(np.mean(np.square(scat)))) / math.sqrt(2.0) / math.sqrt(max(nf + nr, 1))
         pitch, yaw = math.hypot(FLOOR["pitch_b"], k), math.hypot(FLOOR["yaw_b"], k)
         est.b_active, est.yaw_tier = True, "b"
+    if g_b is not None and src in ("a1", "base"):
+      gv = r_vb @ np.asarray(g_b, float)
+      beta = math.atan2(gv[1], gv[2])                       # roll still to be applied for the pod's gravity to read straight up in V
+      w_g = (1 / FLOOR["roll_g"] ** 2) / (1 / FLOOR["roll_a1"] ** 2 + 1 / FLOOR["roll_g"] ** 2)
+      if abs(beta) > ROLL_SOURCES_DISAGREE_DEG * D:
+        est.roll_disagree = True                            # A1 and G disagree beyond 3 sigma: sigma = the difference
+        roll = math.hypot(roll, abs(beta) / D)
+      else:
+        r_vb = rot.rot_x(w_g * beta) @ r_vb
+        scatter = math.sqrt(max(roll * roll - FLOOR["roll_a1"] ** 2, 0.0))        # the evidence term of A1's roll sigma
+        roll = math.hypot(FLOOR["roll_fused"], scatter)                          # 1.0 deg floor once G is in
+      est.g_active = True
     if self.design_lens:
       pitch, yaw = max(pitch, FLOOR["design_lens"]), max(yaw, FLOOR["design_lens"])
     est.r_vb, est.sigma = r_vb, np.array([roll, pitch, yaw]) * D

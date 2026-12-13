@@ -179,3 +179,103 @@ class SideCheck:
   def wants_wander(self):
     """enough samples but too little lateral movement of the comma's line"""
     return len(self.samples) >= CHECK_NEED and self.excursion < CHECK_MIN_DIFF_RMS_M and not self.confirmed
+
+
+LEVER_MIN_BINS = 60
+LEVER_MIN_M = 0.3
+LEVER_MIN_Z = 6.0
+LEVER_RING = 480                      # 0.5 s bins: a horizon of 4 minutes
+LEVER_MAX_RESIDUAL = 6.0              # m/s^2: a bin whose specific-force difference is beyond this is a handling shock, not a lever arm
+LEVER_UNLATCH_Z = 3.0
+
+
+def _skew(v):
+  return np.array([[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]])
+
+
+class LeverFit:
+  """Form 2 of the side check (design 6.4): the SIGN of the IMU lever arm.  Pod minus comma specific force, both in V, is
+  dw x r + w x (w x r) + offset, linear in r = pod position minus comma position in V; the 6 unknowns (r, offset) are fitted over 0.5 s
+  bins with running normal equations (decayed, bounded).  A pod on the front side panel is AHEAD of the windshield (r_x about +1.3 m)
+  and on its own side (r_y about +-0.9 m): a half turn in the comma chain turns r_x negative, a half turn in the pod chain gives r_y the
+  wrong sign, so one of the two always shows.  Only the sign is used; the size is biased low (noisy angular acceleration)."""
+
+  def __init__(self):
+    self.reset()
+
+  def reset(self):
+    self.ring = deque(maxlen=LEVER_RING)          # (A (3x6), y (3)) of the last 4 minutes: bounded
+    self.bins = 0
+    self.passed = self.contradicted = False
+    self.z = (0.0, 0.0)
+
+  def add(self, dw_v, w_v, f_pod_v, f_comma_v):
+    """one 0.5 s bin: angular acceleration and rate (V, rad/s^2, rad/s), specific forces of the pod and of the comma in V (m/s^2)"""
+    args = [np.asarray(a, float) for a in (dw_v, w_v, f_pod_v, f_comma_v)]
+    if any(a.shape != (3,) or not np.isfinite(a).all() for a in args):
+      return False
+    dw, w, fp, fc = args
+    y = fp - fc
+    if float(np.linalg.norm(y)) > LEVER_MAX_RESIDUAL:
+      return False
+    m = _skew(dw) + _skew(w) @ _skew(w)
+    self.ring.append((np.hstack([m, np.eye(3)]), y))
+    self.bins += 1
+    return True
+
+  def solve(self):
+    """-> (r (3,), sigma_r (3,)) or None.  Huber IRLS over the ring (scale 1.48 MAD of the residuals, k = 1.5 scale): the spikes of
+    a single bin (a kerb, a door) must not set the formal sigma"""
+    if self.bins < LEVER_MIN_BINS or len(self.ring) < LEVER_MIN_BINS:
+      return None
+    a = np.concatenate([r[0] for r in self.ring])
+    y = np.concatenate([r[1] for r in self.ring])
+    w = np.ones(len(y))
+    for _ in range(4):
+      n = a.T @ (a * w[:, None]) + 1e-9 * np.eye(6)
+      try:
+        x = np.linalg.solve(n, a.T @ (w * y))
+      except np.linalg.LinAlgError:
+        return None
+      res = y - a @ x
+      scale = max(1.48 * float(np.median(np.abs(res - np.median(res)))), 0.02)
+      w = np.minimum(1.0, 1.5 * scale / np.maximum(np.abs(res), 1e-9))
+    n = a.T @ (a * w[:, None]) + 1e-9 * np.eye(6)
+    try:
+      cov = np.linalg.inv(n)
+    except np.linalg.LinAlgError:
+      return None
+    var = max(float(np.sum(w * res * res)) / max(float(w.sum()) - 6.0, 1.0), 1e-6)
+    return x[:3], np.sqrt(np.maximum(np.diag(cov)[:3] * var, 1e-12))
+
+  def result(self):
+    """(r_x, r_y, sigma_x, sigma_y, bins) for inspection; zeros without a solution"""
+    s = self.solve()
+    if s is None:
+      return 0.0, 0.0, math.inf, math.inf, self.bins
+    return float(s[0][0]), float(s[0][1]), float(s[1][0]), float(s[1][1]), self.bins
+
+  def evaluate(self, side):
+    """updates `passed` / `contradicted` for the decided side ('left' / 'right'); -> (z_forward, z_lateral) in formal sigmas, the
+    lateral one signed positive when r_y is on the decided side"""
+    s = self.solve()
+    if s is None or side not in frames.SIDES:
+      self.z = (0.0, 0.0)
+      return self.z
+    (rx, ry, _), (sx, sy, _) = s
+    sgn = 1.0 if side == frames.LEFT else -1.0
+    zx, zy = rx / sx, sgn * ry / sy
+    self.z = (zx, zy)
+    if (rx <= -LEVER_MIN_M and zx <= -LEVER_MIN_Z) or (sgn * ry <= -LEVER_MIN_M and zy <= -LEVER_MIN_Z):
+      self.contradicted = True
+    ok = rx >= LEVER_MIN_M and zx >= LEVER_MIN_Z and sgn * ry >= LEVER_MIN_M and zy >= LEVER_MIN_Z
+    if ok:
+      self.passed = True
+    elif self.passed and (zx <= -LEVER_UNLATCH_Z or zy <= -LEVER_UNLATCH_Z):
+      self.passed = False
+    return zx, zy
+
+  @property
+  def progress(self):
+    """(have, need) in formal sigmas of the weaker of the two components, right sign only (design 7.2: of 6)"""
+    return int(max(0.0, min(LEVER_MIN_Z, min(self.z)))), int(LEVER_MIN_Z)

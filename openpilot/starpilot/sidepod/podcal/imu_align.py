@@ -3,15 +3,16 @@ accelerometer vectors are the same physical vectors seen in two frames.  Everyth
 frames.py) so that the comma's own calibration (`rpyCalib`) can change without invalidating stored blocks; the conversion to the
 vehicle frame is R_VW = frames.vehicle_from_device(rpyCalib) at the moment of use.  R_WB takes pod body B to W.
 
-  A1  gyro vectors, centred, Kabsch over a block of 0.1 s bins: the full rotation.  Closes at 2 (rad/s)^2 s of rotation energy
-      (design 7.1); on a road without turns the block would never close, so it also closes after 120 s of driving with at least
-      0.02 (rad/s)^2 s of energy (the design's "or 2 minutes of bumps"), provided the off-axis rates observe the heading.
+  A1  gyro vectors, centred, Kabsch over a MINI-BLOCK of 0.1 s bins (20 s, or 10 s at a rotation energy of 0.1 (rad/s)^2 s): the full
+      rotation.  A block whose fit residual exceeds 3x the running median is dropped (`A1Gate`); design 7.1.
+  G   the pod's own gravity in steady straight driving: roll against gravity (`GravityRoll`, design 3.4).
   A2  accelerometer vectors, centred, 0.5 s bins: the heading about the vertical over 360 deg.  The lever arm term with the PRIOR
       position is subtracted; bins with an angular acceleration above 1 rad/s^2 are dropped.
   A3  accelerometer means: the CHANGE of the pod's tilt against the comma's (never an absolute tilt).
 
 Garbage (NaN, wrong shape, time going backwards) is rejected and counted in `counters`.
 """
+from collections import deque
 from dataclasses import dataclass
 import math
 
@@ -21,8 +22,11 @@ from . import frames, rot
 
 BIN_S = 0.1
 MIN_SAMPLES_PER_BIN = 3
-A1_ENERGY = 2.0                    # (rad/s)^2 s
-A1_MAX_AGE_S, A1_MIN_ENERGY = 120.0, 0.02
+A1_MINI_S = 20.0                   # s: a mini-block
+A1_EARLY_ENERGY = 0.1              # (rad/s)^2 s: closes early (after 10 s) at this rotation energy
+A1_FIRST_RESIDUAL = math.radians(0.5)    # rad/s: residual limit of the first three blocks
+A1_RESIDUAL_FACTOR = 3.0
+A1_RESIDUAL_FLOOR = math.radians(0.12)   # rad/s: the limit never goes below this (a very quiet median would reject normal blocks)
 A1_MIN_BINS = 100
 A1_MIN_OFFAXIS_RATE = math.radians(0.25)     # rad/s rms: the second singular value must carry this much (observability of the heading)
 A1_MAX_BINS = 3600
@@ -151,6 +155,10 @@ class Aligner:
 
 # ---------------------------------------------------------------------------------------------------- A1
 class GyroBlock:
+  """A1 MINI-BLOCK (design 7.1): 0.1 s bins of any driving above 1 m/s, centred, Kabsch fit.  Closes after 20 s of bins, or earlier once
+  its rotation energy reaches 0.1 (rad/s)^2 s after 10 s.  Energy is NOT the quality measure (short episodes carry most of it): the
+  fit residual is, see `A1Gate`."""
+
   def __init__(self):
     self.b, self.w, self.energy = [], [], 0.0
 
@@ -159,20 +167,79 @@ class GyroBlock:
     self.w.append(g_w)
     self.energy += float(g_w @ g_w) * BIN_S
     if len(self.b) > A1_MAX_BINS:
-      self.b, self.w, self.energy = [], [], 0.0      # never closed in 6 minutes of driving: start over (counted by the caller)
+      self.b, self.w, self.energy = [], [], 0.0      # never closed (a stuck clock): start over, counted by the caller
       return False
     return True
 
   @property
   def ready(self):
     n = len(self.b)
-    return n >= A1_MIN_BINS and (self.energy >= A1_ENERGY or (n * BIN_S >= A1_MAX_AGE_S and self.energy >= A1_MIN_ENERGY))
+    return n >= A1_MIN_BINS and (n * BIN_S >= A1_MINI_S or self.energy >= A1_EARLY_ENERGY)
 
   def solve(self):
-    """-> (R_WB, observed) ; observed False when the off-axis rates do not carry the heading"""
+    """-> (R_WB, observed, residual rad/s) ; observed False when the off-axis rates do not carry the heading; residual = rms of the
+    centred pod-against-comma gyro mismatch after the fit"""
     b, w = np.array(self.b), np.array(self.w)
-    r, s = rot.kabsch(w - w.mean(0), b - b.mean(0))
-    return r, s[1] / len(b) >= A1_MIN_OFFAXIS_RATE ** 2
+    bc, wc = b - b.mean(0), w - w.mean(0)
+    r, s = rot.kabsch(wc, bc)
+    resid = float(np.sqrt(np.mean(np.sum((wc - bc @ r.T) ** 2, axis=1))))
+    return r, s[1] / len(b) >= A1_MIN_OFFAXIS_RATE ** 2, resid
+
+
+class A1Gate:
+  """the residual gate of design 7.1: a mini-block is dropped when its fit residual exceeds 3x the running median residual of the blocks
+  accepted so far; the first three blocks are held to 0.5 deg/s.  (Episodes whose residual is 8-60x the normal 0.11-0.18 deg/s carry
+  most of the energy and the worst geometry: every one of them is rejected here.)"""
+
+  def __init__(self):
+    self.res = deque(maxlen=20)
+
+  def accept(self, residual):
+    if not math.isfinite(residual):
+      return False
+    limit = A1_FIRST_RESIDUAL if len(self.res) < 3 else A1_RESIDUAL_FACTOR * float(np.median(self.res))
+    if residual > max(limit, A1_RESIDUAL_FLOOR):
+      return False
+    self.res.append(residual)
+    return True
+
+
+class GravityRoll:
+  """G (design 3.4): the pod's own gravity in steady straight driving (the caller applies A3's gates and vEgo > 6.7 m/s, never at a
+  standstill).  Blocks of 30 s (60 bins of 0.5 s), each the component-wise median of the unit vectors; `vector()` is the median of the
+  blocks once there are 10 spread over at least 2 km of driving.  The vector is in B: the facade turns it into a roll about V x with
+  the CURRENT rotation, so a later change of A1 changes the roll it implies, not the data."""
+  BLOCK_BINS, NEED, MIN_M, KEEP = 60, 10, 2000.0, 40
+
+  def __init__(self):
+    self.cur, self.blocks = [], deque(maxlen=self.KEEP)
+    self.odo, self.odo_first = 0.0, None
+
+  def reset(self):
+    self.__init__()
+
+  def add_bin(self, a_b, metres):
+    """a_b: the pod's mean specific force in B of a qualifying 0.5 s bin; metres: distance driven during it"""
+    a = np.asarray(a_b, float)
+    n = float(np.linalg.norm(a))
+    if not (np.isfinite(a).all() and 5.0 < n < 15.0):
+      return
+    if self.odo_first is None:
+      self.odo_first = self.odo
+    self.odo += metres
+    self.cur.append(a / n)
+    if len(self.cur) >= self.BLOCK_BINS:
+      self.blocks.append((np.median(np.array(self.cur), axis=0), self.odo))
+      self.cur = []
+
+  @property
+  def count(self):
+    return len(self.blocks)
+
+  def vector(self):
+    if len(self.blocks) < self.NEED or self.odo - self.odo_first < self.MIN_M:
+      return None
+    return rot.unit(np.median(np.array([b[0] for b in self.blocks]), axis=0))
 
 
 # ---------------------------------------------------------------------------------------------------- A2
