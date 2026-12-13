@@ -183,6 +183,12 @@ MUTATIONS = [
   M("X29", "podlogd records every serial podLinkState names (no format check)",
     [("starpilot/sidepod/podlog/podlogd.py", "s not in self.serials and pod_isolation.is_pod_serial(s)]", "s not in self.serials and \"\\n\" not in s]")],
     [S + "test_podlog_robust.py::test_known_serials_hold_only_values_in_the_serial_format"], design="review rpl4 item 1"),
+  M("X30", "a pod native name equals a stock manager process (loggerd)",
+    [("common/pod_isolation.py", "POD_EXE_NAMES = (\"podlinkd\",)", "POD_EXE_NAMES = (\"podlinkd\", \"loggerd\")")],
+    [ST + "::test_no_pod_native_process_name_equals_a_stock_process_name"], design="review rpl4 item 5"),
+  M("X31", "a pod native name equals a system process name (systemd-journald)",
+    [("common/pod_isolation.py", "POD_EXE_NAMES = (\"podlinkd\",)", "POD_EXE_NAMES = (\"podlinkd\", \"systemd-journald\")")],
+    [ST + "::test_no_pod_native_process_name_equals_a_stock_process_name"], design="review rpl4 item 5"),
 ]
 
 

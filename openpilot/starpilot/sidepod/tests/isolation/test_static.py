@@ -361,6 +361,71 @@ def test_native_names_are_derived_from_the_pod_tree_and_cover_every_built_artifa
   assert all(f'"{n}"' in header for n in declared)
 
 
+# Review rpl4 item 5. The no-environment rule (pod_isolation.pid_is_pod) hides a process whose command name equals a pod native name, so such a name
+# must never be the name of a stock process. Source of the third list: the process names that Ubuntu / systemd userspace and the comma's AGNOS image
+# (an Ubuntu-based image; stock units: systemd, NetworkManager, ModemManager, weston, adbd, chrony ...) show in `ps` on the device, written by hand
+# from those packages' standard daemon names (not read from a device: refresh it when a device is at hand). Kernel threads have no executable and
+# cannot collide with an exec name, but their names are listed too.
+SYSTEM_PROCESS_NAMES = (
+  "systemd", "systemd-journald", "systemd-udevd", "systemd-logind", "systemd-resolved", "systemd-networkd", "systemd-timesyncd", "systemd-tmpfiles",
+  "systemd-oomd", "dbus-daemon", "networkmanager", "modemmanager", "wpa_supplicant", "polkitd", "rsyslogd", "cron", "sshd", "ssh-agent", "agetty",
+  "login", "bash", "dash", "python", "python3", "adbd", "weston", "chronyd", "ntpd", "gpsd", "dnsmasq", "hostapd", "irqbalance", "udevd", "init",
+  "getty", "tmux", "screen", "sudo", "su", "busybox", "rkaiq_3a_server", "mmcqd", "kthreadd", "ksoftirqd", "kworker", "rcu_sched", "migration",
+  "watchdog", "kswapd0", "jbd2", "flush", "kdevtmpfs", "netns", "khugepaged", "kcompactd0", "ecryptfs-kthrea", "wlan", "usbhid-ups", "udisksd",
+  "avahi-daemon", "bluetoothd", "pulseaudio", "pipewire", "upowerd", "thermald", "lightdm", "Xorg", "xinit", "xhci_hcd", "dwc3-gadget")
+
+
+def stock_process_names() -> dict[str, str]:
+  """{lower-case name: where it comes from}: the manager's process list (names, module tails, native commands), every executable / shared library
+  binary of the stock tree (outside the pod package), and SYSTEM_PROCESS_NAMES."""
+  out: dict[str, str] = {n.lower(): "system process list" for n in SYSTEM_PROCESS_NAMES}
+  tree = ast.parse((OP / "system/manager/process_config.py").read_text())
+  for node in ast.walk(tree):
+    if not (isinstance(node, ast.Call) and getattr(node.func, "id", "").endswith("Process") and node.args):
+      continue
+    strings = [a.value for a in node.args if isinstance(a, ast.Constant) and isinstance(a.value, str)]
+    strings += [e.value for a in node.args if isinstance(a, ast.List) for e in a.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+    for s in strings:
+      for part in (s, s.rsplit(".", 1)[-1], os.path.basename(s)):
+        out.setdefault(part.lower(), "manager process_config.py")
+  skip = {".git", "node_modules", "__pycache__", "web", ".host_runtime"}
+  for base, dirs, files in os.walk(OP):
+    if Path(base) == POD:
+      dirs[:] = []
+      continue
+    dirs[:] = [d for d in dirs if d not in skip and Path(base, d) != POD]
+    for fn in files:
+      path = os.path.join(base, fn)
+      if fn.endswith((".so", ".a")) or (not fn.endswith((".py", ".sh", ".o", ".os")) and os.access(path, os.X_OK) and registry()._is_elf(path)):
+        stem = re.sub(r"\.(so|a)(\.[\d.]+)?$", "", fn).lower()
+        out.setdefault(stem, "stock tree binary " + rel(Path(path)))
+        out.setdefault(fn.lower(), "stock tree binary " + rel(Path(path)))
+  return out
+
+
+def native_name_collisions(names) -> dict[str, str]:
+  stock = stock_process_names()
+  return {n: stock[n.lower()] for n in names if n.lower() in stock}
+
+
+def test_no_pod_native_process_name_equals_a_stock_process_name():
+  """Review rpl4 item 5: the pod names (`native_names()` and the registry's executables) against the manager's process list, every binary of the stock
+  tree and a list of common system process names."""
+  iso = registry()
+  names = set(iso.native_names()) | set(iso.POD_EXE_NAMES)
+  assert {"podlinkd", "podtrack"} <= names
+  assert native_name_collisions(sorted(names)) == {}
+
+
+def test_the_name_collision_check_sees_each_kind_of_stock_name():
+  """Positive control: a pod name equal to a manager process, a stock binary or a system process is reported."""
+  hits = native_name_collisions(["loggerd", "camerad", "SystemD-Journald", "networkmanager", "podlinkd"])
+  assert set(hits) == {"loggerd", "camerad", "SystemD-Journald", "networkmanager"}, hits
+  assert "manager process_config.py" in hits["loggerd"] and hits["networkmanager"] == "system process list"
+  assert native_name_collisions(["bootlog", "liblogger"]) == {"bootlog": "stock tree binary system/loggerd/bootlog",
+                                                              "liblogger": "stock tree binary system/loggerd/liblogger.a"}
+
+
 # ------------------------------------------------------------------------------------------------------------------ T-BOUNDARY
 def test_boundary_call_returns_the_default_on_every_failure(monkeypatch):
   iso = registry()
