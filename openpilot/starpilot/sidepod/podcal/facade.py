@@ -32,7 +32,12 @@ from .msg import MOUNT_FULL, MOUNT_INVALID, MOUNT_REDUCED, Camera, Pod, Reason, 
 from .store import PodRecord
 
 D = math.pi / 180.0
-TILT_APPLY_DEG, TILT_EVENT_DEG, TILT_HOLD_S = 0.2, 0.5, 2.0
+TILT_APPLY_DEG, TILT_MOVED_DEG, TILT_HOLD_S = 0.2, 3.0, 2.0     # applied above 0.2 deg held 2 s; M2: above 3.0 deg held 2 s
+TILT_RETRACK_DEG = 1.0               # an applied tilt change above this re-creates the tracker without leaving `calibrated`
+LINK_TILT_MOVED_DEG = 1.0            # M1: tilt against the stored gravity after a link-up
+LINK_GAP_S = 3.0                     # M1: a link outage longer than this, or one that contained a standstill
+HEADING_MOVED_DEG = 3.0
+HANDLING_MOVED_DEG, HANDLING_WINDOW_S, BIN_S = 5.0, 2.0, 0.1       # M3
 PEER_SAME_DEG = 0.3                  # both pods show the same tilt change: the comma moved
 HEADING_AGREE_DEG = 20.0             # A1 against A2 for sideConfirmed
 COMMA_LANE_MAX_AGE_S = 0.5
@@ -72,6 +77,7 @@ class PodCalibrator:
     self.connected = True
     self.peer_side, self.peer_tilt = None, None
     self.mount_events_total = 0
+    self.down_t, self.down_standstill = None, False
     self.clock = None                              # newest step time: the library's clock
     self.applied_side, self.applied_known = None, False
     self._full_reset()
@@ -104,7 +110,10 @@ class PodCalibrator:
     self.last_fit, self.tilt_deg = None, 0.0
     self.psi_a1 = None
     self.est, self.est_dirty = None, True
-    self.tilt_since, self.tilt_max = None, 0.0
+    self.tilt_since, self.tilt_max, self.tilt_big_since, self.tilt_log_max = None, 0.0, None, 0.0
+    self.handling = deque(maxlen=40)                # (t, excess rotation of the pod over the comma, rad) per 0.1 s bin at standstill
+    self.moved_log = []                             # (t, trigger) of every "moved" event: M1 / M2 / M3 only
+    self.link_pending, self.prev_side, self.prev_side_event = False, None, False
     self.apply_tilt_now = False
     self.comma_moved = False
     self.recal, self.mount_changed, self.not_mounted = False, False, False
@@ -124,11 +133,25 @@ class PodCalibrator:
   def connect(self, t):
     """link-up: the pod is possibly re-mounted.  What was learned becomes the base of remount mode (tilt applied from gravity at
     once, side decided and confirmed again, yaw unverified until fresh evidence); a pod that learned nothing starts afresh."""
+    if not _finite(t):
+      self._count("garbage")
+      return
+    if self.down_t is None:                            # a link-up without a recorded link-down: no outage, the car's own state decides
+      outage, stood = 0.0, bool(self.standstill)
+    else:
+      outage, stood = t - self.down_t, self.down_standstill
+    if outage <= LINK_GAP_S and not stood and self._estimate().r_wb is not None:
+      self.connected, self.down_t = True, None         # a data gap in motion: a pod cannot be re-placed on a moving car; nothing resets
+      self._count("shortOutage")
+      return
     est = self._estimate()
     keep = est.r_wb is not None and est.source in ("a1", "base")
-    base_n = self.fusion.counts()
+    base_n = self.fusion.counts(stored=True)
     sig, tilt = est.sigma, self.tilt
     mevents = self.fusion.mount_events
+    self.prev_side, self.prev_side_event = (self.decider.side if keep else None), True
+    self.link_pending = bool(keep)
+    self.down_t, self.down_standstill = None, False
     self.connected = True
     self.al = Aligner(self.body_from_imu)
     self.gyro_block, self.heading_block, self.hbinner = GyroBlock(), HeadingBlock(), HeadingBinner()
@@ -154,6 +177,10 @@ class PodCalibrator:
     self.est_dirty = True
 
   def disconnect(self, t=None):
+    """link down.  The time and whether the car stood still are kept for the link-up rule of 7.3 (M1)"""
+    if self.connected:
+      self.down_t = float(t) if _finite(t) else (self.clock if self.clock is not None else 0.0)
+      self.down_standstill = bool(self.standstill)
     self.connected = False
 
   def set_peer(self, side=None, tilt_change_deg=None):
@@ -172,8 +199,11 @@ class PodCalibrator:
     self.override = None
 
   def set_factory(self, source, crc=0):
+    changed = self.factory_crc != crc and self._estimate().r_wb is not None
     self.factory_source, self.factory_crc = source, crc
     self.fusion.design_lens = source == "design"
+    if changed:                                         # another factory record: what was learned with the old one is void (M1)
+      self._moved(self.clock if self.clock is not None else 0.0, "M1factory")
 
   def set_height_suspect(self, flag):
     self.height_suspect = bool(flag)
@@ -226,6 +256,8 @@ class PodCalibrator:
     if not self._accept(t):
       return
     self.v, self.standstill, self.gear_forward, self.steer_deg = abs(float(v_ego)), bool(standstill), bool(gear_forward), float(steering_angle_deg)
+    if not self.connected and (self.standstill or self.v < MOVING_SPEED):
+      self.down_standstill = True                     # the car stood still during the outage: the pod could have been re-placed
     self.v_hist.append((t, self.v))
     if blinker:
       self.blinker_t = t
@@ -301,6 +333,7 @@ class PodCalibrator:
     gv = self.r_vw @ b.g_w
     self.yaw_rate = float(gv[2])
     self.pitch_rates.append(float(gv[1]))
+    self._handling(b)
     if self.v > A1_MIN_SPEED and self.connected:
       if not self.gyro_block.add(b.g_b, b.g_w):
         self._count("a1Dropped")
@@ -312,10 +345,23 @@ class PodCalibrator:
         elif not self.a1_gate.accept(residual):
           self._count("a1Residual")                       # an episode: the pod-against-comma gyro mismatch is far above its norm
         else:
-          self._block_result(self.fusion.add_a1(r), "a1")
+          self._block_result(self.fusion.add_a1(r, self.r_vw), "a1", b.t)
     hb = self.hbinner.add(b, self.v)
     if hb is not None:
       self._on_heading_bin(hb, b.t)
+
+  def _handling(self, b):
+    """M3 (design 7.3): at standstill the pod's gyro, integrated against the comma's, turns by more than 5 deg within 2 s: the pod is being
+    handled (a door slam is a shock of under 0.5 deg).  Rotation-invariant: only the excess of the pod's rate NORM over the comma's counts"""
+    if not self.connected or not self.standstill or self.v > MOVING_SPEED:
+      self.handling.clear()
+      return
+    self.handling.append((b.t, max(0.0, float(np.linalg.norm(b.g_b)) - float(np.linalg.norm(b.g_w))) * BIN_S))
+    while self.handling and b.t - self.handling[0][0] > HANDLING_WINDOW_S:
+      self.handling.popleft()
+    if sum(x for _, x in self.handling) > HANDLING_MOVED_DEG * D:
+      self.handling.clear()
+      self._moved(b.t, "M3")
 
   def _lever(self):
     """pod position minus comma position in V (prior; the y part only once the side is known)"""
@@ -361,7 +407,7 @@ class PodCalibrator:
         self.not_mounted = True
       else:
         self.not_mounted = False
-      self._block_result(self.fusion.add_a2(fit.r_wb, self.r_vw), "a2")
+      self._block_result(self.fusion.add_a2(fit.r_wb, self.r_vw), "a2", t)
 
   def _flip(self, psi):
     """both A1 and A2 put the heading in the other sector over a full block: everything for this pod resets, the side is re-decided"""
@@ -375,26 +421,49 @@ class PodCalibrator:
     self.recal = True
     self._count("sideFlips")
 
-  def _block_result(self, res, kind):
+  def _block_result(self, res, kind, t=0.0):
+    """what the fusion said about a block.  Only 'moved' (M1: fresh A1 heading 3 deg from the stored one) is an event; disagreement between
+    a source and its ring only inflates a sigma (fusion.estimate) and is counted here"""
     self.est_dirty = True
-    if res == "event":
-      if kind == "a2" and self.fusion.base is not None:
-        self.fusion.new_mount()
-      else:
-        est = self._estimate()
-        self.fusion.mount_event(est.r_wb, est.sigma)
-      self._after_mount_event()
-    elif res == "outlier":
-      self._count(kind + "Outlier")
+    if res == "moved":
+      self._moved(t, "M1heading")
+    elif res in ("outlier", "disagree", "recentre"):
+      self._count(kind + res.capitalize())
 
-  def _after_mount_event(self):
+  def _moved(self, t, kind):
+    """A "moved" event: exactly the physical triggers of design 7.3 - M1 (link-up with a change: 'M1heading' fresh A1 heading, 'M1tilt'
+    gravity, 'M1side', 'M1factory'), M2 (tilt > 3.0 deg held 2 s), M3 (handling at standstill).  Everything else never gets here.
+    `mount_changed` is set here and nowhere else; it clears when the status is calibrated again."""
+    est = self._estimate()
+    self.moved_log.append((float(t), kind))
+    self.fusion.mount_events += 1                       # the tracker is re-created (8.3)
+    if kind == "M1heading":
+      self.fusion.new_mount()                           # the fresh A1 blocks are the calibration
+    elif kind in ("M1side", "M1factory"):
+      self.fusion.reset()
+      self.tilt.ref = None
+    elif kind in ("M2", "M3"):
+      self.fusion.mount_event(est.r_wb, est.sigma)
+      self._redecide_side()
     self.mount_changed, self.recal = True, True
+    self.link_pending = False
     for a in self.acc.values():
       a.reset()
     for s in self.steer.values():
       s.pending_since = None
     self._event_flag = True
     self.est_dirty = True
+
+  def _redecide_side(self):
+    """a pod that was handled may have been put back on the other side: decide and confirm the side again"""
+    self.prev_side, self.prev_side_event = self.decider.side, False
+    self.decider, self.check, self.lever = sd.SideDecider(), sd.SideCheck(), sd.LeverFit()
+    self.heading_block, self.gyro_block, self.a1_gate = HeadingBlock(), GyroBlock(), A1Gate()
+    self.side_confirmed = False
+    self.psi_a1 = None
+    self.fresh_blocks, self.lines_seen_since_link = 0, False
+    self.rm_bad = self.rm_good = 0
+    self.role_mismatch = False
 
   # ------------------------------------------------------------------ A3
   def _tilt_step(self, t):
@@ -407,15 +476,27 @@ class PodCalibrator:
     if q is None:
       return
     ang = math.degrees(rot.angle(q))
+    link_moved = False
+    if self.link_pending:                              # the first tilt reading after a link-up with an outage: M1 when it shows > 1.0 deg
+      self.link_pending = False
+      link_moved = ang > LINK_TILT_MOVED_DEG
+    self.tilt_log_max = max(self.tilt_log_max, ang)         # published as tiltMaxDeg: must stay under 1.8 deg on every real drive
+    if ang > TILT_MOVED_DEG:                            # M2 needs it held 2 s
+      if self.tilt_big_since is None:
+        self.tilt_big_since = t
+    else:
+      self.tilt_big_since = None
     thresh = 0.05 if self.apply_tilt_now else TILT_APPLY_DEG
-    if ang <= thresh:
+    if ang <= thresh and not link_moved:
       self.tilt_since, self.tilt_max, self.comma_moved = None, 0.0, False
       return
     if self.tilt_since is None:
       self.tilt_since, self.tilt_max = t, 0.0
     self.tilt_max = max(self.tilt_max, ang)
-    if t - self.tilt_since < (0.0 if self.apply_tilt_now else TILT_HOLD_S):
+    if t - self.tilt_since < (0.0 if self.apply_tilt_now or link_moved else TILT_HOLD_S):
       return
+    if ang > TILT_MOVED_DEG and t - self.tilt_big_since < TILT_HOLD_S:
+      return                                           # above 3.0 deg: wait until it has been held 2 s (M2) before anything is applied
     v = (self.r_vw @ rot.to_rotvec(q))[:2]
     if self.peer_tilt is not None and math.degrees(float(np.linalg.norm(v))) > TILT_APPLY_DEG \
        and float(np.linalg.norm(np.degrees(v) - np.asarray(self.peer_tilt, float))) < PEER_SAME_DEG:
@@ -427,10 +508,14 @@ class PodCalibrator:
     self.fusion.apply_tilt(q)
     self.est_dirty = True
     self.apply_tilt_now, self.tilt_since = False, None
-    if self.tilt_max > TILT_EVENT_DEG:
-      est = self._estimate()
-      self.fusion.mount_event(est.r_wb, est.sigma)
-      self._after_mount_event()
+    big = self.tilt_big_since is not None and t - self.tilt_big_since >= TILT_HOLD_S
+    if big:                                             # M2
+      self.tilt_big_since = None
+      self._moved(t, "M2")
+    elif link_moved:                                    # M1 (gravity)
+      self._moved(t, "M1tilt")
+    elif self.tilt_max > TILT_RETRACK_DEG:              # applied above 1.0 deg: the tracker is re-created, the status stays
+      self.fusion.mount_events += 1
     est = self._estimate()
     if est.r_wb is not None:
       self.tilt.rebase(est.r_wb)
@@ -615,6 +700,15 @@ class PodCalibrator:
     """-> msg.Pod"""
     t = self._advance_clock(t)
     self._drain(t)
+    if self.prev_side is not None and self.decider.side is not None:         # the side was decided again after a link-up / a handling
+      was, self.prev_side = self.prev_side, None
+      if was != self.decider.side:
+        if self.prev_side_event:
+          self._moved(t, "M1side")                    # M1: another side
+        else:
+          self.fusion.reset()                         # already a moved event (M2 / M3): what was learned on the other side is void
+          self.tilt.ref = None
+          self._count("sideChangedAfterHandling")
     self.est_dirty = True
     est = self._estimate()
     detected = self.decider.side
@@ -675,7 +769,10 @@ class PodCalibrator:
     # ---- requirements, progress, waiting
     f1, f2 = self.check.progress(), self.lever.progress                        # the better of form 1 (samples) and form 2 (sigmas)
     sc_have, sc_need = f1 if f1[0] / f1[1] >= f2[0] / f2[1] else f2
-    reqs = [Requirement(Req.headingEvents, counts["a2"], NEED["a2"]), Requirement(Req.rotation, counts["a1"], NEED["a1"]),
+    rot_have = counts["a1"]
+    if est.source == "base" and est.yaw_tier in ("a2_4", "a2_2", "b"):          # remount mode: a tier of fresh evidence stands for the A1 blocks
+      rot_have = max(rot_have, NEED["a1"])
+    reqs = [Requirement(Req.headingEvents, counts["a2"], NEED["a2"]), Requirement(Req.rotation, rot_have, NEED["a1"]),
             Requirement(Req.laneFront, counts["bf"], NEED["b"]), Requirement(Req.laneRear, counts["br"], NEED["b"]),
             Requirement(Req.sideCheck, sc_have, sc_need), Requirement(Req.commaReady, int(self.comma_ready), 1)]
     waiting = [r.kind for r in reqs if r.have < r.need]
@@ -695,8 +792,10 @@ class PodCalibrator:
       reasons.add(Reason.unsynced)
     if self.comma_moved:
       reasons.add(Reason.commaNotCalibrated)
-    if self.mount_changed and self.recal:
+    if self.mount_changed:                          # set by M1-M3 only; cleared when the status is calibrated again
       reasons.add(Reason.mountChanged)
+    if est.sources_disagree:
+      reasons.add(Reason.sourcesDisagree)
 
     # ---- status
     yaw_ok = est.source != "base" or est.yaw_tier in ("a2_4", "a2_2", "b")
@@ -776,7 +875,7 @@ class PodCalibrator:
     if est.r_wb is None or est.source not in ("a1", "base") or self.tilt.ref is None:
       return None
     r_ref, g_ref, _, e_ref = self.tilt.ref
-    c = self.fusion.counts()
+    c = self.fusion.counts(stored=True)
     return PodRecord(self.serial, int(self.factory_crc), tuple(float(x) for x in g_ref), tuple(float(x) for x in e_ref),
                      tuple(float(x) for x in est.r_wb.ravel()), tuple(float(x) for x in est.sigma), c["a1"], c["a2"])
 

@@ -822,6 +822,22 @@ def true_roles_of_cameras(spec, pod):
   return [(c, role_true(spec.side, c.physical)) for c in pod.cameras]
 
 
+def steady_moments(scn, start=200.0, end=None, min_v=8.0, before_s=3.0, after_s=8.0, dv=0.2, max_yaw_rate=0.01):
+  """times in a drive at which the car has been steady (speed within dv, no turning) for before_s before and after_s after: where a
+  tilt change of the pod can be measured by A3 (design 7.3: steady driving or at rest).  -> [t, ...] spaced apart"""
+  w = World(scn)
+  end = scn.duration_s - after_s - 1.0 if end is None else end
+  out, last = [], -1e9
+  step = int(0.5 * BASE_HZ)
+  for i in range(int(start * BASE_HZ), int(end * BASE_HZ), step):
+    a, b = i - int(before_s * BASE_HZ), i + int(after_s * BASE_HZ)
+    seg = w.v[a:b]
+    if seg.min() >= min_v and np.ptp(seg) <= dv and np.abs(w.w[a:b, 2]).max() <= max_yaw_rate and w.t[i] - last >= after_s + before_s:
+      out.append(float(w.t[i]))
+      last = w.t[i]
+  return out
+
+
 def trace(res, serial, stride=4):
   """[(t, pod, attitude error deg (3), [(fore-aft, sideways) true error at each camera's published range])] every `stride` steps (4 Hz)"""
   sp = next(s for s in res.specs if s.serial == serial)
