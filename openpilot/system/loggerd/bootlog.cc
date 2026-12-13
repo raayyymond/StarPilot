@@ -17,6 +17,9 @@ static kj::Array<capnp::word> build_boot_log() {
 
   boot.setWallTimeNanos(nanos_since_epoch());
 
+  // SIDEPOD: the serials the pod side has seen (<pod root>/known_serials, written by podlogd) are pod lines in the text below
+  const auto pod_serials = pod_isolation::read_known_serials(util::getenv("POD_LOG_ROOT", Hardware::PC() ? Path::comma_home() + "/media/0/podlog" : std::string("/data/media/0/podlog")));
+
   std::string pstore = util::getenv("PSTORE_PATH", "/sys/fs/pstore");  // SIDEPOD: overridable so the real binary can be tested
   std::map<std::string, std::string> pstore_map = util::read_files_in_dir(pstore);
 
@@ -24,7 +27,7 @@ static kj::Array<capnp::word> build_boot_log() {
   auto lpstore = boot.initPstore().initEntries(pstore_map.size());
   for (auto& kv : pstore_map) {
     auto lentry = lpstore[i];
-    kv.second = pod_isolation::scrub(kv.second);  // SIDEPOD: comma connect gets stock information only
+    kv.second = pod_isolation::scrub(kv.second, pod_serials);  // SIDEPOD: comma connect gets stock information only
     lentry.setKey(kv.first);
     lentry.setValue(capnp::Data::Reader((const kj::byte*)kv.second.data(), kv.second.size()));
     i++;
@@ -42,11 +45,11 @@ static kj::Array<capnp::word> build_boot_log() {
 
     lentry.setKey(bootlog_commands[j]);
 
-    const std::string result = pod_isolation::scrub(util::check_output(bootlog_commands[j]));  // SIDEPOD
+    const std::string result = pod_isolation::scrub(util::check_output(bootlog_commands[j]), pod_serials);  // SIDEPOD
     lentry.setValue(capnp::Data::Reader((const kj::byte*)result.data(), result.size()));
   }
 
-  boot.setLaunchLog(pod_isolation::scrub(util::read_file("/tmp/launch_log")));  // SIDEPOD
+  boot.setLaunchLog(pod_isolation::scrub(util::read_file("/tmp/launch_log"), pod_serials));  // SIDEPOD
   return capnp::messageToFlatArray(msg);
 }
 

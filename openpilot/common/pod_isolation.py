@@ -132,6 +132,19 @@ def is_pod_usb(vendor_id=0, product_id=0, manufacturer="", product="") -> bool:
     return True
 
 
+def usb_string_forms() -> tuple[str, ...]:
+  """The registry's product / manufacturer strings in every form a kernel, udev or systemd line can carry them: as is, with the spaces turned
+  into underscores (`usb-Rockchip_pppilot_side_pod_<serial>-if00`) and into dashes; lower case (matching is case-insensitive). Derived, never hand-listed:
+  the C++ table gets this tuple."""
+  forms = []
+  for s in POD_USB_STRINGS:
+    s = s.lower()
+    for form in (s, s.replace(" ", "_"), s.replace(" ", "-")):
+      if form not in forms:
+        forms.append(form)
+  return tuple(forms)
+
+
 def is_pod_param(key) -> bool:
   try:
     return str(key).startswith(POD_PARAM_PREFIX)
@@ -317,7 +330,7 @@ inline constexpr const char *kEnv = "{POD_ENV}";
 inline constexpr const char *kParamPrefix = "{POD_PARAM_PREFIX}";
 inline constexpr const char *kLogIpcBase = "{POD_LOG_IPC_BASE}";
 inline constexpr UsbId kUsbIds[] = {{{ids}}};
-inline constexpr const char *kUsbStrings[] = {{{q(POD_USB_STRINGS)}}};
+inline constexpr const char *kUsbStrings[] = {{{q(usb_string_forms())}}};
 inline constexpr const char *kExeNames[] = {{{q(native_names(False))}}};
 inline constexpr const char *kPathTokens[] = {{{q(POD_PATH_TOKENS)}}};
 }}  // namespace pod_isolation_gen

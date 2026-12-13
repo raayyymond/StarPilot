@@ -55,8 +55,21 @@ every merge of upstream into the stock sink files: `python -m openpilot.starpilo
 - **Bootlog scrub, USB identity lines**: a line is dropped only on positive pod evidence for that device: a pod id pair or string, a port session
   that is open (from the pod's enumeration up to the port's disconnect, or up to the port's next enumeration: a `new ... USB device number` or
   `New USB device found` line), or an orphan `Product` / `Manufacturer` / `SerialNumber` run (a ring that starts inside an attach) in which some line
-  of the same port shows pod evidence. A stock device's orphan identity lines (the panda's) stay. Residual risk: a ring that starts with only the
-  pod's `Manufacturer` / `SerialNumber` lines and has lost its `Product` line cannot be attributed and stays (a pod serial may be readable then).
+  of the same port shows pod evidence. A stock device's orphan identity lines (the panda's) stay.
+- **Bootlog scrub, rules of the third check (2026-12-13)**:
+  (a) a port session (from the enumeration up to the port's disconnect or next enumeration) is a pod's when ANY line of that port inside it shows
+  pod evidence: the registry's id pair, a pod string, or a known serial. A pod recognised by its strings only (production ids not yet in the
+  table) loses the whole enumeration block, like one recognised by ids. (b) The pod's product / manufacturer strings are matched in every form
+  `pod_isolation.usb_string_forms()` derives from the registry (as is, spaces as underscores: `usb-Rockchip_pppilot_side_pod_<serial>-if00`,
+  spaces as dashes), case-insensitively; the C++ table is generated from it. (c) KNOWN SERIALS: podlogd writes every serial named by a
+  podLinkState message to `<pod root>/known_serials` (one per line, append-only, kept across restarts, written whether or not a grant exists);
+  bootlog reads it (`POD_LOG_ROOT`, else the pod root of the device / PC) and passes it to `scrub`: any line that contains a known serial
+  (6 characters or more, case-insensitive) is a pod line. A `Product` / `Manufacturer` / `SerialNumber` line with no enumeration earlier in the
+  text (a ring that starts inside an attach) is also dropped when an earlier line of the same port, back to the port's last disconnect or
+  enumeration, shows pod evidence. STATED RESIDUAL: a ring whose only pod line is a `SerialNumber:` (or `Manufacturer: Rockchip`) line of an
+  UNKNOWN serial, with no pod evidence on that port before or after it, is kept: the serial of a pod that never reached podLinkState on this
+  device (first power-up, a swapped pod, `known_serials` deleted) can then be readable in the bootlog of that one boot. Lines that the pod only
+  causes, with no identity (retries, port resets, a numpy segfault of `python3`), pass by design.
 - **modeld**: the hook is resolved once at initialisation (`pod_isolation.resolve`); an absent pod package is cached as absent. Measured on this PC,
   preference off, 5000 frames: before, first frame 150-190 ms (package present) and 76-88 us per frame (package absent); after, init 190-220 ms once
   outside the loop, first frame 0.03-0.05 ms, 0.3-0.5 us per frame (present) and 0.16-0.2 us (absent).

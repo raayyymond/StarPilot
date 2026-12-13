@@ -15,6 +15,7 @@ STOCK_CANARY = "STOCKCANARY_"                    # + channel, in every stock cha
 FORBIDDEN: tuple[tuple[str, bool], ...] = (
   *((s, False) for s in SERIALS),
   (POD_USB_STRING, False),
+  (POD_USB_STRING.replace(" ", "_"), False), (POD_USB_STRING.replace(" ", "-"), False),   # the udev / systemd forms (`usb-Rockchip_pppilot_side_pod_<serial>`), re-check 3
   ("idVendor=2207", False), ("idProduct=0020", False), ("2207:0020", False),
   ("podlinkd", False), ("podlogd", False), ("podtrackd", False), ("podcalibd", False), ("sidepod.supervisor", False),
   ("starpilot/sidepod", False), ("starpilot.sidepod", False), ("starpilot_sidepod", False), ("/podlog", False),

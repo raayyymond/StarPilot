@@ -31,8 +31,14 @@ def podscrub():
   return str(hostbin.podscrub_binary())
 
 
-def run(binary: str, data: bytes) -> bytes:
-  return subprocess.run([binary], input=data, capture_output=True, check=True, timeout=20).stdout
+def run(binary: str, data: bytes, serials: list[str] | None = None, tmp=None) -> bytes:
+  """`serials`: the known pod serials, as the pod side records them in `<pod root>/known_serials` (one per line); the tool takes the pod root directory as argv[1]."""
+  args = [binary]
+  if serials is not None:
+    path = Path(tmp) / "known_serials"
+    path.write_text("".join(s + "\n" for s in serials))
+    args.append(str(path.parent))
+  return subprocess.run(args, input=data, capture_output=True, check=True, timeout=20).stdout
 
 
 @pytest.mark.parametrize("name", FILES)
@@ -83,6 +89,64 @@ def test_a_new_enumeration_of_a_port_ends_the_pod_session_there(podscrub):
   assert run(podscrub, pod + stock) == stock
   assert run(podscrub, pod + stock.split(b"\n", 1)[1]) == stock.split(b"\n", 1)[1]        # the stock device's own "new ... number" line was lost
   assert run(podscrub, stock + pod + stock) == stock + stock
+
+
+# ----------------------------------------------------------------------------------------------------------- re-check 3, item 4
+STRING_ONLY = (b"usb 1-1.2: new high-speed USB device number 4 using xhci-hcd\n"
+               b"usb 1-1.2: New USB device found, idVendor=1234, idProduct=5678, bcdDevice= 1.00\n"
+               b"usb 1-1.2: New USB device strings: Mfr=1, Product=2, SerialNumber=3\n"
+               b"usb 1-1.2: Product: pppilot side pod\n"
+               b"usb 1-1.2: Manufacturer: Rockchip\n"
+               b"usb 1-1.2: SerialNumber: PODSN7F3A91C2\n")
+
+
+def test_a_pod_recognised_by_its_strings_opens_a_session_like_one_recognised_by_ids(podscrub):
+  """(4a) The ids are not the registry's (a production gadget), only the Product string is: the whole enumeration block of the port goes."""
+  stock = b"usb 1-1.4: new full-speed USB device number 9 using xhci-hcd\nstock line\n"
+  out = run(podscrub, STRING_ONLY + stock)
+  assert out == stock, out.decode()
+  assert find_tokens({"x": out}, FORBIDDEN) == []
+  # and the same block with the registry's ids is dropped the same way
+  with_ids = STRING_ONLY.replace(b"idVendor=1234, idProduct=5678", b"idVendor=2207, idProduct=0020")
+  assert run(podscrub, with_ids + stock) == stock
+
+
+def test_underscore_dash_and_lower_case_forms_of_the_pod_strings_are_pod_lines(podscrub):
+  """(4b) The udev form `usb-Rockchip_pppilot_side_pod_<serial>-if00` and its dash form; the forms are derived from the registry."""
+  keep = b"Found device /dev/serial/by-id/usb-comma_ai_panda_4a0036-if00\n"
+  for pod in (b"systemd[1]: Found device /dev/serial/by-id/usb-Rockchip_pppilot_side_pod_PODSN7F3A91C2-if00\n",
+              b"systemd[1]: Found device /dev/disk/by-id/usb-Rockchip_PPPilot_Side_Pod-0:0\n",
+              b"udev: pppilot-side-pod ttyACM0\n"):
+    assert run(podscrub, pod + keep) == keep, pod
+
+
+def test_a_serial_line_with_a_known_pod_serial_is_dropped_and_residual_is_unchanged_without_it(podscrub, tmp_path):
+  """(4c) The pod side records the serials it has seen; a `SerialNumber:` line (or any line) that carries one is a pod line."""
+  only_serial = b"usb 1-1.2: Manufacturer: Rockchip\nusb 1-1.2: SerialNumber: PODSN7F3A91C2\nstock line\n"
+  panda = b"usb 1-1.3: Manufacturer: comma.ai\nusb 1-1.3: SerialNumber: 4a0036000c51303136383232\n"
+  known = ["podsn7f3a91c2", "PODSN11D0E5B8"]
+  assert run(podscrub, only_serial + panda, known, tmp_path) == b"stock line\n" + panda
+  # the stated residual: nothing identifies the pod in this ring and the serial is not known: the lines stay
+  assert run(podscrub, only_serial + panda) == only_serial + panda
+  assert run(podscrub, only_serial + panda, [], tmp_path) == only_serial + panda
+  # a known serial anywhere in a line
+  anywhere = b"udisksd[5]: unrelated PODSN11D0E5B8 appears\n"
+  assert run(podscrub, anywhere + panda, known, tmp_path) == panda
+  # a list that names other serials changes nothing
+  assert run(podscrub, only_serial, ["x"], tmp_path) == only_serial
+
+
+def test_a_serial_line_that_follows_pod_evidence_on_its_port_is_dropped_without_a_known_serial(podscrub):
+  """(4c) Orphan lines of a ring that starts inside the pod's attach: evidence earlier on the same port, serial unknown."""
+  text = (b"usb 1-1.2: usbfs: process 4321 (podlinkd) did not claim interface 0 before use\n"
+          b"usb 1-1.2: SerialNumber: UNKNOWNSN123\n"
+          b"usb 1-1.3: SerialNumber: 4a0036000c51303136383232\n")
+  assert run(podscrub, text) == b"usb 1-1.3: SerialNumber: 4a0036000c51303136383232\n"
+  # evidence on another port does not count; a disconnect of the port ends the evidence
+  other = b"usb 1-1.2: usbfs: process 4321 (podlinkd) did not claim interface 0 before use\nusb 1-1.3: SerialNumber: S3\n"
+  assert run(podscrub, other) == b"usb 1-1.3: SerialNumber: S3\n"
+  ended = b"usb 1-1.2: usbfs: process 4321 (podlinkd) did not claim interface 0 before use\nusb 1-1.2: USB disconnect, device number 3\nusb 1-1.2: SerialNumber: S3\n"
+  assert run(podscrub, ended) == b"usb 1-1.2: USB disconnect, device number 3\nusb 1-1.2: SerialNumber: S3\n"
 
 
 def test_an_orphan_identity_run_is_dropped_only_with_pod_evidence_on_its_port(podscrub):

@@ -26,6 +26,7 @@ LOG_RE = re.compile(r"podlog(?:\.(\d+))?\.zst\Z")
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 META_NAME = "segment.json"
 GRANT_NAME = ".grant"
+KNOWN_SERIALS_NAME = "known_serials"   # every pod serial podLinkState has named, one per line (the bootlog scrub treats them as pod lines)
 DEFAULT_CAP_BYTES = 16 * 2**30     # Q is min(this, 10 % of the filesystem)
 GUARANTEED_BYTES = 2 * 2**30       # G: the only amount of stock retention the pods may ever cost
 MARGIN_BYTES = 2**30               # above the stock floor
@@ -140,6 +141,11 @@ class PodLog:
     self.offroad_label = time.strftime("%Y%m%d-%H%M%S", time.gmtime(self.wall()))   # the UTC time of this start
     self.offroad_n, self.offroad_since = -1, -1e9
     os.makedirs(self.root, exist_ok=True)
+    try:
+      with open(os.path.join(self.root, KNOWN_SERIALS_NAME)) as f:
+        self.serials = [ln.strip() for ln in f if ln.strip()]
+    except OSError:
+      self.serials = []
 
   @property
   def paused(self) -> bool:                       # kept for callers: "no write is granted"
@@ -221,10 +227,29 @@ class PodLog:
     self.buf.append(raw)
     self.written += 1
 
+  def note_serials(self, raw: bytes):
+    """Persist the serial of every pod in a podLinkState message in `<pod root>/known_serials` (one per line, never removed): the bootlog scrub
+    reads it (a serial is a pod line wherever the kernel prints it). Independent of the grant and of the route; never raises."""
+    try:
+      from openpilot.cereal import log
+      with log.Event.from_bytes(raw) as ev:
+        found = [str(p.serial) for p in ev.podLinkState.pods if str(p.serial)]
+      new = [s for s in found if s not in self.serials and "\n" not in s]
+      if new:
+        self.serials.extend(dict.fromkeys(new))
+        tmp = os.path.join(self.root, KNOWN_SERIALS_NAME + ".tmp")
+        with open(tmp, "w") as f:
+          f.write("".join(s + "\n" for s in self.serials))
+        os.replace(tmp, os.path.join(self.root, KNOWN_SERIALS_NAME))
+    except Exception:
+      pass
+
   def drain(self):
     for name, sock in zip(self.services, self.socks or (), strict=False):
       offroad_only = self.offroad and name not in OFFROAD_SERVICES       # offroad: the low-rate services only
       while (raw := sock.receive(non_blocking=True)) is not None:
+        if name == "podLinkState":
+          self.note_serials(bytes(raw))
         if not offroad_only:
           self.add(bytes(raw))
 

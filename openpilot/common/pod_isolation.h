@@ -3,6 +3,7 @@
 // (generated from common/pod_isolation.py). `scrub` is the bootlog text scrub; `is_pod_param` the initData key cut.
 #include <algorithm>
 #include <cctype>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -48,8 +49,9 @@ inline bool has_pod_id_pair(const std::string &low) {
 
 // Token rule: the line carries a pod identifier. The bare word "sidepod" is not one (it is also a branch name); "SidePod" is the Params prefix
 // and is compared case-sensitively.
-inline bool token_line(const std::string &line, const std::string &low) {
+inline bool token_line(const std::string &line, const std::string &low, const std::vector<std::string> &serials = {}) {
   if (line.find(pod_isolation_gen::kParamPrefix) != std::string::npos) return true;
+  for (const auto &s : serials) if (low.find(s) != std::string::npos) return true;   // a serial the pod side has seen (lower case, >= 6 characters)
   if (has_pod_id_pair(low)) return true;
   for (const char *s : pod_isolation_gen::kUsbStrings) if (low.find(lower(s)) != std::string::npos) return true;
   for (const char *s : pod_isolation_gen::kPathTokens) if (low.find(lower(s)) != std::string::npos) return true;
@@ -98,9 +100,29 @@ inline bool is_enumeration(const std::string &low) {
 
 }  // namespace detail
 
+// The serials the pod side has seen: `<pod root>/known_serials`, one per line (podlogd appends the serial of every podLinkState pod). Lower-cased;
+// lines under 6 characters are ignored (too short to be a token); a missing or unreadable file is an empty list.
+inline std::vector<std::string> read_known_serials(const std::string &pod_root) {
+  std::vector<std::string> out;
+  try {
+    std::ifstream f(pod_root + "/known_serials");
+    for (std::string line; std::getline(f, line);) {
+      while (!line.empty() && std::isspace((unsigned char)line.back())) line.pop_back();
+      size_t b = 0;
+      while (b < line.size() && std::isspace((unsigned char)line[b])) b++;
+      line = detail::lower(line.substr(b));
+      if (line.size() >= 6) out.push_back(line);
+    }
+  } catch (...) {
+    out.clear();
+  }
+  return out;
+}
+
 // Bootlog scrub (docs 4): token rule, port session rule, orphan identity rule. Lines keep their endings; text without pod content is returned
 // byte-identical. On an internal error the text is replaced by the fixed `[scrub error]` (privacy first, one field of one bootlog).
-inline std::string scrub(const std::string &text) {
+// `known_serials` (lower case, from read_known_serials): a line that contains one is a pod line.
+inline std::string scrub(const std::string &text, const std::vector<std::string> &known_serials = {}) {
   try {
     std::vector<std::string> lines, low;
     for (size_t pos = 0; pos < text.size();) {
@@ -112,19 +134,20 @@ inline std::string scrub(const std::string &text) {
     }
     const size_t n = lines.size();
     std::vector<bool> tok(n, false);
-    for (size_t i = 0; i < n; i++) tok[i] = detail::token_line(lines[i], low[i]);
+    for (size_t i = 0; i < n; i++) tok[i] = detail::token_line(lines[i], low[i], known_serials);
     std::vector<bool> drop = tok;
 
-    // port sessions: from the "new ... USB device number" line before a pod's "New USB device found" up to the next disconnect of that port, or to
+    // port sessions: from the "new ... USB device number" line before a "New USB device found" up to the next disconnect of that port, or to
     // the line before the port's next enumeration (a "new ... USB device number" or "New USB device found" line: whatever follows is another device,
-    // stock unless it shows pod evidence itself)
+    // stock unless it shows pod evidence itself). The session is a pod's when ANY line of the port inside it shows pod evidence (the id pair on the
+    // found line, or a pod string on the Product / Manufacturer line, or a known serial): a pod recognised by its strings only is a session too.
     for (size_t i = 0; i < n; i++) {
-      if (low[i].find("new usb device found") == std::string::npos || !detail::has_pod_id_pair(low[i])) continue;
+      if (low[i].find("new usb device found") == std::string::npos) continue;
       const std::string port = detail::port_of(low[i]);
       if (port.empty()) continue;
       size_t start = i;
       for (size_t j = i; j-- > 0;) {
-        if (detail::names_port(low[j], port) && low[j].find("usb disconnect") != std::string::npos) break;
+        if (detail::names_port(low[j], port) && (low[j].find("usb disconnect") != std::string::npos || low[j].find("new usb device found") != std::string::npos)) break;
         if (detail::names_port(low[j], port) && low[j].find("usb device number") != std::string::npos) { start = j; break; }
       }
       size_t last = n - 1;
@@ -133,6 +156,9 @@ inline std::string scrub(const std::string &text) {
         if (low[k].find("usb disconnect") != std::string::npos) { last = k; break; }
         if (detail::is_enumeration(low[k])) { last = k - 1; break; }
       }
+      bool pod = false;
+      for (size_t k = start; k <= last && !pod; k++) pod = tok[k] && detail::names_port(low[k], port);
+      if (!pod) continue;
       for (size_t k = start; k <= last; k++)
         if (detail::names_port(low[k], port)) drop[k] = true;
     }
@@ -147,9 +173,9 @@ inline std::string scrub(const std::string &text) {
       if (low[i].find("new usb device found") != std::string::npos) { found.push_back(port); continue; }
       if (!detail::starts_identity(low[i], port) || std::find(found.begin(), found.end(), port) != found.end()) continue;
       bool evidence = tok[i];
-      for (size_t j = i; j-- > 0 && !evidence;) {
+      for (size_t j = i; j-- > 0 && !evidence;) {      // pod evidence earlier on the same port, back to its last disconnect or enumeration
         if (!detail::names_port(low[j], port)) continue;
-        if (!detail::starts_identity(low[j], port)) break;
+        if (low[j].find("usb disconnect") != std::string::npos || detail::is_enumeration(low[j])) break;
         evidence = tok[j];
       }
       for (size_t j = i + 1; j < n && !evidence; j++) {

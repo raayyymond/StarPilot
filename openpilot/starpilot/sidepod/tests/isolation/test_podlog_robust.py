@@ -131,6 +131,41 @@ def test_off_offroad_records_only_the_low_rate_services_in_offroad_directories(t
   assert sorted(e.which() for e in events) == ["podCalibration", "podLinkState"] and damaged == 0, "podFrame is not recorded offroad"
 
 
+def link_state(*serials: str) -> bytes:
+  msg = messaging.new_message("podLinkState")
+  pods = msg.podLinkState.init("pods", len(serials))
+  for i, s in enumerate(serials):
+    pods[i].slot, pods[i].serial, pods[i].connected = i, s, True
+  return msg.to_bytes()
+
+
+def test_known_serials_are_recorded_for_the_bootlog_scrub(tmp_path):
+  """Re-check 3, item 4c: the pod side persists every serial it has seen in `<pod root>/known_serials` (the bootlog scrub reads it), also
+  offroad and without a grant, once per serial, kept across restarts."""
+  socks = [FakeSock([link_state("PODSN7F3A91C2", ""), link_state("PODSN7F3A91C2", "PODSN11D0E5B8")]), FakeSock([]), FakeSock([])]
+  pl = make_podlog(tmp_path, route=lambda: "", sockets=socks, statvfs=fs(128, 0.1))       # no grant: the serials are still noted
+  pl.follow()
+  pl.drain()
+  pl.close()
+  path = tmp_path / "pod" / podlogd.KNOWN_SERIALS_NAME
+  assert path.read_text().split() == ["PODSN7F3A91C2", "PODSN11D0E5B8"]
+  socks = [FakeSock([link_state("PODSN7F3A91C2", "NEWSN000001")]), FakeSock([]), FakeSock([])]
+  pl = make_podlog(tmp_path, route=lambda: "", sockets=socks)
+  pl.follow()
+  pl.drain()
+  pl.close()
+  assert path.read_text().split() == ["PODSN7F3A91C2", "PODSN11D0E5B8", "NEWSN000001"]
+
+
+def test_known_serials_survive_garbage_and_never_hold_a_stock_serial(tmp_path):
+  socks = [FakeSock([b"not a capnp message", link_state("SHORT")]), FakeSock([]), FakeSock([])]
+  pl = make_podlog(tmp_path, route=lambda: "", sockets=socks)
+  pl.follow()
+  pl.drain()
+  pl.close()
+  assert (tmp_path / "pod" / podlogd.KNOWN_SERIALS_NAME).read_text().split() == ["SHORT"], "the file holds the podLinkState serials only; a short one is kept (the scrub ignores it)"
+
+
 def test_off_a_new_directory_every_ten_minutes_and_none_without_messages(tmp_path):
   now = [0.0]
   pl = make_podlog(tmp_path, route=lambda: "", clock=lambda: now[0], wall=lambda: 1_800_000_000.0)

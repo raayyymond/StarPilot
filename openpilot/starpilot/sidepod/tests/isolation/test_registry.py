@@ -60,6 +60,14 @@ def test_usb_identity_ids_or_strings():
   assert iso.is_pod_usb(object(), None), "an error hides the one entry (privacy first)"
 
 
+def test_usb_string_forms_are_derived_from_the_registry(monkeypatch):
+  assert set(iso.usb_string_forms()) >= {"pppilot side pod", "pppilot_side_pod", "pppilot-side-pod"}
+  monkeypatch.setattr(iso, "POD_USB_STRINGS", ("Acme Sensor Pod", "x"))
+  assert set(iso.usb_string_forms()) == {"acme sensor pod", "acme_sensor_pod", "acme-sensor-pod", "x"}
+  monkeypatch.undo()
+  assert all(f'"{f}"' in iso.emit_header() for f in iso.usb_string_forms()), "the C++ table carries every form"
+
+
 def test_param_prefix():
   assert iso.is_pod_param("SidePodPreferences") and iso.is_pod_param("SidePodAnything")
   assert not iso.is_pod_param("IsOffroad") and not iso.is_pod_param("sidepodpreferences") and not iso.is_pod_param("PodFoo")
