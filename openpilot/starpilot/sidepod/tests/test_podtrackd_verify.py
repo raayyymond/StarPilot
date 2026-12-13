@@ -234,7 +234,11 @@ def test_an_unknown_class_or_line_kind_drops_the_frame_as_malformed_not_as_a_car
   m = det_msg("left", 0, 1, T0, [car_det()])
   m.podDetections.detections[0].cls = 99
   d.on_detections(messaging.log_from_bytes(m.to_bytes()), T0)
+  # restated for POD_TRACKER_TIMING.md A.3: every window closes on the clock, so ticks 200 ms apart without the worker in between are
+  # a stalled loop and the oldest cycle (this frame's) would be dropped as overload; the worker runs after each tick
   d.tick(T0 + 200 * MS)
+  while d.process_one():
+    pass
   d.tick(T0 + 400 * MS)
   while d.process_one():
     pass
@@ -338,8 +342,12 @@ def test_too_many_detections_make_the_frame_malformed():
   d = new_daemon()
   d.on_link_state(link_msg([dict(serial="LSER"), dict(serial="RSER")]), T0)
   d.on_detections(det_msg("left", 0, 1, T0, [car_det()] * (calibration.MAX_DETECTIONS + 1)), T0)
+  # restated for POD_TRACKER_TIMING.md A.3 (was tick(T0 + 400 ms), then + 600 ms): the frame's window closes at T0 + 200 ms; a first
+  # tick 400 ms later closes three windows at once (a stalled loop) and the oldest, this frame's, would be dropped as overload
+  d.tick(T0 + 200 * MS)
+  while d.process_one():
+    pass
   d.tick(T0 + 400 * MS)
-  d.tick(T0 + 600 * MS)
   while d.process_one():
     pass
   assert d.counters.malformed >= 1 and d.counters.used == 0

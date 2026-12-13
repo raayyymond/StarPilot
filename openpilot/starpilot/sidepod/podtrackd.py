@@ -1,9 +1,19 @@
 """podtrackd: feeds the side-pod measurements through the tracker core and publishes `podTracks` (design 7.4).
 
 Data path
-  podDetections / podLanes (drained, never latest-only) -> per-frame join (pod, cam, frameId) -> refusal rules -> reorder buffer
-  in measurement time (`midExposureNs`) -> cycles -> core worker thread -> last output;
+  podDetections / podLanes (drained, never latest-only) -> per-frame join (pod, cam, frameId) -> refusal rules -> pending frames
+  by window of measurement time (`midExposureNs`) -> cycles -> core worker thread -> last output;
   the 20 Hz publisher (main thread) turns the last output plus the per-side health into `podTracks`.
+
+Cycle window and late frames (docs POD_TRACKER_TIMING.md A.3)
+  window(m) = m // CYCLE; end(w) = (w + 1) * CYCLE; close(w) = end(w) + D, all on the comma boot clock, D = the fixed latency budget
+  (LATENCY_BUDGET_S, env PODTRACKD_LATENCY_BUDGET_MS read once at start, clamped to 60..250 ms; published as health.reorderDelayMs).
+  Every window is closed at close(w) and stepped, with or without frames: no watermark, no per-stream estimate, nobody waits for a
+  slow camera.  A frame part that arrives after its window closed is refused and counted (`refusedLate`, detection parts also per
+  camera, `refusedLateByCamera`; `lateCameraMask` flags a camera with >= 10 % of its frames of the last 2 s refused late).  The grid
+  starts with the first accepted frame and restarts when nothing is calibrated and nothing is pending.
+  Publisher: phase-locked to the grid, instants k * PUBLISH_PERIOD + (D + PROC_BUDGET) % PUBLISH_PERIOD, so a window's state is
+  first published a fixed D + PROC_BUDGET (120 ms at D = 100 ms) after its end.
 
 Cycle definition (PROVISIONAL, a tracker-design decision for the owner)
   The research stepped the tracker once per synchronised PandaSet frame: 10 Hz, five cameras, `end_frame(0.1)` once per step.
@@ -12,7 +22,8 @@ Cycle definition (PROVISIONAL, a tracker-design decision for the owner)
   updates per frame in time order (as the research did inside a frame) and runs `end_frame` once.  This keeps the units the
   parameters were tuned in (N_CONFIRM = 3 cycles = 0.3 s, TENT_MAX_MISS, the 0.1 s existence step, the lane-state confirm of 3
   cycles) but strains: (a) a camera contributes two frames per cycle where the research gave one, so a track can collect two
-  updates from one camera inside a cycle (counted as one hit); (b) the output is up to CYCLE_S + REORDER_S late; (c) the
+  updates from one camera inside a cycle (counted as one hit); (b) the state is published CYCLE_S + D + PROC_BUDGET_S after
+  the start of its window (120 ms after its end at D = 100 ms); (c) the
   research had five cameras with overlapping views, here four.  CYCLE_S = 0.050 would halve the latency but halve the
   confirmation time (150 ms) and the tentative-miss budget; not chosen because it retunes in effect.
 Time base: ONE clock inside podtrackd, the comma boot clock (CLOCK_BOOTTIME): pod measurement times (`midExposureNs`), the arrival
@@ -25,12 +36,16 @@ Time base: ONE clock inside podtrackd, the comma boot clock (CLOCK_BOOTTIME): po
   `logMonoTime` (stamped when card published it).  A sample whose converted time is more than STALE_NS old or FUTURE_NS ahead of the
   arrival is refused and counted (`egoRefused`): a wrong offset then makes the ego input unavailable (`ego`), never silently late.
 Overload: cycles wait in a queue of at most MAX_BACKLOG; when the core is behind the OLDEST waiting cycles are dropped whole and
-  counted (`droppedCycles`).  The publisher keeps its 20 Hz; `validTimeNs` is the time of the last processed measurement set; a
-  side whose newest processed measurement is older than the stale rule is `unknown` (stale).
+  counted (`droppedCycles`, their frames in `droppedFrames`).  The publisher keeps its 20 Hz.
+validTimeNs = the time the published tracks, lane boundaries and zone states are predicted to = the end of the last stepped
+  window (it advances by one window per cycle also when no frame came).  Evidence freshness is health.leftAgeMs / rightAgeMs.
+Freshness (TIMING A.5), two separate rules: a side is `stale` when one of its calibrated cameras has no frame within STALE_GAP_NS of
+  MEASUREMENT time before validTimeNs (deterministic, independent of D and of scheduling), or when the daemon itself is behind
+  (now - validTimeNs > VALID_AGE_MAX = CYCLE + D + 2 * PUBLISH_PERIOD, wall clock), or before the first output.
 """
 # ruff: noqa: C408
-from collections import defaultdict, deque
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 from bisect import bisect_right
 import math
 import os
@@ -45,14 +60,20 @@ from openpilot.starpilot.sidepod import preferences as preferences_module
 from openpilot.starpilot.sidepod.track import CameraFrame, CommaLanes, EgoSample, Measurements, PodTracker, TrackerConfig
 
 # ---- constants (provisional ones are marked)
-REORDER_S = 0.060          # PROVISIONAL: initial reorder window, to be set from the measured p99 arrival spread (E2)
 CYCLE_S = 0.100            # PROVISIONAL: one tracker step per window of this length (see module docstring)
-EMPTY_FILL_MAX = 100       # empty windows stepped between two cycles with frames (10 s)
+CYCLE_NS = 100_000_000
+LATENCY_BUDGET_S = 0.100   # D: a window closes this long after its end (TIMING A.2: budget - p99 of the product-like link >= 30 ms)
+LATENCY_BUDGET_ENV = "PODTRACKD_LATENCY_BUDGET_MS"     # development override (4K boards with video: 150), read once at start
+LATENCY_BUDGET_MIN_MS, LATENCY_BUDGET_MAX_MS = 60.0, 250.0
+PROC_BUDGET_S = 0.020      # core step + loop granularity between a window's close and its first publication (processMsP99 <= 15 ms)
 MAX_BACKLOG = 2            # cycles waiting for the core; more -> the oldest are dropped whole
 PUBLISH_PERIOD_NS = 50_000_000
 SYNC_BOUND_NS = 5_000_000
 EXPECTED_PERIOD_NS = 50_000_000                         # one camera: 20 Hz
-STALE_NS = max(300_000_000, 3 * EXPECTED_PERIOD_NS)     # stale rule of 7.4 (measurement age, side freshness)
+STALE_NS = max(300_000_000, 3 * EXPECTED_PERIOD_NS)     # wall-clock freshness of the ego inputs (carState, gyroscope, model) and plausibility
+STALE_GAP_NS = 300_000_000                              # pod evidence gap, in MEASUREMENT time: camera's last frame -> validTimeNs
+LATE_RING_WINDOWS = 20                                  # lateCameraMask: the last 2 s, counted per window of measurement time
+LATE_FRACTION = 0.10                                    # ... flag when at least this share of a camera's frames was refused late
 LINK_STALE_NS = 1_500_000_000                           # podLinkState is 2 Hz
 FUTURE_NS = 50_000_000
 WARMUP_S = 0.5
@@ -101,6 +122,25 @@ def boot_ns():
     return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
   except AttributeError:  # not Linux
     return time.monotonic_ns()
+
+
+def latency_budget_ns(env=None):
+  """the latency budget D in ns: LATENCY_BUDGET_S, or the environment override in ms clamped to 60..250 (an unreadable value is
+  ignored).  Read once when the daemon starts."""
+  env = os.environ if env is None else env
+  raw = env.get(LATENCY_BUDGET_ENV)
+  try:
+    ms = float(raw) if raw not in (None, "") else None
+  except ValueError:
+    ms = None
+  if ms is None or not math.isfinite(ms):
+    return int(round(LATENCY_BUDGET_S * 1e9))
+  return int(round(min(max(ms, LATENCY_BUDGET_MIN_MS), LATENCY_BUDGET_MAX_MS) * 1e6))
+
+
+def next_publish_ns(now_ns, phase_ns, period_ns=PUBLISH_PERIOD_NS):
+  """the first publish instant strictly after `now_ns` on the grid k * period + phase (TIMING A.4)."""
+  return ((now_ns - phase_ns) // period_ns + 1) * period_ns + phase_ns
 
 
 def enum_name(value):
@@ -198,9 +238,11 @@ class Counters:
   refused_sync_bound: int = 0
   refused_age: int = 0
   refused_unsynced: int = 0
-  refused_late: int = 0
+  refused_late: int = 0        # frame parts (detections or lanes) that arrived after their window had closed
+  refused_late_by_cam: list = field(default_factory=lambda: [0] * 4)   # detection parts refused late, index side * 2 + cam
   refused_uncalibrated: int = 0
   dropped_cycles: int = 0
+  dropped_frames: int = 0      # frames inside the cycles dropped for overload
   core_errors: int = 0
   cycles: int = 0
   worker_errors: int = 0       # exceptions that reached the worker loop
@@ -211,8 +253,13 @@ class Counters:
 
 class PodTrackDaemon:
   def __init__(self, prefs=None, load_calibration=None, core=None, core_factory=None, config=None, clock=boot_ns, directory=preferences_module.CALIBRATION_DIR,
-               mono_clock=time.monotonic_ns):
+               mono_clock=time.monotonic_ns, latency_budget_ms=None):
     self.prefs = prefs or preferences_module.Preferences()
+    # timing (TIMING A.2-A.5): the budget is fixed for the life of the process
+    self.budget_ns = latency_budget_ns() if latency_budget_ms is None else \
+      latency_budget_ns({LATENCY_BUDGET_ENV: str(latency_budget_ms)})
+    self.valid_age_max_ns = CYCLE_NS + self.budget_ns + 2 * PUBLISH_PERIOD_NS
+    self.publish_phase_ns = (self.budget_ns + int(round(PROC_BUDGET_S * 1e9))) % PUBLISH_PERIOD_NS
     self.config = config or TrackerConfig(frame_dt=None)      # elapsed time from the cycle ends, not a fixed 0.1 s per step (POD_TRACKER_NOISE.md)
     self.core_choice = core
     self.make_core = core_factory or make_core
@@ -231,11 +278,10 @@ class PodTrackDaemon:
     self.core = None
     self.core_name = "python"
     self.core_cams = ()
-    self.pending = {}
-    self.released = {}               # key -> expiry ns (late-part detection)
-    self.ready = []                  # released Pending not yet in a cycle
+    self.pending = {}                # (pod, cam, frameId) -> Pending, until its window closes
     self.cycles = deque()
-    self.last_window = None
+    self.last_window = None          # newest closed window; None until the first accepted frame starts the grid
+    self.late_ring = [{} for _ in range(4)]   # per camera (side * 2 + cam): window -> [refused late, detection parts]
     self.counters = Counters()
     self.link = {}                   # serial -> dict(connected, state, fault, sync_state, bound)
     self.link_ns = None
@@ -320,7 +366,7 @@ class PodTrackDaemon:
     self.last_cam_ns = {}
     self.last_seen = {}
     if clear_input:
-      self.pending, self.ready = {}, []
+      self.pending = {}
       self.cycles.clear()
 
   def _fault(self):
@@ -533,8 +579,8 @@ class PodTrackDaemon:
     with self.lock:
       self.model = None if comma is None else (self._boot(msg.logMonoTime), comma)
 
-  def _accept(self, body, now_ns):
-    """refusal rules of 7.4 -> Pending key or None."""
+  def _accept(self, body, now_ns, kind="det"):
+    """refusal rules of 7.4 and the window rule of TIMING A.3 -> (side, key, mid) or None."""
     c = self.counters
     side, sync = enum_name(body.side), enum_name(body.syncState)
     if side is None or sync is None:           # a wire value this schema does not know: malformed, never guessed
@@ -551,9 +597,6 @@ class PodTrackDaemon:
       self.last_sync_refusal_ns[side] = now_ns
       return None
     mid = int(body.midExposureNs)
-    if now_ns - mid > STALE_NS:
-      c.refused_age += 1
-      return None
     if mid - now_ns > FUTURE_NS:
       c.refused_unsynced += 1
       self.last_sync_refusal_ns[side] = now_ns
@@ -568,14 +611,46 @@ class PodTrackDaemon:
       c.refused_uncalibrated += 1
       return None
     key = (int(body.pod), int(body.cam), int(body.frameId))
-    if key in self.released:
+    # the window rule: "its window is still open" is the only age test.  A part arriving exactly at close(w) is still used (the main
+    # loop drains before it closes windows), so a frame is used iff mid + latency <= end(w) + D (TIMING A.1, T-A2)
+    w = mid // CYCLE_NS
+    late = now_ns > (w + 1) * CYCLE_NS + self.budget_ns or (self.last_window is not None and w <= self.last_window)
+    cam_i = SIDES.index(side) * 2 + int(body.cam)
+    if kind == "det" and 0 <= cam_i < 4:
+      self._count_late(cam_i, w, now_ns, late)
+    if late:
       c.refused_late += 1
+      if kind == "det" and 0 <= cam_i < 4:
+        c.refused_late_by_cam[cam_i] += 1
       return None
     return side, key, mid
 
+  def _count_late(self, cam_i, w, now_ns, late):
+    """lateCameraMask bookkeeping: per camera and window of measurement time, detection parts seen and refused late."""
+    ring = self.late_ring[cam_i]
+    oldest = now_ns // CYCLE_NS - LATE_RING_WINDOWS
+    for k in [k for k in ring if k <= oldest]:
+      del ring[k]
+    if w > oldest:
+      cnt = ring.setdefault(w, [0, 0])
+      cnt[0] += 1 if late else 0
+      cnt[1] += 1
+
+  def late_camera_mask(self, now_ns):
+    """bit side * 2 + cam: at least LATE_FRACTION of that camera's detection parts of the last LATE_RING_WINDOWS windows were
+    refused late.  A report (inspector, logs), not a zone state (TIMING A.6)."""
+    oldest = now_ns // CYCLE_NS - LATE_RING_WINDOWS
+    mask = 0
+    for i, ring in enumerate(self.late_ring):
+      late = sum(v[0] for k, v in ring.items() if k > oldest)
+      total = sum(v[1] for k, v in ring.items() if k > oldest)
+      if late > 0 and late >= LATE_FRACTION * total - 1e-9:
+        mask |= 1 << i
+    return mask
+
   def _on_part(self, body, kind, now_ns):
     with self.lock:
-      got = self._accept(body, now_ns)
+      got = self._accept(body, now_ns, kind)
       if got is None:
         return
       side, key, mid = got
@@ -590,65 +665,57 @@ class PodTrackDaemon:
   def on_lanes(self, msg, now_ns):
     self._on_part(msg.podLanes, "lane", now_ns)
 
-  # ---------------------------------------------------------------- reorder buffer and cycles
+  # ---------------------------------------------------------------- windows and cycles (TIMING A.3)
   def tick(self, now_ns):
-    """release frames whose reorder slot has passed and form the cycles of closed windows."""
+    """close every window whose end lies D in the past (with or without frames) and form its cycle."""
     with self.lock:
-      reorder = int(REORDER_S * 1e9)
-      for key in [k for k, pf in self.pending.items() if now_ns >= pf.mid_ns + reorder]:
-        pf = self.pending.pop(key)
-        self.ready.append(pf)
-        self.released[key] = now_ns + 2 * STALE_NS
-      for key in [k for k, e in self.released.items() if e < now_ns]:
-        del self.released[key]
       self._form_cycles(now_ns)
       self._update_sides(now_ns)
 
+  def _calibrated_cameras(self):
+    return tuple(sorted(f"{side[0]}{c}" for side, (_, cal) in self.cals.items() if cal is not None for c in cal.cameras))
+
+  def _drop_oldest(self, frames):
+    """count a cycle (or window) dropped for overload."""
+    if frames:                         # an empty cycle carries nothing but elapsed time: the core covers it in the next step (E.3)
+      self.counters.dropped_cycles += 1
+      self.counters.dropped_frames += len(frames)
+
   def _form_cycles(self, now_ns):
-    w_ns = int(CYCLE_S * 1e9)
-    reorder = int(REORDER_S * 1e9)
-    by_window = defaultdict(list)
-    for pf in self.ready:
-      by_window[pf.mid_ns // w_ns].append(pf)
-    keep = []
-    for w in sorted(by_window):
-      frames = by_window[w]
-      if (w + 1) * w_ns + reorder > now_ns:           # a frame of this window may still arrive
-        keep += frames
-        continue
-      if self.last_window is not None and w <= self.last_window:
-        self.counters.refused_late += len(frames)
-        continue
-      self._fill_empty(self.last_window, w, None if self.model is None or now_ns - self.model[0] > STALE_NS else self.model[1])
-      self.last_window = w
-      frames.sort(key=lambda p: p.mid_ns)
+    W, D = CYCLE_NS, self.budget_ns
+    if self.last_window is None:                      # the grid starts with the first accepted frame
+      if not self.pending:
+        return
+      self.last_window = min(pf.mid_ns // W for pf in self.pending.values()) - 1
+    w_last = (now_ns - D) // W - 1                    # newest window with close(w) = (w + 1) W + D <= now
+    if w_last > self.last_window:
       comma = None
       if self.model is not None and now_ns - self.model[0] <= STALE_NS:
         comma = self.model[1]
-      self.cycles.append(Cycle(w, (w + 1) * w_ns, frames, comma))       # the cycle ends where its window ends
-    self.ready = keep
-    if self.last_window is not None and self.core is not None:        # silent windows (a link outage) are stepped as they close
-      closed = (now_ns - reorder) // w_ns - 1
-      if closed > self.last_window and not any(pf.mid_ns // w_ns <= closed for pf in keep):
-        self._fill_empty(self.last_window, closed + 1, None if self.model is None or now_ns - self.model[0] > STALE_NS else self.model[1])
-        self.last_window = closed
-    while len(self.cycles) > MAX_BACKLOG:
-      gone = self.cycles.popleft()
-      if gone.frames:                  # an empty cycle carries nothing but elapsed time: the next step covers it
-        self.counters.dropped_cycles += 1
-
-  def _fill_empty(self, prev, w, comma):
-    """the windows between the previous cycle and window `w` that held no frame are stepped too (an empty cycle: the core ages its tracks with the
-    elapsed time and keeps the zone state evolving), at most EMPTY_FILL_MAX of them (a longer gap is a restart of the stream, one longer step)."""
-    w_ns = int(CYCLE_S * 1e9)
-    if prev is None or w - prev <= 1:
-      return
-    for e in range(max(prev + 1, w - EMPTY_FILL_MAX), w):
-      self.cycles.append(Cycle(e, (e + 1) * w_ns, [], comma))
+      skip_to = w_last - MAX_BACKLOG                  # a stalled loop: these windows would be dropped as the oldest anyway
+      if skip_to > self.last_window:                  # (bounded work after any stall; counts identical to forming and dropping)
+        while self.cycles:
+          self._drop_oldest(self.cycles.popleft().frames)
+        by_w = {}
+        for k in [k for k, pf in self.pending.items() if pf.mid_ns // W <= skip_to]:
+          pf = self.pending.pop(k)
+          by_w.setdefault(pf.mid_ns // W, []).append(pf)
+        for w in sorted(by_w):
+          self._drop_oldest(by_w[w])
+        self.last_window = skip_to
+      for w in range(self.last_window + 1, w_last + 1):
+        keys = [k for k, pf in self.pending.items() if pf.mid_ns // W == w]
+        frames = sorted((self.pending.pop(k) for k in keys), key=lambda p: (p.mid_ns, SIDES.index(p.side), p.cam))
+        self.cycles.append(Cycle(w, (w + 1) * W, frames, comma))       # the cycle ends where its window ends
+      self.last_window = w_last
+    while len(self.cycles) > MAX_BACKLOG:             # overload: the oldest cycle is dropped whole
+      self._drop_oldest(self.cycles.popleft().frames)
+    if not self._calibrated_cameras() and not self.pending:
+      self.last_window = None                         # nothing to age: the grid restarts with the next frame
 
   # ---------------------------------------------------------------- the core
   def _ensure_core(self):
-    names = tuple(sorted(f"{side[0]}{c}" for side, (_, cal) in self.cals.items() if cal is not None for c in cal.cameras))
+    names = self._calibrated_cameras()
     if self.core is not None and names == self.core_cams:
       return True
     if not names:
@@ -789,10 +856,11 @@ class PodTrackDaemon:
       return "unsynced"
     if self.faulted or (self.ingest_error_ns is not None and 0 <= now_ns - self.ingest_error_ns <= INGEST_ERROR_NS):
       return "fault"
-    last =self.last_proc_ns[side]
-    if last is None or now_ns - last > STALE_NS or self.output is None:
+    if self.last_proc_ns[side] is None or self.output is None:
       return "stale"
     if self.stale_cameras(side, now_ns):      # every calibrated camera of the pod must be fresh: one dead camera leaves a blind sector
+      return "stale"
+    if now_ns - self.valid_ns > self.valid_age_max_ns:                # the daemon itself is behind (liveness, wall clock)
       return "stale"
     if self.car_ns is None or now_ns - self.car_ns > STALE_NS:      # no speed, and with it no usable yaw-rate source
       return "ego"
@@ -800,13 +868,15 @@ class PodTrackDaemon:
       return "ego"
     return None
 
-  def stale_cameras(self, side, now_ns):
+  def stale_cameras(self, side, now_ns=None):
     """cameras of `side` that must deliver (every camera of its calibration: a pod calibrated with one camera is expected to run
-    only that one, and the zone logic of the core decides what one camera can cover) and whose newest processed frame is too old."""
+    only that one, and the zone logic of the core decides what one camera can cover) and whose newest processed frame lies more than
+    STALE_GAP_NS of measurement time before the end of the last stepped window (TIMING A.5; `now_ns` is not used: the rule does not
+    depend on the wall clock, the daemon's own liveness is the separate VALID_AGE_MAX test in side_reason)."""
     _, cal = self._pod_of(side)
     if cal is None:
       return []
-    return [c for c in sorted(cal.cameras) if now_ns - self.last_cam_ns.get((side, c), -1 << 60) > STALE_NS]
+    return [c for c in sorted(cal.cameras) if (side, c) not in self.last_cam_ns or self.valid_ns - self.last_cam_ns[(side, c)] > STALE_GAP_NS]
 
   # ---------------------------------------------------------------- publish
   def build(self, now_ns, msg=None):
@@ -862,7 +932,10 @@ class PodTrackDaemon:
       h.staleCameraMask = sum(1 << (i * 2 + cam) for i, s in enumerate(SIDES) for cam in self.stale_cameras(s, now_ns))
       h.nonMeasuredMask = sum(1 << i for i, cal in enumerate(cals) if cal is not None and not cal.measured)
       h.rejectedCalibrationMask = sum(1 << i for i, s in enumerate(SIDES) if s in self.cal_reject)
-      h.reorderDelayMs = REORDER_S * 1e3
+      h.reorderDelayMs = self.budget_ns * 1e-6                          # the latency budget in use (TIMING A.6)
+      h.refusedLateByCamera = [int(v) for v in c.refused_late_by_cam]
+      h.lateCameraMask = self.late_camera_mask(now_ns)
+      h.droppedFrames = c.dropped_frames
       pm = list(self.proc_ms)
       h.cycleMs = float(pm[-1]) if pm else 0.0
       h.processMsP50 = float(np.percentile(pm, 50)) if pm else 0.0
@@ -1003,7 +1076,7 @@ def main():  # pragma: no cover - needs sockets
   stop = threading.Event()
   daemon.worker = threading.Thread(target=_worker, args=(daemon, stop), daemon=True)
   daemon.worker.start()
-  next_pub = daemon.clock()
+  next_pub = next_publish_ns(daemon.clock(), daemon.publish_phase_ns)     # phase-locked to the window grid (TIMING A.4)
   next_pref = time.monotonic()
   while True:
     daemon.refresh_clock_offset()
@@ -1018,9 +1091,7 @@ def main():  # pragma: no cover - needs sockets
       pm.send("podTracks", daemon.build_safe(now))
       raise SystemExit("podtrackd: worker thread died")
     if now >= next_pub:
-      next_pub += PUBLISH_PERIOD_NS
-      if next_pub < now:
-        next_pub = now + PUBLISH_PERIOD_NS
+      next_pub = next_publish_ns(now, daemon.publish_phase_ns)          # an overrun pass skips to the next instant of the grid
       pm.send("podTracks", daemon.build_safe(now))
     if time.monotonic() >= next_pref:
       next_pref = time.monotonic() + PREFERENCES_PERIOD_S

@@ -173,44 +173,101 @@ def car_det(x_off=0.0):
   return ("car", 0.9, [x + x_off for x in kx], ky, vis)
 
 
+def _latency_of(latency_ns, c):
+  """latency_ns: a constant (ns), a function (camera, mid_ns) -> ns, or a dict camera -> either."""
+  lat = latency_ns.get(c, 0) if isinstance(latency_ns, dict) else latency_ns
+  return (lambda mid: int(lat(c, mid))) if callable(lat) else (lambda mid: int(lat))
+
+
 def feed_stream(daemon, t_start_ns, t_end_ns, step_ns=5 * MS, cameras=(("left", 0), ("left", 1), ("right", 0), ("right", 1)),
                 period_ns=50 * MS, latency_ns=15 * MS, dets=None, process=True, sync="locked", bound=100_000, on_tick=None,
                 car_hz_ns=10 * MS, link_every_ns=500 * MS, link_pods=None, car=True, imu=None, imu_until=None, standstill=False,
-                mono_offset_ns=0, lanes=True, yaw_rate=0.003):
+                mono_offset_ns=0, lanes=True, yaw_rate=0.003, phases_ns=None, drift_ppm=None, keep=None, event_ticks=False, stall=None,
+                frame_ids=None):
   """drive the daemon on a simulated clock: cameras at 20 Hz (phase-shifted), car 100 Hz, link 2 Hz.  Returns the sim end time.
-  mono_offset_ns: the car messages are stamped on a clock that is this far BEHIND the boot clock (the caller tells the daemon)."""
+  The order inside one pass is the main loop's: messages due by then are handed over (arrival = that pass's time), then tick, then
+  the worker (process), then on_tick.
+  mono_offset_ns: the car messages are stamped on a clock that is this far BEHIND the boot clock (the caller tells the daemon).
+  latency_ns: frame latency (mid-exposure -> handed to the daemon): a constant, a function (camera, mid_ns) -> ns, or a dict camera
+    -> either (TIMING A.8: a latency FUNCTION per camera).  A frame is handed over at the first pass at or after mid + latency.
+  phases_ns: dict camera -> mid-exposure of its first frame relative to t_start_ns (default: camera i at i * 11 ms).
+  drift_ppm: dict camera -> the camera's frame period is period_ns * (1 + ppm * 1e-6) (pod clock drift against the comma grid).
+  keep: predicate (camera, frame_id, mid_ns) -> hand this frame over (default: all).
+  event_ticks: run a pass only at the step instants where something is due (a frame exposed or arriving, link, car, IMU, a window
+    close); between them a pass would change nothing, so the result equals a pass every step_ns (used for the 10-minute runs).
+  stall: (from_ns, to_ns): the main loop does not run in [from, to): nothing is handed over, ticked or processed; at the first pass
+    after it everything that arrived meanwhile is handed over at once (the frames keep being exposed and sent).
+  frame_ids: dict camera -> last frame id, carried over between calls (updated in place)."""
   link_pods = link_pods if link_pods is not None else [dict(serial="LSER"), dict(serial="RSER")]
-  frame_ids = dict.fromkeys(cameras, 0)
-  next_cam = {c: t_start_ns + i * 11 * MS for i, c in enumerate(cameras)}
+  frame_ids = frame_ids if frame_ids is not None else {}
+  for c in cameras:
+    frame_ids.setdefault(c, 0)
+  phases = {c: (phases_ns[c] if phases_ns and c in phases_ns else i * 11 * MS) for i, c in enumerate(cameras)}
+  per = {c: period_ns * (1.0 + (drift_ppm or {}).get(c, 0.0) * 1e-6) for c in cameras}
+  lat = {c: _latency_of(latency_ns, c) for c in cameras}
+  k_next = dict.fromkeys(cameras, 0)
+  queue = {c: [] for c in cameras}            # (mid, frame id, arrival) exposed, not yet handed over
+
+  def mid_of(c, k):
+    return t_start_ns + phases[c] + int(round(k * per[c]))
+
   next_car, next_link = t_start_ns, t_start_ns
   t = t_start_ns
   while t < t_end_ns:
-    if t >= next_link:
-      daemon.on_link_state(link_msg(link_pods), t)
-      next_link += link_every_ns
-    if imu is not None and t % (10 * MS) < step_ns and (imu_until is None or t < imu_until):
-      for side in ("left", "right"):
-        daemon.on_imu(imu_msg(side, [t], [imu]), t)
-    if car and t >= next_car:
-      daemon.on_car_state(car_msg(t - mono_offset_ns, yaw_rate=yaw_rate, standstill=standstill), t)
-      next_car += car_hz_ns
-    for c in cameras:
-      mid = next_cam[c]
-      if t >= mid + latency_ns:
+    for c in cameras:                          # frames exposed by now (they travel with their latency)
+      while mid_of(c, k_next[c]) <= t:
+        mid = mid_of(c, k_next[c])
+        k_next[c] += 1
         frame_ids[c] += 1
+        queue[c].append((mid, frame_ids[c], mid + lat[c](mid)))
+    stalled = stall is not None and stall[0] <= t < stall[1]
+    if not stalled:
+      if t >= next_link:
+        daemon.on_link_state(link_msg(link_pods), t)
+        next_link += link_every_ns
+        while next_link <= t:
+          next_link += link_every_ns
+      if imu is not None and t % (10 * MS) < step_ns and (imu_until is None or t < imu_until):
+        for side in ("left", "right"):
+          daemon.on_imu(imu_msg(side, [t], [imu]), t)
+      if car and t >= next_car:
+        daemon.on_car_state(car_msg(t - mono_offset_ns, yaw_rate=yaw_rate, standstill=standstill), t)
+        next_car += car_hz_ns
+        while next_car <= t:
+          next_car += car_hz_ns
+      for c in cameras:
+        due = sorted(f for f in queue[c] if f[2] <= t)
+        if not due:
+          continue
+        queue[c] = [f for f in queue[c] if f[2] > t]
         side, cam = c
-        ds = dets(c, mid) if dets else []
-        daemon.on_detections(det_msg(side, cam, frame_ids[c], mid, ds, sync, bound), t)
-        if lanes:
-          daemon.on_lanes(lane_msg(side, cam, frame_ids[c], mid, (), sync, bound), t)
-        next_cam[c] += period_ns
-    daemon.tick(t)
-    if process:
-      while daemon.process_one():
-        pass
-    if on_tick:
-      on_tick(t)
-    t += step_ns
+        for mid, fid, _ in due:
+          if keep is not None and not keep(c, fid, mid):
+            continue
+          ds = dets(c, mid) if dets else []
+          daemon.on_detections(det_msg(side, cam, fid, mid, ds, sync, bound), t)
+          if lanes:
+            daemon.on_lanes(lane_msg(side, cam, fid, mid, (), sync, bound), t)
+      daemon.tick(t)
+      if process:
+        while daemon.process_one():
+          pass
+      if on_tick:
+        on_tick(t)
+    if event_ticks:
+      D, W = daemon.budget_ns, 100 * MS
+      cands = [next_link, ((t - D) // W + 1) * W + D]
+      cands += [mid_of(c, k_next[c]) for c in cameras] + [f[2] for c in cameras for f in queue[c]]
+      if car:
+        cands.append(next_car)
+      if imu is not None:
+        cands.append((t // (10 * MS) + 1) * 10 * MS)
+      if stall is not None and t < stall[1]:
+        cands.append(stall[1])
+      nxt = max(t + step_ns, min(cands))
+      t = t_start_ns + -(-(nxt - t_start_ns) // step_ns) * step_ns
+    else:
+      t += step_ns
   return t
 
 

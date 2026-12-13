@@ -391,7 +391,9 @@ def test_frame_without_its_detection_part_is_no_evidence():
   now = T0 + 5_000 * MS
   d.on_link_state(link_msg([dict(serial="LSER"), dict(serial="RSER")]), now)
   d.on_lanes(lane_msg("left", 0, 1, now - 20 * MS), now - 10 * MS)         # the detection part never arrives
-  d.tick(now + 300 * MS)
+  # restated for POD_TRACKER_TIMING.md A.3 (was tick(now + 300 ms)): its window [now - 100, now) closes at now + 100 ms; one tick
+  # 300 ms later would close three windows at once, i.e. a stalled loop, and the oldest (this one) would be dropped as overload
+  d.tick(now + 100 * MS)
   assert d.process_one() is True
   assert d.counters.incomplete_frames == 1 and d.counters.used == 0 and d.counters.dropped_cycles == 1
   assert not FakeCore.instances or not FakeCore.instances[-1].calls

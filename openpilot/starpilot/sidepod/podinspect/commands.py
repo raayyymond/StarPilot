@@ -342,6 +342,14 @@ def _track_row(tr):
           "class_probs": [round(p, 3) for p in tr.get("classProbs", [])]}
 
 
+def _timing(h):
+  """the tracker's window rule as podTracks reports it (POD_TRACKER_TIMING.md A.6): budget in use, frame parts refused late (all,
+  and detection parts per camera, index side*2+cam), cameras flagged late over the last 2 s, cycles / frames dropped for overload."""
+  return {"budget_ms": round(h.get("reorderDelayMs", 0.0), 1), "refused_late": h.get("refusedLate", 0),
+          "refused_late_by_camera": list(h.get("refusedLateByCamera", [])), "late_camera_mask": h.get("lateCameraMask", 0),
+          "dropped_cycles": h.get("droppedCycles", 0), "dropped_frames": h.get("droppedFrames", 0)}
+
+
 def iter_tracks(sel, t0=None, t1=None, side=None, lanes=False):
   base = route_t0(sel)
   lo = base + int(t0 * 1e9) if t0 is not None else 0
@@ -359,7 +367,7 @@ def iter_tracks(sel, t0=None, t1=None, side=None, lanes=False):
         continue
       trs = [tr for tr in r.get("tracks", []) if side is None or (tr.get("y", 0) > 0) == (side == "left")]
       rec = {"t": rel(t), "zones": {s: _zone(r.get(s), rel) for s in ("left", "right") if side in (None, s)},
-             "tracks": [_track_row(tr) for tr in trs], "health": r.get("health", {})}
+             "tracks": [_track_row(tr) for tr in trs], "health": r.get("health", {}), "timing": _timing(r.get("health", {}))}
       if lanes:
         rec["lanes"] = {"stations_m": [round(x, 2) for x in r.get("laneStationsM", [])],
                         "boundaries": [{"id": b.get("id", 0), "kind": b.get("kind", "lane"), "existence": round(b.get("existence", 0), 3),

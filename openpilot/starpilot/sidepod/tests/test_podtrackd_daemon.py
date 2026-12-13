@@ -151,10 +151,12 @@ def test_refusal_rules_sync_bound_age_and_invalid_times():
   assert d.counters.refused_sync_bound == 1
   d.on_detections(det_msg("left", 0, 2, now - 10 * MS, sync="locked", bound=5_000_000), now)
   assert d.counters.refused_sync_bound == 1 and len(d.pending) == 1                       # exactly 5 ms is accepted
-  d.on_detections(det_msg("left", 0, 3, now - 301 * MS), now)
-  assert d.counters.refused_age == 1
-  d.on_detections(det_msg("left", 0, 4, now - 299 * MS), now)
-  assert d.counters.refused_age == 1 and len(d.pending) == 2
+  # restated for POD_TRACKER_TIMING.md A.3 (was: a fixed 300 ms age limit, refusedAge): the only age test is "its window is still
+  # open"; a window closes D = 100 ms after its end, refusedAge is no longer incremented
+  d.on_detections(det_msg("left", 0, 3, now - 201 * MS), now)              # window [now-300, now-200) closed at now - 100
+  assert d.counters.refused_late == 1 and d.counters.refused_age == 0
+  d.on_detections(det_msg("left", 0, 4, now - 199 * MS), now)              # window [now-200, now-100) closes exactly now: still used
+  assert d.counters.refused_late == 1 and d.counters.refused_age == 0 and len(d.pending) == 2
   d.on_detections(det_msg("left", 0, 5, now - 10 * MS, converted=False), now)
   d.on_detections(det_msg("left", 0, 6, 0, mid_valid=False), now)
   d.on_detections(det_msg("left", 0, 7, now - 10 * MS, sync="holdover"), now)              # holdover with a small bound is usable
@@ -163,15 +165,18 @@ def test_refusal_rules_sync_bound_age_and_invalid_times():
   assert d.counters.refused_unsynced == 3
 
 
-def test_late_part_after_release_is_refused_and_counted():
+def test_late_part_after_its_window_closed_is_refused_and_counted():
+  # restated for POD_TRACKER_TIMING.md A.3 (was: released after REORDER_S = 60 ms past its mid-exposure, then a `released` table)
   d = new_daemon()
   healthy(d)
   mid = NOW
   d.on_detections(det_msg("left", 0, 1, mid, [car_det()]), mid + 10 * MS)
-  d.tick(mid + 100 * MS)                                                   # released after the reorder window
-  assert d.pending == {} and len(d.ready) == 1
-  d.on_lanes(lane_msg("left", 0, 1, mid), mid + 110 * MS)
-  assert d.counters.refused_late == 1
+  d.tick(mid + 199 * MS)
+  assert len(d.pending) == 1 and not d.cycles                              # its window [mid, mid + 100) closes at its end + 100 ms
+  d.tick(mid + 200 * MS)
+  assert d.pending == {} and len(d.cycles) == 1 and len(d.cycles[0].frames) == 1
+  d.on_lanes(lane_msg("left", 0, 1, mid), mid + 210 * MS)
+  assert d.counters.refused_late == 1 and d.counters.refused_late_by_cam == [0, 0, 0, 0]     # a lane part: not counted per camera
 
 
 # ---------------------------------------------------------------- order and cycles
@@ -245,7 +250,8 @@ def test_overload_drops_oldest_whole_cycles_bounded_backlog_and_unknown_stale():
   assert len(seen) >= 110                                                      # one build per 50 ms of simulated time: steady 20 Hz
   valid = [v for _, v, _, _ in seen]
   assert valid == sorted(valid)                                                # validTimeNs never goes backwards
-  assert max(lags) < (podtrackd.MAX_BACKLOG + 1) * 100 * MS + podtrackd.REORDER_S * 1e9 + 100 * MS + 5 * MS   # bounded lag, not growing
+  assert max(lags) < (podtrackd.MAX_BACKLOG + 1) * 100 * MS + d.budget_ns + 100 * MS + 5 * MS   # bounded lag, not growing (D was REORDER_S)
+  assert d.counters.dropped_frames >= d.counters.dropped_cycles                # the frames inside the dropped cycles are counted too
   assert states[-1] == "unknown" and "free" not in states[len(states) // 2:]    # behind by more than the stale rule: never free
 
 
@@ -293,7 +299,9 @@ def test_sync_loss_mid_stream_goes_unknown_and_recovers_through_warmup():
   m = d.build(t)
   assert zone(m, "left")[0] == "unknown" and zone(m, "right")[0] == "unknown"
   assert d.counters.refused_unsynced > 20
-  t = feed_stream(d, t, t + 200 * MS, dets=lambda c, mid: [car_det()])
+  # restated for POD_TRACKER_TIMING.md A.3 (was 200 ms): the side leaves `unsynced` when a frame accepted after the refusals has been
+  # processed, i.e. when its window closed (up to W + D = 200 ms after its mid-exposure, was 60 ms); 300 ms covers any phase
+  t = feed_stream(d, t, t + 300 * MS, dets=lambda c, mid: [car_det()])
   assert zone(d.build(t), "left") == ("unknown", "warmup")
   t = feed_stream(d, t, t + 900 * MS, dets=lambda c, mid: [car_det()])
   assert zone(d.build(t), "left")[0] == "free"

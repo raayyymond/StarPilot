@@ -84,7 +84,10 @@ def _text(doc):
     out += [f"FINDING {f['code']} pod={f['pod']} count={f['count']}" for f in doc["findings"]]
   elif c == "tracks":
     for r in doc["records"]:
-      out.append(f"t={r['t']} zones={ {k: v['state'] for k, v in r['zones'].items()} } tracks={[(t['id'], t['x'], t['y']) for t in r['tracks']]}")
+      tm = r.get("timing", {})
+      out.append(f"t={r['t']} zones={ {k: v['state'] for k, v in r['zones'].items()} } tracks={[(t['id'], t['x'], t['y']) for t in r['tracks']]}"
+                 f" late={tm.get('refused_late', 0)} late_by_cam={tm.get('refused_late_by_camera', [])}"
+                 f" late_mask=0x{tm.get('late_camera_mask', 0):x} dropped_frames={tm.get('dropped_frames', 0)}")
   elif c == "frame":
     out.append(f"{doc.get('file', '(image)')}  {doc['cam']} frame {doc['frame_id']} t={doc['t']} video={doc['video']} {doc['notes']}")
   elif c == "ledcheck":
