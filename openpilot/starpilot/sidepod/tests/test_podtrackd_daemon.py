@@ -203,8 +203,9 @@ def test_out_of_order_arrival_across_cameras_is_processed_in_measurement_time():
   core = FakeCore.instances[-1]
   times = [f[1] for call in core.calls for f in call[1]]
   assert len(times) == 40 and times == sorted(times)
-  assert all(call[0] == max(f[1] for f in call[1]) for call in core.calls)             # step time = last frame of the cycle
-  windows = [{int(f[1] * 1e9) // 100_000_000 for f in call[1]} for call in core.calls]
+  # step time = the END of the 0.1 s window of the cycle (POD_TRACKER_NOISE.md: elapsed time between ends is exactly one window); every frame is inside it
+  assert all(call[0] >= max(f[1] for f in call[1]) and abs(call[0] * 10 - round(call[0] * 10)) < 1e-6 for call in core.calls if call[1])
+  windows = [{int(f[1] * 1e9) // 100_000_000 for f in call[1]} for call in core.calls if call[1]]      # (empty cycles are stepped too)
   assert all(len(w) == 1 for w in windows)                                             # one cycle = one 100 ms window
   assert d.counters.refused_late == 0
 
@@ -312,3 +313,33 @@ def test_core_choice_visible_in_health_and_env_override(monkeypatch):
 
 def test_loader_signature_used_by_daemon():
   assert loader("a.json", "S").cameras.keys() == {0, 1}
+
+
+def test_every_window_is_stepped_including_empty_ones_at_the_window_end():
+  """POD_TRACKER_NOISE.md: the core's clock is the cycle end.  A window without frames (a pod that went quiet) is stepped as an empty cycle, so tracks age with the
+  elapsed time; consecutive steps are exactly one window apart; nothing is counted as dropped; the daemon runs the core with frame_dt None."""
+  FakeCore.instances.clear()
+  d = new_daemon()
+  healthy(d)
+  assert d.config.frame_dt is None
+  base = (NOW // (100 * MS)) * 100 * MS + 100 * MS           # start of a window
+  t = base
+  for k, (side, cam, fid, mid) in enumerate((("left", 0, 1, base + 20 * MS), ("left", 0, 2, base + 520 * MS))):     # a gap of 4 empty windows between
+    while t < mid + 5 * MS:
+      t += 5 * MS
+      d.tick(t)
+      while d.process_one():
+        pass
+    d.on_detections(det_msg(side, cam, fid, mid, [car_det()]), mid + 5 * MS)
+  for _ in range(60):
+    t += 5 * MS
+    d.tick(t)
+    while d.process_one():
+      pass
+  core = FakeCore.instances[-1]
+  steps = [c[0] for c in core.calls]
+  assert len(steps) >= 6, steps
+  ends = [round(s * 10) for s in steps]
+  assert ends == list(range(ends[0], ends[0] + len(ends))), ends                    # one window apart, none skipped
+  assert all(abs(s * 10 - round(s * 10)) < 1e-6 for s in steps)                      # at the window end
+  assert sum(1 for c in core.calls if not c[1]) >= 4 and d.counters.dropped_cycles == 0

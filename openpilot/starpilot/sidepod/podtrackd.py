@@ -47,6 +47,7 @@ from openpilot.starpilot.sidepod.track import CameraFrame, CommaLanes, EgoSample
 # ---- constants (provisional ones are marked)
 REORDER_S = 0.060          # PROVISIONAL: initial reorder window, to be set from the measured p99 arrival spread (E2)
 CYCLE_S = 0.100            # PROVISIONAL: one tracker step per window of this length (see module docstring)
+EMPTY_FILL_MAX = 100       # empty windows stepped between two cycles with frames (10 s)
 MAX_BACKLOG = 2            # cycles waiting for the core; more -> the oldest are dropped whole
 PUBLISH_PERIOD_NS = 50_000_000
 SYNC_BOUND_NS = 5_000_000
@@ -212,7 +213,7 @@ class PodTrackDaemon:
   def __init__(self, prefs=None, load_calibration=None, core=None, core_factory=None, config=None, clock=boot_ns, directory=preferences_module.CALIBRATION_DIR,
                mono_clock=time.monotonic_ns):
     self.prefs = prefs or preferences_module.Preferences()
-    self.config = config or TrackerConfig()
+    self.config = config or TrackerConfig(frame_dt=None)      # elapsed time from the cycle ends, not a fixed 0.1 s per step (POD_TRACKER_NOISE.md)
     self.core_choice = core
     self.make_core = core_factory or make_core
     self.clock = clock                # the boot clock (the time base of everything inside, see the module docstring)
@@ -618,16 +619,32 @@ class PodTrackDaemon:
       if self.last_window is not None and w <= self.last_window:
         self.counters.refused_late += len(frames)
         continue
+      self._fill_empty(self.last_window, w, None if self.model is None or now_ns - self.model[0] > STALE_NS else self.model[1])
       self.last_window = w
       frames.sort(key=lambda p: p.mid_ns)
       comma = None
       if self.model is not None and now_ns - self.model[0] <= STALE_NS:
         comma = self.model[1]
-      self.cycles.append(Cycle(w, frames[-1].mid_ns, frames, comma))
+      self.cycles.append(Cycle(w, (w + 1) * w_ns, frames, comma))       # the cycle ends where its window ends
     self.ready = keep
+    if self.last_window is not None and self.core is not None:        # silent windows (a link outage) are stepped as they close
+      closed = (now_ns - reorder) // w_ns - 1
+      if closed > self.last_window and not any(pf.mid_ns // w_ns <= closed for pf in keep):
+        self._fill_empty(self.last_window, closed + 1, None if self.model is None or now_ns - self.model[0] > STALE_NS else self.model[1])
+        self.last_window = closed
     while len(self.cycles) > MAX_BACKLOG:
-      self.cycles.popleft()
-      self.counters.dropped_cycles += 1
+      gone = self.cycles.popleft()
+      if gone.frames:                  # an empty cycle carries nothing but elapsed time: the next step covers it
+        self.counters.dropped_cycles += 1
+
+  def _fill_empty(self, prev, w, comma):
+    """the windows between the previous cycle and window `w` that held no frame are stepped too (an empty cycle: the core ages its tracks with the
+    elapsed time and keeps the zone state evolving), at most EMPTY_FILL_MAX of them (a longer gap is a restart of the stream, one longer step)."""
+    w_ns = int(CYCLE_S * 1e9)
+    if prev is None or w - prev <= 1:
+      return
+    for e in range(max(prev + 1, w - EMPTY_FILL_MAX), w):
+      self.cycles.append(Cycle(e, (e + 1) * w_ns, [], comma))
 
   # ---------------------------------------------------------------- the core
   def _ensure_core(self):
@@ -703,14 +720,15 @@ class PodTrackDaemon:
       gen = self.gen
       try:
         if not self._ensure_core():
-          self.counters.dropped_cycles += 1          # nothing is calibrated: the cycle is lost, say so
+          if cyc.frames:
+            self.counters.dropped_cycles += 1        # nothing is calibrated: the cycle is lost, say so
           return True
         core = self.core
         meas, used = self._measurements(cyc)
       except Exception:
         self._fault()
         return True
-      if not used:
+      if not used and cyc.frames:
         self.counters.dropped_cycles += 1
         return True
       ego = self.ego
