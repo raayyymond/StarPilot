@@ -28,7 +28,13 @@ POD_USB_STRINGS = ("pppilot side pod",)                    # product / manufactu
 POD_EXE_NAMES = ("podlinkd",)                              # native pod executables (kernel comm); a test keeps it equal to the supervisor table
 POD_TREE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "starpilot", "sidepod")
 POD_PATH_TOKENS = ("starpilot/sidepod", "starpilot.sidepod", "starpilot_sidepod", "/podlog")
-API_MODULE = "openpilot.starpilot.sidepod.stock_api"
+# The pod's USB serial is the SoC serial: podd read_serial() (ppusb/pod/podd.cpp) takes the device-tree `serial-number`, else the `Serial` line of
+# /proc/cpuinfo (a Rockchip SoC: 16 hex digits), and the pod's USB serial string and HELLO TLV SERIAL (`char serial[24]`, POD_FACTORY_CAL.md) carry it.
+# `known_serials` is matched inside STOCK lines, so only a value of that shape is recorded or trusted: 10 to 23 letters / digits, both kinds
+# present (a pure word like "device" or a pure number like a timestamp is not a serial), at least 5 different characters (never "0000000000").
+# podd's fallbacks ("POD-UNKNOWN", "POD-SIM") are not serials and are not recorded. The C++ half (pod_isolation.h) states the same rule.
+POD_SERIAL_MIN, POD_SERIAL_MAX, POD_SERIAL_DISTINCT = 10, 23, 5
+API_MODULE ="openpilot.starpilot.sidepod.stock_api"
 CRASH_KEEP = 32                                            # newest pod crash files kept in <pod root>/crash
 
 
@@ -143,6 +149,16 @@ def usb_string_forms() -> tuple[str, ...]:
       if form not in forms:
         forms.append(form)
   return tuple(forms)
+
+
+def is_pod_serial(s) -> bool:
+  """True for a value shaped like the pod's SoC serial (see POD_SERIAL_MIN above). Total: anything else is False."""
+  try:
+    if not isinstance(s, str) or not (POD_SERIAL_MIN <= len(s) <= POD_SERIAL_MAX) or not (s.isascii() and s.isalnum()):
+      return False
+    return any(c.isdigit() for c in s) and any(c.isalpha() for c in s) and len(set(s.lower())) >= POD_SERIAL_DISTINCT
+  except Exception:
+    return False
 
 
 def is_pod_param(key) -> bool:
@@ -329,6 +345,7 @@ struct UsbId {{ unsigned vendor, product; }};
 inline constexpr const char *kEnv = "{POD_ENV}";
 inline constexpr const char *kParamPrefix = "{POD_PARAM_PREFIX}";
 inline constexpr const char *kLogIpcBase = "{POD_LOG_IPC_BASE}";
+inline constexpr unsigned kSerialMin = {POD_SERIAL_MIN}, kSerialMax = {POD_SERIAL_MAX}, kSerialDistinct = {POD_SERIAL_DISTINCT};
 inline constexpr UsbId kUsbIds[] = {{{ids}}};
 inline constexpr const char *kUsbStrings[] = {{{q(usb_string_forms())}}};
 inline constexpr const char *kExeNames[] = {{{q(native_names(False))}}};

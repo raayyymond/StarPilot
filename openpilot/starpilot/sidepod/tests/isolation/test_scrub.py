@@ -136,6 +136,32 @@ def test_a_serial_line_with_a_known_pod_serial_is_dropped_and_residual_is_unchan
   assert run(podscrub, only_serial, ["x"], tmp_path) == only_serial
 
 
+STOCK_BOOT = (b"[    0.000000] Booting Linux on physical CPU 0x0\n[    0.000000] Linux version 5.10.0 (builder@host) #1 SMP\n"
+              b"usb 1-1.3: new high-speed USB device number 4 using xhci-hcd\nsystemd[1]: Found device /dev/ttyACM0.\n"
+              b"usb 1-1.3: Product: panda\nusb 1-1.3: SerialNumber: 4a0036000c51303136383232\nudev: device removed\n")
+
+
+def test_a_recorded_value_that_is_not_a_serial_drops_no_stock_line(podscrub, tmp_path):
+  """Review rpl4 item 1b: the two constructed cases of the review ("000000" drops the kernel's `[0.000000]` lines, "device" drops every USB line)
+  plus other values of the wrong shape: the reader re-validates every line of the file and ignores a bad one."""
+  bad = ["000000", "device", "0000000000", "aaaaaaaaaaaaaaaa", "usbdevice", "xhci-hcd-usb", "systemd-udevd", "abcdefghijkl", "1234567890123", "0.000000"]
+  assert run(podscrub, STOCK_BOOT, bad, tmp_path) == STOCK_BOOT
+  # a bad line beside a good one: the good one still works, the bad one stays ignored
+  pod = b"udisksd[5]: unrelated PODSN11D0E5B8 appears\n"
+  assert run(podscrub, STOCK_BOOT + pod, bad + ["PODSN11D0E5B8"], tmp_path) == STOCK_BOOT
+
+
+def test_a_serial_matches_only_as_a_whole_token(podscrub, tmp_path):
+  """Review rpl4 item 1b: no substring match; bounded by non-alphanumeric characters or the line ends."""
+  known = ["PODSN7F3A91C2"]
+  inside = b"stock: xPODSN7F3A91C2y is a longer token\nstock: PODSN7F3A91C2extra\nstock: 1PODSN7F3A91C2\n"
+  assert run(podscrub, inside, known, tmp_path) == inside
+  forms = (b"usb 1-1.2: SerialNumber: PODSN7F3A91C2\n", b"udev: Rockchip_PODSN7F3A91C2-if00 added\n", b"(PODSN7F3A91C2)\n", b"PODSN7F3A91C2\n",
+           b"x: podsn7f3a91c2\n", b"serial=PODSN7F3A91C2,next\n")
+  for f in forms:
+    assert run(podscrub, b"keep\n" + f + b"keep2\n", known, tmp_path) == b"keep\nkeep2\n", f
+
+
 def test_a_serial_line_that_follows_pod_evidence_on_its_port_is_dropped_without_a_known_serial(podscrub):
   """(4c) Orphan lines of a ring that starts inside the pod's attach: evidence earlier on the same port, serial unknown."""
   text = (b"usb 1-1.2: usbfs: process 4321 (podlinkd) did not claim interface 0 before use\n"

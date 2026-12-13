@@ -6,6 +6,7 @@ struct UsbId { unsigned vendor, product; };
 inline constexpr const char *kEnv = "SIDEPOD_PROC";
 inline constexpr const char *kParamPrefix = "SidePod";
 inline constexpr const char *kLogIpcBase = "/tmp/podlogmessage";
+inline constexpr unsigned kSerialMin = 10, kSerialMax = 23, kSerialDistinct = 5;
 inline constexpr UsbId kUsbIds[] = {{0x2207, 0x0020}};
 inline constexpr const char *kUsbStrings[] = {"pppilot side pod", "pppilot_side_pod", "pppilot-side-pod"};
 inline constexpr const char *kExeNames[] = {"libpodtrack", "podlinkd", "podtrack", "podtrack_bench"};

@@ -149,7 +149,7 @@ class PodLog:
     os.makedirs(self.root, exist_ok=True)
     try:
       with open(os.path.join(self.root, KNOWN_SERIALS_NAME)) as f:
-        self.serials = [ln.strip() for ln in f if ln.strip()]
+        self.serials = [ln.strip() for ln in f if pod_isolation.is_pod_serial(ln.strip())]   # the file is rewritten from this list: a bad old line goes
     except OSError:
       self.serials = []
 
@@ -240,7 +240,8 @@ class PodLog:
       from openpilot.cereal import log
       with log.Event.from_bytes(raw) as ev:
         found = [str(p.serial) for p in ev.podLinkState.pods if str(p.serial)]
-      new = [s for s in found if s not in self.serials and "\n" not in s]
+      # only a value in the SoC-serial format is recorded (pod_isolation.is_pod_serial): the scrub matches these inside stock lines (review rpl4 item 1)
+      new = [s for s in found if s not in self.serials and pod_isolation.is_pod_serial(s)]
       if new:
         self.serials.extend(dict.fromkeys(new))
         tmp = os.path.join(self.root, KNOWN_SERIALS_NAME + ".tmp")

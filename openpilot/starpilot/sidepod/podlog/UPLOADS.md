@@ -62,9 +62,13 @@ every merge of upstream into the stock sink files: `python -m openpilot.starpilo
   table) loses the whole enumeration block, like one recognised by ids. (b) The pod's product / manufacturer strings are matched in every form
   `pod_isolation.usb_string_forms()` derives from the registry (as is, spaces as underscores: `usb-Rockchip_pppilot_side_pod_<serial>-if00`,
   spaces as dashes), case-insensitively; the C++ table is generated from it. (c) KNOWN SERIALS: podlogd writes every serial named by a
-  podLinkState message to `<pod root>/known_serials` (one per line, append-only, kept across restarts, written whether or not a grant exists);
-  bootlog reads it (`POD_LOG_ROOT`, else the pod root of the device / PC) and passes it to `scrub`: any line that contains a known serial
-  (6 characters or more, case-insensitive) is a pod line. A `Product` / `Manufacturer` / `SerialNumber` line with no enumeration earlier in the
+  podLinkState message to `<pod root>/known_serials` (one per line, append-only, kept across restarts, written whether or not a grant exists) but
+  ONLY a value in the SoC-serial format (`pod_isolation.is_pod_serial`: podd takes the serial from the device tree / `/proc/cpuinfo`, 16 hex digits on
+  a Rockchip SoC; accepted: 10 to 23 ASCII letters and digits, both kinds, at least 5 different characters; review rpl4 item 1: a short or word-like
+  value such as "000000" or "device" would otherwise drop the kernel's `[0.000000]` lines or every USB line);
+  bootlog reads it (`POD_LOG_ROOT`, else the pod root of the device / PC), re-validates every line with the same rule (a bad line is ignored) and
+  passes it to `scrub`: any line that contains a known serial as a WHOLE TOKEN (bounded by non-alphanumeric characters or the line ends, never a
+  substring; case-insensitive) is a pod line. A `Product` / `Manufacturer` / `SerialNumber` line with no enumeration earlier in the
   text (a ring that starts inside an attach) is also dropped when an earlier line of the same port, back to the port's last disconnect or
   enumeration, shows pod evidence. STATED RESIDUAL: a ring whose only pod line is a `SerialNumber:` (or `Manufacturer: Rockchip`) line of an
   UNKNOWN serial, with no pod evidence on that port before or after it, is kept: the serial of a pod that never reached podLinkState on this

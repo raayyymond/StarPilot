@@ -39,6 +39,33 @@ inline std::string hex4(unsigned v) {
 }
 
 // idVendor=2207, idProduct=0020 (kernel form) or 2207:0020 (lsusb form), `low` lower-cased
+// Review rpl4 item 1: the pod's SoC serial (pod_isolation.py is_pod_serial states the rule and its source): 10 to 23 ASCII letters / digits, both kinds
+// present, at least 5 different characters. `low` is lower-cased. A recorded value of any other shape is never trusted (it is matched inside stock lines).
+inline bool is_pod_serial(const std::string &low) {
+  if (low.size() < pod_isolation_gen::kSerialMin || low.size() > pod_isolation_gen::kSerialMax) return false;
+  bool digit = false, alpha = false;
+  bool seen[256] = {};
+  unsigned distinct = 0;
+  for (char ch : low) {
+    const unsigned char c = (unsigned char)ch;
+    if (c >= '0' && c <= '9') digit = true;
+    else if (c >= 'a' && c <= 'z') alpha = true;
+    else return false;
+    if (!seen[c]) { seen[c] = true; distinct++; }
+  }
+  return digit && alpha && distinct >= pod_isolation_gen::kSerialDistinct;
+}
+
+// `low` contains `w` as a whole token: the characters around it are not letters or digits (or the line ends there).
+inline bool has_token(const std::string &low, const std::string &w) {
+  for (size_t p = low.find(w); !w.empty() && p != std::string::npos; p = low.find(w, p + 1)) {
+    const bool left = p == 0 || !std::isalnum((unsigned char)low[p - 1]);
+    const bool right = p + w.size() >= low.size() || !std::isalnum((unsigned char)low[p + w.size()]);
+    if (left && right) return true;
+  }
+  return false;
+}
+
 inline bool has_pod_id_pair(const std::string &low) {
   for (const auto &id : pod_isolation_gen::kUsbIds) {
     const std::string v = hex4(id.vendor), p = hex4(id.product);
@@ -51,7 +78,7 @@ inline bool has_pod_id_pair(const std::string &low) {
 // and is compared case-sensitively.
 inline bool token_line(const std::string &line, const std::string &low, const std::vector<std::string> &serials = {}) {
   if (line.find(pod_isolation_gen::kParamPrefix) != std::string::npos) return true;
-  for (const auto &s : serials) if (low.find(s) != std::string::npos) return true;   // a serial the pod side has seen (lower case, >= 6 characters)
+  for (const auto &s : serials) if (is_pod_serial(s) && has_token(low, s)) return true;   // a serial the pod side has seen (lower case): re-validated, whole token only
   if (has_pod_id_pair(low)) return true;
   for (const char *s : pod_isolation_gen::kUsbStrings) if (low.find(lower(s)) != std::string::npos) return true;
   for (const char *s : pod_isolation_gen::kPathTokens) if (low.find(lower(s)) != std::string::npos) return true;
@@ -101,7 +128,8 @@ inline bool is_enumeration(const std::string &low) {
 }  // namespace detail
 
 // The serials the pod side has seen: `<pod root>/known_serials`, one per line (podlogd appends the serial of every podLinkState pod). Lower-cased;
-// lines under 6 characters are ignored (too short to be a token); a missing or unreadable file is an empty list.
+// every line is re-validated with the writer's rule (detail::is_pod_serial) and a bad line is ignored, never trusted; a missing or unreadable file is an
+// empty list.
 inline std::vector<std::string> read_known_serials(const std::string &pod_root) {
   std::vector<std::string> out;
   try {
@@ -111,7 +139,7 @@ inline std::vector<std::string> read_known_serials(const std::string &pod_root) 
       size_t b = 0;
       while (b < line.size() && std::isspace((unsigned char)line[b])) b++;
       line = detail::lower(line.substr(b));
-      if (line.size() >= 6) out.push_back(line);
+      if (detail::is_pod_serial(line)) out.push_back(line);
     }
   } catch (...) {
     out.clear();

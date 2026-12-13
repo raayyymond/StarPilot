@@ -159,7 +159,7 @@ MUTATIONS = [
     [("common/pod_isolation.py", "    for form in (s, s.replace(\" \", \"_\"), s.replace(\" \", \"-\")):", "    for form in (s,):")],
     [RG + "::test_usb_string_forms_are_derived_from_the_registry"], design="check 3 item 4b"),
   M("X22", "scrub: a known serial is not a pod token",
-    [("common/pod_isolation.h", "  for (const auto &s : serials) if (low.find(s) != std::string::npos) return true;", "")],
+    [("common/pod_isolation.h", "  for (const auto &s : serials) if (is_pod_serial(s) && has_token(low, s)) return true;", "")],
     [SC + "::test_a_serial_line_with_a_known_pod_serial_is_dropped_and_residual_is_unchanged_without_it"], design="check 3 item 4c"),
   M("X23", "podlogd does not record the serials it sees",
     [("starpilot/sidepod/podlog/podlogd.py", "          self.note_serials(bytes(raw))\n", "          pass\n")],
@@ -173,6 +173,16 @@ MUTATIONS = [
   M("X26", "the overshoot of podlinkd's grant is not part of the budget",
     [("starpilot/sidepod/podlog/podlogd.py", "OVERSHOOT_BYTES = int(LINK_BUDGET_KBPS[1] * 1000 / 8 * OVERSHOOT_S)", "OVERSHOOT_BYTES = 0")],
     [S + "test_podlog_robust.py::test_ret_the_budget_margin_covers_the_video_podlinkd_writes_after_the_grant_stops"], design="check 3 item 7"),
+  M("X27", "scrub: a known serial matches as a substring (not a whole token)",
+    [("common/pod_isolation.h", "if (is_pod_serial(s) && has_token(low, s)) return true;", "if (is_pod_serial(s) && low.find(s) != std::string::npos) return true;")],
+    [SC + "::test_a_serial_matches_only_as_a_whole_token"], design="review rpl4 item 1"),
+  M("X28", "scrub: the reader trusts every line of known_serials (no re-validation)",
+    [("common/pod_isolation.h", "      if (detail::is_pod_serial(line)) out.push_back(line);", "      if (line.size() >= 6) out.push_back(line);"),
+     ("common/pod_isolation.h", "if (is_pod_serial(s) && has_token(low, s)) return true;", "if (has_token(low, s)) return true;")],
+    [SC + "::test_a_recorded_value_that_is_not_a_serial_drops_no_stock_line"], design="review rpl4 item 1"),
+  M("X29", "podlogd records every serial podLinkState names (no format check)",
+    [("starpilot/sidepod/podlog/podlogd.py", "s not in self.serials and pod_isolation.is_pod_serial(s)]", "s not in self.serials and \"\\n\" not in s]")],
+    [S + "test_podlog_robust.py::test_known_serials_hold_only_values_in_the_serial_format"], design="review rpl4 item 1"),
 ]
 
 

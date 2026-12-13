@@ -9,6 +9,8 @@ import pytest
 import zstandard as zstd
 
 import openpilot.cereal.messaging as messaging
+from openpilot.common import pod_isolation
+from openpilot.common import pod_isolation
 from openpilot.starpilot.sidepod.podlog import podlogd
 from openpilot.starpilot.sidepod.podlog.podlogd import (GRANT_NAME, OFFROAD_ROTATE_S, PodLog, PodSwaglog, log_files, read_podlog, read_podlog_dir)
 
@@ -163,7 +165,25 @@ def test_known_serials_survive_garbage_and_never_hold_a_stock_serial(tmp_path):
   pl.follow()
   pl.drain()
   pl.close()
-  assert (tmp_path / "pod" / podlogd.KNOWN_SERIALS_NAME).read_text().split() == ["SHORT"], "the file holds the podLinkState serials only; a short one is kept (the scrub ignores it)"
+  path = tmp_path / "pod" / podlogd.KNOWN_SERIALS_NAME
+  assert not path.exists() or path.read_text().split() == [], "a value that is not a serial (here: too short) is never recorded (review rpl4 item 1: it used to be kept)"
+
+
+def test_known_serials_hold_only_values_in_the_serial_format(tmp_path):
+  """Review rpl4 item 1a: the reader matches a recorded serial inside stock lines, so a recorded "000000" or "device" would drop the kernel's
+  `[0.000000]` and every USB line. The writer records only SoC-serial-shaped values (pod_isolation.is_pod_serial)."""
+  good = "FEDCBA987654321a"                                      # 16 characters, letters and digits
+  assert pod_isolation.is_pod_serial(good) and pod_isolation.is_pod_serial("PODSN7F3A91C2")
+  bad = ["000000", "device", "0000000000000000", "aaaaaaaaaaaaaaaa", "usbdevice", "xhci-hcd-usb", "abcdefghijkl", "1234 5678 901", "x" * 24 + "1",
+         "1234567890123", "POD-UNKNOWN", " " * 12, "0.000000", "", "A1"]
+  for b in bad:
+    assert not pod_isolation.is_pod_serial(b), b
+  socks = [FakeSock([link_state(*bad, good)]), FakeSock([]), FakeSock([])]
+  pl = make_podlog(tmp_path, route=lambda: "", sockets=socks)
+  pl.follow()
+  pl.drain()
+  pl.close()
+  assert (tmp_path / "pod" / podlogd.KNOWN_SERIALS_NAME).read_text().split() == [good]
 
 
 def test_off_a_new_directory_every_ten_minutes_and_none_without_messages(tmp_path):
