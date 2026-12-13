@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""The one module of the upload isolation (docs POD_UPLOAD_ISOLATION.md): comma connect gets stock information only.
+
+Identity-based cuts, one per sink, instead of a word filter over stock records: a pod process is recognised by the environment marker
+`SIDEPOD_PROC=1` that the pod supervisor sets at exec (inherited by every descendant), the pod as a USB device by its ids and strings,
+pod Params keys by the prefix `SidePod`, pod crashes by the executable / paths of the pod package, pod code inside a stock process by the
+one call boundary `call`. Stock files import only this module (never the pod package); standard library only; every function is total
+(none raises) and the direction of a failure is part of each contract: privacy first, bounded to the one item looked at.
+
+`python pod_isolation.py --emit-header` prints `pod_isolation_gen.h` (the C++ half of the tables); a test compares it with the checked-in file.
+"""
+import importlib
+import os
+import shutil
+import socket
+import sys
+import time
+import traceback
+
+# ---- registry (docs 2.1). Production USB ids and strings replace the development ones here (device check D11), then regenerate the header.
+POD_ENV = "SIDEPOD_PROC"                                   # "1" in every pod process
+POD_LOG_IPC_BASE = "/tmp/podlogmessage"                    # + OPENPILOT_PREFIX: the pod log socket (podlogd binds it)
+POD_PARAM_PREFIX = "SidePod"
+POD_USB_IDS = ((0x2207, 0x0020),)                          # development ids (Rockchip's generic gadget): another such gadget is hidden too
+POD_USB_STRINGS = ("pppilot side pod",)                    # product / manufacturer strings, compared case-insensitively
+POD_EXE_NAMES = ("podlinkd",)                              # native pod executables (kernel comm); a test keeps it equal to the supervisor table
+POD_PATH_TOKENS = ("starpilot/sidepod", "starpilot.sidepod", "starpilot_sidepod", "/podlog")
+API_MODULE = "openpilot.starpilot.sidepod.stock_api"
+CRASH_KEEP = 32                                            # newest pod crash files kept in <pod root>/crash
+
+
+def pod_log_ipc() -> str:
+  return POD_LOG_IPC_BASE + os.environ.get("OPENPILOT_PREFIX", "")
+
+
+def pod_root() -> str:
+  """POD_LOG_ROOT, else `<comma home>/media/0/podlog` on a PC and `/data/media/0/podlog` on the device. Never inside the stock log root."""
+  if os.environ.get("POD_LOG_ROOT"):
+    return os.environ["POD_LOG_ROOT"]
+  if os.path.isfile("/AGNOS"):
+    return "/data/media/0/podlog"
+  return os.path.join(os.path.expanduser("~"), ".comma" + os.environ.get("OPENPILOT_PREFIX", ""), "media", "0", "podlog")
+
+
+# ---- process identity (S3, S4, S5, S7, S14)
+def is_pod_process() -> bool:
+  return os.environ.get(POD_ENV) == "1"
+
+
+def require_pod_process(name: str = "pod process") -> None:
+  """Entry points of the pod stack call this first: a daemon started by hand would log into the stock sink."""
+  if not is_pod_process():
+    sys.stderr.write(f"{name}: refusing to start without {POD_ENV}=1 (it is started by the pod supervisor)\n")
+    sys.exit(2)
+
+
+def pid_is_pod(pid: int, name: str = "") -> bool:
+  """Does /proc/<pid>/environ carry the marker? PermissionError: another user's process, it cannot be ours: False. Vanished or any other
+  error: True (privacy first; the process is gone anyway, one row is lost)."""
+  try:
+    with open(f"/proc/{int(pid)}/environ", "rb") as f:
+      return f"{POD_ENV}=1".encode() in f.read().split(b"\0")
+  except PermissionError:
+    return False
+  except Exception:
+    return True
+
+
+# ---- USB identity (S6)
+def is_pod_usb(vendor_id=0, product_id=0, manufacturer="", product="") -> bool:
+  """The ids OR a string identify the pod (production devices may drop either). An error means: hidden (one entry)."""
+  try:
+    if (int(vendor_id), int(product_id)) in POD_USB_IDS:
+      return True
+    text = f"{manufacturer}\n{product}".lower()
+    return any(s in text for s in POD_USB_STRINGS)
+  except Exception:
+    return True
+
+
+def is_pod_param(key) -> bool:
+  try:
+    return str(key).startswith(POD_PARAM_PREFIX)
+  except Exception:
+    return True
+
+
+def has_pod_token(text) -> bool:
+  """Path token or native executable name anywhere in `text` (substring: file names join words with underscores)."""
+  try:
+    low = str(text).lower()
+    return any(t in low for t in (*POD_PATH_TOKENS, *POD_EXE_NAMES))
+  except Exception:
+    return True
+
+
+# ---- crash stores (S7, S8)
+def _store(text: str = "", move_from: str = "", suffix: str = ".log") -> None:
+  """Put a pod crash under <pod root>/crash/ (newest CRASH_KEEP kept); never raises."""
+  try:
+    crash = os.path.join(pod_root(), "crash")
+    os.makedirs(crash, exist_ok=True)
+    name = time.strftime("%Y-%m-%d--%H-%M-%S") + f"-{time.time_ns() % 10**9:09d}{suffix}"
+    if move_from:
+      try:
+        shutil.move(move_from, os.path.join(crash, os.path.basename(move_from)))
+      except Exception:
+        try:
+          os.remove(move_from)
+        except Exception:
+          pass
+    else:
+      with open(os.path.join(crash, name), "w") as f:
+        f.write(text)
+    files = sorted((os.path.join(crash, n) for n in os.listdir(crash)), key=os.path.getmtime)
+    for old in files[:-CRASH_KEEP]:
+      os.remove(old)
+  except Exception:
+    pass
+
+
+def take_exception(exc=None) -> bool:
+  """sentry.capture_exception: True when the exception belongs to the pod stack (the process carries the marker, or a traceback frame lies in
+  the pod package); the traceback is then stored in <pod root>/crash/ and the caller returns. An error inside the check: treated as pod."""
+  try:
+    text = "".join(traceback.format_exception(exc)) if exc is not None else traceback.format_exc()
+    frames = traceback.extract_tb(exc.__traceback__) if exc is not None else traceback.extract_tb(sys.exc_info()[2])
+    pod = is_pod_process() or any(any(t in fr.filename.replace("\\", "/") for t in POD_PATH_TOKENS[:3]) for fr in frames)
+  except Exception:
+    pod, text = True, "unreadable exception"
+  if pod:
+    _store(text=text)
+  return pod
+
+
+def take_tombstone(path) -> bool:
+  """tombstoned: True (and the apport report moved to <pod root>/crash/) when its name or header (up to CoreDump) names a pod executable
+  or path. An unreadable report is taken unread (privacy first); stock would have failed on it too."""
+  try:
+    header = [os.path.basename(str(path))]
+    with open(path, errors="replace") as f:
+      for line in f:
+        if "CoreDump" in line:
+          break
+        header.append(line)
+        if len(header) > 4096:
+          break
+    pod = has_pod_token("".join(header))
+  except Exception:
+    pod = True
+  if pod:
+    _store(move_from=str(path))
+  return pod
+
+
+# ---- the call boundary (S9)
+def report(text: str) -> None:
+  """A line for the pod log (only the pod socket; never a stock logger). Best effort."""
+  try:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    s.setblocking(False)
+    s.sendto(chr(40).encode() + str(text)[:4000].encode("utf8", "replace"), pod_log_ipc())
+    s.close()
+  except Exception:
+    pass
+
+
+def call(name: str, default=None, *args, **kwargs):
+  """Run `openpilot.starpilot.sidepod.stock_api.<name>(*args)` for a stock process; `default` on ANY failure (module missing, import error,
+  function missing, function raises). The failure is reported to the pod log only: a pod bug can neither crash a stock process nor put a pod
+  traceback into a stock log or crash file."""
+  try:
+    return getattr(importlib.import_module(API_MODULE), name)(*args, **kwargs)
+  except Exception as e:
+    report(f"stock_api.{name} failed: {type(e).__name__}: {e}")
+    return default
+
+
+# ---- the C++ tables
+def emit_header() -> str:
+  ids = ", ".join(f"{{0x{v:04x}, 0x{p:04x}}}" for v, p in POD_USB_IDS)
+  q = lambda xs: ", ".join('"' + x + '"' for x in xs)  # noqa: E731
+  return f"""// Generated by `python common/pod_isolation.py --emit-header`: do not edit (test_static.test_gen_header_equals_the_registry).
+#pragma once
+
+namespace pod_isolation_gen {{
+struct UsbId {{ unsigned vendor, product; }};
+inline constexpr const char *kEnv = "{POD_ENV}";
+inline constexpr const char *kParamPrefix = "{POD_PARAM_PREFIX}";
+inline constexpr const char *kLogIpcBase = "{POD_LOG_IPC_BASE}";
+inline constexpr UsbId kUsbIds[] = {{{ids}}};
+inline constexpr const char *kUsbStrings[] = {{{q(POD_USB_STRINGS)}}};
+inline constexpr const char *kExeNames[] = {{{q(POD_EXE_NAMES)}}};
+inline constexpr const char *kPathTokens[] = {{{q(POD_PATH_TOKENS)}}};
+}}  // namespace pod_isolation_gen
+"""
+
+
+if __name__ == "__main__":
+  if "--emit-header" in sys.argv:
+    sys.stdout.write(emit_header())

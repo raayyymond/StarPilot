@@ -102,6 +102,11 @@ def param_keys_in(p: Path) -> set[str]:
   if p.suffix == ".py":
     for node in ast.walk(ast.parse(text)):
       if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in PARAM_METHODS and node.args:
+        recv = node.func.value                       # only a Params object: `params.get(..)`, `self._params.put(..)`, `Params().get(..)`; not a dict
+        name = recv.id if isinstance(recv, ast.Name) else recv.attr if isinstance(recv, ast.Attribute) else \
+          getattr(getattr(recv, "func", None), "id", "") if isinstance(recv, ast.Call) else ""
+        if "param" not in name.lower():
+          continue
         a = node.args[0]
         if isinstance(a, ast.Constant) and isinstance(a.value, str) and re.fullmatch(r"[A-Z][A-Za-z0-9]+", a.value):
           keys.add(a.value)
