@@ -209,8 +209,8 @@ void RectTracker::tracker_update(Meas* meas, int nm, int cam) {
     if (ob && 0.0 < t - ob->t && t - ob->t < 0.35) {
       for (int q = 0; q < 4; q++) bv[q] = (m.box[q] - ob->box[q]) / (t - ob->t);
       has_bv = true;
-      if (ob->has_v) {  // the weight of the new velocity follows the elapsed time: 0.5 at the research 0.1 s
-        double w = 1.0 - std::exp(-(t - ob->t) / BOX_TAU_S);
+      if (ob->has_v) {  // constant weight per hit
+        const double w = BOX_W;
         for (int q = 0; q < 4; q++) bv[q] = w * bv[q] + (1.0 - w) * ob->bv[q];
       }
     }

@@ -148,3 +148,28 @@ def test_empty_step_is_unknown_not_crash():
   assert out.tracks == [] and out.zones['left'].state == 'unknown' and out.zones['right'].state == 'unknown'
   out = tr.step(1.1, Measurements(), [EgoSample(1.0, speed=0.0), EgoSample(1.1, speed=0.0)])
   assert out.health.n_frames == 0
+
+
+def test_box_velocity_weight_is_half_for_any_gap():
+  """docs/POD_TRACKER_TIMING.md B: the image-box velocity is blended 0.5 / 0.5 at every hit of the same camera, whatever the gap (0.05 .. 0.3 s)."""
+  from openpilot.starpilot.sidepod.track.kalman import EgoMotion
+  from openpilot.starpilot.sidepod.track.tracker import Tracker
+
+  def meas(box):
+    z = np.array([20.0, 3.0])
+    return dict(zv=z, Rv=np.eye(2) * 0.1, hb=np.zeros(2), Rtot=np.eye(2) * 0.1, score=0.9, cls=0, box=list(box), cam="c", kind="rect", yaw_v=None)
+
+  for gap in (0.05, 0.1, 0.2, 0.3):
+    tk = Tracker()
+    t = 1.0
+    tk.predict(t, EgoMotion(0.0, 0.0, 0.0, 0.0, speed=0.0, yaw_rate=0.0))
+    tk.update([meas([100, 100, 200, 200])], "c")
+    boxes = [[100, 100, 200, 200], [110, 100, 210, 200], [130, 100, 230, 200]]
+    for i, b in enumerate(boxes[1:], 1):
+      t += 0.1 if i == 1 else gap
+      tk.predict(t, EgoMotion(0.1 if i == 1 else gap, 0.0, 0.0, 0.0, speed=0.0, yaw_rate=0.0))
+      tk.update([meas(b)], "c")
+    old_v = 10.0 / 0.1            # first difference (no previous velocity: taken as is)
+    new_v = 20.0 / gap
+    got = tk.tracks[0].boxes["c"][2][0]
+    assert abs(got - (0.5 * new_v + 0.5 * old_v)) < 1e-9, (gap, got)

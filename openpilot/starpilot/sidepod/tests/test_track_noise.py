@@ -85,9 +85,8 @@ def test_rect_kf_heading_and_speed_rates():
   assert r.P[6, 6] - P0[6, 6] == pytest.approx(RK.SIG_A * RK.SIG_A * NOISE_REF_S * 0.1, rel=1e-6)
 
 
-def test_box_velocity_weight_is_half_at_the_research_step():
-  assert 1.0 - math.exp(-0.1 / TK.BOX_TAU_S) == pytest.approx(0.5)
-  assert 1.0 - math.exp(-0.02 / TK.BOX_TAU_S) < 0.15
+def test_box_velocity_weight_is_constant_half():
+  assert TK.BOX_W == 0.5 and not hasattr(TK, 'BOX_TAU_S')      # the behaviour for gaps of 0.05 .. 0.3 s: test_track_units
   assert TK.Params.MERGE_HOLD_S == pytest.approx(0.030)
 
 

@@ -82,7 +82,7 @@ constexpr double PLANE_SIG0 = 0.0073;
 constexpr double NOISE_REF_S = 0.02007;
 constexpr double REF_CYCLE_S = 0.1;
 constexpr double MERGE_HOLD_S = 0.030;   // duplicate-track merge: agreement without a break for this long (research: 3 batches)
-const double BOX_TAU_S = 0.1 / std::log(2.0);   // image-box velocity smoothing: weight of the new value 1 - exp(-dt / tau)
+constexpr double BOX_W = 0.5;   // image-box velocity smoothing: weight of the new value at every hit of the same camera (constant, docs/POD_TRACKER_TIMING.md B)
 
 // ================================================================================================ kalman.py
 struct EgoMotion {

@@ -167,18 +167,26 @@ def test_replay_parity():
   assert worst['n_tracks'] > 100
 
 
+# bounds against the OLD fixture (docs/POD_TRACKER_TIMING.md B: the reviewer's measured worst values with the box weight 0.5, rounded up)
+OLD_BOUNDS = {'p_exist': 1e-6, 'x,y point (m)': 5e-3, 'v point (m/s)': 5e-3, 'P2 variance diag': 0.05, 'rect x,y (m)': 0.10,
+              'rect heading (deg)': 0.2, 'rect speed (m/s)': 0.1, 'rect L,W (m)': 0.06, 'rect_P variance diag': 0.05,
+              'rect_P all entries (rel to sqrt(dii djj))': 0.05}
+
+
+def check_old_fixture(which):
+  from openpilot.starpilot.sidepod.tests.native_golden import measure_vs_fixture as MV
+  disc, dev = MV.run(str(OLD_FIXTURE), which)
+  assert not disc, disc[:10]
+  for k, bound in OLD_BOUNDS.items():
+    assert max(dev[k], default=0.0) <= bound, (k, max(dev[k]), bound)
+
+
 @pytest.mark.skipif(not OLD_FIXTURE.exists(), reason='old fixture missing')
-def test_replay_old_fixture_measured():
-  """the core against the outputs of BEFORE the noise change (docs/POD_TRACKER_NOISE.md 6 b): the noise model changed on purpose, so only the start of the
-  first sequence is replayed: cycles 0-7 have the same published track ids, and the first divergence is pinned at cycle 8, where tentative duplicates
-  merge one batch earlier.  The full measurement (distribution of every float quantity, every discrete difference) is
-  `python -m openpilot.starpilot.sidepod.tests.native_golden.measure_vs_fixture`."""
-  F = load_fixture(OLD_FIXTURE)
-  ti = F['e_tr_i']
-  for ci, out in replay(F, cycles=range(0, 9)):
-    ref = {int(ti[r, 1]) for r in np.nonzero(ti[:, 0] == ci)[0]}
-    got = {o['id'] for o in out.debug['outs']}
-    assert (got == ref) == (ci < 8), (ci, got, ref)
+def test_replay_old_fixture():
+  """the Python core against the outputs of BEFORE the noise change, all 210 cycles (docs/POD_TRACKER_TIMING.md B): 0 discrete differences
+  (ids, classes, states, ages, long, has-rectangle, zone raw_on / hold, lane-zone mode and decision, known stations) and the float bounds
+  of OLD_BOUNDS.  The proof that nothing but the intended noise model changed; it holds with the rectangle-consistency flag OFF."""
+  check_old_fixture('python')
 
 
 @pytest.mark.skipif(not FIXTURE.exists(), reason='fixture missing')

@@ -152,3 +152,11 @@ def test_sigma_literals():
   assert np.allclose(MM.SIGMA_COEF['plane'], [0.36311371105027473, 0.005740846110568067, 1.4918486925599717e-05], rtol=1e-12, atol=0)
   assert np.allclose(MM.SIGMA_COEF['rect_img'], [1.212274346995006e-05, 0.007977383215981711, 1.0517864789467305e-06], rtol=1e-12, atol=0)
   assert np.isclose(MM.B_SIGMA, 0.007531769150378477, rtol=1e-12)
+
+
+@needs
+def test_native_replay_old_fixture():
+  """the native core against the OLD fixture (docs/POD_TRACKER_TIMING.md B): same bounds and 0 discrete differences as the Python core."""
+  if not TP.OLD_FIXTURE.exists():
+    pytest.skip("old fixture missing")
+  TP.check_old_fixture("native")

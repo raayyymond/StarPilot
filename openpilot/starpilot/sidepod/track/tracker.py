@@ -25,7 +25,7 @@ from .kalman import ACC_LIMITS, KF, solve2
 
 TENTATIVE, CONFIRMED, COASTING = 'tentative', 'confirmed', 'coasting'
 CLASS_GROUP = {0: 'veh', 1: 'veh', 2: 'two', 4: 'two', 3: 'ped'}
-BOX_TAU_S = 0.1 / math.log(2.0)    # image-box velocity smoothing: weight of the new value 1 - exp(-dt / tau) = 0.5 at the research 0.1 s
+BOX_W = 0.5                        # image-box velocity smoothing: weight of the new value at every hit of the same camera (constant, docs/POD_TRACKER_TIMING.md B)
 
 
 class Params:
@@ -222,8 +222,8 @@ class Tracker:
       bv = None
       if ob is not None and 0.0 < self.t - ob[0] < 0.35:
         bv = [(m['box'][k] - ob[1][k]) / (self.t - ob[0]) for k in range(4)]
-        if ob[2] is not None:      # the weight of the new velocity follows the elapsed time: 0.5 at the research 0.1 s
-          w = 1.0 - math.exp(-(self.t - ob[0]) / BOX_TAU_S)
+        if ob[2] is not None:      # constant weight per hit
+          w = BOX_W
           bv = [w * bv[k] + (1.0 - w) * ob[2][k] for k in range(4)]
       tr.boxes[cam] = (self.t, list(m['box']), bv)
       tr.score = m['score']
