@@ -89,7 +89,7 @@ class PodCalibrator:
     self.comma_moved = False
     self.recal, self.mount_changed, self.not_mounted = False, False, False
     self.lane_why = (-1e9, "")
-    self.lane_seen_t = -1e9
+    self.lines_seen_t = -1e9
     self.redo_pending = False
     self.status, self.status_since = Status.uncalibrated, 0.0
     self.side_confirmed = False
@@ -359,7 +359,8 @@ class PodCalibrator:
     if frames.role_of_physical(side, physical) != role:
       acc.reject("roleMismatch")
       return
-    self.lane_seen_t = t
+    if lines:
+      self.lines_seen_t = t
     cl = self.comma_lane
     have_comma = cl is not None and 0.0 <= t - cl[0] <= COMMA_LANE_MAX_AGE_S
     chi = cl[5] if have_comma else 0.0
@@ -539,6 +540,8 @@ class PodCalibrator:
     sig = dict(roll=float(est.sigma[0]), pitch=float(est.sigma[1]), yaw=float(est.sigma[2]), height=pos_std[2], x=pos_std[0], y=pos_std[1])
     base_range = budget.trusted_range(sig)
     evidence = est.b_active or self.imu_only_feeds_zones
+    # no attitude evidence, or the side unknown (the nominal mount of the wrong side is 180 deg off): the honest sigma is "anything"
+    sigma_pub = est.sigma if (est.r_vb is not None and side is not None) else np.full(3, math.pi)
     out_cams = []
     for role, phys, band, dx, dy, ddy in cams:
       want = base_range
@@ -552,13 +555,13 @@ class PodCalibrator:
       rng = self.limiter[role].update(t, want)
       r_vc = (est.r_vb @ frames.body_from_camera(phys)) if est.r_vb is not None else np.eye(3)
       acc = self.acc[role]
-      out_cams.append(Camera(role, phys, tuple(float(x) for x in r_vc.ravel()), tuple(float(est.sigma[i]) for i in range(3)), float(rng),
+      out_cams.append(Camera(role, phys, tuple(float(x) for x in r_vc.ravel()), tuple(float(sigma_pub[i]) for i in range(3)), float(rng),
                              band, dx, dy, ddy, acc.used, acc.rejected))
     rpy = rot.to_euler(est.r_vb) if est.r_vb is not None else (0.0, 0.0, 0.0)
     if not reasons and status == Status.calibrating:
       reasons.add(Reason.none)
     return Pod(self.serial, self.slot, self.connected, status, progress, sorted(reasons), side or "unknown", side_source, self.side_confirmed,
-               tuple(float(x) for x in rpy), tuple(float(x) for x in est.sigma), tuple(float(x) for x in pos), tuple(float(x) for x in pos_std),
+               tuple(float(x) for x in rpy), tuple(float(x) for x in sigma_pub), tuple(float(x) for x in pos), tuple(float(x) for x in pos_std),
                pos_src, int(self.factory_crc), self.factory_source or "", out_cams, reqs, waiting, self.fusion.mount_events,
                int(round(self.status_since * 1e9)))
 
@@ -583,7 +586,7 @@ class PodCalibrator:
     lane_wait = {Req.laneFront, Req.laneRear, Req.sideCheck} & set(waiting)
     if lane_wait:
       recent = t - self.lane_why[0] <= LANE_WHY_S
-      seen = t - self.lane_seen_t <= LANE_WHY_S
+      seen = t - self.lines_seen_t <= LANE_WHY_S               # frames WITH lane lines (an unmarked road sends frames without any)
       if not seen:
         out.add(Reason.needLaneLines)
       elif recent and self.lane_why[1] in GATE_REASONS | {"gear", "noSide"}:

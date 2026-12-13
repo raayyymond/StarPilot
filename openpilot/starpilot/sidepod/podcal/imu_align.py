@@ -113,8 +113,11 @@ class Aligner:
     self._feed("cg", t, gyro_sensord, frames.DEVICE_FROM_SENSORD)
 
   def _feed(self, key, t, v, m):
-    v = np.asarray(v, float)
-    self.s[key].add(t, m @ v if v.shape == (3,) else v)
+    try:
+      v = np.asarray(v, float)
+    except (TypeError, ValueError):
+      v = np.full(1, np.nan)
+    self.s[key].add(t, m @ v if v.shape == (3,) and np.isfinite(v).all() else v)
 
   def pop(self):
     newest = [st.newest for st in self.s.values()]
