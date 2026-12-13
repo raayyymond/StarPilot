@@ -16,7 +16,6 @@ import numpy as np
 import pytest
 
 from openpilot.starpilot.sidepod import calibration, podtrackd
-from openpilot.starpilot.sidepod.podtrackd import STALE_GAP_NS, next_publish_ns
 from openpilot.starpilot.sidepod.tests import test_track_scene as S
 from openpilot.starpilot.sidepod.tests.test_podtrackd_util import (MS, T0, FakeCore, det_msg, example_document, fake_factory, feed_stream,
                                                                    lane_msg, link_msg, loader, new_daemon, prefs, zone)
@@ -32,6 +31,16 @@ W = 100 * MS
 CAMS = (("left", 0), ("left", 1), ("right", 0), ("right", 1))
 LEFT = (("left", 0), ("left", 1))
 S0 = T0 + 1_000 * MS                       # start of the simulated runs: a window start (T0 is a multiple of 100 ms)
+STALE_GAP_NS = 300 * MS                    # TIMING A.5, the design's number (asserted against the daemon's constant below)
+
+
+def next_publish_ns(now_ns, phase_ns):
+  return podtrackd.next_publish_ns(now_ns, phase_ns)
+
+
+def test_constants_are_the_designed_ones():
+  assert podtrackd.STALE_GAP_NS == STALE_GAP_NS and podtrackd.LATENCY_BUDGET_S == 0.100 and podtrackd.PROC_BUDGET_S == 0.020
+  assert not hasattr(podtrackd, "REORDER_S") and not hasattr(podtrackd, "EMPTY_FILL_MAX")
 
 
 def ns(t_s):
@@ -192,7 +201,7 @@ def side_diffs(ref, got, side):
 # ================================================================ T-A1 / T-A2: one camera, constant latency, every phase
 def run_one_camera(period_ms, latency_ms, phase_ms, budget_ms=None):
   FakeCore.instances.clear()
-  d = one_cam_daemon(latency_budget_ms=budget_ms)
+  d = one_cam_daemon(**({} if budget_ms is None else dict(latency_budget_ms=budget_ms)))
   cam = ("left", 0)
   until = S0 + 1_000 * MS                                 # frames with mid-exposure in the first second, then 0.6 s to drain
   handed = []
