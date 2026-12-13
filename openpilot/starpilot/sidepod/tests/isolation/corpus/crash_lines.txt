@@ -4,3 +4,11 @@
 @@ [  101.000200] Comm: podlinkd Not tainted 5.15.0-agnos #1
 @@ [  101.000300] comma kernel: Process podlinkd (pid: 912, stack limit = 0x000000001a2b3c4d)
 [  102.000000] comma systemd[1]: Started Apport.
+
+@@ [  210.000000] python3[1234]: segfault at 10 ip 00007f0000001000 sp 00007ffd00000000 error 4 in libpodtrack.so[7f0000000000+20000]
+@@ [  210.000100] python3[1234]: unhandled level 2 translation fault (11) at 0x00000010, esr 0x92000006, in libpodtrack.so[ffff8000+20000]
+@@ [  211.000000] Out of memory: Killed process 4321 (podtrack_bench) total-vm:100kB, anon-rss:50kB, file-rss:0kB, shmem-rss:0kB, UID:1000 pgtables:12kB oom_score_adj:0
+@@ [  212.000000] audit: type=1400 audit(1765600000.000:99): apparmor="DENIED" operation="file_mmap" profile="x" name="/usr/lib/libpodtrack.so" pid=1234 comm="python3"
+@@ [  212.000100] audit: type=1701 audit(1765600000.000:100): auid=4294967295 uid=1000 gid=1000 ses=4294967295 pid=4321 comm="podtrack_bench" exe="/tmp/b/podtrack_bench" sig=11 res=1
+[  213.000000] python3[2222]: segfault at 0 ip 00007f0000002000 sp 00007ffd00000000 error 4 in libc.so.6[7f0000000000+1c0000]
+[  213.000100] Out of memory: Killed process 1234 (python3) total-vm:100kB, anon-rss:50kB, file-rss:0kB, shmem-rss:0kB, UID:1000 pgtables:12kB oom_score_adj:0

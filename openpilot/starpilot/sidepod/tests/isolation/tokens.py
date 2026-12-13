@@ -21,6 +21,39 @@ FORBIDDEN: tuple[tuple[str, bool], ...] = (
   ("podlog.zst", False), ("pod_lf", False), ("pod_lr", False), ("pod_rf", False), ("pod_rr", False), ("pod_index", False),
   ("SidePod", True),                              # every pod Params key name, see test_static.T-PARAM
   (VALUE_MARK, False), (LOG_MARK, False), (PAYLOAD_MARK, False),
+  ("libpodtrack", False), ("podtrack_bench", False),                      # literal floor of the derived names below (review 2: `libpodtrack.so` in a kernel line)
 )
+
+def native_artifact_tokens() -> tuple[tuple[str, bool], ...]:
+  """Names of the pod package's native artifacts, found on the file system (built libraries, ELF executables, SConscript / Makefile targets), never
+  from the registry under test and never from a hand-kept list: a library added tomorrow becomes a forbidden token without an edit here."""
+  import os
+  import re
+  root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
+  exes: set[str] = set()
+  libs: set[str] = set()
+  for base, dirs, files in os.walk(root):
+    dirs[:] = [d for d in dirs if d not in ("tests", "__pycache__")]
+    for fn in files:
+      path = os.path.join(base, fn)
+      if fn.startswith("SConscript") or fn == "Makefile":
+        text = open(path, errors="replace").read()
+        for kind, name in re.findall(r"""\b(Program|SharedLibrary|StaticLibrary|Library)\(\s*['"]([\w.+-]+)['"]""", text):
+          (exes if kind == "Program" else libs).add(name)
+        for t in re.findall(r"^\$\(BUILD\)/([\w.+-]+)\s*:", text, re.M):
+          if not t.endswith((".o", ".os")) and "%" not in t:
+            (libs if t.endswith((".so", ".a")) else exes).add(t)
+      elif fn.endswith((".so", ".a")):
+        libs.add(fn)
+      elif os.access(path, os.X_OK) and not fn.endswith((".py", ".sh", ".o", ".os")) and open(path, "rb").read(4) == b"\x7fELF":
+        exes.add(fn)
+  out = set(exes)
+  for n in libs:
+    stem = re.sub(r"\.(so|a)$", "", n)
+    out |= {stem[3:] if stem.startswith("lib") else stem, stem if stem.startswith("lib") else "lib" + stem}
+  return tuple((n.lower(), False) for n in sorted(out) if len(n) >= 6)
+
+
+FORBIDDEN = FORBIDDEN + tuple(t for t in native_artifact_tokens() if t not in FORBIDDEN)      # noqa: E305
 
 SERVICES_WITH_SERIAL = ("podLinkState", "podCalibration")   # pod services whose payload carries a serial text

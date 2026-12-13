@@ -10,7 +10,9 @@ one call boundary `call`. Stock files import only this module (never the pod pac
 `python pod_isolation.py --emit-header` prints `pod_isolation_gen.h` (the C++ half of the tables); a test compares it with the checked-in file.
 """
 import importlib
+import functools
 import os
+import re
 import shutil
 import socket
 import sys
@@ -24,6 +26,7 @@ POD_PARAM_PREFIX = "SidePod"
 POD_USB_IDS = ((0x2207, 0x0020),)                          # development ids (Rockchip's generic gadget): another such gadget is hidden too
 POD_USB_STRINGS = ("pppilot side pod",)                    # product / manufacturer strings, compared case-insensitively
 POD_EXE_NAMES = ("podlinkd",)                              # native pod executables (kernel comm); a test keeps it equal to the supervisor table
+POD_TREE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "starpilot", "sidepod")
 POD_PATH_TOKENS = ("starpilot/sidepod", "starpilot.sidepod", "starpilot_sidepod", "/podlog")
 API_MODULE = "openpilot.starpilot.sidepod.stock_api"
 CRASH_KEEP = 32                                            # newest pod crash files kept in <pod root>/crash
@@ -107,7 +110,7 @@ def pid_is_pod(pid: int, name: str = "", _depth: int = 0) -> bool:
       except Exception:
         return True
   if decision is None:
-    decision = comm.lower() in POD_EXE_NAMES or (ppid > 1 and _depth < 8 and pid_is_pod(ppid, "", _depth + 1))
+    decision = comm.lower() in native_names() or (ppid > 1 and _depth < 8 and pid_is_pod(ppid, "", _depth + 1))
   if len(_POD_PIDS) >= _POD_PIDS_MAX:
     for k in list(_POD_PIDS)[:_POD_PIDS_MAX // 2]:
       del _POD_PIDS[k]
@@ -134,11 +137,62 @@ def is_pod_param(key) -> bool:
     return True
 
 
+@functools.lru_cache(maxsize=2)
+def native_names(built: bool = True) -> tuple[str, ...]:
+  """Every name by which the pod package's NATIVE code can appear in a kernel line, a crash report or a process list: the registry's executables
+  plus what the pod tree itself declares (so the list cannot rot when a library or program is added): the targets of `Program(...)`,
+  `SharedLibrary(...)`, `StaticLibrary(...)`, `Library(...)` in its SConscript files and of the Makefile rules, each as the bare name and as
+  `lib<name>`; `built=True` adds the built shared libraries / static libraries / ELF executables found in the tree (a test requires that every
+  built name is also declared, so the generated C++ table, which is source-only, covers them). Names under 6 characters are not used."""
+  names = set(POD_EXE_NAMES)
+  declared = re.compile(r"""\b(Program|SharedLibrary|StaticLibrary|Library)\(\s*['"]([\w.+-]+)['"]""")
+  target = re.compile(r"^\$\((?:BUILD|OUT)\)/([\w.+-]+)\s*:", re.MULTILINE)
+
+  def add(name, library):
+    stem = re.sub(r"\.(so|a)(\.[\d.]+)?$", "", name)
+    if library:
+      stem = stem[3:] if stem.startswith("lib") else stem
+      names.update({stem, "lib" + stem})
+    else:
+      names.add(stem)
+
+  try:
+    for base, dirs, files in os.walk(POD_TREE):
+      dirs[:] = [d for d in dirs if d not in ("tests", "__pycache__", "asan", "prof")]
+      for fn in files:
+        path = os.path.join(base, fn)
+        if fn.startswith("SConscript") or fn == "Makefile":
+          try:
+            text = open(path, errors="replace").read()
+          except OSError:
+            continue
+          for kind, name in declared.findall(text):
+            add(name, kind != "Program")
+          for name in target.findall(text):
+            if not name.endswith((".o", ".os")) and "%" not in name:
+              add(name, name.endswith((".so", ".a")))
+        elif built and fn.endswith((".so", ".a")):
+          add(fn, True)
+        elif built and not fn.endswith((".py", ".sh", ".txt", ".md", ".json", ".o", ".os")) and os.access(path, os.X_OK) and _is_elf(path):
+          add(fn, False)
+  except Exception:
+    pass
+  return tuple(sorted(n.lower() for n in names if len(n) >= 6))
+
+
+def _is_elf(path: str) -> bool:
+  try:
+    with open(path, "rb") as f:
+      return f.read(4) == b"\x7fELF"
+  except OSError:
+    return False
+
+
 def has_pod_token(text) -> bool:
-  """Path token or native executable name anywhere in `text` (substring: file names join words with underscores)."""
+  """Path token or native executable / library name anywhere in `text` (substring: file names join words with underscores)."""
   try:
     low = str(text).lower()
-    return any(t in low for t in (*POD_PATH_TOKENS, *POD_EXE_NAMES))
+    return any(t in low for t in (*POD_PATH_TOKENS, *native_names()))
   except Exception:
     return True
 
@@ -239,7 +293,7 @@ inline constexpr const char *kParamPrefix = "{POD_PARAM_PREFIX}";
 inline constexpr const char *kLogIpcBase = "{POD_LOG_IPC_BASE}";
 inline constexpr UsbId kUsbIds[] = {{{ids}}};
 inline constexpr const char *kUsbStrings[] = {{{q(POD_USB_STRINGS)}}};
-inline constexpr const char *kExeNames[] = {{{q(POD_EXE_NAMES)}}};
+inline constexpr const char *kExeNames[] = {{{q(native_names(False))}}};
 inline constexpr const char *kPathTokens[] = {{{q(POD_PATH_TOKENS)}}};
 }}  // namespace pod_isolation_gen
 """

@@ -8,6 +8,6 @@ inline constexpr const char *kParamPrefix = "SidePod";
 inline constexpr const char *kLogIpcBase = "/tmp/podlogmessage";
 inline constexpr UsbId kUsbIds[] = {{0x2207, 0x0020}};
 inline constexpr const char *kUsbStrings[] = {"pppilot side pod"};
-inline constexpr const char *kExeNames[] = {"podlinkd"};
+inline constexpr const char *kExeNames[] = {"libpodtrack", "podlinkd", "podtrack", "podtrack_bench"};
 inline constexpr const char *kPathTokens[] = {"starpilot/sidepod", "starpilot.sidepod", "starpilot_sidepod", "/podlog"};
 }  // namespace pod_isolation_gen

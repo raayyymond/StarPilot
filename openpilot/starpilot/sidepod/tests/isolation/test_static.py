@@ -262,6 +262,20 @@ def test_gen_header_equals_the_registry():
   assert out == (OP / "common/pod_isolation_gen.h").read_text()
 
 
+def test_native_names_are_derived_from_the_pod_tree_and_cover_every_built_artifact():
+  """Review 2: `python3[..]: segfault ... in libpodtrack.so[..]` named a pod library the scrub did not know. The names come from what the pod tree
+  declares and builds, found here by an independent walk (tokens.native_artifact_tokens) and compared with the registry's list and the C++ table."""
+  from openpilot.starpilot.sidepod.tests.isolation.tokens import native_artifact_tokens
+  iso = registry()
+  declared, built = set(iso.native_names(False)), set(iso.native_names(True))
+  independent = {t for t, _ in native_artifact_tokens()}
+  assert {"podlinkd", "libpodtrack", "podtrack", "podtrack_bench"} <= declared, declared
+  assert built <= declared, f"built artifacts that no SConscript / Makefile of the pod tree declares: {sorted(built - declared)}"
+  assert independent <= built, f"native names found on disk that the registry does not know: {sorted(independent - built)}"
+  header = (OP / "common/pod_isolation_gen.h").read_text()
+  assert all(f'"{n}"' in header for n in declared)
+
+
 # ------------------------------------------------------------------------------------------------------------------ T-BOUNDARY
 def test_boundary_call_returns_the_default_on_every_failure(monkeypatch):
   iso = registry()
