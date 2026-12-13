@@ -28,7 +28,7 @@ FLOOR = {"roll_a1": 1.5, "roll_g": 1.25, "roll_fused": 1.0, "pitch_a1": 0.9, "ya
 ROLL_SOURCES_DISAGREE_DEG = 3.0 * math.hypot(1.5, 1.25)       # |roll_A1 - roll_G| beyond this: `sourcesDisagree` (design 3.4: 5.9 deg)
 YAW_UNVERIFIED_DEG = 45.0
 VISION_DISAGREE_DEG = 12.0
-NEED = {"a1": 2, "a2": 1, "b": 6}
+NEED = {"a1": 2, "a2": 1, "b": 3}
 KEEP = {"a1": 20, "a2": 20, "b": 50}
 REMOUNT_B_NEED, REMOUNT_B_AGREE_DEG = 3, 1.0
 TIER_LOOSE = (2, 4.0)                            # (blocks, tolerance deg) -> sigma 4 deg
@@ -64,6 +64,18 @@ class Ring:
     return "ok"
 
 
+def irls_mean(a, k=1.5, floor_deg=0.15, iters=5):
+  """Huber IRLS mean of the rows of a (N, 2) array of small angles (rad): scale = max(floor, 1.48 MAD) per call, k x scale"""
+  a = np.asarray(a, float)
+  m = np.median(a, axis=0)
+  for _ in range(iters):
+    d = np.linalg.norm(a - m, axis=1)
+    scale = max(floor_deg * D, 1.48 * float(np.median(d)))
+    w = np.minimum(1.0, k * scale / np.maximum(d, 1e-12))
+    m = (a * w[:, None]).sum(0) / w.sum()
+  return m
+
+
 def _rot_dist(items, v):
   return rot.angle(rot.chordal_mean(items).T @ v)
 
@@ -96,8 +108,9 @@ class Fusion:
   def reset(self):
     self.a1 = Ring(NEED["a1"], KEEP["a1"], A1_INNOV)
     self.a2 = Ring(NEED["a2"], KEEP["a2"], A2_INNOV)
-    self.b = {frames.ROLE_FORWARD: Ring(NEED["b"], KEEP["b"], B_INNOV), frames.ROLE_REAR: Ring(NEED["b"], KEEP["b"], B_INNOV)}
-    self.base = None                 # remount mode: dict(r_wb, sigma (rad, 3), n_a1, n_a2)
+    self.bp = Ring(NEED["b"], KEEP["b"], B_INNOV)         # lane PAIR blocks: (pod direction m in B, heading in lane)
+    self.singles = 0
+    self.base = None                # remount mode: dict(r_wb, sigma (rad, 3), n_a1, n_a2)
     self.rm_loose, self.rm_tight, self.rm_pend = 0, 0, None
 
   # ------------------------------------------------------------------ block input
@@ -130,19 +143,21 @@ class Fusion:
       self.rm_pend = r_wb
     return "event" if res == "event" else res
 
-  def add_b(self, role, d_b, chi, r_vw):
-    """one lane block of a camera: d_b = road direction in B (in front of the camera), chi = heading in lane (rad)"""
-    sign = frames.travel_sign(role)
+  def add_pair(self, m_b, chi, r_vw):
+    """one lane PAIR block: m_b = the pod's road direction in B (forward), chi = heading in lane (rad)"""
     r0 = self._r_wb0()[0]
 
     def dist(items, v):
       if r0 is None:
         return 0.0
       r_vb = r_vw @ r0
-      mean = np.mean([_angles(r_vb, i[0], sign, i[1]) for i in items], 0)
-      return float(np.linalg.norm(_angles(r_vb, v[0], sign, v[1]) - mean))
+      mean = np.mean([_angles(r_vb, i[0], 1.0, i[1]) for i in items], 0)
+      return float(np.linalg.norm(_angles(r_vb, v[0], 1.0, v[1]) - mean))
 
-    return self.b[role].offer((d_b, chi), dist)
+    return self.bp.offer((m_b, chi), dist)
+
+  def add_single(self):
+    self.singles += 1
 
   # ------------------------------------------------------------------ mount handling
   def apply_tilt(self, q_w):
@@ -152,9 +167,8 @@ class Fusion:
     self.a2.items = [q_w @ r for r in self.a2.items]
     if r0 is not None:                                     # the road direction in B changes with the pod: d_B' = R'^T R d_B
       m = r0.T @ q_w.T @ r0
-      for ring in self.b.values():
-        ring.items = [(m @ d, chi) for d, chi in ring.items]
-        ring.pending = None
+      self.bp.items = [(m @ d, chi) for d, chi in self.bp.items]
+      self.bp.pending = None
     self.a1.pending = self.a2.pending = None
     if self.base is not None:
       self.base["r_wb"] = q_w @ self.base["r_wb"]
@@ -164,8 +178,7 @@ class Fusion:
     self.mount_events += 1
     n = dict(n_a1=self.a1.count, n_a2=self.a2.count)
     self.a1.clear(), self.a2.clear()
-    for r in self.b.values():
-      r.clear()
+    self.bp.clear()
     self.rm_loose = self.rm_tight = 0
     self.rm_pend = None
     self.base = None if r_wb_current is None else dict(r_wb=r_wb_current.copy(), sigma=np.array(sigma_current, float), **n)
@@ -187,7 +200,7 @@ class Fusion:
     """have counts: fresh blocks, or the stored ones while a base is in use"""
     b = self.base
     return dict(a1=max(self.a1.count, b["n_a1"] if b else 0), a2=max(self.a2.count, b["n_a2"] if b else 0),
-                bf=self.b[frames.ROLE_FORWARD].count, br=self.b[frames.ROLE_REAR].count)
+                bf=self.bp.count, br=self.bp.count, pairs=self.bp.count)
 
   def _r_wb0(self):
     """(pre-B rotation in W, source)"""
@@ -224,22 +237,19 @@ class Fusion:
       roll = pitch = yaw = FLOOR["prelim"]
     r_vb = r_vw @ r_wb0
     # ---- lane direction
-    nf, nr = (self.b[r].count for r in (frames.ROLE_FORWARD, frames.ROLE_REAR))
-    full = min(nf, nr) >= NEED["b"]
-    verify = src == "base" and not full and min(nf, nr) >= REMOUNT_B_NEED     # three blocks suffice if they agree with the base
-    if full or verify:
-      per, scat = [], []
-      for role, ring in self.b.items():
-        a = np.array([_angles(r_vb, d, frames.travel_sign(role), chi) for d, chi in ring.items])
-        mean = rot.trimmed_mean(a)
-        per.append(mean)
-        scat.extend(np.linalg.norm(a - mean, axis=1))
-      az, el = np.mean(per, 0)
+    n_b = self.bp.count
+    full = n_b >= NEED["b"]
+    verify = False
+    if full:
+      a = np.array([_angles(r_vb, d, 1.0, chi) for d, chi in self.bp.items])
+      az, el = irls_mean(a)
+      scat = np.linalg.norm(a - np.array([az, el]), axis=1)
       if math.degrees(math.hypot(az, el)) > VISION_DISAGREE_DEG:
         est.vision_disagrees = True
-      elif not verify or max(abs(az), abs(el)) <= REMOUNT_B_AGREE_DEG * D:
+      else:
         r_vb = rot.rot_y(el) @ rot.rot_z(-az) @ r_vb
-        k = math.degrees(math.sqrt(np.mean(np.square(scat)))) / math.sqrt(2.0) / math.sqrt(max(nf + nr, 1))
+        s = max(0.3, math.degrees(1.48 * float(np.median(scat))))          # deg: scatter of the pair blocks, never below 0.3 deg
+        k = s / math.sqrt(n_b)
         pitch, yaw = math.hypot(FLOOR["pitch_b"], k), math.hypot(FLOOR["yaw_b"], k)
         est.b_active, est.yaw_tier = True, "b"
     if g_b is not None and src in ("a1", "base"):

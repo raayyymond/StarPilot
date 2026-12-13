@@ -84,7 +84,9 @@ class PodCalibrator:
     self.tilt, self.gravity = TiltTracker(), Gravity()
     self.decider, self.check, self.lever = sd.SideDecider(), sd.SideCheck(), sd.LeverFit()
     self.a1_gate, self.gravity_roll = A1Gate(), GravityRoll()
-    self.acc = {r: ld.LaneAccumulator(self.lens) for r in (frames.ROLE_FORWARD, frames.ROLE_REAR)}
+    self.lanes = ld.PodLanes(self.lens)
+    self.acc = self.lanes.cam                       # role -> CameraLanes
+    self.pair_deltas = deque(maxlen=50)             # (delta_az, delta_el) of the pair blocks: the lane model's range bias, in the stats
     self.bands = {r: mount.BandState() for r in self.acc}
     self.steer = {r: mount.WindowSteer() for r in self.acc}
     self.limiter = {r: budget.RangeLimiter() for r in self.acc}
@@ -421,6 +423,7 @@ class PodCalibrator:
       return
     self.comma_moved = False
     est = self._estimate()
+    self._turn_lane_references(q)
     self.fusion.apply_tilt(q)
     self.est_dirty = True
     self.apply_tilt_now, self.tilt_since = False, None
@@ -470,29 +473,53 @@ class PodCalibrator:
       why = "gear"
     if why is None and not self._steady(t, LANE_MAX_DV):           # not in the design's gate list: the car squats ~0.5 deg per m/s^2
       why = "accel"
-    acc.frames_per_block = ld.FRAMES_PER_BLOCK * (1 if have_comma else 2)
+    acc.sub_frames = ld.SUB_FRAMES * (1 if have_comma else 2)          # no comma lane lines: doubled sub-blocks (design 6.4 / 3.3)
     est = self._estimate()
     pos = self._position()[0]
     r_bc = frames.body_from_camera(physical)
     r_vb = est.r_vb if est.r_vb is not None else self.r_vw @ rot.project(self.r_vw.T @ frames.vehicle_from_body_nominal(side))
-    r_vc = r_vb @ r_bc
+    r_vc = r_vb @ r_bc                                   # only the side check's near-line offset uses an attitude; B never does
     if why is not None:
       acc.reject(why)
       self.lane_why = (t, why)
     else:
-      res = acc.add_frame(lines, chi, r_vc, pos[2])
+      res, events = self.lanes.add_frame(role, lines, chi)
       if res is not None:
         self.lane_why = (t, res)
-      elif acc.ready:
-        blk = acc.close(t)
-        if blk is None:
-          self.lane_why = (t, "block")
-        else:
-          self.fresh_blocks += 1
-          self._block_result(self.fusion.add_b(role, r_bc @ blk.d_cam, blk.chi, self.r_vw), "b")
+      for ev in events:
+        self._on_lane_block(t, side, ev, est)
     # side check, form 1: the camera the DECIDED side makes the forward one, every frame, whatever the pod calls it
     if role == frames.ROLE_FORWARD:
       self._side_check_frame(t, side, lines, r_vc, pos, have_comma)
+
+  def _turn_lane_references(self, q_w):
+    """an applied tilt change turns the road direction seen by each camera (T2's reference, design 3.3)"""
+    r0, side = self.fusion._r_wb0()[0], self.decider.side
+    if r0 is None or side is None:
+      return
+    m_b = r0.T @ q_w.T @ r0
+    for role, cam in self.acc.items():
+      r_bc = frames.body_from_camera(frames.physical_of_role(side, role))
+      cam.rotate_reference(r_bc.T @ m_b @ r_bc)
+
+  def _on_lane_block(self, t, side, ev, est):
+    """a pair block (both cameras) or a single block: T3 on the pair, then the pod direction goes to the fusion"""
+    if ev[0] == "single":
+      self.fresh_blocks += 1                              # checks only (6.4 b, 7.3); no estimate from one camera
+      self.fusion.add_single()
+      return
+    _, d_f, d_r, chi = ev
+    d_fb = frames.body_from_camera(frames.physical_of_role(side, frames.ROLE_FORWARD)) @ d_f
+    d_rb = frames.body_from_camera(frames.physical_of_role(side, frames.ROLE_REAR)) @ d_r
+    up = est.r_vb.T @ np.array([0.0, 0.0, 1.0]) if est.r_vb is not None else frames.vehicle_from_body_nominal(side).T @ np.array([0.0, 0.0, 1.0])
+    m, d_az, d_el = ld.pair_direction(d_fb, d_rb, up)
+    self.pair_deltas.append((d_az, d_el))
+    if not ld.pair_ok(d_az, d_el):
+      self._count("pairRejected")
+      self.lane_why = (t, "pairRejected")
+      return
+    self.fresh_blocks += 1
+    self._block_result(self.fusion.add_pair(m, chi, self.r_vw), "b")
 
   def _check_declared_role(self, side, role, declared):
     """design 8.1 item 3: the declared role is a claim.  Counted only while the pod's applied side equals the decided side (during the

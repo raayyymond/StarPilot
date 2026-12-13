@@ -117,6 +117,7 @@ class Inject:
   lane_bias_px: float = 1.0
   lane_bias_tau_s: float = 5.0
   lane_slope_bias: float = 0.004             # per camera, N(0, this): lane model range bias
+  n_lines: int = 3                           # lines the lane model returns per camera: the next lanes' lines at 0.5, 1.5, 2.5 lane widths
   taper_share: float = 0.12                  # share of the time the far line merges at 1:50
   vert_curv: float = 3e-4                    # 1/m
   crown_deg: float = 1.1                     # one-sided cross slope 1.1 deg +- 30 %
@@ -520,7 +521,7 @@ def lane_frame(world, spec, phys, k, state):
   # ground relative to the car frame: suspension pitch / roll, vertical curvature
   th, ph = world.theta_susp[k], world.phi_susp[k]
   lines = []
-  for j, n0 in enumerate((c + s * LANE_WIDTH / 2, c + s * 1.5 * LANE_WIDTH)):
+  for j, n0 in enumerate([c + s * LANE_WIDTH * (0.5 + i) for i in range(inj.n_lines)]):
     sg = cam[0] + np.linspace(2.0, 45.0, 40) * (1 if role == 0 else -1)
     shift = n0 - y + 0.5 * world.kap[k] * sg ** 2 - state["slope"][role] * sg
     if j == 1:
@@ -529,7 +530,7 @@ def lane_frame(world, spec, phys, k, state):
     xs = math.cos(-chi) * sg - math.sin(-chi) * lat
     ys = math.sin(-chi) * sg + math.cos(-chi) * lat
     zs = xs * math.tan(th) - ys * math.tan(ph) + 0.5 * world.vcurv[k] * xs ** 2
-    if j == 1:                                                   # crown: the far lane slopes the other way
+    if j >= 1:                                                   # crown: the far lane slopes the other way
       zs = zs - np.tan(inj.crown_deg * DEG) * (np.abs(ys) - LANE_WIDTH) * (np.abs(ys) > LANE_WIDTH)
     rel = np.stack([xs, ys, zs], 1) - cam                       # from the camera; the ground is z = 0 of the car frame (under the wheels)
     camp = rel @ r_vc
@@ -542,7 +543,7 @@ def lane_frame(world, spec, phys, k, state):
     lines.append(LaneLine(0, 0.9, uv))
   # drift the biases (AR(1), per frame at 20 Hz)
   a = math.exp(-0.05 / inj.lane_bias_tau_s)
-  for jj in range(2):
+  for jj in range(len(state["bias"][role])):
     state["bias"][role][jj] = a * state["bias"][role][jj] + rng.normal(0, inj.lane_bias_px * math.sqrt(1 - a * a), 2)
   return lines
 
@@ -636,7 +637,8 @@ def drive(scn, calibrators, step_hook=None, peers=True, limit_s=None, lanes=True
   inj = scn.inject
   ev, (ct, ca, cg), pods = _events(world, specs, lanes)
   rng = np.random.default_rng(scn.seed + 303)
-  states = {sp.serial: dict(rng=np.random.default_rng(scn.seed + 404 + i), bias={0: [np.zeros(2), np.zeros(2)], 1: [np.zeros(2), np.zeros(2)]},
+  states = {sp.serial: dict(rng=np.random.default_rng(scn.seed + 404 + i),
+                            bias={0: [np.zeros(2) for _ in range(inj.n_lines)], 1: [np.zeros(2) for _ in range(inj.n_lines)]},
                             slope={0: rng.normal(0, scn.inject.lane_slope_bias), 1: rng.normal(0, scn.inject.lane_slope_bias)})
             for i, sp in enumerate(specs)}
   by_serial = {sp.serial: sp for sp in specs}
