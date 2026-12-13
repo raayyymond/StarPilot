@@ -33,6 +33,38 @@ sinks with a pod stack in simulation, a forbidden-token scan over everything upl
 The world test must be started through `tests/isolation/run_world.sh` (own PID namespace, bare file name: proclogd reports every process of the machine, and the test runner's own command line names the pod package). `mutations.py` is the gate: it breaks one cut at a time and requires a named test to fail; it writes `sink_hashes.json` (T-SINKHASH). Run it after
 every merge of upstream into the stock sink files: `python -m openpilot.starpilot.sidepod.tests.isolation.mutations`.
 
+## Rules fixed by the second review (2026-12-13)
+
+- **Process identity** (`pod_isolation.pid_is_pod`, used by proclogd): a non-empty readable environment of a live process decides (marker or not) and is
+  remembered by (pid, start time). An EMPTY or unreadable environment of a live process (`env -i`, kernel thread, another user) is stock and not
+  remembered. A zombie never seen alive (its environment is gone) is pod when its stat names a pod executable (`native_names`) or its PARENT is a pod
+  process; a zombie of a stock parent is stock. A remembered answer survives the zombie state, so a crashed pod process never appears under its name.
+- **Orphan reaping** (`supervisor.reap_orphans`): only a process whose environment is READABLE and holds the marker, with parent 1, is killed.
+- **Native names** (`pod_isolation.native_names`): derived from the pod tree (SConscript / Makefile targets, built libraries and ELF executables), not
+  hand-kept; they feed the scrub table (`pod_isolation_gen.h`, regenerate after adding a native target; a test fails otherwise), the tombstone check
+  and the forbidden-token scan.
+- **Bootlog scrub, USB identity lines**: a line is dropped only on positive pod evidence for that device: a pod id pair or string, a port session
+  that is open (from the pod's enumeration up to the port's disconnect, or up to the port's next enumeration: a `new ... USB device number` or
+  `New USB device found` line), or an orphan `Product` / `Manufacturer` / `SerialNumber` run (a ring that starts inside an attach) in which some line
+  of the same port shows pod evidence. A stock device's orphan identity lines (the panda's) stay. Residual risk: a ring that starts with only the
+  pod's `Manufacturer` / `SerialNumber` lines and has lost its `Product` line cannot be attributed and stays (a pod serial may be readable then).
+- **modeld**: the hook is resolved once at initialisation (`pod_isolation.resolve`); an absent pod package is cached as absent. Measured on this PC,
+  preference off, 5000 frames: before, first frame 150-190 ms (package present) and 76-88 us per frame (package absent); after, init 190-220 ms once
+  outside the loop, first frame 0.03-0.05 ms, 0.3-0.5 us per frame (present) and 0.16-0.2 us (absent).
+
+## W-DIFF, the lane-change scene (measured, pinned by `tests/isolation/test_lane_change_diff.py`)
+
+The real stock `DesireHelper` through the real hook over a scripted lane change (30 m/s, auto lane change, left blinker, 160 frames of 50 ms). Owner
+has not ruled on Q3; nothing was changed, only measured.
+
+- Preference off (any pod verdict), preference on with a free zone, an unmeasured calibration, or a stale message: every stock output is
+  content-identical to the stock fork's (pod package absent).
+- Preference on, left zone occupied and measured: exactly these outputs differ (frames of 160 in which they differ): `modelV2.meta.laneChangeState`
+  (130), `modelV2.meta.laneChangeDirection` (60), the `laneChangeAssistWire` bytes, i.e. the phase blindspotBlocked instead of waitingForDelay (149),
+  and `desire`, an INPUT of the driving model (70). Downstream, not replayed because the driving model and the controls are not in the scene: the
+  modelV2 path / action, controlsState / carControl and the alert shown from the lane-change phase differ as a consequence. A later change of
+  this list fails the test and must be written here.
+
 ## Pod entry points
 
 `podlogd`, `podtrackd` (through `entry_podtrackd`), the supervisor and the inspector refuse to start without `SIDEPOD_PROC=1`. By hand:
@@ -64,6 +96,25 @@ Do them with the owner's hardware; append the results to the design document.
   next upload. Pass: the scan over `log_root()` is clean.
 - [ ] **D11** Production USB ids, strings and hub: enter into the registry (`common/pod_isolation.py`), regenerate the header
   (`python common/pod_isolation.py --emit-header > common/pod_isolation_gen.h`), rerun D1, D2, D5. Pass: green.
+
+- [ ] **D12** (review 2) `procLog` stock rows against `ps -eo pid,stat,comm` taken at the same moment, onroad: every stock process is a row (no stock
+  row missing, none renamed), a pod process is not. Then `kill -SEGV` podlinkd and a Python pod daemon and read the next procLog before the
+  supervisor reaps them: no row under a pod name (the zombie rule, `pod_isolation.pid_is_pod`).
+- [ ] **D13** (review 2) A real kernel text from a crash of a pod Python daemon inside `libpodtrack.so`, an OOM kill of a pod process and the
+  audit lines of both, from `journalctl -k` and the pstore: add them to the scrub corpus. Pass: T-SCRUB green, no pod library or executable name
+  left (`pod_isolation.native_names`, derived from the pod tree).
+- [ ] **D14** (review 2) First-frame timing of modeld on the device with the preference off and with the pod package present: no stall in the first
+  frames (the hook is resolved at initialisation by `pod_isolation.resolve`), `modelExecutionTime` and the frame drop counters unchanged against a
+  build without the hook. Pass: recorded in the design document.
+- [ ] **D15** (review 2) Run the scan over every log root the device can use, not only `log_root()`: the NVMe-fallback root and the konik root
+  (`openpilot/starpilot/connect/provider.py`), and the `crash/` and `boot/` folders of each.
+- [ ] **D16** (review 2) Scan the segment that the device was writing when it was powered off (a truncated `.zst` / `.bz2`) with a tolerant decoder
+  that scans what decodes and reports the rest. The PC scanner (`scan.py`) FAILS on a file it cannot decode to its end; a truncated live file on the
+  device is scanned by what is readable and its undecodable tail is listed, never skipped.
+
+Side effect of the USB cut to remember at D5 and D11: the development ids of the registry (`2207:0020`, Rockchip's generic gadget id) hide ANY stock
+device that carries them from `deviceState.usbState` (the stock `get_usb_state` skips it as a pod; the kernel lines of such a device are scrubbed too).
+The production ids and strings of D11 replace them.
 
 Also before shipping: rebuild the tracked device binaries (`loggerd`, `bootlog`, `podlinkd`) from the sources of the commit that carries this file.
 
