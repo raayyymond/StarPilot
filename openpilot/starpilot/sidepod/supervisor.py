@@ -58,7 +58,8 @@ def pod_launcher(proc: str, name: str) -> None:
 
 
 def reap_orphans() -> int:
-  """A previous supervisor that was killed leaves children with the marker re-parented to init: stop them (one stack at a time)."""
+  """A previous supervisor that was killed leaves children with the marker re-parented to init: stop them (one stack at a time). Only a process
+  whose environment is READABLE and holds the marker is killed: an empty or unreadable one (`env -i`, a long process title) is never evidence."""
   n = 0
   for name in os.listdir("/proc"):
     if not name.isdigit() or int(name) == os.getpid():
@@ -66,7 +67,7 @@ def reap_orphans() -> int:
     try:
       with open(f"/proc/{name}/stat") as f:
         ppid = int(f.read().rsplit(")", 1)[1].split()[1])
-      if ppid == 1 and pod_isolation.pid_is_pod(int(name)):
+      if ppid == 1 and pod_isolation.carries_marker(int(name)) is True:    # evidence only: never an empty or unreadable environment
         os.kill(int(name), signal.SIGKILL)
         n += 1
     except (OSError, ValueError, IndexError):

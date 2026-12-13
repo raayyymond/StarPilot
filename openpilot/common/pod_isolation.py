@@ -54,21 +54,65 @@ def require_pod_process(name: str = "pod process") -> None:
     sys.exit(2)
 
 
-def pid_is_pod(pid: int, name: str = "") -> bool:
-  """Does /proc/<pid>/environ carry the marker? PermissionError: another user's process, it cannot be ours: False. Vanished or any other
-  error: True (privacy first; the process is gone anyway, one row is lost)."""
+_POD_PIDS: dict[tuple[int, int], bool] = {}        # (pid, start time) -> pod? decided while the process was alive and its environment readable
+_POD_PIDS_MAX = 4096
+
+
+def _proc_stat(pid: int):
+  """(state, comm, ppid, start time in ticks) of /proc/<pid>/stat; raises OSError when the process is gone."""
+  with open(f"/proc/{pid}/stat", "rb") as f:
+    raw = f.read()
+  rest = raw[raw.rindex(b")") + 1:].split()
+  return rest[0].decode(), raw[raw.index(b"(") + 1:raw.rindex(b")")].decode(errors="replace"), int(rest[1]), int(rest[19])
+
+
+def carries_marker(pid: int):
+  """True: /proc/<pid>/environ was read and holds the marker. False: read, not empty, no marker. None: cannot tell (empty, unreadable, gone).
+  Only a True answer is evidence for killing a process (supervisor.reap_orphans)."""
   try:
     with open(f"/proc/{int(pid)}/environ", "rb") as f:
       env = f.read()
-    if not env:   # empty: a zombie (its row was read while it lived), a process inside exec, or a kernel thread. Only kernel threads are stock.
-      with open(f"/proc/{int(pid)}/stat", "rb") as f:
-        rest = f.read().rpartition(b")")[2].split()
-      return not (int(pid) == 2 or rest[1] == b"2")      # ppid 2 = kthreadd
-    return f"{POD_ENV}=1".encode() in env.split(b"\0")
-  except PermissionError:
-    return False
+    return None if not env else f"{POD_ENV}=1".encode() in env.split(b"\0")
+  except Exception:
+    return None
+
+
+def pid_is_pod(pid: int, name: str = "", _depth: int = 0) -> bool:
+  """Is this process part of the pod stack (proclogd drops the row)? The rule, in order:
+  1. gone / not a pid: True (privacy first; the row is lost, the process is gone anyway).
+  2. (pid, start time) was classified earlier: that answer. It was decided while the process was alive and its environment readable, so a later
+     zombie or unreadable state keeps it.
+  3. alive: a non-empty readable environment decides (the marker is in it or not) and is remembered. An EMPTY or unreadable environment of a live
+     process (`env -i`, a kernel thread, another user's process) is stock and not remembered (a pod process inside exec reads empty for an instant).
+  4. a zombie never seen alive (its environment is gone): pod if its stat names a pod executable, or its PARENT is a pod process (the supervisor's
+     children are pod; a stock process' child is stock). A zombie with parent 1 and an unknown name is stock.
+  """
+  try:
+    pid = int(pid)
+    state, comm, ppid, start = _proc_stat(pid)
   except Exception:
     return True
+  key = (pid, start)
+  if key in _POD_PIDS:
+    return _POD_PIDS[key]
+  decision = None
+  if state != "Z":
+    marked = carries_marker(pid)
+    if marked is not None:
+      decision = marked
+    else:
+      try:
+        if _proc_stat(pid)[0] != "Z":
+          return False
+      except Exception:
+        return True
+  if decision is None:
+    decision = comm.lower() in POD_EXE_NAMES or (ppid > 1 and _depth < 8 and pid_is_pod(ppid, "", _depth + 1))
+  if len(_POD_PIDS) >= _POD_PIDS_MAX:
+    for k in list(_POD_PIDS)[:_POD_PIDS_MAX // 2]:
+      del _POD_PIDS[k]
+  _POD_PIDS[key] = decision
+  return decision
 
 
 # ---- USB identity (S6)
