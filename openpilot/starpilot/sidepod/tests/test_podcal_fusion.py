@@ -28,7 +28,7 @@ def test_F1_block_disagreement_of_any_size_is_never_an_event():
   res = [f.add_a1(rot.from_euler(0, 0, 25 * D) @ np.eye(3), R_VW), f.add_a1(rot.from_euler(0, 0, -40 * D), R_VW),
          f.add_a1(rot.from_euler(0, 20 * D, 0), R_VW)]
   assert set(res) <= {"outlier", "disagree"} and res[0] == "outlier" and res[1] == "disagree"
-  assert f.mount_events == before and f.base is None
+  assert f.mount_events == before
   est = f.estimate(R_VW)
   assert est.sources_disagree and est.sigma[2] / D > 20.0                  # sigma = hypot(sigma, |step|): honest, never zero range by itself
   assert est.r_vb is not None
@@ -155,10 +155,15 @@ def test_F4_an_outage_of_2_s_in_motion_resets_nothing():
   assert res.steps[-1][1]["P0"].sideConfirmed and res.steps[-1][1]["P0"].status == Status.calibrated
 
 
-def test_F4b_outage_at_a_stop_with_a_4_deg_yaw_slide_is_moved_by_fresh_A1():
+def test_F4b_outage_at_a_stop_with_a_4_deg_yaw_slide_is_no_event_and_fresh_A1_replaces_the_heading():
+  """design 7.3 revision 4.1: a yaw-only slide is no event; range 0 at link-up, the stored heading is never reused, fresh A1 is the calibration"""
   rem = ps.Removal(250.0, "slide", dur_s=20.0, dev_deg=(0.0, 0.0, 4.0))
   cal, res = run_sim(ps.Inject(removals=(rem,)), 17, 560)
-  kinds = [k for _, k in cal.moved_log]
-  assert kinds == ["M1heading"] or (kinds and kinds[0] == "M1heading"), cal.moved_log
-  t_end = 250.0 + 20.0 + 12.0
-  assert cal.moved_log[0][0] < t_end + 150.0
+  assert cal.moved_log == []
+  t_up = 250.0 + 20.0
+  after = [(t, out["P0"]) for t, out in res.steps if t_up <= t <= t_up + 100.0]
+  assert max(c.trustedRangeM for t, p in after[:40] for c in p.cameras) == 0.0
+  end = res.steps[-1][1]["P0"]
+  r_true = res.world.r_vb(res.specs[0], res.steps[-1][0])
+  err = ps.attitude_error_deg(end.rpy, r_true)
+  assert end.status == Status.calibrated and all(abs(e) <= 3.0 * math.degrees(sg) for e, sg in zip(err, end.rpyStd, strict=True)), (err, end.rpyStd)

@@ -34,11 +34,12 @@ def test_side_and_status(name):
   assert s["side"] == RUNS[name]["side"] and s["confirmed"] and s["status"] == "calibrated"
   if name == "right":
     assert s["progress"] == 100                  # (after a mount event the counts restart: 'left_reverse' reports its own, see the report)
-  # the side was never published wrong, and never confirmed before the correlation evidence existed
+  # the side was never published wrong, and never confirmed before a check (form 1 or form 2) had passed
   for t, p, _, _ in run(name)[2]:
     assert p.side in ("unknown", RUNS[name]["side"])
     if p.sideConfirmed:
-      assert t >= 60.0 and p.progress >= 0
+      row = next(r for r in p.requirements if r.kind.name == "sideCheck")
+      assert row.have >= row.need, (t, row)
 
 
 @pytest.mark.parametrize("name", RUNS)
@@ -98,7 +99,7 @@ def test_range_follows_the_ceiling_and_never_returns_to_zero():
     prev, above = None, False
     for t, p, _, _ in rows:
       r = max(c.trustedRangeM for c in p.cameras)
-      assert r <= 0.05 * (t - t_side) + 0.5, (name, t, r)
+      assert r == 0.0 if t < t_side else r <= 0.05 * (t - t_side) + 0.5, (name, t, r)
       if prev is not None and prev[1] > 0:
         assert r - prev[1] <= 0.05 * (t - prev[0]) + 1e-6, (name, t, r, prev)
       above |= r > 0

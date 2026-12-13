@@ -30,6 +30,7 @@ A1_RESIDUAL_FLOOR = math.radians(0.12)   # rad/s: the limit never goes below thi
 A1_MIN_BINS = 100
 A1_MIN_OFFAXIS_RATE = math.radians(0.25)     # rad/s rms: the second singular value must carry this much (observability of the heading)
 A1_MAX_BINS = 3600
+A1_REL_RATE = math.radians(10.0)   # DP4: above this rms rate the residual is judged relative to the rate
 A1_MIN_SPEED = 1.0                 # m/s: bins while the car is standing do not enter A1
 HEADING_BIN_S = 0.5
 A2_CLOSE = 30.0                    # (m/s^2)^2: heading block
@@ -182,8 +183,17 @@ class GyroBlock:
     b, w = np.array(self.b), np.array(self.w)
     bc, wc = b - b.mean(0), w - w.mean(0)
     r, s = rot.kabsch(wc, bc)
-    resid = float(np.sqrt(np.mean(np.sum((wc - bc @ r.T) ** 2, axis=1))))
-    return r, s[1] / len(b) >= A1_MIN_OFFAXIS_RATE ** 2, resid
+    e = np.linalg.norm(wc - bc @ r.T, axis=1)
+    # DP4: a few single bins (a jerk at a stop, a shock) must not condemn 20 s of good bins: drop bins beyond 5x the median and refit once;
+    # an episode that lasts (the design's 8-60x residual over seconds) still fails the gate because it moves the median / survives the cut
+    keep = e <= max(5.0 * float(np.median(e)), A1_FIRST_RESIDUAL)
+    if keep.sum() >= A1_MIN_BINS and not keep.all():
+      bk, wk = b[keep], w[keep]
+      bc, wc = bk - bk.mean(0), wk - wk.mean(0)
+      r, s = rot.kabsch(wc, bc)
+      e = np.linalg.norm(wc - bc @ r.T, axis=1)
+    resid = float(np.sqrt(np.mean(e ** 2)))
+    return r, s[1] / len(bc) >= A1_MIN_OFFAXIS_RATE ** 2, resid
 
 
 class A1Gate:
@@ -286,6 +296,7 @@ class HeadingFit:
   n: int
   r_wb: np.ndarray
   tilt_deg: float           # angle between B's z axis and the vertical
+  grav_ok: bool = True      # DP4: the tilt comes from quiet gravity (rest / Gravity), not from a block mean polluted by acceleration
 
 
 class Gravity:
@@ -298,9 +309,10 @@ class Gravity:
   def __init__(self):
     self.sb, self.sv, self.n = np.zeros(3), np.zeros(3), 0.0
 
-  def add_bin(self, hb, r_vw):
+  def add_bin(self, hb, r_vw, steady=False):
     a_v = r_vw @ hb.a_w
-    if np.linalg.norm(hb.w_w) < QUIET_RATE and np.linalg.norm(a_v[:2]) < QUIET_ACC and abs(np.linalg.norm(a_v) - frames.G) < QUIET_GRAV_TOL:
+    # DP4: a grade or the comma's 40 mg offset alone exceed 0.5 m/s^2 horizontally; a steady speed (from carState) is the quiet test
+    if np.linalg.norm(hb.w_w) < QUIET_RATE and (steady or np.linalg.norm(a_v[:2]) < QUIET_ACC) and abs(np.linalg.norm(a_v) - frames.G) < QUIET_GRAV_TOL:
       self.sb = self.DECAY * self.sb + hb.a_b
       self.sv = self.DECAY * self.sv + a_v
       self.n = self.DECAY * self.n + 1.0
@@ -324,10 +336,12 @@ class HeadingBlock:
     self.bins.append(hb)
     return True
 
-  def fit(self, r_vw, lever_dr=None, gravity=None):
+  def fit(self, r_vw, lever_dr=None, gravity=None, centre=None):
     """Heading fit of the bins so far.  lever_dr = position of the pod minus position of the comma in V (m) or None.
+    centre = (pod a_b, comma a_w) at rest just before the block (DP4): the vectors are referenced to rest instead of centred on the block
+    mean, so a pull-away keeps its full size (3 s at 2 m/s^2 = 24 (m/s^2)^2) and the rest vectors are the gravity.
     -> HeadingFit or None (fewer than 6 bins or no vertical)"""
-    if len(self.bins) < 6:
+    if len(self.bins) < (2 if centre is not None else 6):
       return None
     a_b = np.array([b.a_b for b in self.bins])
     a_v = (r_vw @ np.array([b.a_w for b in self.bins]).T).T
@@ -335,9 +349,14 @@ class HeadingBlock:
       w = (r_vw @ np.array([b.w_w for b in self.bins]).T).T
       dw = (r_vw @ np.array([b.dw_w for b in self.bins]).T).T
       a_v = a_v + np.cross(dw, lever_dr) + np.cross(w, np.cross(w, lever_dr))
-    mb, mv = a_b.mean(0), a_v.mean(0)
+    if centre is not None:
+      mb, mv = np.asarray(centre[0], float), r_vw @ np.asarray(centre[1], float)
+      gravity = (mb, mv)
+    else:
+      mb, mv = a_b.mean(0), a_v.mean(0)
     if np.linalg.norm(mb) < 1.0 or np.linalg.norm(mv) < 1.0:
       return None
+    grav_ok = gravity is not None
     gb, gv = gravity if gravity is not None else (mb, mv)
     rt = rot.min_rotation(gb, gv)                  # gravity of the pod onto the comma's vertical
     cb = (rt @ (a_b - mb).T).T[:, :2]
@@ -354,7 +373,7 @@ class HeadingBlock:
     sigma = math.sqrt(float((res ** 2).sum()) / max(1, 2 * len(cb) - 1) / pb)
     r_vb = rot.rot_z(psi) @ rt
     tilt = math.degrees(math.acos(max(-1.0, min(1.0, float(rot.unit(gb)[2])))))     # B's z axis against the vertical
-    return HeadingFit(rot.to_euler(r_vb)[2], sigma, excitation, len(cb), r_vw.T @ r_vb, tilt)
+    return HeadingFit(rot.to_euler(r_vb)[2], sigma, excitation, len(cb), r_vw.T @ r_vb, tilt, grav_ok)
 
 
 # ---------------------------------------------------------------------------------------------------- A3
@@ -377,7 +396,7 @@ class TiltTracker:
   def add_bin(self, hb, speed_ok=True):
     """feed 0.5 s heading bins (the caller passes every one): keeps the quiet ones"""
     a, c = hb.a_b, hb.a_w
-    quiet = (speed_ok and np.linalg.norm(hb.w_w) < QUIET_RATE and np.linalg.norm(hb.dw_w) < 0.3 and abs(np.linalg.norm(a) - frames.G) < QUIET_GRAV_TOL
+    quiet = (speed_ok and np.linalg.norm(hb.w_w) < QUIET_RATE and np.linalg.norm(hb.dw_w) < MAX_ANG_ACC and abs(np.linalg.norm(a) - frames.G) < QUIET_GRAV_TOL
              and abs(np.linalg.norm(c) - frames.G) < QUIET_GRAV_TOL)
     if not quiet:
       self.win = []

@@ -13,9 +13,8 @@ with its ring is tracked: T_k = max(floor_k, 3 x 1.48 MAD of the ring), floors 3
 block beyond T_k is set aside; two in a row inflate the sigma of the axes the source observes to hypot(sigma, |step|) (`sourcesDisagree`);
 three in a row that agree with each other re-centre the ring on them; a block inside T_k ends the disagreement.  No progress is reset.
 
-Remount mode (link-up with a stored calibration, or after a "moved" event): a BASE rotation whose yaw is unverified (sigma 45 deg: range 0)
-until fresh evidence agrees with it: 2 fresh A1 mini-blocks give the yaw with A1's own sigma; where A1 has no evidence two heading blocks
-within 4 deg -> 4 deg, four within 2 deg -> 2 deg; three lane pairs within 1 deg of it -> B's own sigma.  Counts are FRESH ones only.
+Link-up and "moved" events leave nothing behind here: the facade calls reset() and everything is learned afresh (design 7.3,
+revision 4.1: no stored heading, no re-mount tiers).
 """
 from dataclasses import dataclass, field
 import math
@@ -33,14 +32,9 @@ SCATTER_MIN = {"a1": 1.0, "b": 0.3}
 RING_FLOOR = {"a1": 3.0, "a2": 2.5, "b": 1.0}
 ROLL_SOURCES_DISAGREE_DEG = 3.0 * math.hypot(1.5, 1.25)       # |roll_A1 - roll_G| beyond this: `sourcesDisagree` (design 3.4: 5.9 deg)
 A1_AGREE_DEG = 3.0                                           # the first two mini-blocks must agree within this
-HEADING_MOVED_DEG = 3.0                                      # M1: a fresh A1 heading this far from the stored one
-YAW_UNVERIFIED_DEG = 45.0
 VISION_DISAGREE_DEG = 12.0
 NEED = {"a1": 2, "a2": 1, "b": 3}
 KEEP = {"a1": 60, "a2": 20, "b": 50}
-REMOUNT_B_AGREE_DEG = 1.0
-TIER_LOOSE = (2, 4.0)                            # (blocks, tolerance deg) -> sigma 4 deg
-TIER_TIGHT = (4, 2.0)                            # -> sigma 2 deg
 KNOCK_CLEAR = {"a1": 2, "b": 3}                  # fresh agreeing blocks that end the yaw inflation after an applied tilt
 
 
@@ -142,7 +136,7 @@ class Estimate:
   r_vb: np.ndarray = None
   r_wb: np.ndarray = None            # pre-B rotation in W (what the rings and the store hold), None without any evidence
   sigma: np.ndarray = None           # roll, pitch, yaw (rad)
-  source: str = "none"               # none | prelim | a1 | base
+  source: str = "none"               # none | prelim | a1
   b_active: bool = False
   vision_disagrees: bool = False
   yaw_tier: str = ""
@@ -164,9 +158,8 @@ class Fusion:
     self.a2 = Ring(NEED["a2"], KEEP["a2"], RING_FLOOR["a2"])
     self.bp = Ring(NEED["b"], KEEP["b"], RING_FLOOR["b"])  # lane PAIR blocks: (pod direction m in B, heading in lane)
     self.singles = 0
-    self.base = None                # remount mode: dict(r_wb, sigma (rad, 3), n_a1, n_a2, link)
-    self.rm_loose, self.rm_tight, self.rm_pend = 0, 0, None
     self.knock, self.knock_fresh = 0.0, {"a1": 0, "b": 0}
+    self.pending_tilt = 0.0                         # DP4 F4: rad, a tilt change seen by A3 and not applied yet
 
   # ------------------------------------------------------------------ block input
   def _knock_block(self, kind, res):
@@ -178,18 +171,11 @@ class Fusion:
         if self.knock_fresh[kind] >= KNOCK_CLEAR[kind]:
           self.knock = 0.0
 
-  def add_a1(self, r_wb, r_vw):
-    """a gyro mini-block (a W-frame rotation).  -> 'ok' | 'outlier' | 'disagree' | 'recentre' | 'moved' (M1: the link-up base's heading is
-    more than 3 deg from the fresh A1 heading: the stored calibration is dropped)"""
+  def add_a1(self, r_wb, r_vw=None):
+    """a gyro mini-block (a W-frame rotation).  -> 'ok' | 'outlier' | 'disagree' | 'recentre'.  A fresh A1 heading always stands: it is
+    never compared with a stored one (design 7.3)"""
     res = self.a1.offer(r_wb, _rot_cen, _rot_dist)
     self._knock_block("a1", res)
-    if self.a1.count >= NEED["a1"] and self.base is not None:
-      base, self.base = self.base, None
-      self.rm_loose = self.rm_tight = 0
-      if base.get("link"):
-        yaw = lambda r: rot.to_euler(r_vw @ r)[2]
-        if abs(wrap(yaw(_rot_cen(self.a1.items)) - yaw(base["r_wb"]))) > HEADING_MOVED_DEG * D:
-          return "moved"
     return res
 
   def add_a2(self, r_wb, r_vw):
@@ -197,16 +183,7 @@ class Fusion:
     yaw = lambda r: rot.to_euler(r_vw @ r)[2]
     cen = lambda items: _yaw_mean([yaw(i) for i in items[-3:]])          # centre: the last 3 blocks (a yaw, rad)
     dist = lambda c, v: abs(wrap(yaw(v) - c))
-    res = self.a2.offer(r_wb, cen, dist)
-    if self.base is not None:
-      dev = abs(wrap(yaw(r_wb) - yaw(self.base["r_wb"])))
-      if dev <= TIER_TIGHT[1] * D:
-        self.rm_loose, self.rm_tight, self.rm_pend = self.rm_loose + 1, self.rm_tight + 1, None
-      elif dev <= TIER_LOOSE[1] * D:
-        self.rm_loose, self.rm_tight, self.rm_pend = self.rm_loose + 1, 0, None
-      else:
-        self.rm_loose = self.rm_tight = 0                 # a disagreeing block restarts the count: it never raises an event
-    return res
+    return self.a2.offer(r_wb, cen, dist)
 
   def add_pair(self, m_b, chi, r_vw):
     """one lane PAIR block: m_b = the pod's road direction in B (forward), chi = heading in lane (rad)"""
@@ -238,45 +215,18 @@ class Fusion:
       self.bp.items = [(m @ d, chi) for d, chi in self.bp.items]
     for ring in (self.a1, self.a2, self.bp):
       ring.pending, ring.cand, ring.disagree = [], [], 0.0
-    if self.base is not None:
-      self.base["r_wb"] = q_w @ self.base["r_wb"]
     self.knock = math.hypot(self.knock, rot.angle(q_w))
     self.knock_fresh = {"a1": 0, "b": 0}
 
-  def mount_event(self, r_wb_current, sigma_current):
-    """a "moved" event (M2, M3): remount mode from the current estimate: the yaw is unverified, the fresh blocks are the evidence"""
-    n = dict(n_a1=self.a1.count, n_a2=self.a2.count)
-    self.a1.clear(), self.a2.clear(), self.bp.clear()
-    self.rm_loose = self.rm_tight = 0
-    self.rm_pend = None
-    self.knock, self.knock_fresh = 0.0, {"a1": 0, "b": 0}
-    self.base = None if r_wb_current is None else dict(r_wb=r_wb_current.copy(), sigma=np.array(sigma_current, float), link=False, **n)
-
-  def new_mount(self):
-    """the evidence says the stored / base rotation is wrong: drop it, the fresh blocks are the calibration"""
-    self.base = None
-    self.rm_loose = self.rm_tight = 0
-    self.rm_pend = None
-    self.bp.clear()
-
-  def restore(self, r_wb, sigma, n_a1, n_a2):
-    """link-up with a stored calibration"""
-    self.reset()
-    self.base = dict(r_wb=np.asarray(r_wb, float), sigma=np.array(sigma, float), n_a1=n_a1, n_a2=n_a2, link=True)
-
   # ------------------------------------------------------------------ outputs
-  def counts(self, stored=False):
-    """have counts: FRESH blocks (remount mode never shows stored counts); stored=True for the record to persist"""
-    b = self.base if stored else None
-    return dict(a1=max(self.a1.count, b["n_a1"] if b else 0), a2=max(self.a2.count, b["n_a2"] if b else 0),
-                bf=self.bp.count, br=self.bp.count, pairs=self.bp.count)
+  def counts(self):
+    """have counts: always the FRESH blocks"""
+    return dict(a1=self.a1.count, a2=self.a2.count, bf=self.bp.count, br=self.bp.count, pairs=self.bp.count)
 
   def _r_wb0(self):
     """(pre-B rotation in W, source)"""
     if self.a1.count >= NEED["a1"]:
       return _rot_cen(self.a1.items), "a1"
-    if self.base is not None:
-      return self.base["r_wb"], "base"
     if self.a1.count:
       return _rot_cen(self.a1.items), "a1"
     return None, "none"
@@ -302,9 +252,6 @@ class Fusion:
       est.a1_scatter_deg = s
       k = s / math.sqrt(self.a1.count)
       roll, pitch, yaw = math.hypot(FLOOR["roll_a1"], k), math.hypot(FLOOR["pitch_a1"], k), math.hypot(FLOOR["yaw_a"], k)
-    elif src == "base":
-      roll, pitch, _ = np.degrees(self.base["sigma"])
-      yaw, est.yaw_tier = self._yaw_tier()
     else:                                                   # prelim, or a single A1 block
       roll = pitch = yaw = FLOOR["prelim"]
     r_vb = r_vw @ r_wb0
@@ -318,8 +265,6 @@ class Fusion:
       far = math.degrees(math.hypot(az, el))
       if far > VISION_DISAGREE_DEG:
         est.vision_disagrees = True
-      elif src == "base" and max(abs(az), abs(el)) > REMOUNT_B_AGREE_DEG * D:
-        pass                                               # the stored rotation and the lane pairs disagree: no verification from B
       else:
         r_vb = rot.rot_y(el) @ rot.rot_z(-az) @ r_vb
         s = max(SCATTER_MIN["b"], math.degrees(1.48 * float(np.median(scat))))   # deg: scatter of the pair blocks, never below 0.3 deg
@@ -327,7 +272,7 @@ class Fusion:
         k = s / math.sqrt(n_b)
         pitch, yaw = math.hypot(FLOOR["pitch_b"], k), math.hypot(FLOOR["yaw_b"], k)
         est.b_active, est.yaw_tier = True, "b"
-    if g_b is not None and src in ("a1", "base"):
+    if g_b is not None and src == "a1":
       gv = r_vb @ np.asarray(g_b, float)
       beta = math.atan2(gv[1], gv[2])                       # roll still to be applied for the pod's gravity to read straight up in V
       w_g = (1 / FLOOR["roll_g"] ** 2) / (1 / FLOOR["roll_a1"] ** 2 + 1 / FLOOR["roll_g"] ** 2)
@@ -355,15 +300,10 @@ class Fusion:
       est.sources_disagree = True
     if self.knock > 0:
       yaw = math.hypot(yaw, self.knock / D)
+    if self.pending_tilt > 0:
+      pt = self.pending_tilt / D
+      roll, pitch = math.hypot(roll, pt), math.hypot(pitch, pt)
     if self.design_lens:
       pitch, yaw = max(pitch, FLOOR["design_lens"]), max(yaw, FLOOR["design_lens"])
     est.r_vb, est.sigma = r_vb, np.array([roll, pitch, yaw]) * D
     return est
-
-  def _yaw_tier(self):
-    """-> (yaw sigma deg, tier name) from the fresh heading blocks in remount mode (the lane tier is decided in estimate())"""
-    if self.rm_tight >= TIER_TIGHT[0]:
-      return TIER_TIGHT[1], "a2_2"
-    if self.rm_loose >= TIER_LOOSE[0]:
-      return TIER_LOOSE[1], "a2_4"
-    return YAW_UNVERIFIED_DEG, "unverified"

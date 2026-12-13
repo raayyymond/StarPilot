@@ -220,7 +220,10 @@ class CameraLanes:
     self.ref = deque((_unit(m @ d) for d in self.ref), maxlen=T2_RING)
     self.rejected_dirs.clear()
     self.verdicts.clear()
-    self.pending = []
+    for sb in self.pending:                  # DP4 F5: turned with the reference, not discarded (every applied tilt lost them)
+      sb.s = m @ sb.s @ m.T
+      if sb.d is not None:
+        sb.d = _unit(m @ sb.d)
 
   # ------------------------------------------------------------------ frames
   def add_frame(self, lines, chi):

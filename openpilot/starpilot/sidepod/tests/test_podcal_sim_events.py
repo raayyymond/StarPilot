@@ -76,9 +76,10 @@ def test_no_event_at_all_without_a_removal():
   assert cal.moved_log == [] and all(p.mountEvents == 0 and "mountChanged" not in [r.name for r in p.reasons] for t, p, _, _ in rows)
 
 
-def test_a_10_deg_yaw_slide_is_moved_and_never_trusted_with_the_old_yaw():
+def test_a_10_deg_yaw_slide_is_no_event_and_never_trusted_with_the_old_yaw():
+  """design 7.3 revision 4.1: a yaw-only slide while unplugged raises nothing; range 0 at the link-up, the stored heading is never reused"""
   cal, res, rows = slide_run()
-  assert [k for _, k in cal.moved_log][:1] in (["M1heading"], ["M1tilt"], ["M3"], ["M2"]), cal.moved_log
+  assert cal.moved_log == [], cal.moved_log
   window = [(t, p, e, at) for t, p, e, at in rows if SLIDE_T <= t <= SLIDE_T + 200.0]
   assert window
   worst = 0.0

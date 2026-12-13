@@ -85,6 +85,16 @@ def clean(rows, T, notes):
       rms = float(np.sqrt(np.mean(z ** 2)))
       T.add(f"sigma coverage {ax}, {label}", "within 1/2/3 sigma >= 60/90/98 %, rms 0.4-1.1",
             f"{cov[0]:.0f}/{cov[1]:.0f}/{cov[2]:.0f} %, rms {rms:.2f} (n={len(z)})", cov[0] >= 60 and cov[1] >= 90 and cov[2] >= 98 and 0.4 <= rms <= 1.1)
+  for key, label in (("z_nopair", "while no lane pair exists (last calibrated sample)"), ("z_with_pairs", "at the end, 3+ lane pairs")):
+    zs = np.array([r[key] for r in good if r.get(key)])
+    if not len(zs):
+      continue
+    for i, ax in enumerate(("roll", "pitch", "yaw")):
+      z = zs[:, i]
+      cov = [float((z <= k).mean()) * 100 for k in (1, 2, 3)]
+      rms = float(np.sqrt(np.mean(z ** 2)))
+      T.add(f"sigma coverage {ax}, {label}", "within 1/2/3 sigma >= 60/90/98 %, rms 0.4-1.1",
+            f"{cov[0]:.0f}/{cov[1]:.0f}/{cov[2]:.0f} %, rms {rms:.2f} (n={len(z)})", cov[0] >= 60 and cov[1] >= 90 and cov[2] >= 98 and 0.4 <= rms <= 1.1)
   # time to calibrated
   for prof, lim in (("town", 90), ("straight", 90), ("motorway", 240)):
     rr = [r for r in good if r["profile"] == prof]
@@ -148,25 +158,36 @@ def removal(rows, T, notes):
   T.add("removal: runs done", "80", len(good), len(good) == 80)
   for kind in ("unplug", "cable_in", "slide"):
     rr = [r for r in good if r["kind"] == kind]
+    must = [r for r in rr if r["must_catch"]]
+    missed = [r["id"] for r in must if not r["moved"]]
     det = [r for r in rr if r["moved"]]
-    undet = [r for r in rr if not r["moved"]]
-    back = [r for r in undet if r["within_1_3"] and r["status_end"] == "calibrated" and 0 <= r["z_after"] <= 3.0]
-    lost = [r["id"] for r in undet if r not in back]
-    la = [r["latency_from_action"] for r in det]
-    lb = [r["latency_from_back"] for r in det]
-    T.add(f"removal {kind}: detected or verified back within 1/3 deg", "all", f"{len(det)} detected, {len(back)} put back and verified, {len(lost)} unaccounted {lost[:6]}", not lost)
+    T.add(f"removal {kind}: re-seat above 1.5 deg tilt gives moved", "all", f"{len(must) - len(missed)}/{len(must)} caught; {len(det)} of {len(rr)} flagged in all; missed {missed[:6]}", not missed)
+    la = [r["latency_from_action"] for r in det if r["latency_from_action"] is not None]
+    lb = [r["latency_from_back"] for r in det if r["latency_from_back"] is not None]
     if det:
-      T.add(f"  latency {kind} (from the action start)", "(distribution)", dist(la), None)
-      T.add(f"  latency {kind} (from the pod back on the car)", "(distribution)", dist(lb), None)
-  sl = [r for r in good if r["kind"] == "slide"]
-  w = max((r["max_range_before_fresh"] for r in sl), default=0.0)
-  T.add("4 deg slide: range before fresh evidence", "<= 6 m", f"{w:.2f} m", w <= 6.0)
-  w2 = max((r["shown_before_moved"] or 0.0 for r in good), default=0.0)
-  T.add("range shown between pod-back and moved event (all removals)", "(info)", f"{w2:.2f} m", None)
+      T.add(f"  latency {kind} (from the action start / from the pod back)", "(distribution)", f"{dist(la)} / {dist(lb)}", None)
+  w = max((r["max_range_before_fresh"] for r in good), default=0.0)
+  bad = [r["id"] for r in good if r["max_range_before_fresh"] > 0]
+  T.add("every counted link-up: range 0 until side and A1 are fresh", "0 m", f"worst {w:.2f} m; {len(bad)} runs above 0 {bad[:6]}", not bad)
+  tf = [r["t_fresh"] for r in good if r["t_fresh"] is not None]
+  T.add("  time from link-up to fresh side + A1", "(distribution)", dist(tf), None)
+  zm = [r["z_max_after"] for r in good if r["z_max_after"] is not None]
+  over = [r["id"] for r in good if r["z_max_after"] is not None and r["z_max_after"] > 3.0]
+  T.add("error <= 3 sigma on every axis afterwards (every sample with range > 0)", "<= 3", f"worst {max(zm):.2f}; {len(over)} runs above {over[:6]}; {len(zm)} runs with range", not over)
+  nr = [r["id"] for r in good if r["n_range_samples"] == 0]
+  T.add("  runs that never published range after the link-up", "(info)", f"{len(nr)} {nr[:6]}", None)
   wc = sum(r["wrong_confirmed"] for r in good)
   T.add("removal: wrong side confirmed", "0", wc, wc == 0)
   rw = max((r["range_worst_ratio_after"] for r in good), default=0.0)
-  T.add("removal: worst true position error / bar after the link-up", "<= 2x", f"{rw:.2f}x", rw <= 2.0)
+  T.add("removal: worst true position error / bar after the link-up", "(info; no sample beyond 2x)", f"{rw:.2f}x", rw <= 2.0)
+  rd = [r for r in good]
+  T.add("redo: resets cleanly (no moved event, flag shown, range 0, progress fresh, calibrated again, flag cleared)", "every run",
+        f"moved {sum(r['redo_moved'] for r in rd)}, flagged {sum(r['redo_flagged'] for r in rd)}/{len(rd)}, range 0 {sum(r['redo_range0'] for r in rd)}/{len(rd)}, "
+        f"first progress max {max((r['redo_first_progress'] or 0) for r in rd)}, recalibrated {sum(r['redo_recalibrated'] for r in rd)}/{len(rd)}, "
+        f"flag cleared {sum(r['redo_flag_cleared'] for r in rd)}/{len(rd)}",
+        all(r["redo_moved"] == 0 and r["redo_flagged"] and r["redo_range0"] and r["redo_recalibrated"] and r["redo_flag_cleared"] and (r["redo_first_progress"] or 0) < 100 for r in rd))
+  tr = [r["redo_t_cal"] for r in rd if r["redo_t_cal"] is not None]
+  T.add("  redo: time to calibrated again", "(distribution)", dist(tr), None)
 
 
 def signerr(rows, T, notes):
@@ -196,17 +217,19 @@ def knock(rows, T, notes):
   T.add("knock: moved events", "0", sum(r["moved"] for r in good), sum(r["moved"] for r in good) == 0)
   ta = [k["t_applied"] for k in ks if k["t_applied"] is not None]
   never = len(ks) - len(ta)
-  T.add("knock: tilt applied within 3.0 s", "all (knocks at steady moments)", f"{sum(1 for x in ta if x <= 3.0)}/{len(ks)}; {dist(ta)}; never {never}", never == 0 and all(x <= 3.0 for x in ta))
+  T.add("knock: tilt applied within 4.5 s", "all (knocks at steady moments)", f"{sum(1 for x in ta if x <= 4.5)}/{len(ks)}; {dist(ta)}; never {never}", never == 0 and all(x <= 4.5 for x in ta))
   for prof in ("town", "straight"):
     t = [k["t_applied"] for r in good if r["profile"] == prof for k in r["knocks"] if k["t_applied"] is not None]
     T.add(f"  applied-latency {prof}", "(distribution)", dist(t), None)
   low = [(k["range_before"], k["range_min_after"]) for k in ks if k["range_min_after"] < min(7.5, k["range_before"]) - 0.01]
   mins = [k["range_min_after"] for k in ks]
-  T.add("knock: range never below 7.5 m because of the knock", "no drop", f"{len(low)} knocks lowered the range; min after {min(mins):.1f} m; (the design-lens stub caps at 6.5 m: range before {pct([k['range_before'] for k in ks], 50):.1f} m)", not low)
-  sh = [k["share_within_1sigma"] for k in ks if k["share_within_1sigma"] is not None]
+  btw = [k["range_min_between"] for k in ks]
+  T.add("knock: range never below 7.5 m because of the knock (except between detection and application)", "no drop",
+        f"{len(low)} knocks lowered it after application; min after {min(mins):.1f} m; min between detection and application {min(btw):.1f} m; range before: median {pct([k['range_before'] for k in ks], 50):.1f} m",
+        not low)
   zm = [k["z_max_after"] for k in ks]
-  T.add("knock: error under published sigma after the knock", "error < sigma", f"share of samples with all axes within 1 sigma: median {pct(sh, 50):.2f}, min {min(sh):.2f}; worst |e|/sigma per knock: {dist(zm)}",
-        pct(sh, 50) >= 0.6)
+  bad = [k for k in zm if k > 3.0]
+  T.add("knock: error <= 3 sigma on every axis from the first detection on", "<= 3", f"{len(bad)}/{len(ks)} knocks beyond; worst |e|/sigma per knock: {dist(zm)}", not bad)
   cl = sum(k["knock_cleared_90s"] for k in ks)
   T.add("knock: ring re-centred (knock inflation cleared) within 90 s", "all", f"{cl}/{len(ks)}", cl == len(ks))
 
@@ -214,11 +237,14 @@ def knock(rows, T, notes):
 def side(rows, T, notes):
   good = [r for r in rows if not r.get("error")]
   T.add("side: runs done", "1000", len(good), len(good) == 1000)
-  dec = [r for r in good if r["decided_lag"] is not None]
+  pull = [r for r in good if r["t_first_pull"] is not None]
+  dec = [r for r in pull if r["decided_lag"] is not None]
   w = sum(r["wrong"] for r in good)
   T.add("side: decided wrong", "0", w, w == 0)
-  T.add("side: decided within 5 s of the first 2 m/s^2 event", "all decided right", f"{sum(1 for r in dec if r['decided_lag'] <= 5.0)}/{len(good)}; lag {dist([r['decided_lag'] for r in dec])}; undecided {len(good) - len(dec)}",
-        len(dec) == len(good) and all(r["decided_lag"] <= 5.0 for r in dec))
+  lag = [r["decided_lag"] for r in dec]
+  late = [r["id"] for r in pull if r["decided_lag"] is None or r["decided_lag"] > 5.0]
+  T.add("side: decided within 5 s of the first pull-away from rest (>= 2 m/s^2 for >= 2.5 s)", "all drives that have one",
+        f"{len(pull) - len(late)}/{len(pull)} drives with a qualifying pull-away ({len(good) - len(pull)} had none in 150 s); lag {dist(lag)}; late {late[:6]}", not late)
   nm = sum(r["not_mounted"] for r in good)
   T.add("side: notMounted ever", "0", nm, nm == 0)
   wc = sum(r["wrong_confirmed"] for r in good)

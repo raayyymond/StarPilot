@@ -90,6 +90,14 @@ def test_C1b_a_user_redo_is_redoRequested_never_mountChanged():
       seen |= Reason.redoRequested in p.reasons
   assert seen
   assert res.steps[-1][1]["P0"].status == Status.calibrated and Reason.redoRequested not in res.steps[-1][1]["P0"].reasons
+  # the redo resets cleanly: range 0, progress counts FRESH evidence (starts low, rises, reaches 100 exactly when calibrated again), no event
+  after = [(t, out["P0"]) for t, out in res.steps if t > 150.5]
+  first = after[0][1]
+  assert first.status != Status.calibrated and first.progress < 60 and all(c.trustedRangeM == 0.0 for c in first.cameras)
+  assert first.mountEvents == 0
+  prog = [p.progress for t, p in after]
+  assert all(b >= a for a, b in zip(prog, prog[1:], strict=False)), "progress fell again after the redo"
+  assert all((p.progress == 100) == (p.status == Status.calibrated) for t, p in after)
 
 
 def test_C1c_disagreement_and_sigma_inflation_never_set_mountChanged():

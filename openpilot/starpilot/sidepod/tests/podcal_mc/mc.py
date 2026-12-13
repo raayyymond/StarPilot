@@ -79,7 +79,7 @@ def cases(name):
         else:                                                    # re-placed within +-4 deg per axis; a third of the cases within 1 / 3 deg
           dev = rand_dev(rng, 4.0 if k % 3 else 0.9)
         out.append(dict(id=f"removal-{i:03d}", set="removal", kind=kind, profile=("town", "straight")[i % 2], seed=30000 + i,
-                        side=SIDES[int(rng.integers(2))], dev=rand_dev(rng), t0=t0, rdur=float(rng.uniform(10, 40)), rdev=[round(float(x), 3) for x in dev], dur=560))
+                        side=SIDES[int(rng.integers(2))], dev=rand_dev(rng), t0=t0, rdur=float(rng.uniform(10, 40)), rdev=[round(float(x), 3) for x in dev], dur=760))
         i += 1
   elif name == "signerr":
     i = 0
@@ -133,6 +133,7 @@ class Probe:
     self.t3 = None
     self.b_on = {}
     self.fresh_at = {}
+    self.pairs_at = {}
 
   def __call__(self, t, outs):
     c = self.cal
@@ -140,7 +141,8 @@ class Probe:
       self.t3 = t
     est = c.est
     self.b_on[int(t)] = bool(est is not None and est.b_active)
-    self.fresh_at[int(t)] = bool(c.fusion.a1.count >= 2 or c.fusion.bp.count >= 3 or c.fusion.rm_tight >= 4)
+    self.pairs_at[int(t)] = c.fusion.bp.count
+    self.fresh_at[int(t)] = bool(c.fusion.a1.count >= 2 and c.side_confirmed)
 
 
 def first(rows, pred):
@@ -183,6 +185,10 @@ def clean_metrics(c, res, cal, probe, rows):
     d["z_10"] = [round(x, 3) for x in z(r10)] if r10[1].status.name == "calibrated" else None
   else:
     d["z_10"] = None
+  # pitch while no lane pair exists: the last calibrated sample before the 3rd pair block (or the end when it never came)
+  cand = [r for r in rows if r[1].status.name == "calibrated" and probe.pairs_at.get(int(r[0]), 0) < 3]
+  d["z_nopair"] = [round(x, 3) for x in z(cand[-1])] if cand else None
+  d["z_with_pairs"] = [round(x, 3) for x in z(rows[-1])] if probe.pairs_at.get(int(rows[-1][0]), 0) >= 3 else None
   d["err_end"] = [round(float(x), 3) for x in rows[-1][2]]
   d["sig_end"] = [round(float(x) * DEG, 3) for x in rows[-1][1].rpyStd]
   # range against the bar, sampled at 1 Hz while the range is above zero
@@ -241,37 +247,57 @@ def run_removal(c):
   scn = scenario(c, ps.Inject(removals=(rem,)))
   cal = make_cal()
   probe = Probe(cal)
-  res = ps.drive(scn, {"P0": cal}, step_hook=probe)
-  rows = ps.trace(res, "P0", stride=4)
   a0, a1 = ps._removal_window(rem)
   t_back = a1 + (0.01 if kind != "cable_in" else 0.0)
-  pre = [r for r in rows if r[0] < a0 - 7.0]
-  cal_before = bool(pre and pre[-1][1].status.name == "calibrated")
-  ev = [(t, k) for t, k in cal.moved_log if t >= a0 - 7.0]
+  t_redo = t_back + 130.0
+  redo = {}
+
+  def hook(t, outs):
+    probe(t, outs)
+    if t >= t_redo and "t" not in redo:
+      redo["t"], redo["moved_before"] = t, len(cal.moved_log)
+      cal.redo("mc")
+
+  res = ps.drive(scn, {"P0": cal}, step_hook=hook)
+  rows = ps.trace(res, "P0", stride=4)
+  cal_before = any(p.status.name == "calibrated" for t, p, e, at in rows if t < a0 - 7.0)
+  ev = [(t, k) for t, k in cal.moved_log if t >= a0 - 7.0 and t < t_redo]
   tilt = math.hypot(c["rdev"][0], c["rdev"][1])
   d = dict(id=c["id"], set="removal", kind=kind, profile=c["profile"], calibrated_before=int(cal_before), t0=a0, t_back=t_back, rdev=c["rdev"],
            tilt_deg=round(tilt, 3), yaw_deg=abs(c["rdev"][2]), moved=len(ev), moved_kinds=",".join(k for _, k in ev),
            latency_from_action=round(ev[0][0] - a0, 2) if ev else None, latency_from_back=round(ev[0][0] - t_back, 2) if ev else None,
-           within_1_3=int(tilt < 1.0 and abs(c["rdev"][2]) < 3.0), tilt_max=round(cal.tilt_log_max, 3))
-  # a slide: the range before fresh evidence
-  worst_before_fresh = 0.0
+           must_catch=int(tilt > 1.5), tilt_max=round(cal.tilt_log_max, 3))
+  # every counted link-up publishes range 0 until side and A1 are fresh
+  worst_before_fresh, t_fresh = 0.0, None
   for t, p, e, at in rows:
-    if t > t_back and not probe.fresh_at.get(int(t)):
+    if t <= t_back or t >= t_redo:
+      continue
+    if probe.fresh_at.get(int(t)) and t > t_back + 3.0 and t_fresh is None:
+      t_fresh = t
+    if t_fresh is None:
       worst_before_fresh = max(worst_before_fresh, max(cm.trustedRangeM for cm in p.cameras))
-    if t > t_back + 3.0 and probe.fresh_at.get(int(t)):
-      break
   d["max_range_before_fresh"] = round(worst_before_fresh, 2)
-  # not moved: verified stored calibration? error against its sigma 120 s after the link-up
-  late = [r for r in rows if t_back + 90.0 <= r[0] <= t_back + 150.0 and r[1].status.name == "calibrated"]
-  d["z_after"] = round(max((max(abs(float(e[i])) / max(float(p.rpyStd[i]) * DEG, 1e-9) for i in range(3)) for t, p, e, at in late), default=-1.0), 3)
+  d["t_fresh"] = None if t_fresh is None else round(t_fresh - t_back, 1)
+  # error / sigma on every axis at every sample with range > 0 after the link-up (before the redo)
+  zs = []
+  for t, p, e, at in rows:
+    if t_back < t < t_redo and any(cm.trustedRangeM > 0 for cm in p.cameras):
+      zs.append(max(abs(float(e[i])) / max(float(p.rpyStd[i]) * DEG, 1e-9) for i in range(3)))
+  d["z_max_after"] = round(max(zs), 3) if zs else None
+  d["n_range_samples"] = len(zs)
   d["wrong_confirmed"] = int(any(p.sideConfirmed and p.side != c["side"] for t, p, e, at in rows))
   d["status_end"] = rows[-1][1].status.name
-  d["shown_before_moved"] = None
-  if ev:                                                           # the largest range shown between the action and the moved event
-    d["shown_before_moved"] = round(max((max(cm.trustedRangeM for cm in p.cameras) for t, p, e, at in rows if t_back <= t < ev[0][0]), default=0.0), 2)
-  # true error at the range, after the link-up
-  w = [(fa / BAR_FA, sd / BAR_SD) for t, p, e, at in rows if t > t_back for cm, (fa, sd) in zip(p.cameras, at) if cm.trustedRangeM > 0]
+  w = [(fa / BAR_FA, sd / BAR_SD) for t, p, e, at in rows if t_back < t < t_redo for cm, (fa, sd) in zip(p.cameras, at) if cm.trustedRangeM > 0]
   d["range_worst_ratio_after"] = round(max((max(x) for x in w), default=0.0), 3)
+  # redo: resets cleanly (flag redoRequested, no moved event, progress fresh) and reaches calibrated again
+  after = [(t, p) for t, p, e, at in rows if t > redo.get("t", 1e9)]
+  d["redo_moved"] = len(cal.moved_log) - redo.get("moved_before", 0)
+  d["redo_flagged"] = int(any("redoRequested" in [r.name for r in p.reasons] for t, p in after))
+  d["redo_first_progress"] = after[0][1].progress if after else None
+  d["redo_range0"] = int(all(max(cm.trustedRangeM for cm in p.cameras) == 0.0 for t, p in after[:2]))
+  d["redo_recalibrated"] = int(any(p.status.name == "calibrated" for t, p in after))
+  d["redo_t_cal"] = next((round(t - redo["t"], 1) for t, p in after if p.status.name == "calibrated"), None)
+  d["redo_flag_cleared"] = int(bool(after) and "redoRequested" not in [r.name for r in after[-1][1].reasons])
   return d
 
 
@@ -318,14 +344,35 @@ def run_knock(c):
         t_app = t - tk
         break
     r_before = max(cm.trustedRangeM for cm in before[1].cameras)
-    after = [r for r in rows if tk + 3.0 <= r[0] <= tk + 120.0]
+    after = [r for r in rows if tk + 1.0 <= r[0] <= tk + 120.0]
     zs = [max(abs(float(e[i])) / max(float(p.rpyStd[i]) * DEG, 1e-9) for i in range(3)) for t, p, e, at in after]
     z1 = [all(abs(float(e[i])) <= float(p.rpyStd[i]) * DEG for i in range(3)) for t, p, e, at in after]
+    t_lo = tk + (t_app if t_app is not None else 120.0) + 0.5
     out["knocks"].append(dict(tk=round(tk, 1), tilt=round(m_tilt, 3), yaw=round(abs(d[2]), 3), t_applied=None if t_app is None else round(t_app, 2),
-                              range_before=round(r_before, 2), range_min_after=round(min((max(cm.trustedRangeM for cm in p.cameras) for t, p, e, at in after), default=0.0), 2),
+                              range_before=round(r_before, 2),
+                              range_min_after=round(min((max(cm.trustedRangeM for cm in p.cameras) for t, p, e, at in rows if t_lo <= t <= tk + 120.0), default=0.0), 2),
+                              range_min_between=round(min((max(cm.trustedRangeM for cm in p.cameras) for t, p, e, at in rows if tk <= t < t_lo), default=0.0), 2),
                               z_max_after=round(max(zs, default=0.0), 3), share_within_1sigma=round(float(np.mean(z1)), 3) if z1 else None,
                               knock_cleared_90s=int(clear_t.get(tk, 1.0) == 0.0), status_after=after[0][1].status.name if after else None))
   return out
+
+
+def pull_away(w, a_min=2.0, hold=2.5, rest_s=1.5):
+  """time of the first pull-away from rest that holds >= a_min m/s^2 for >= hold s (design 10.1), None when the drive has none"""
+  hz = ps.BASE_HZ
+  ok = w.a >= a_min
+  n, k = len(ok), 0
+  while k < n:
+    if ok[k]:
+      j = k
+      while j < n and ok[j]:
+        j += 1
+      if (j - k) / hz >= hold and k >= int(rest_s * hz) and abs(w.v[k - int(rest_s * hz)]) < 0.1:
+        return k / hz
+      k = j
+    else:
+      k += 1
+  return None
 
 
 def run_side(c):
@@ -333,16 +380,13 @@ def run_side(c):
   cal = make_cal()
   res = ps.drive(scn, {"P0": cal}, lanes=False)
   rows = ps.trace(res, "P0", stride=4)
-  w = res.world
-  a_long = np.abs(w.a)
-  i2 = int(np.argmax(a_long > 2.0)) if (a_long > 2.0).any() else None
-  t2 = float(w.t[i2]) if i2 is not None else None
+  t2 = pull_away(res.world)
   t_dec = first(rows, lambda p: p.side != "unknown")
   t_conf = first(rows, lambda p: p.sideConfirmed)
   p_end = rows[-1][1]
   wrong = int(any(p.side not in ("unknown", c["side"]) for t, p, e, at in rows))
   wrong_conf = int(any(p.sideConfirmed and p.side != c["side"] for t, p, e, at in rows))
-  return dict(id=c["id"], set="side", profile=c["profile"], t_first_2ms2=None if t2 is None else round(t2, 1), t_decided=t_dec,
+  return dict(id=c["id"], set="side", profile=c["profile"], t_first_pull=None if t2 is None else round(t2, 1), t_decided=t_dec,
               decided_lag=None if (t2 is None or t_dec is None) else round(t_dec - t2, 1), wrong=wrong, wrong_confirmed=wrong_conf, t_confirmed=t_conf,
               not_mounted=int(any("notMounted" in [r.name for r in p.reasons] for t, p, e, at in rows)), side_end=p_end.side)
 
