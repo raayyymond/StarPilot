@@ -9,6 +9,7 @@ from enum import Enum
 from pathlib import Path
 from types import ModuleType
 
+from openpilot.common import pod_isolation  # SIDEPOD
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.hardware import HARDWARE, PC
 from openpilot.common.hardware.hw import Paths
@@ -41,7 +42,7 @@ def _load_sdk() -> ModuleType:
 
 def init(project: SentryProject = SentryProject.SELFDRIVE) -> bool:
   global sdk, _initialized_pid
-  if PC:
+  if PC or pod_isolation.is_pod_process():  # SIDEPOD: pod processes never initialise the SDK
     return False
   fresh = _initialized_pid != os.getpid()
   try:
@@ -119,6 +120,8 @@ def save_exception(text: str) -> None:
 
 
 def capture_exception(exc: BaseException | None = None, *, crash_log: bool = True) -> None:
+  if pod_isolation.take_exception(exc):  # SIDEPOD: a pod crash is stored in <pod root>/crash/, never in the stock crash dir or the SDK
+    return
   text = "".join(traceback.format_exception(exc)) if exc is not None else traceback.format_exc()
   if any(message in text for message in ("already exists. To overwrite it, set 'overwrite' to True", "failed after retry")):
     return
