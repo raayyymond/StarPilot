@@ -209,8 +209,10 @@ void RectTracker::tracker_update(Meas* meas, int nm, int cam) {
     if (ob && 0.0 < t - ob->t && t - ob->t < 0.35) {
       for (int q = 0; q < 4; q++) bv[q] = (m.box[q] - ob->box[q]) / (t - ob->t);
       has_bv = true;
-      if (ob->has_v)
-        for (int q = 0; q < 4; q++) bv[q] = 0.5 * bv[q] + 0.5 * ob->bv[q];
+      if (ob->has_v) {  // the weight of the new velocity follows the elapsed time: 0.5 at the research 0.1 s
+        double w = 1.0 - std::exp(-(t - ob->t) / BOX_TAU_S);
+        for (int q = 0; q < 4; q++) bv[q] = w * bv[q] + (1.0 - w) * ob->bv[q];
+      }
     }
     BoxRec* dst = ob;
     if (!dst) {
@@ -283,7 +285,8 @@ void RectTracker::init_track(Track& trk, int tid, const Meas& m) {
   trk.max_score = m.score;
   trk.has_yaw = false;
   trk.yaw = 0.0;
-  trk.merge_cnt = MergeCnt();
+  trk.merge_t = MergeT();
+  trk.tent_age = 0;
   trk.n_meas = 1;
   trk.last_kind = m.kind;
   trk.in_view = true;
@@ -307,7 +310,7 @@ void RectTracker::merge_tracks() {
       double y[4];
       for (int k = 0; k < 4; k++) y[k] = a.kf.x[k] - b.kf.x[k];
       if (y[0] * y[0] + y[1] * y[1] > 9.0 * (a.kf.P[0][0] + a.kf.P[1][1] + b.kf.P[0][0] + b.kf.P[1][1])) {
-        a.merge_cnt.pop(b.id);
+        a.merge_t.pop(b.id);
         continue;
       }
       double S[16], sy[4];
@@ -317,8 +320,8 @@ void RectTracker::merge_tracks() {
       double d2 = INF;
       if (lu_solve(4, S, 1, sy)) d2 = dot(y, sy, 4);
       if (d2 < P->MERGE_D2 * 2) {  // 4 dof
-        int cnt = a.merge_cnt.incr(b.id);
-        if (cnt >= P->MERGE_N) {
+        double t0 = a.merge_t.first(b.id, t);
+        if (t - t0 >= MERGE_HOLD_S) {
           bool ka_c = a.state != ST_TENT, kb_c = b.state != ST_TENT;
           double ka_t = -a.t_first, kb_t = -b.t_first;
           bool a_ge_b = (ka_c != kb_c) ? (ka_c > kb_c) : (ka_t >= kb_t);
@@ -330,7 +333,7 @@ void RectTracker::merge_tracks() {
           any = true;
         }
       } else {
-        a.merge_cnt.pop(b.id);
+        a.merge_t.pop(b.id);
       }
     }
   if (any) {
@@ -345,12 +348,20 @@ void RectTracker::merge_tracks() {
 }
 
 // ---------------------------------------------------------------------------------------------- end of frame
+// could the cameras that delivered a frame in this cycle have shown a track at p?  False only when p is in the view of a camera that
+// delivered nothing in this cycle and in the view of none that did.
+bool RectTracker::evidence(const double p[2]) const {
+  if (!has_fov_cyc || !has_fov) return true;
+  return fov_cyc(p) || !fov(p);
+}
+
 double RectTracker::tau(Track& trk, const int* confirmed, int nconf, int self_idx) {
   const double p[2] = {trk.kf.x[0], trk.kf.x[1]};
   double r = std::hypot(p[0], p[1]);
   bool in_view = has_fov ? fov(p) : true;
-  bool occl = false;
-  if (in_view) {
+  bool unseen = in_view && !evidence(p);  // in the view of a camera that delivered nothing in this cycle: could not be observed
+  bool occl = unseen;
+  if (in_view && !unseen) {
     double b = std::atan2(p[1], p[0]);
     for (int k = 0; k < nconf; k++) {
       const Track& o = tracks[confirmed[k]];
@@ -382,16 +393,23 @@ void RectTracker::end_frame(double dt_frame, double t_frame_start) {
     Track& trk = tracks[i];
     keep[i] = false;
     trk.age += 1;
+    // a tentative track is charged a miss / an age cycle only when the cycle could have shown it (see evidence())
+    const double pk[2] = {trk.kf.x[0], trk.kf.x[1]};
+    const bool evid = evidence(pk);
+    if (evid) trk.tent_age += 1;
     if (trk.t_update < t_frame_start - 1e-6) {
-      trk.miss += 1;
       if (trk.state == ST_TENT) {
-        if (trk.miss >= P->TENT_MAX_MISS) continue;
+        if (evid) {
+          trk.miss += 1;
+          if (trk.miss >= P->TENT_MAX_MISS) continue;
+        }
       } else {
+        trk.miss += 1;
         trk.state = ST_COAST;
         trk.p *= std::exp(-dt_frame / tau(trk, confirmed, nconf, i));
       }
     }
-    if (trk.state == ST_TENT && trk.age > n_confirm(trk) + 3) continue;
+    if (trk.state == ST_TENT && trk.tent_age > n_confirm(trk) + 3) continue;
     double r = std::hypot(trk.kf.x[0], trk.kf.x[1]);
     if (trk.p < P->P_DELETE) continue;
     if (r > P->MAX_RANGE) continue;

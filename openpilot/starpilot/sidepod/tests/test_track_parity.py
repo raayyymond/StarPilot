@@ -1,20 +1,15 @@
 """Replay parity of the extracted tracker against the research pipeline.
 
-Two fixture files with the SAME inputs: `track_parity_research.npz` (outputs of the original research tracker) and `track_parity.npz`
-(outputs of the FIXED Python core, `native_golden/gen_parity_fixture.py`).  The research tracker, and this package until the fix, started a
-rectangle filter from a singular fit (a car cut by the image edges: no corner, 3-4 border keypoints, the position along the border
-unobservable) with a covariance of order 1e18 that is not even positive definite; `rect_fit.cov_ok` now refuses such starts and the track
-keeps its point state until a detection constrains the rectangle.  Replayed through the fixed core the published outputs are identical to the
-research ones EXCEPT for the (cycle, track) pairs of `FIX_DEVIATIONS` (sequence 0 track 212, sequence 2 tracks 21 and 13: a rectangle that
-starts 1-2 cycles later); no discrete value, zone probability, hold or lane value differs anywhere.  `test_replay_parity_vs_research`
-documents and pins that set; `test_replay_parity` is the regression reference of the fixed core.
-
-The fixture `track_parity_research.npz` holds, for three PandaSet validation sequences (042, 089, 119; 80 cycles of 5 cameras each),
-the inputs the package consumes (detections, lane pieces, per-image extrinsics, gravity, the emulated IMU noise, the
-emulated comma report, ego poses) and the outputs of the ORIGINAL research code (run of record `i_b640_comma`: tracks,
-rectangle states, lane / edge states, zone probability and hold).  Regenerate with
-`ppusb/tools/track_parity/run_dump.sh` (branch pod-link).  The test replays the inputs through `PodTracker` and requires
-identical track ids / classes / states / ages, identical lane-zone and hold decisions, and every float within 1e-6 relative.
+Three fixture files with the SAME inputs (three PandaSet validation sequences 042, 089, 119, 80 cycles of 5 cameras each):
+  `track_parity_t.npz`         outputs of the research tracker PATCHED with the time-additive noise (docs/POD_TRACKER_NOISE.md, twin
+                               `npu/results/bevtrack_noise` mode r2: rectangle-start guard + elapsed-time process noise); the regression
+                               reference of BOTH cores at 1e-6 relative, every discrete value identical;
+  `track_parity.npz`           outputs of the fixed core BEFORE the noise change (frame-count noise), kept as the record of what changed:
+                               the noise model is different by design, so it is replayed and MEASURED (`native_golden/measure_vs_fixture.py`),
+                               never compared at 1e-6;
+  `track_parity_research.npz`  outputs of the original research tracker (frame-count noise, no rectangle-start guard), the same.
+The fixtures hold the inputs the package consumes (detections, lane pieces, per-image extrinsics, gravity, emulated IMU noise, emulated comma report,
+ego poses).  Regenerate `track_parity_t.npz` with `npu/results/bevtrack_noise/dump_reference_t.py` (NOISE_MODE=r2, see its README.md).
 """
 # ruff: noqa: C408  (dict(...) calls kept as in the research code)
 from pathlib import Path
@@ -25,10 +20,8 @@ import pytest
 from openpilot.starpilot.sidepod.track import (CameraCalib, CameraFrame, CommaLanes, Detection, EgoSample, LaneLine, Measurements,
                                                PodTracker, TrackerConfig)
 
-FIXTURE = Path(__file__).parent / 'track_parity.npz'                      # inputs + outputs of the fixed Python core
-RESEARCH = Path(__file__).parent / 'track_parity_research.npz'            # the same inputs + the outputs of the research tracker
-# published (cycle, track id) pairs whose floats differ from the research tracker BY THE DOCUMENTED BUG FIX (a refused singular rectangle start)
-FIX_DEVIATIONS = ({(ci, 212) for ci in range(36, 70)} | {(ci, 21) for ci in range(144, 152)} | {(ci, 13) for ci in range(155, 158)})
+FIXTURE = Path(__file__).parent / 'track_parity_t.npz'                    # inputs + outputs of the patched research code with the TIME-ADDITIVE noise (regression, 1e-6)
+OLD_FIXTURE = Path(__file__).parent / 'track_parity.npz'                  # the same inputs, outputs of the fixed core BEFORE the noise change (estimate bounds only)
 STATES = ['tentative', 'confirmed', 'coasting']
 RTOL, ATOL = 1e-6, 1e-7
 
@@ -174,18 +167,18 @@ def test_replay_parity():
   assert worst['n_tracks'] > 100
 
 
-@pytest.mark.skipif(not RESEARCH.exists(), reason='research fixture missing')
-def test_replay_parity_vs_research():
-  """the fixed core against the RESEARCH tracker's outputs.  Everything is identical (discrete values, zone probability and hold, lanes) except
-  the floats of the (cycle, track) pairs in FIX_DEVIATIONS, which deviate BY A DOCUMENTED BUG FIX: the research tracker started their rectangle
-  filter from a singular fit (covariance ~1e18, indefinite) one or two cycles before the fixed core does (`rect_fit.cov_ok`).  The set is pinned
-  exactly: a fix regression that stops refusing the start, or a new deviation anywhere else, fails here."""
-  F = load_fixture(RESEARCH)
-  got = replayed()
-  worst = compare(F, got, deviations=FIX_DEVIATIONS)
-  print(f"parity vs research: {worst['n_tracks']} published tracks, max relative deviation outside the documented fix {worst['tracks']:.3g}, "
-        + f"{len(worst['deviating'])} (cycle, track) pairs deviate by the documented fix of {len(FIX_DEVIATIONS)} allowed")
-  assert worst['deviating'] == FIX_DEVIATIONS
+@pytest.mark.skipif(not OLD_FIXTURE.exists(), reason='old fixture missing')
+def test_replay_old_fixture_measured():
+  """the core against the outputs of BEFORE the noise change (docs/POD_TRACKER_NOISE.md 6 b): the noise model changed on purpose, so only the start of the
+  first sequence is replayed: cycles 0-7 have the same published track ids, and the first divergence is pinned at cycle 8, where tentative duplicates
+  merge one batch earlier.  The full measurement (distribution of every float quantity, every discrete difference) is
+  `python -m openpilot.starpilot.sidepod.tests.native_golden.measure_vs_fixture`."""
+  F = load_fixture(OLD_FIXTURE)
+  ti = F['e_tr_i']
+  for ci, out in replay(F, cycles=range(0, 9)):
+    ref = {int(ti[r, 1]) for r in np.nonzero(ti[:, 0] == ci)[0]}
+    got = {o['id'] for o in out.debug['outs']}
+    assert (got == ref) == (ci < 8), (ci, got, ref)
 
 
 @pytest.mark.skipif(not FIXTURE.exists(), reason='fixture missing')

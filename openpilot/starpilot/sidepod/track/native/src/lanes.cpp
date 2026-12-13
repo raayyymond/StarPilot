@@ -107,9 +107,9 @@ void MapR::shift(const int* chain, int n) {
   stats[3] += 1;
 }
 
-void MapR::predict(double dx, double dy, double dpsi) {
+void MapR::predict(double dx, double dy, double dpsi, double dt) {
   double c = std::cos(dpsi), s = std::sin(dpsi);
-  double q = Q0 + Q_M * std::hypot(dx, dy);
+  double q = Q0 * (dt / REF_CYCLE_S) + Q_M * std::hypot(dx, dy);
   const int n = ns;
   for (int k = 0; k < nkeys; k++) {
     double xn0[PT_MAX_STATIONS], yn0[PT_MAX_STATIONS];
@@ -246,7 +246,7 @@ int MapR::update(int key, const double* xs_in, const double* ys_in, const double
   return n_up;
 }
 
-void MapR::end_frame(const CamView* views, int nv, double r_max, double band_top) {
+void MapR::end_frame(const CamView* views, int nv, double r_max, double band_top, double dt) {
   if (confirm <= 0 && q_miss <= 0) return;
   for (int k = 0; k < nkeys; k++) {
     bool m[PT_MAX_STATIONS];
@@ -272,7 +272,7 @@ void MapR::end_frame(const CamView* views, int nv, double r_max, double band_top
     int nexp = 0;
     for (int j = 0; j < ns; j++) {
       bool con = m[j] && !unc[j];
-      if (con) var[k][j] = std::min(var[k][j] + q_miss, VAR0);
+      if (con) var[k][j] = std::min(var[k][j] + q_miss * (dt / REF_CYCLE_S), VAR0);
       bool ex = con && var[k][j] > FORGET;
       if (ex) { nexp++; nhit[k][j] = 0.0; }
     }
@@ -574,8 +574,9 @@ void comma_consume(const pt_comma_lanes& msg, const pt_lane_config& cfg, CommaOu
 }
 
 // ================================================================================================ couplings
-void lane_heading_update(RectTracker& trk, const MapR& lm, const pt_lane_config& L) {
-  double Rm = radians(L.c1_sig_deg) * radians(L.c1_sig_deg);
+void lane_heading_update(RectTracker& trk, const MapR& lm, const pt_lane_config& L, double dt) {
+  if (dt <= 0) return;   // no time passed: no new information
+  double Rm = radians(L.c1_sig_deg) * radians(L.c1_sig_deg) * (REF_CYCLE_S / dt);
   const int sub = lm.sub;
   const int nco = (lm.ns + sub - 1) / sub;  // stations of the 4 m view
   double XS[PT_MAX_STATIONS];

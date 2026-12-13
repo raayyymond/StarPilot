@@ -408,7 +408,22 @@ void RectKF::predict(double dt, const double d[2], double dpsi, const RectKFConf
   double r = std::hypot(y0[0], y0[1]);
   Pn.a[0][0] += RK_Q_POS * RK_Q_POS * dt;
   Pn.a[1][1] += RK_Q_POS * RK_Q_POS * dt;
-  Pn.a[2][2] += (sw * dt) * (sw * dt);
+  // heading and speed random walks, exactly discretised with their coupling into the position (S4 / S5)
+  const double psi = y0[2];
+  const double u[2] = {std::cos(psi), std::sin(psi)};
+  const double nn[2] = {-std::sin(psi), std::cos(psi)};
+  const double vs = x0[6];
+  const double q_psi = sw * sw * NOISE_REF_S;
+  const double dt2 = std::pow(dt, 2.0), dt3 = std::pow(dt, 3.0);
+  Pn.a[2][2] += q_psi * dt;
+  const double cps = vs * q_psi * dt2 / 2.0;
+  for (int i = 0; i < 2; i++) {
+    Pn.a[i][2] += nn[i] * cps;
+    Pn.a[2][i] += nn[i] * cps;
+  }
+  const double cpp = vs * vs * q_psi * dt3 / 3.0;
+  for (int i = 0; i < 2; i++)
+    for (int j = 0; j < 2; j++) Pn.a[i][j] += (nn[i] * nn[j]) * cpp;
   if (!cfg.fixed_size) {
     Pn.a[3][3] += RK_Q_SIZE * RK_Q_SIZE * dt;
     Pn.a[4][4] += RK_Q_SIZE * RK_Q_SIZE * dt;
@@ -417,7 +432,15 @@ void RectKF::predict(double dt, const double d[2], double dpsi, const RectKFConf
     double sd = sig_dh(r, 1.0);
     Pn.a[5][5] += sd * sd * (1 - a * a);
   }
-  Pn.a[6][6] += (RK_SIG_A * dt) * (RK_SIG_A * dt);
+  const double q_v = RK_SIG_A * RK_SIG_A * NOISE_REF_S;
+  Pn.a[6][6] += q_v * dt;
+  const double cvs = q_v * dt2 / 2.0, cvp = q_v * dt3 / 3.0;
+  for (int i = 0; i < 2; i++) {
+    Pn.a[i][6] += u[i] * cvs;
+    Pn.a[6][i] += u[i] * cvs;
+  }
+  for (int i = 0; i < 2; i++)
+    for (int j = 0; j < 2; j++) Pn.a[i][j] += (u[i] * u[j]) * cvp;
   for (int i = 0; i < 7; i++) x[i] = y0[i];
   for (int i = 0; i < 7; i++)
     for (int j = 0; j < 7; j++) P[i][j] = Pn.a[i][j];

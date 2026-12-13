@@ -78,10 +78,15 @@ struct CamPlaneEstimator {
 };
 void imu_omega(const double g_now[3], const double g_mean[3], const double rt[3], const double fw[3], double om[2]);
 constexpr double PLANE_SIG0 = 0.0073;
+// process noise as rates (docs/POD_TRACKER_NOISE.md): variance per second = s^2 x NOISE_REF_S; REF_CYCLE_S = the research cycle
+constexpr double NOISE_REF_S = 0.02007;
+constexpr double REF_CYCLE_S = 0.1;
+constexpr double MERGE_HOLD_S = 0.030;   // duplicate-track merge: agreement without a break for this long (research: 3 batches)
+const double BOX_TAU_S = 0.1 / std::log(2.0);   // image-box velocity smoothing: weight of the new value 1 - exp(-dt / tau)
 
 // ================================================================================================ kalman.py
 struct EgoMotion {
-  double dt, dx, dy, dpsi, speed, yaw_rate, sig_d, sig_psi;
+  double dt, dx, dy, dpsi, speed, yaw_rate, q_d, q_e;   // q_d (m^2/s), q_e (rad^2/s): ego translation / yaw variance rates
   void set(double dt_, double dx_, double dy_, double dpsi_, bool has_speed, double speed_, bool has_yr, double yr_);
   static EgoMotion zero();
   static EgoMotion from_can_imu(double speed, double yaw_rate, double dt);
@@ -101,7 +106,7 @@ struct KF {
   double mahalanobis(const double z[2], const double R[2][2], const double hb[2]) const;
   double implied_accel(const double z[2], const double R[2][2], const double hb[2], double dt_since) const;
   double update(const double z[2], const double R_in[2][2], const double hb[2], double floor_);
-  void q_matrix(double dt, double Q[4][4]) const;
+  void sa_matrix(double Sa[2][2]) const;   // acceleration variance matrix in the current axes (before NOISE_REF_S)
 };
 void bias_col(const double p[2], const double cam_v[2], double h, double out[2]);
 double acc_limit_lon(int cls);
@@ -250,13 +255,13 @@ struct HitFrames {
   void unite(const HitFrames& o);
 };
 
-struct MergeCnt {
+struct MergeT {   // other track id -> time since which the pair agrees without a break
   static constexpr int CAP = 64;
   int n = 0;
-  int id[CAP], cnt[CAP];
-  int* find(int i);
+  int id[CAP];
+  double t0[CAP];
   void pop(int i);
-  int incr(int i);
+  double first(int i, double t);   // stored time of the pair, or t (stored) when the pair is new
 };
 
 struct Track {
@@ -268,7 +273,8 @@ struct Track {
   double t_update, t_first, p, score, max_score;
   bool has_yaw;
   double yaw;
-  MergeCnt merge_cnt;
+  MergeT merge_t;
+  int tent_age;   // cycles in which the age of a tentative track counted (RectTracker::evidence)
   int n_meas, last_kind;
   bool in_view, occluded;
   HitFrames hit_frames;
@@ -321,8 +327,10 @@ struct RectTracker {
   int stat_next = 0;
   CamGeom geom;
   bool has_geom = false;
-  FovFn fov;
+  FovFn fov;             // views of all cameras with a fresh image
   bool has_fov = false;
+  FovFn fov_cyc;         // views of the cameras that delivered a frame in this cycle
+  bool has_fov_cyc = false;
   int dropped_tracks = 0;
   std::vector<Meas> scratch_meas;
   std::vector<Pair> pairs;
@@ -338,6 +346,7 @@ struct RectTracker {
   void predict(double t_, const EgoMotion& ego);
   void update(Meas* meas, int nm, int cam);
   void end_frame(double dt_frame, double t_frame_start);
+  bool evidence(const double p[2]) const;
   int retire_source(int cam);
   void published_cov(const Track& tr, double P4[4][4]) const;
   int n_confirm(const Track& tr) const;
@@ -404,11 +413,11 @@ struct MapR {
   bool init(int nkeys_, const double* nominal_, int confirm_, double q_miss_, bool lane_change_, double spacing, bool carry_info_,
             double max_gap_, double max_extrap_);
   void reset();
-  void predict(double dx, double dy, double dpsi);
+  void predict(double dx, double dy, double dpsi, double dt = REF_CYCLE_S);
   void shift(const int* chain, int n);
   int update(int key, const double* xs, const double* ys, const double* sg, int n);
   int scalar(int key, int j, double ym, double R);
-  void end_frame(const CamView* views, int nv, double r_max, double band_top);
+  void end_frame(const CamView* views, int nv, double r_max, double band_top, double dt = REF_CYCLE_S);
   void get(int key, double x, double& yv, double& vv) const;
 };
 
@@ -447,7 +456,7 @@ void project_lines(const pt_camera_frame& f, const CamGeom& g, const double D_[3
 void lane_meas(const DetFrame& DF, const MapR& lm, const pt_lane_config& cfg, LaneMeasOut& out);
 void edge_meas(const DetFrame& DF, const MapR& em, const MapR& lm, const pt_lane_config& cfg, LaneMeasOut& out);
 void comma_consume(const pt_comma_lanes& msg, const pt_lane_config& cfg, CommaOut& out);
-void lane_heading_update(RectTracker& trk, const MapR& lm, const pt_lane_config& L);
+void lane_heading_update(RectTracker& trk, const MapR& lm, const pt_lane_config& L, double dt = REF_CYCLE_S);
 void lane_zone(const MapR& lm, const OutRec* outs, int nouts, int sd, const pt_zone_config& zc, LaneZone& lz);
 
 // ================================================================================================ pod_tracker.py
@@ -502,6 +511,7 @@ struct Core {
   CommaOut co;
   std::vector<OutRec> outs;
   CamView views[MAXC];
+  CamView views_cyc[MAXC];   // the views of the cameras that delivered a frame in this cycle
 
   Core();
   ~Core();

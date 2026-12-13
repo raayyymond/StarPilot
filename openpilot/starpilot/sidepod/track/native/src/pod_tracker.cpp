@@ -316,24 +316,37 @@ int Core::step(double t, const pt_measurements* meas, const pt_ego_sample* ego_s
   }
   if (!ego.ready()) t_start_local = t;
   // ---------------- end of the cycle
+  // the cycle ends at t: predict every track to t first (see the Python core)
+  if (ego.ready() && has_t_prev && t > t_prev) {
+    EgoMotion em_end = ego.motion(t_prev, t);
+    tracker.predict(t, em_end);
+    t_prev = t;
+  }
   double dt_frame = C.has_frame_dt ? C.frame_dt : (has_t_cycle ? t - t_cycle : 0.1);
   double Tend[3][3], Tei[3][3];
   if (ego.ready()) ego.T(t, Tend);
   else for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Tend[i][j] = i == j ? 1.0 : 0.0;
   inv3(Tend, Tei);
-  int nv = 0;
+  int nv = 0, nvc = 0;
   for (int i = 0; i < nlast; i++) {
     if (t - last[i].t <= C.view_max_age_s) {
       const pt_camera_calib& c = cams[last[i].cam];
       double Ti[3][3], D[3][3];
       ego.T(last[i].t, Ti);
       mul3(Tei, Ti, D);
-      views[nv++].at_cycle_end(c.K, last[i].T, D, c.plane_h, c.width, c.height, c.has_ego_mask_row != 0, c.ego_mask_row);
+      views[nv].at_cycle_end(c.K, last[i].T, D, c.plane_h, c.width, c.height, c.has_ego_mask_row != 0, c.ego_mask_row);
+      bool delivered = false;
+      for (const Done& dn : done) delivered = delivered || dn.f->cam == last[i].cam;
+      if (delivered) views_cyc[nvc++] = views[nv];
+      nv++;
     }
   }
   tracker.fov.views = views;
   tracker.fov.nv = nv;
   tracker.has_fov = true;
+  tracker.fov_cyc.views = views_cyc;
+  tracker.fov_cyc.nv = nvc;
+  tracker.has_fov_cyc = true;
   tracker.end_frame(dt_frame, t_start_local);
   // ---------------- lane + edge state
   const pt_lane_config& L = C.lane;
@@ -344,8 +357,8 @@ int Core::step(double t, const pt_measurements* meas, const pt_ego_sample* ego_s
       inv3(Tl, Tli);
       mul3(Tli, Tend, D);
       double dx = D[0][2], dy = D[1][2], dpsi = std::atan2(D[1][0], D[0][0]);
-      lm.predict(dx, dy, dpsi);
-      if (has_em) em.predict(dx, dy, dpsi);
+      lm.predict(dx, dy, dpsi, dt_frame);
+      if (has_em) em.predict(dx, dy, dpsi, dt_frame);
     }
     t_lane = t;
     has_t_lane = true;
@@ -374,9 +387,9 @@ int Core::step(double t, const pt_measurements* meas, const pt_ego_sample* ego_s
     for (int k = 0; k < 2; k++)
       if (!lmo.xs[k].empty()) em.update(k, lmo.xs[k].data(), lmo.ys[k].data(), lmo.sg[k].data(), static_cast<int>(lmo.xs[k].size()));
   }
-  lm.end_frame(views, nv, L.r_max, L.band_top);
-  if (has_em) em.end_frame(views, nv, L.r_max, L.band_top);
-  if (L.c1) lane_heading_update(tracker, lm, L);
+  lm.end_frame(views_cyc, nvc, L.r_max, L.band_top, dt_frame);   // cameras that delivered a frame in this cycle
+  if (has_em) em.end_frame(views_cyc, nvc, L.r_max, L.band_top, dt_frame);
+  if (L.c1) lane_heading_update(tracker, lm, L, dt_frame);
   cycle += 1;
   t_cycle = t;
   has_t_cycle = true;

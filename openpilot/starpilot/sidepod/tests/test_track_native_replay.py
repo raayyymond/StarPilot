@@ -45,8 +45,13 @@ def test_native_replay_fixture():
   assert len(got) == len(F['c_t'])
   # TP.compare checks all discrete outputs exactly and the structure; its float bound is widened ONLY so that it does not stop at P2.
   # Per-field float bounds are asserted separately below (1e-6 for everything except P2).
-  # EXCEPTION P2 (published point covariance, 2x2 at slots 7..10): bound 5e-6, measured worst 2.2e-6 absolute. Cause: the off-diagonal sits behind
-  # heavy cancellation at long range and inherits the ~1e-7 noise of the iterative measurement fit (numpy gemv/LAPACK summation order is not reproducible).
+  # EXCEPTION P2 (published point covariance, 2x2 at slots 7..10): bound 5e-6 (relative to max(|x|, 1)); measured 2.3e-6 absolute, 1.4e-6 relative, at
+  # cycle 26 track 138 (sequence 0).  MECHANISM (traced with the live Python / native pair, native_golden notes): the published covariance is floored at
+  # 0.55 x the last measurement covariance, which is inv(info) of the iterative rectangle fit; from cycle 23 (the first long-range update that sets the
+  # floor: P2 jumps 35 -> 129) the two cores' fits differ by ~3e-7 relative (their rect_P differ by 2.8e-6 absolute at the same cycles: LAPACK solve in
+  # numpy against the hand-written Cholesky / elimination of the native fit; the fit's stopping point moves by ~1e-7).  The floor is a copy of that, so the
+  # diagonal (129) differs by 4.4e-5 = 3e-7 relative and the off-diagonal (1.6, behind cancellation) by 1.4e-6 relative to max(|x|, 1).  It is NOT the
+  # predict (operation order / FMA of the filters agrees to 2e-9 up to cycle 22) and it is not reproducible in numpy, so it is not made smaller here.
   saved = TP.RTOL, TP.ATOL
   TP.RTOL, TP.ATOL = 5e-6, 3e-6
   try:
@@ -109,7 +114,7 @@ def test_native_vs_python_live():
         assert np.array_equal(np.isnan(x), np.isnan(y))
         m = ~np.isnan(x)
         dev = float((np.abs(x[m] - y[m]) / np.maximum(np.abs(x[m]), 1.0)).max(initial=0.0))
-        if k == 'P2':      # the documented P2 exception of test_native_replay_fixture (cycle 27, track 138: 2.2e-6; bound 5e-6)
+        if k == 'P2':      # the documented P2 exception of test_native_replay_fixture (cycle 26, track 138: 2.3e-6 absolute; bound 5e-6)
           worst_p2 = max(worst_p2, dev)
         else:
           worst = max(worst, dev)

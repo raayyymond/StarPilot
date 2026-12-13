@@ -88,7 +88,7 @@ TAPI int pt_test_rectkf_update(const double* in, double* out) {
   return 0;
 }
 
-// in(40): cls x5 P25 q_scale ego8(dt dx dy dpsi speed yaw_rate sig_d sig_psi) | out(30): x5 P25
+// in(40): cls x5 P25 q_scale ego8(dt dx dy dpsi speed yaw_rate q_d q_e) | out(30): x5 P25
 TAPI int pt_test_kf_predict(const double* in, double* out) {
   KF kf;
   std::memset(static_cast<void*>(&kf), 0, sizeof kf);
@@ -97,7 +97,7 @@ TAPI int pt_test_kf_predict(const double* in, double* out) {
   for (int i = 0; i < 5; i++) for (int j = 0; j < 5; j++) kf.P[i][j] = in[6 + i * 5 + j];
   kf.q_scale = in[31];
   EgoMotion e;
-  e.dt = in[32]; e.dx = in[33]; e.dy = in[34]; e.dpsi = in[35]; e.speed = in[36]; e.yaw_rate = in[37]; e.sig_d = in[38]; e.sig_psi = in[39];
+  e.dt = in[32]; e.dx = in[33]; e.dy = in[34]; e.dpsi = in[35]; e.speed = in[36]; e.yaw_rate = in[37]; e.q_d = in[38]; e.q_e = in[39];
   kf.predict(e);
   for (int i = 0; i < 5; i++) out[i] = kf.x[i];
   for (int i = 0; i < 5; i++) for (int j = 0; j < 5; j++) out[5 + i * 5 + j] = kf.P[i][j];

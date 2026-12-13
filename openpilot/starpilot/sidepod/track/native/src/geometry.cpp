@@ -78,8 +78,9 @@ void EgoMotion::set(double dt_, double dx_, double dy_, double dpsi_, bool has_s
   dt = dt_; dx = dx_; dy = dy_; dpsi = dpsi_;
   if (!has_speed && dt > 0) speed = std::hypot(dx, dy) / dt; else speed = has_speed ? (speed_ != 0.0 ? speed_ : 0.0) : 0.0;
   if (!has_yr && dt > 0) yaw_rate = dpsi / dt; else yaw_rate = has_yr ? (yr_ != 0.0 ? yr_ : 0.0) : 0.0;
-  sig_d = std::max(0.1, 0.01 * speed) * dt;
-  sig_psi = SIG_YAW_RATE_DEFAULT * dt;
+  double sd = std::max(0.1, 0.01 * speed);
+  q_d = std::pow(sd, 2.0) * NOISE_REF_S;
+  q_e = std::pow(SIG_YAW_RATE_DEFAULT, 2.0) * NOISE_REF_S;
 }
 
 EgoMotion EgoMotion::zero() {

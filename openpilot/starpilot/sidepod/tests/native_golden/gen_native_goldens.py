@@ -78,7 +78,7 @@ def install():
   def kf_predict(self, ego):
     x0, P0, q0 = self.x.copy(), self.P.copy(), self.q_scale
     o_kp(self, ego)
-    REC['kf_predict'].append((f(self.cls, x0, P0, q0, [ego.dt, ego.dx, ego.dy, ego.dpsi, ego.speed, ego.yaw_rate, ego.sig_d, ego.sig_psi]), f(self.x, self.P)))
+    REC['kf_predict'].append((f(self.cls, x0, P0, q0, [ego.dt, ego.dx, ego.dy, ego.dpsi, ego.speed, ego.yaw_rate, ego.q_d, ego.q_e]), f(self.x, self.P)))
   KF.predict = kf_predict
 
   def kf_update(self, z, R, hb, robust_d2=9.21, floor=0.0):

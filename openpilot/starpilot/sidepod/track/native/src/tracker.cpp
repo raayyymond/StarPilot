@@ -73,7 +73,7 @@ void KF::acc_sigma(double& lon, double& lat, double& sp) const {
   lat = lat / 2;
 }
 
-void KF::q_matrix(double dt, double Q[4][4]) const {
+void KF::sa_matrix(double Sa_out[2][2]) const {
   double slon, slat, sp;
   acc_sigma(slon, slat, sp);
   Mat<2, 2> Sa;
@@ -91,12 +91,8 @@ void KF::q_matrix(double dt, double Q[4][4]) const {
     Sa = zeros<2, 2>();
     Sa.a[0][0] = 1.0 * mm2; Sa.a[0][1] = 0.0 * mm2; Sa.a[1][0] = 0.0 * mm2; Sa.a[1][1] = 1.0 * mm2;
   }
-  Mat<4, 2> G = zeros<4, 2>();
-  G.a[0][0] = G.a[1][1] = 0.5 * dt * dt;
-  G.a[2][0] = G.a[3][1] = dt;
-  Mat<4, 4> o = mm(mm(G, Sa), tr(G));
-  for (int i = 0; i < 4; i++)
-    for (int j = 0; j < 4; j++) Q[i][j] = o.a[i][j];
+  for (int i = 0; i < 2; i++)
+    for (int j = 0; j < 2; j++) Sa_out[i][j] = Sa.a[i][j];
 }
 
 void KF::clamp_speed() {
@@ -125,11 +121,14 @@ void KF::predict(const EgoMotion& ego) {
   double a = std::exp(-dt / B_TAU);
   F.a[4][4] = a;
   double q[2] = {x[0] + x[2] * dt - ego.dx, x[1] + x[3] * dt - ego.dy};
-  double Q4[4][4];
-  q_matrix(dt, Q4);
-  Mat<4, 4> Qm;
-  for (int i = 0; i < 4; i++)
-    for (int j = 0; j < 4; j++) Qm.a[i][j] = Q4[i][j] * q_scale;
+  // white-acceleration spectral density Sq = Rt (Sa K0 q_scale) Rt^T: the old axes rotated by the ego rotation only
+  double Sa2[2][2];
+  sa_matrix(Sa2);
+  Mat<2, 2> Sq0;
+  const double qk = NOISE_REF_S * q_scale;
+  for (int i = 0; i < 2; i++)
+    for (int j = 0; j < 2; j++) Sq0.a[i][j] = Sa2[i][j] * qk;
+  Mat<2, 2> Sq = mm(mm(Rt, Sq0), tr(Rt));
   double nx[5], t0[2], t1[2];
   double vv[2] = {x[2], x[3]};
   mv(Rt, q, t0);
@@ -140,19 +139,22 @@ void KF::predict(const EgoMotion& ego) {
   for (int i = 0; i < 5; i++)
     for (int j = 0; j < 5; j++) Pm.a[i][j] = P[i][j];
   Mat<5, 5> Pn = mm(mm(F, Pm), tr(F));
-  Mat<4, 4> F4;
-  for (int i = 0; i < 4; i++)
-    for (int j = 0; j < 4; j++) F4.a[i][j] = F.a[i][j];
-  Mat<4, 4> add = mm(mm(F4, Qm), tr(F4));
-  for (int i = 0; i < 4; i++)
-    for (int j = 0; j < 4; j++) Pn.a[i][j] += add.a[i][j];
+  // exact discretisation of white acceleration over dt: Q(a + b) = F(b) Q(a) F(b)^T + Q(b)
+  const double c3 = std::pow(dt, 3.0) / 3.0, c2 = std::pow(dt, 2.0) / 2.0;
+  for (int i = 0; i < 2; i++)
+    for (int j = 0; j < 2; j++) {
+      Pn.a[i][j] += Sq.a[i][j] * c3;
+      Pn.a[i][2 + j] += Sq.a[i][j] * c2;
+      Pn.a[2 + i][j] += Sq.a[i][j] * c2;
+      Pn.a[2 + i][2 + j] += Sq.a[i][j] * dt;
+    }
   Pn.a[4][4] += KB_SIGMA * KB_SIGMA * (1 - a * a);
   double J[4] = {x[1], -x[0], x[3], -x[2]};
-  double sp2 = ego.sig_psi * ego.sig_psi;
+  double qe_dt = ego.q_e * dt;
   for (int i = 0; i < 4; i++)
-    for (int j = 0; j < 4; j++) Pn.a[i][j] += sp2 * (J[i] * J[j]);
-  Pn.a[0][0] += ego.sig_d * ego.sig_d;
-  Pn.a[1][1] += ego.sig_d * ego.sig_d;
+    for (int j = 0; j < 4; j++) Pn.a[i][j] += qe_dt * (J[i] * J[j]);
+  Pn.a[0][0] += ego.q_d * dt;
+  Pn.a[1][1] += ego.q_d * dt;
   for (int i = 0; i < 5; i++)
     for (int j = 0; j < 5; j++) P[i][j] = Pn.a[i][j];
   clamp_speed();
@@ -292,30 +294,25 @@ void HitFrames::unite(const HitFrames& o) {
   for (int i = 0; i < o.n; i++) add(o.f[i]);
 }
 
-int* MergeCnt::find(int i) {
-  for (int k = 0; k < n; k++)
-    if (id[k] == i) return &cnt[k];
-  return nullptr;
-}
-void MergeCnt::pop(int i) {
+void MergeT::pop(int i) {
   for (int k = 0; k < n; k++)
     if (id[k] == i) {
-      for (int q = k; q + 1 < n; q++) { id[q] = id[q + 1]; cnt[q] = cnt[q + 1]; }
+      for (int q = k; q + 1 < n; q++) { id[q] = id[q + 1]; t0[q] = t0[q + 1]; }
       n--;
       return;
     }
 }
-int MergeCnt::incr(int i) {
-  int* c = find(i);
-  if (c) return ++*c;
+double MergeT::first(int i, double t) {
+  for (int k = 0; k < n; k++)
+    if (id[k] == i) return t0[k];
   if (n == CAP) {  // full of stale ids: forget the oldest
-    for (int q = 0; q + 1 < n; q++) { id[q] = id[q + 1]; cnt[q] = cnt[q + 1]; }
+    for (int q = 0; q + 1 < n; q++) { id[q] = id[q + 1]; t0[q] = t0[q + 1]; }
     n--;
   }
   id[n] = i;
-  cnt[n] = 1;
+  t0[n] = t;
   n++;
-  return 1;
+  return t;
 }
 
 BoxRec* Track::box_for(int cam) {
