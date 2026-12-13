@@ -29,7 +29,7 @@ from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.cereal.services import POD_SERVICES as POD_SERVICE_SET
 from openpilot.starpilot.sidepod.podlog.paths import pod_log_root
-from openpilot.starpilot.sidepod.podlog.podlogd import LOG_NAME, SEGMENT_RE, PodLog, read_podlog
+from openpilot.starpilot.sidepod.podlog.podlogd import LOG_NAME, SEGMENT_RE, PodLog, log_files, read_podlog_dir
 from openpilot.system.athena import athenad
 from openpilot.system.loggerd.uploader import Uploader
 from openpilot.system.manager.process_config import managed_processes
@@ -186,7 +186,8 @@ class TestUploadIsolation(OpenpilotTestCase):
     assert len(pod_dirs) >= 3 and set(pod_dirs) <= stock_names
     seen, total = set(), 0
     for name, d in pod_dirs.items():
-      events = read_podlog(str(d / LOG_NAME))
+      events, damaged = read_podlog_dir(str(d))
+      assert damaged == 0
       total += len(events)
       seen |= {e.which() for e in events}
       meta = (d / "segment.json").read_text()

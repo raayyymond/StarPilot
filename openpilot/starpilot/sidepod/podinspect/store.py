@@ -8,7 +8,7 @@ import json
 
 from openpilot.common.hardware.hw import Paths
 from openpilot.starpilot.sidepod.podlog.paths import pod_log_root
-from openpilot.starpilot.sidepod.podlog.podlogd import LOG_NAME as POD_LOG, META_NAME, read_podlog
+from openpilot.starpilot.sidepod.podlog.podlogd import LOG_NAME as POD_LOG, LOG_RE, META_NAME, log_files, read_podlog_dir
 from openpilot.tools.lib.logreader import LogReader
 
 SCHEMA_VERSION = 1
@@ -45,10 +45,19 @@ def pod_root():
   return POD_ROOT.get() or pod_log_root()
 
 
+DAMAGED: dict[str, int] = {}     # {segment directory: damaged frames met by the last read of its pod log files}
+
+
+def damaged_frames(seg_dir):
+  return DAMAGED.get(str(seg_dir), 0)
+
+
 def read_events(path):
-  """Events of a log file: the pod log tree's podlog.zst, or a stock rlog / qlog."""
-  if os.path.basename(path) == POD_LOG:
-    return read_podlog(path)
+  """Events of a log file: ALL pod log files of the directory (one per podlogd start; damaged frames are skipped and counted in DAMAGED), or a
+  stock rlog / qlog."""
+  if LOG_RE.fullmatch(os.path.basename(path)):
+    events, DAMAGED[os.path.dirname(path)] = read_podlog_dir(os.path.dirname(path))
+    return events
   return LogReader(path, only_union_types=True)
 
 
@@ -65,6 +74,9 @@ def has_pod_data(path):
 
 
 def _log_file(seg_dir):
+  pod = log_files(seg_dir)
+  if pod:
+    return pod[0]
   for name in LOG_NAMES:
     p = os.path.join(seg_dir, name)
     if os.path.isfile(p):
@@ -96,7 +108,7 @@ def list_routes(root, pod_root_=None):
   out = {n: Route(s) for n, s in _scan(root).items()}
   if pod_root_ and os.path.isdir(pod_root_):
     for name, segs in _scan(pod_root_).items():
-      have = Route({s: d for s, d in segs.items() if os.path.isfile(os.path.join(d, POD_LOG))})
+      have = Route({s: d for s, d in segs.items() if log_files(d)})
       if have:
         have.layout = "podlog"
         out[name] = have
@@ -157,7 +169,7 @@ def select(spec, root=None):
     m = SEG_DIR.match(os.path.basename(path))
     if m and _log_file(path) is not None:
       routes = _scan(os.path.dirname(path))
-      layout = "podlog" if os.path.isfile(os.path.join(path, POD_LOG)) else "legacy"
+      layout = "podlog" if log_files(path) else "legacy"
       return Selection(os.path.dirname(path), m["route"], routes[m["route"]], [int(m["seg"])], layout)
   podr = pod_root()
   routes = list_routes(root, podr)
