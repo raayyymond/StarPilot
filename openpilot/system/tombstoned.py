@@ -9,6 +9,7 @@ import glob
 from pathlib import Path
 from typing import NoReturn
 
+from openpilot.common import pod_isolation  # SIDEPOD
 from openpilot.common.hardware import PC
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.swaglog import cloudlog
@@ -146,6 +147,8 @@ def main() -> NoReturn:
     now_tombstones = set(get_tombstones())
 
     for fn, _ in (now_tombstones - initial_tombstones):
+      if pod_isolation.take_tombstone(fn):  # SIDEPOD: a pod crash goes to <pod root>/crash/, before any stock log line, file or SDK call
+        continue
       # clear logs if we're not interested in them
       if not should_report:
         try:
