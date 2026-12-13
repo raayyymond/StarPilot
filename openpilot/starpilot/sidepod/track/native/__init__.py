@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 
 from ..ego import EgoSample  # noqa: F401
-from ..pod_tracker import kp_box  # noqa: F401
+from ..pod_tracker import CameraSlotsFull, kp_box  # noqa: F401
 from ..types import (CameraCalib, Health, LaneBoundaryOut, SideZoneOut, TrackerConfig, TrackerOutput, TrackOut)
 
 MAX_CAMERAS, MAX_TRACKS, MAX_STATIONS, MAX_CLASSES, MAX_STATS = 8, 128, 256, 8, 48
@@ -89,7 +89,7 @@ class Config(C.Structure):
 
 class CamCalib(C.Structure):
   _fields_ = [('name', C.c_char * NAME_LEN), ('K', D * 9), ('T_cam_to_vehicle', D * 12), ('width', I), ('height', I), ('has_plane', I),
-              ('plane_n', D * 3), ('plane_h', D), ('has_ego_mask_row', I), ('ego_mask_row', D)]
+              ('plane_n', D * 3), ('plane_h', D), ('has_ego_mask_row', I), ('ego_mask_row', D), ('trusted_range_m', D)]
 
 
 class Detection(C.Structure):
@@ -145,7 +145,7 @@ class HealthOutC(C.Structure):
   _fields_ = [('t', D), ('cycle', I), ('n_tracks_alive', I), ('n_tracks_published', I), ('n_frames', I), ('n_camera_age', I),
               ('camera_age_cam', I * MAX_CAMERAS), ('camera_age_s', D * MAX_CAMERAS), ('ego_age_s', D), ('warmup', I), ('n_stats', I),
               ('stat_name', (C.c_char * NAME_LEN) * MAX_STATS), ('stat_value', D * MAX_STATS), ('ref_raise_cases', I), ('dropped_dets', I),
-              ('dropped_tracks', I), ('dropped_other', I)]
+              ('dropped_tracks', I), ('dropped_other', I), ('calib_seq', I), ('reseat_retired', I)]
 
 
 class OutputC(C.Structure):
@@ -154,9 +154,11 @@ class OutputC(C.Structure):
               ('edges', BoundaryOutC * 2), ('zones', ZoneOutC * 2), ('health', HealthOutC)]
 
 
-ABI_VERSION = 1       # PT_ABI_VERSION of podtrack.h this binding was written against
-# pt_sizeof(which) order, all ten exported by the library (0..5 since 1.0.0, 6..9 additive, no ABI_VERSION bump).  A library that answers -1
-# (an older build) for 6..9 is rejected as stale; tests/test_track_native_abi.py checks header-vs-binding for all ten at compile time.
+ABI_VERSION = 2       # PT_ABI_VERSION of podtrack.h this binding was written against (2: pt_set_camera / pt_remove_camera, trusted_range_m)
+# pt_sizeof(which) order, all ten exported by the library.  A library that answers -1 (an older build) for any is rejected as stale;
+# tests/test_track_native_abi.py checks header-vs-binding for all ten at compile time.
+PT_ERR_ARG, PT_ERR_FULL = -1, -4
+PT_CAL_REFINE, PT_CAL_RESEAT = 0, 1
 ABI_STRUCTS = ('Config', 'CamCalib', 'Detection', 'CameraFrame', 'EgoSampleC', 'OutputC', 'LaneLine', 'CommaLanes', 'Measurements', 'TrackOutC')
 _lib = None
 
@@ -171,6 +173,8 @@ def lib():
     L.pt_create.restype = C.c_void_p
     L.pt_destroy.argtypes = [C.c_void_p]
     L.pt_reset.argtypes = [C.c_void_p]
+    L.pt_set_camera.argtypes = [C.c_void_p, C.POINTER(CamCalib), I]
+    L.pt_remove_camera.argtypes = [C.c_void_p, C.c_char_p]
     L.pt_step.argtypes = [C.c_void_p, D, C.POINTER(Measurements), C.POINTER(EgoSampleC), I, C.POINTER(C.POINTER(OutputC))]
     L.pt_version.restype = C.c_char_p
     L.pt_last_error.argtypes = [C.c_void_p]
@@ -255,6 +259,7 @@ def make_calib(cal):
   c.plane_h = float(cal.plane_h)
   c.has_ego_mask_row = int(cal.ego_mask_row is not None)
   c.ego_mask_row = 0.0 if cal.ego_mask_row is None else float(cal.ego_mask_row)
+  c.trusted_range_m = 0.0 if cal.trusted_range_m is None else float(cal.trusted_range_m)       # <= 0 or inf: no limit
   return c
 
 
@@ -265,14 +270,16 @@ class NativePodTracker:
   def __init__(self, config=None, calib=()):
     self.cfg = config or TrackerConfig()
     self.cams = {c.name: c for c in calib}          # same de-duplication as PodTracker
-    self._names = list(self.cams)
-    self._index = {n: i for i, n in enumerate(self._names)}
+    names = list(self.cams)
+    self.slots = {n: i for i, n in enumerate(names)}    # camera name -> slot (= the `cam` index of the C API), as PodTracker.slots
+    self._index = self.slots
+    self._names = names + [None] * (MAX_CAMERAS - len(names))      # slot -> camera name
     self._cfg_c = make_config(self.cfg)
-    arr = (CamCalib * max(1, len(self._names)))()
-    for i, n in enumerate(self._names):
+    arr = (CamCalib * max(1, len(names)))()
+    for i, n in enumerate(names):
       arr[i] = make_calib(self.cams[n])
     L = lib()
-    self._h = L.pt_create(C.byref(self._cfg_c), arr, len(self._names))
+    self._h = L.pt_create(C.byref(self._cfg_c), arr, len(names))
     if not self._h:
       raise RuntimeError('pt_create failed: ' + (L.pt_last_error(None) or b'').decode())
     self._sub = int(round(4.0 / self.cfg.lane.spacing))
@@ -286,6 +293,39 @@ class NativePodTracker:
   def reset(self):
     if lib().pt_reset(self._h) != 0:
       raise RuntimeError(lib().pt_last_error(self._h).decode())
+
+  # ------------------------------------------------------------ live reconfiguration (POD_TRACKER_HANDOVER.md 5)
+  def set_camera(self, calib, mode='refine'):
+    """as `PodTracker.set_camera`: add or replace one camera between two steps -> its slot; ValueError (`CameraSlotsFull` when no slot is
+    free) with the tracker unchanged."""
+    if mode not in ('refine', 'reseat'):
+      raise ValueError("set_camera: mode must be 'refine' or 'reseat'")
+    if not isinstance(calib, CameraCalib):
+      raise ValueError('set_camera: calibration missing')
+    nb = len(calib.name.encode()) if isinstance(calib.name, str) else 0
+    if not 1 <= nb < NAME_LEN:
+      raise ValueError(f'set_camera: camera name must be 1..{NAME_LEN - 1} bytes')
+    c = make_calib(calib)
+    L = lib()
+    rc = L.pt_set_camera(self._h, C.byref(c), PT_CAL_REFINE if mode == 'refine' else PT_CAL_RESEAT)
+    if rc < 0:
+      msg = (L.pt_last_error(self._h) or b'').decode()
+      if rc == PT_ERR_FULL:
+        raise CameraSlotsFull(msg)
+      raise (ValueError if rc == PT_ERR_ARG else RuntimeError)(msg)
+    self.slots[calib.name] = rc
+    self._names[rc] = calib.name
+    self.cams[calib.name] = calib
+    return rc
+
+  def remove_camera(self, name):
+    """as `PodTracker.remove_camera`: ValueError for an unknown name (tracker unchanged)."""
+    L = lib()
+    rc = L.pt_remove_camera(self._h, str(name).encode())
+    if rc != 0:
+      raise (ValueError if rc == PT_ERR_ARG else RuntimeError)((L.pt_last_error(self._h) or b'').decode())
+    self._names[self.slots.pop(name)] = None
+    del self.cams[name]
 
   # ------------------------------------------------------------ marshalling
   @staticmethod
@@ -433,7 +473,7 @@ class NativePodTracker:
     stats = {H.stat_name[k].value.decode(): H.stat_value[k] for k in range(H.n_stats)}
     health = Health(t=t, cycle=H.cycle, n_tracks_alive=H.n_tracks_alive, n_tracks_published=H.n_tracks_published, n_frames=H.n_frames,
                     camera_age_s={cam_names[H.camera_age_cam[k]]: H.camera_age_s[k] for k in range(H.n_camera_age)}, ego_age_s=H.ego_age_s,
-                    warmup=bool(H.warmup), stats=stats)
+                    warmup=bool(H.warmup), stats=stats, calib_seq=H.calib_seq, reseat_retired=H.reseat_retired)
     self.raise_cases += H.ref_raise_cases
     return TrackerOutput(t=t, tracks=tracks, lanes=lanes, edges=edges, zones=zones, health=health,
                          debug=dict(outs=outs, alive=alive, lane=snap, edge=esnap, lzone=lz, zone=zraw,

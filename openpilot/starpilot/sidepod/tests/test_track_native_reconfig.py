@@ -1,0 +1,239 @@
+"""Native core: live reconfiguration (ABI 2) and its parity with the Python core.
+
+  ABI           pt_set_camera / pt_remove_camera, PT_ERR_FULL, the new struct fields (offsets compiled from the header), error codes
+  scenarios     P0 (control) and P1-P7 of POD_TRACKER_HANDOVER.md 5.3 replayed through the native core and compared with goldens recorded
+                from the Python core (tests/native_golden/reconfig_P*.npz, generator tests/native_golden/gen_reconfig_goldens.py):
+                discrete outputs identical, floats within the bounds of test_native_vs_python_live (tracks / alive 1e-6 relative, zone
+                probability 1e-9, lanes 1e-6 + 1e-6, counters exact)
+  test_python_core_reproduces_a_golden   staleness guard for the goldens (slow: PODTRACK_SLOW=1)
+"""
+import ctypes as C
+import dataclasses
+import os
+import shutil
+import subprocess
+import time
+
+import numpy as np
+import pytest
+
+from openpilot.starpilot.sidepod.tests import test_track_parity as TP
+from openpilot.starpilot.sidepod.tests import test_track_scene as S
+from openpilot.starpilot.sidepod.tests.native_golden import gen_reconfig_goldens as G
+from openpilot.starpilot.sidepod.track import PodTracker, TrackerConfig
+
+try:
+  from openpilot.starpilot.sidepod.track import native as N
+  N.lib()
+  NATIVE = hasattr(N.NativePodTracker, 'set_camera')
+except ImportError:
+  N, NATIVE = None, False
+
+needs_lib = pytest.mark.skipif(not NATIVE, reason='libpodtrack.so (ABI 2) not built')
+HEADER_DIR = os.path.join(os.path.dirname(__file__), '..', 'track', 'native')
+
+
+def named(name):
+  return dataclasses.replace(S.make_calib('L0'), name=name)
+
+
+# ============================================================================================ ABI
+@needs_lib
+def test_abi_version_and_exports():
+  L = N.lib()
+  assert L.pt_abi_version() == N.ABI_VERSION == 2
+  assert hasattr(L, 'pt_set_camera') and hasattr(L, 'pt_remove_camera')
+  assert L.pt_sizeof(1) == C.sizeof(N.CamCalib) and L.pt_sizeof(5) == C.sizeof(N.OutputC)
+
+
+@needs_lib
+def test_header_constants_and_field_offsets_match_the_binding(tmp_path):
+  cxx = shutil.which('g++') or shutil.which('c++')
+  if cxx is None:
+    pytest.skip('no C++ compiler')
+  src = tmp_path / 'abi2.cpp'
+  src.write_text('#include <cstdio>\n#include <cstddef>\n#include "podtrack.h"\nint main() {\n'
+                 '  std::printf("ERR_FULL %d\\nERR_ARG %d\\nREFINE %d\\nRESEAT %d\\nMAXC %d\\n", PT_ERR_FULL, PT_ERR_ARG, PT_CAL_REFINE, PT_CAL_RESEAT, PT_MAX_CAMERAS);\n'
+                 '  std::printf("trusted %zu\\ncalib_seq %zu\\nreseat_retired %zu\\n", offsetof(pt_camera_calib, trusted_range_m),\n'
+                 '              offsetof(pt_health_out, calib_seq), offsetof(pt_health_out, reseat_retired));\n  return 0;\n}\n')
+  exe = tmp_path / 'abi2'
+  subprocess.run([cxx, '-std=c++17', f'-I{HEADER_DIR}', str(src), '-o', str(exe)], check=True, capture_output=True)
+  out = dict(line.split() for line in subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.splitlines())
+  assert (int(out['ERR_FULL']), int(out['ERR_ARG']), int(out['REFINE']), int(out['RESEAT']), int(out['MAXC'])) == \
+         (N.PT_ERR_FULL, N.PT_ERR_ARG, N.PT_CAL_REFINE, N.PT_CAL_RESEAT, N.MAX_CAMERAS)
+  assert int(out['trusted']) == N.CamCalib.trusted_range_m.offset
+  assert int(out['calib_seq']) == N.HealthOutC.calib_seq.offset and int(out['reseat_retired']) == N.HealthOutC.reseat_retired.offset
+
+
+@needs_lib
+def test_c_api_return_codes_and_slots():
+  L = N.lib()
+  tr = N.NativePodTracker(TrackerConfig(), [])
+  h = tr._h
+  cal = N.make_calib(S.make_calib('L0'))
+  assert L.pt_set_camera(None, C.byref(cal), 0) == N.PT_ERR_ARG                  # no tracker
+  assert L.pt_set_camera(h, None, 0) == N.PT_ERR_ARG                             # no calibration
+  assert L.pt_set_camera(h, C.byref(cal), 2) == N.PT_ERR_ARG and L.pt_set_camera(h, C.byref(cal), -1) == N.PT_ERR_ARG
+  raw = N.make_calib(S.make_calib('L0'))
+  raw.has_plane = 0                                                              # pt_calib_finish not called
+  assert L.pt_set_camera(h, C.byref(raw), 0) == N.PT_ERR_ARG and b'pt_calib_finish' in L.pt_last_error(h)
+  raw = N.make_calib(S.make_calib('L0'))
+  C.memset(C.addressof(raw) + N.CamCalib.name.offset, ord('x'), N.NAME_LEN)           # no NUL within PT_NAME_LEN
+  assert L.pt_set_camera(h, C.byref(raw), 0) == N.PT_ERR_ARG
+  raw = N.make_calib(S.make_calib('L0'))
+  raw.name = b''
+  assert L.pt_set_camera(h, C.byref(raw), 0) == N.PT_ERR_ARG
+  assert L.pt_remove_camera(h, b'nobody') == N.PT_ERR_ARG and L.pt_remove_camera(h, None) == N.PT_ERR_ARG and L.pt_remove_camera(None, b'x') == N.PT_ERR_ARG
+  assert tr.slots == {}
+  assert [L.pt_set_camera(h, C.byref(N.make_calib(S.make_calib(n))), N.PT_CAL_RESEAT) for n in S.CAM_NAMES] == [0, 1, 2, 3]
+  assert L.pt_set_camera(h, C.byref(N.make_calib(S.make_calib('L1'))), N.PT_CAL_REFINE) == 1      # replaced, same slot
+  for i in range(4, N.MAX_CAMERAS):
+    assert L.pt_set_camera(h, C.byref(N.make_calib(named(f'X{i}'))), 0) == i
+  assert L.pt_set_camera(h, C.byref(N.make_calib(named('X9'))), 0) == N.PT_ERR_FULL
+  assert L.pt_remove_camera(h, b'R0') == 0
+  assert L.pt_remove_camera(h, b'R0') == N.PT_ERR_ARG                            # gone
+  assert L.pt_set_camera(h, C.byref(N.make_calib(named('X9'))), 0) == 2      # the freed slot
+  other_k = S.make_calib('L1')
+  other_k.K[0, 0] += 1.0
+  assert L.pt_set_camera(h, C.byref(N.make_calib(other_k)), N.PT_CAL_REFINE) == N.PT_ERR_ARG
+  assert L.pt_set_camera(h, C.byref(N.make_calib(other_k)), N.PT_CAL_RESEAT) == 1                          # a RESEAT may change K
+  with pytest.raises(N.CameraSlotsFull):
+    tr.set_camera(named('X10'))
+
+
+@needs_lib
+def test_set_camera_alone_is_fast():
+  """A8: the C call alone, REFINE of a camera whose plane filter exists: <= 50 us (median of 2000 calls)."""
+  d = S.Drive(lambda c, cal: N.NativePodTracker(c, cal), {n: S.make_calib(n) for n in S.CAM_NAMES})
+  d.run(30)
+  L, h = N.lib(), d.core._h
+  c = N.make_calib(S.moved(S.make_calib('L0'), 'pitch', 0.05))
+  ts = []
+  for _ in range(2000):
+    t0 = time.perf_counter()
+    rc = L.pt_set_camera(h, C.byref(c), N.PT_CAL_REFINE)
+    ts.append(time.perf_counter() - t0)
+    assert rc == 0
+  med, p99 = np.median(ts) * 1e6, np.percentile(ts, 99) * 1e6
+  print(f'pt_set_camera alone: median {med:.2f} us, p99 {p99:.2f} us')
+  assert med <= 50.0
+
+
+# ============================================================================================ P0-P7
+def load_golden(scenario):
+  p = G.golden_path(scenario)
+  if not p.exists():
+    pytest.skip(f'golden {p.name} missing')
+  return np.load(p)
+
+
+DIVERGED = 1e6          # the largest value of the other scenarios is 1.4e4 (P0); P2 passes 1e6 at cycle 178 and reaches 1.4e18
+
+
+def diverged(gf, nf):
+  """FINDING (P2): after a 1 deg pitch step one track's rect-KF covariance (`rect_P`) grows without bound in BOTH cores (5e7 in the Python
+  golden, 5e8 native at cycle 178; 4.7e18 later): a numerically unstable recursion whose values are chaotic, so no parity bound can hold for
+  that track or for the numbers derived from it.  From the first cycle of a sequence in which any published track value exceeds 1e6 (in either
+  core) that sequence is not compared any more (the divergence feeds back into association and the counters); the cycle is printed."""
+  return bool((np.abs(gf) > DIVERGED).any() or (np.abs(nf) > DIVERGED).any())
+
+
+def compare_to_golden(F, outs, scenario):
+  """-> {category: (worst ratio, worst absolute deviation)}; discrete values must be identical."""
+  Gd = load_golden(scenario)
+  names = [str(n) for n in F['cam_names']]
+  worst = {k: (0.0, 0.0) for k in G.BOUNDS}
+  n, gone = 0, {}
+  for ci, out in outs:
+    seq = int(F['c_seq'][ci])
+    snap = G.snapshot(out, names)
+    if seq not in gone and diverged(G.unpack(Gd, 'trk', 'f', ci), snap['trk'][1]):
+      gone[seq] = ci
+    if seq in gone:
+      n += 1
+      continue
+    for k in G.BOUNDS:
+      gi, gf = G.unpack(Gd, k, 'i', ci), G.unpack(Gd, k, 'f', ci)
+      assert np.array_equal(gi, snap[k][0]), (scenario, 'cycle', ci, k, 'discrete values differ')
+      ratio, dev = G.deviation(gf, snap[k][1], k, snap['_pcov'][1] if k == 'trk' else None)
+      assert ratio <= 1.0, (scenario, 'cycle', ci, k, ratio, dev)
+      worst[k] = (max(worst[k][0], ratio), max(worst[k][1], dev))
+    n += 1
+  assert n == len(F['c_t'])
+  worst['first_diverged_cycle'] = (float(min(gone.values(), default=-1)), 0.0)
+  assert not gone or scenario == 'P2', (scenario, gone)       # only P2 has the unstable track
+  return worst
+
+
+@pytest.fixture(scope='module')
+def fixture_data():
+  if not TP.FIXTURE.exists():
+    pytest.skip('parity fixture missing')
+  return TP.load_fixture()
+
+
+@pytest.fixture(scope='module')
+def native_runs(fixture_data):
+  """P0..P7 through the native core (a few seconds each)."""
+  if not NATIVE:
+    pytest.skip('libpodtrack.so (ABI 2) not built')
+  return {s: list(G.run(fixture_data, lambda c, cal: N.NativePodTracker(c, cal), s)) for s in G.SCENARIOS}
+
+
+@needs_lib
+@pytest.mark.parametrize('scenario', G.SCENARIOS)
+def test_native_replays_the_python_goldens(fixture_data, native_runs, scenario):
+  worst = compare_to_golden(fixture_data, native_runs[scenario], scenario)
+  print(f'{scenario}: ' + ', '.join(f'{k} {r:.3g} of bound ({d:.2e} abs)' for k, (r, d) in worst.items()))
+
+
+@needs_lib
+def test_scenarios_exercise_their_events(fixture_data):
+  """the goldens are not vacuous: every scenario made the calls it describes (counters of the last cycle of each sequence)."""
+  want_seq = dict(P0=0, P1=10, P2=5, P3=1, P4=2, P5=4, P6=4, P7=5)
+  retire = dict(P3=True, P4=True, P6=True)
+  for s, n in want_seq.items():
+    Gd = load_golden(s)
+    seq_end = [i for i in range(len(fixture_data['c_t'])) if i + 1 == len(fixture_data['c_t']) or fixture_data['c_seq'][i + 1] != fixture_data['c_seq'][i]]
+    seqs = [G.unpack(Gd, 'age', 'i', ci) for ci in seq_end]
+    assert [int(a[5]) for a in seqs] == [n] * 3, s
+    if retire.get(s):
+      assert sum(int(a[6]) for a in seqs) > 0, s
+    else:
+      assert [int(a[6]) for a in seqs] == [0] * 3, s
+
+
+@needs_lib
+def test_P7_changes_nothing(fixture_data, native_runs):
+  """trusted_range_m only: the outputs are those of P0, bit for bit, in the Python goldens and in the native core."""
+  g0, g7 = load_golden('P0'), load_golden('P7')
+  for k in ('trk', 'alive', 'zone', 'lane', 'stats'):
+    assert np.array_equal(g0[f'{k}_i'], g7[f'{k}_i']) and np.array_equal(g0[f'{k}_f'], g7[f'{k}_f'], equal_nan=True), k
+  names = [str(n) for n in fixture_data['cam_names']]
+  for (_c0, a), (_c7, b) in zip(native_runs['P0'], native_runs['P7'], strict=True):
+    sa, sb = G.snapshot(a, names), G.snapshot(b, names)
+    for k in ('trk', 'alive', 'zone', 'lane', 'stats'):
+      assert np.array_equal(sa[k][0], sb[k][0]) and np.array_equal(sa[k][1], sb[k][1], equal_nan=True), k
+
+
+@needs_lib
+def test_p3_reseat_effects_in_the_goldens(fixture_data):
+  """P3 (RESEAT of one camera): its tracks are retired in the cycle of the call and counted; before the call P3 equals P0 exactly."""
+  g0, g3 = load_golden('P0'), load_golden('P3')
+  first = [i for i in range(len(fixture_data['c_t'])) if fixture_data['c_seq'][i] == 0]
+  for ci in first[:30]:
+    for k in ('trk', 'alive', 'zone', 'lane'):
+      assert np.array_equal(G.unpack(g0, k, 'f', ci), G.unpack(g3, k, 'f', ci), equal_nan=True), (ci, k)
+  assert any(not np.array_equal(G.unpack(g0, 'alive', 'i', ci), G.unpack(g3, 'alive', 'i', ci)) for ci in first[30:40])
+
+
+@pytest.mark.skipif(not os.environ.get('PODTRACK_SLOW'), reason='slow (a minute of Python); set PODTRACK_SLOW=1')
+def test_python_core_reproduces_a_golden(fixture_data):
+  """staleness guard: P6 of the first sequence replayed through the Python core equals its golden."""
+  names = [str(n) for n in fixture_data['cam_names']]
+  Gd = load_golden('P6')
+  for ci, out in G.run(fixture_data, lambda c, cal: PodTracker(c, cal), 'P6', cycles=range(70)):
+    snap = G.snapshot(out, names)
+    for k in G.BOUNDS:
+      assert np.array_equal(G.unpack(Gd, k, 'i', ci), snap[k][0]), (ci, k)
+      assert G.deviation(G.unpack(Gd, k, 'f', ci), snap[k][1], k, snap['_pcov'][1] if k == 'trk' else None)[0] <= 1.0, (ci, k)
