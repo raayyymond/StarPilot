@@ -166,6 +166,7 @@ class Fusion:
     self.kn_count = {"a1": 0, "b": 0}
     self.knock_fresh = {"a1": [], "b": []}
     self.pending_tilt = 0.0                         # DP4 F4: rad, a tilt change seen by A3 and not applied yet
+    self.s1_phi = 0.0                               # rad: S1 (design 7.3): the pod turned at rest by this much; every sigma carries it while it is set
 
   # ------------------------------------------------------------------ block input
   @property
@@ -267,6 +268,19 @@ class Fusion:
       self.kn_count[kind] = 0
       self.knock_fresh[kind] = []
 
+  def disturb(self, phi):
+    """S1 (design 7.3, 4.2): the pod turned by `phi` (rad) at rest and nobody knows about what axis or whether the tilt has been seen: every
+    ring is stale by phi, as after a knock of 0.5 deg or more (the rings are NOT turned: S1 does not know the rotation)"""
+    for ring in (self.a1, self.a2, self.bp):
+      ring.pending, ring.cand, ring.disagree = [], [], 0.0
+    for kind in ("a1", "b"):
+      if kind == "b" and not self.bp.count:
+        continue
+      self.kn[kind] = math.hypot(self.kn[kind], phi)
+      self.kn_big[kind] = self.kn_big[kind] or phi >= KNOCK_RECENTRE_DEG * D
+      self.kn_count[kind] = 0
+      self.knock_fresh[kind] = []
+
   # ------------------------------------------------------------------ outputs
   def counts(self):
     """have counts: always the FRESH blocks"""
@@ -357,6 +371,9 @@ class Fusion:
     if self.pending_tilt > 0:
       pt = self.pending_tilt / D
       roll, pitch, yaw = math.hypot(roll, pt), math.hypot(pitch, pt), math.hypot(yaw, pt)   # a knock that tilts usually also turns
+    if self.s1_phi > 0:
+      sp = self.s1_phi / D
+      roll, pitch, yaw = math.hypot(roll, sp), math.hypot(pitch, sp), math.hypot(yaw, sp)
     if self.design_lens:
       pitch, yaw = max(pitch, FLOOR["design_lens"]), max(yaw, FLOOR["design_lens"])
     est.r_vb, est.sigma = r_vb, np.array([roll, pitch, yaw]) * D

@@ -143,3 +143,54 @@ def test_TC3_a_stale_rate_is_not_used():
   r.run(1.0, v=10.0, standstill=False, comma_w=lambda t: RAW_BIAS)                     # the rate stopped: after 0.2 s it is not used any more
   assert abs(r.cal.pitch_rate_2s) > 0.2 * DEG, r.cal.pitch_rate_2s / DEG
   assert t_last > 0
+
+
+# ---------------------------------------------------------------------------------------------------- L4: monitor S1
+from openpilot.starpilot.sidepod.podcal.fusion import NEED
+
+
+def s1_rig(seed=2):
+  r = Rig(seed=seed)
+  r.cal.fusion.a1.items = [np.eye(3)] * NEED["a1"]                        # the rig's pod is level and straight: R_WB = identity
+  return r
+
+
+def yaw_sigma_deg(cal):
+  return float(np.degrees(cal._estimate().sigma[2]))
+
+
+def test_TS1a_a_turn_at_rest_is_carried_by_every_sigma_and_is_no_event():
+  r = s1_rig()
+  r.run(8.0)
+  s0 = yaw_sigma_deg(r.cal)
+  rate = 2.5 * DEG / 3.0
+  r.run(3.0, pod_w=spin(r.t, r.t + 3.0, [0.0, 0.0, rate]))
+  assert yaw_sigma_deg(r.cal) >= 2.5, (s0, yaw_sigma_deg(r.cal))
+  r.run(6.0)
+  assert r.cal.moved_log == [] and len(r.cal.disturbance_log) == 1
+  assert abs(r.cal.disturbance_log[0][1] - 2.5) < 0.3, r.cal.disturbance_log
+  assert r.cal.fusion.kn["a1"] >= 2.4 * DEG                               # the rings are stale by phi
+
+
+def test_TS1b_door_slams_and_people_getting_in_open_nothing():
+  r = s1_rig(seed=3)
+  r.run(8.0)
+  for k in range(30):                                                      # a slam every 20 s: +0.4 deg then -0.4 deg, noise 0.2 deg/s
+    r.run(10.0, noise_dps=0.2, pod_w=spin(r.t + 4.0, r.t + 4.02, [0.0, 0.0, 20.0 * DEG]))
+    r.run(10.0, noise_dps=0.2, pod_w=spin(r.t + 4.0, r.t + 4.02, [0.0, 0.0, -20.0 * DEG]))
+  assert r.cal.disturbance_log == [] and not r.cal.s1_open
+  assert r.cal.s1_max_deg < 1.0, r.cal.s1_max_deg
+
+
+def test_TS1c_a_stop_jerk_in_the_first_second_is_not_read():
+  r = s1_rig(seed=4)
+  r.run(8.0, v=10.0, standstill=False)
+  r.run(8.0, v=0.0, pod_w=spin(r.t, r.t + 0.8, [0.0, 0.0, 5.0 * DEG]))
+  assert r.cal.disturbance_log == [] and not r.cal.s1_open
+
+
+def test_TS1d_a_slow_drift_below_the_window_threshold_opens_nothing():
+  r = s1_rig(seed=5)
+  r.run(8.0)
+  r.run(10.0, pod_w=lambda t: np.array([0.0, 0.0, 0.3 * DEG]))
+  assert r.cal.disturbance_log == [] and not r.cal.s1_open

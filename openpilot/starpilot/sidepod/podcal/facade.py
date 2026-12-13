@@ -38,6 +38,8 @@ LINK_TILT_MOVED_DEG = 1.5            # M1: gravity change at rest against the st
 LINK_GAP_S = 3.0                     # M1: a link outage longer than this, or one that contained a standstill
 HANDLING_MOVED_DEG, HANDLING_WINDOW_S, BIN_S = 5.0, 2.0, 0.1       # M3
 HANDLING_MAX_SPEED = 2.0             # m/s: M3 runs while the car moves at walking pace or less (the SPEED, not the standstill flag)
+S1_OPEN_DEG, S1_QUIET_DPS, S1_QUIET_S, S1_HOLD_S, S1_AFTER_M3_S = 1.0, 0.3, 1.0, 2.5, 10.0   # S1 (design 7.3): never an event, nothing on screen
+S1_REST_SPEED, S1_REST_S, S1_COMMA_DPS, S1_WINDOW_S = 0.3, 1.0, 1.0, 2.0
 HANDLING_SAME_S = 10.0               # M3 triggers within this long of the previous one are the SAME event (one handling is one event)
 PEER_SAME_DEG = 0.3                  # both pods show the same tilt change: the comma moved
 HEADING_AGREE_DEG = 20.0             # A1 against A2 for sideConfirmed
@@ -89,6 +91,10 @@ class PodCalibrator:
     self.applied_side, self.applied_known = None, False
     self.moved_log = []                            # (t, trigger) of every "moved" event: M1 / M2 / M3 only (kept across resets)
     self.tilt_log_max = 0.0                        # largest A3 tilt change seen (published as tiltMaxDeg)
+    self.disturbance_log = []                      # S1: [(t, phi_deg)] of the closed disturbances (published as `disturbances` = len)
+    self.s1_win = deque(maxlen=40)                 # (t, w_rel * 0.1 s) per bin while the car is at rest
+    self.s1_open, self.s1_sum, self.s1_phi, self.s1_quiet_t, self.s1_until = False, np.zeros(3), 0.0, None, -1e9
+    self.s1_max_deg = 0.0                          # the largest 2 s window sum seen at rest
     self.handling_max_deg = 0.0                    # largest 2 s integral of the pod-over-comma rotation seen (published as handlingMaxDeg)
     self.m3_last_t = -1e9
     self._full_reset()
@@ -399,6 +405,7 @@ class PodCalibrator:
       self.pitch_rates.append(float(gv[1]))
       self.pitch_rate_2s = float(np.mean(self.pitch_rates))
     self._handling(b)
+    self._disturbance(b)
     if self.v > A1_MIN_SPEED and self.connected and self.lever_enabled:   # DP4: form 2 on 0.1 s bins, from the link-up
       self.lever.add_bin(b.t, b.g_w, b.a_b, b.a_w)
       lever_side = self.decider.side
@@ -423,6 +430,61 @@ class PodCalibrator:
     hb = self.hbinner.add(b, self.v)
     if hb is not None:
       self._on_heading_bin(hb, b.t)
+
+  def _s1_reset(self, t):
+    """the window is emptied (the car moved, the gate closed); an open disturbance ends with its largest angle as phi"""
+    if self.s1_open:
+      self.disturbance_log.append((t, math.degrees(self.s1_phi)))
+      self.fusion.disturb(self.s1_phi)
+      self.s1_until = t + S1_HOLD_S
+      self.est_dirty = True
+    self.s1_open, self.s1_sum, self.s1_quiet_t = False, np.zeros(3), None
+    self.s1_win.clear()
+
+  def _disturbance(self, b):
+    """S1 (design 7.3, 4.2): the pod turned by itself while the car stands.  Never an event, nothing on screen: every sigma carries the angle
+    and the rings go stale.  Signal = (pod rate - pod bias) - R_BW (comma rate - comma bias), summed as a VECTOR over 2 s; the car must have
+    been at rest for 1 s (the stop jerk is not read) and the comma's own rate must be under 1 deg/s"""
+    if self.s1_until > -1e8 and b.t >= self.s1_until and self.fusion.s1_phi > 0 and not self.s1_open:
+      self.fusion.s1_phi, self.s1_phi = 0.0, 0.0
+      self.est_dirty = True
+    gate = self.connected and self.v < S1_REST_SPEED and self.standstill and self.rest_since is not None and b.t - self.rest_since >= S1_REST_S \
+        and len(self.bias_p) >= BIAS_MIN_BINS and len(self.bias_c) >= BIAS_MIN_BINS and b.t - self.m3_last_t > S1_AFTER_M3_S
+    est = self._estimate() if gate else None
+    if gate and est.r_wb is not None:
+      wc = self.dm[-1][1] if (self.dm and b.t - self.dm[-1][0] <= RATE_MAX_AGE_S) else (b.g_w - self._rest_bias(self.bias_c))
+      gate = float(np.linalg.norm(wc)) < math.radians(S1_COMMA_DPS)
+    else:
+      gate = False
+    if not gate:
+      self._s1_reset(b.t)
+      return
+    w_rel = (b.g_b - self._rest_bias(self.bias_p)) - est.r_wb.T @ (b.g_w - self._rest_bias(self.bias_c))
+    self.s1_win.append((b.t, w_rel * BIN_S))
+    while self.s1_win and b.t - self.s1_win[0][0] > S1_WINDOW_S + 1e-6:
+      self.s1_win.popleft()
+    win_deg = math.degrees(float(np.linalg.norm(np.sum([x for _, x in self.s1_win], axis=0))))
+    if len(self.s1_win) >= 15:
+      self.s1_max_deg = max(self.s1_max_deg, win_deg)
+    if not self.s1_open:
+      if win_deg > S1_OPEN_DEG:
+        self.s1_open, self.s1_quiet_t, self.s1_phi = True, None, 0.0
+        self.s1_sum = np.sum([x for _, x in self.s1_win], axis=0)
+        self._count("disturbances")
+      else:
+        return
+    else:
+      self.s1_sum = self.s1_sum + w_rel * BIN_S
+    self.s1_phi = max(self.s1_phi, float(np.linalg.norm(self.s1_sum)))
+    self.fusion.s1_phi = self.s1_phi
+    self.s1_until = b.t + S1_HOLD_S
+    self.est_dirty = True
+    if float(np.linalg.norm(w_rel)) < math.radians(S1_QUIET_DPS):
+      self.s1_quiet_t = b.t if self.s1_quiet_t is None else self.s1_quiet_t
+      if b.t - self.s1_quiet_t >= S1_QUIET_S:
+        self._s1_reset(b.t)
+    else:
+      self.s1_quiet_t = None
 
   def _handling(self, b):
     """M3 (design 7.3): while the car moves at 2.0 m/s or less the pod's gyro, integrated against the comma's, turns by more than 5 deg within
