@@ -43,6 +43,12 @@ every merge of upstream into the stock sink files: `python -m openpilot.starpilo
   executable (`native_names`) or its PARENT chain reaches a pod process; otherwise stock (`env -i` under a stock parent is still listed). A
   remembered pod answer survives the zombie state, so a crashed pod process never appears under its name. Residual: a zombie re-parented to pid 1
   with an unknown name is stock; a pid reused within one clock tick is misread (negligible on a device).
+  The WORLD proves it with an ancestry record that does not depend on the logged rows (review rpl4 item 2: a compare by parent chain inside one
+  message misses a transient or zombie GRANDCHILD whose parent row was correctly filtered, and the children of a RESTARTED supervisor):
+  `tests/isolation/helpers/procwatch.py` samples `/proc` every 10 ms over the whole run, treats every process whose command line names
+  `sidepod.supervisor` as an instance (restarts included) and records each descendant with its start time; `test_world.pod_family_rows` fails on any
+  logged procLog row (pid and start time) that is a recorded process. Positive controls: `helpers/podplant.py` plants a transient grandchild, a zombie
+  grandchild and a child of a restarted supervisor; the world without the row filter must show each of them, the real one none (mutants X32-X35).
 - **No `setproctitle` in the pod tree** (`test_static.test_proctitle_*`): `setproctitle` / `getproctitle` / the stock `Ratekeeper` (which calls
   `getproctitle`) rewrite the process title, which overwrites the memory `/proc/<pid>/environ` reads: the marker is gone and the pod process reads as
   stock (listed in procLog, not reaped). The test walks every product Python file of the pod package (imports, names, attributes, strings) and

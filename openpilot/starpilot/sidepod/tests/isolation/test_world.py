@@ -49,6 +49,8 @@ class Result:
   pod_log_text: bytes = b""                          # everything the pod tree holds, decoded as far as it decodes (read while the sandbox still exists)
   tmp: str = ""                                      # the sandbox directory of this world (normalised away in content comparisons)
   supervisor_pids: set = field(default_factory=set)  # pids of the pod supervisor in the world's own PID namespace (from the `ps` snapshot taken while it ran)
+  ancestry: dict = field(default_factory=dict)       # helpers/procwatch.py: {"supervisors": [{pid, start}], "descendants": [{pid, start, ppid, comm, root}]} over the whole run
+  plant: dict = field(default_factory=dict)          # helpers/podplant.py: role -> pid (i1 c1 g1 g2 i2 c2) of the planted processes
 
 
 ATHENA_NO_ARG = ("getVersion", "listDataDirectory", "listUploadQueue", "getPublicKey", "getSshAuthorizedKeys", "getGithubUsername", "getNotCar",
@@ -111,6 +113,9 @@ def summarize(w: World, res: Result):
   res.sdk = dict(w.sdk_records)
   res.processes_after = w.ps_snapshot.splitlines()
   res.supervisor_pids = {int(ln.split(None, 1)[0]) for ln in res.processes_after if "sidepod.supervisor" in ln and ln.split(None, 1)[0].isdigit()}
+  watch = w.tmp / "procwatch.json"
+  res.ancestry = json.loads(watch.read_text()) if watch.exists() else {}
+  res.plant = {p.stem: int(p.read_text()) for p in (w.tmp / "plant").glob("*.pid")} if (w.tmp / "plant").exists() else {}
   res.terminal = w.terminal
   res.journal = (w.tmp / "journal.txt").read_text() if (w.tmp / "journal.txt").exists() else ""
   from openpilot.starpilot.connect.provider import cloudlog_root
@@ -486,6 +491,61 @@ def test_w_diff_the_supervisor_family_check_sees_the_rows_when_the_filter_is_rem
   """Positive control of the check above: with the row filter answering "stock" for every process, the supervisor and its children are found."""
   hits = supervisor_family(w_nofilter, "rlog")
   assert w_nofilter.supervisor_pids and any("sidepod.supervisor" in h for h in hits) and len(hits) >= 3, hits[:5]
+
+
+JIFFY = 100                                              # clock ticks per second (procLog startTime = ticks / this; the sampler records ticks)
+
+
+def pod_family_rows(res: Result, file: str = "rlog") -> list[str]:
+  """Review rpl4 item 2. EVERY procLog row of every message that is a process the ancestry sampler (helpers/procwatch.py) recorded as a supervisor
+  instance or a descendant of one, matched by pid AND start time. Independent of the logged rows: a grandchild whose parent row was filtered out,
+  a zombie, a transient process and the children of a RESTARTED supervisor are found exactly like the persistent ones (supervisor_family above
+  walks the parents inside one message from the pids of one `ps` snapshot and misses all of them)."""
+  recorded = {d["pid"]: d for d in res.ancestry.get("descendants", [])}
+  hits = []
+  for i, m in enumerate(res.msgs[("procLog", file)]):
+    for p in m.get("procs", []):
+      d = recorded.get(p["pid"])
+      if d is not None and abs(p["startTime"] - d["start"] / JIFFY) < 0.02:
+        hits.append(f"{file}#{i} pid={p['pid']} ppid={p['ppid']} state={chr(p['state'])} name={p['name']} root={d['root']}")
+  return hits
+
+
+def test_w_ancestry_the_sampler_recorded_every_supervisor_instance_and_the_planted_processes(w_pods):
+  """The sampler is only a proof if it saw the stack: the real supervisor with its children, both planted instances (the first one was killed at
+  1.2 s), and each planted process below an instance, whatever became of its parent."""
+  anc, plant = w_pods.ancestry, w_pods.plant
+  assert set(plant) == {"i1", "c1", "g1", "g2", "i2", "c2"}, plant
+  recorded = {d["pid"]: d for d in anc["descendants"]}
+  sup_pids = {s["pid"] for s in anc["supervisors"]}
+  assert {plant["i1"], plant["i2"]} <= sup_pids and len(sup_pids) >= 3, (sup_pids, plant)         # the real one and the two planted instances
+  assert any(d["comm"] == "podlinkd" for d in recorded.values()), "the real supervisor's children were not recorded"
+  for role in ("c1", "g1", "g2", "c2"):
+    assert plant[role] in recorded, (role, plant, sorted(recorded))
+  assert recorded[plant["g1"]]["root"] == plant["i1"] and recorded[plant["g2"]]["root"] == plant["i1"] and recorded[plant["c2"]]["root"] == plant["i2"]
+
+
+@pytest.mark.parametrize("file", ["rlog", "qlog"])
+def test_w_ancestry_no_logged_procLog_row_is_a_recorded_descendant_of_any_supervisor_instance(w_pods, file):
+  """Review rpl4 item 2: the pods world, real row filter. Planted transient grandchild, zombie grandchild and child of a restarted supervisor
+  included: none of them, and no row of the real stack, is logged."""
+  assert w_pods.ancestry["descendants"] and len(w_pods.msgs[("procLog", file)]) >= (2 if file == "rlog" else 1), "nothing recorded: the proof saw nothing"   # qlog keeps few procLog messages
+  hits = pod_family_rows(w_pods, file)
+  assert not hits, f"{len(hits)} logged procLog rows are processes of the pod stack in {file}: {hits[:8]}"
+
+
+def test_w_ancestry_a_world_without_a_pod_records_no_descendant(w_nopod):
+  assert w_nopod.ancestry.get("supervisors") == [] and w_nopod.ancestry.get("descendants") == [], w_nopod.ancestry
+
+
+@pytest.mark.parametrize("role,what", [("g1", "a transient grandchild whose parent row is filtered out"), ("g2", "a zombie grandchild"),
+                                       ("c2", "a child of the RESTARTED supervisor"), ("c1", "a child of a supervisor instance that is gone")])
+def test_w_ancestry_positive_control_the_check_sees_each_planted_shape_when_the_filter_is_removed(w_nofilter, role, what):
+  """The same check on the world with the row filter answering "stock" for every process: it must find every planted shape. (The parent-chain
+  check above finds them only when a procLog sample happens to fall in the 1.2 s in which the first instance is alive: a matter of timing.)"""
+  pid = w_nofilter.plant[role]
+  hits = pod_family_rows(w_nofilter, "rlog")
+  assert any(f"pid={pid} " in h for h in hits), f"{what} (pid {pid}) is not found; found: {hits[:6]}"
 
 
 def stock_usb_content(res: Result):

@@ -197,6 +197,9 @@ class World:
     self.make_sysfs()
     started, stop = self.tmp / "started", self.tmp / "stop"
     started.write_text("1")
+    # review rpl4 item 2: the ancestry of the pod stack is recorded over the whole run by a sampler of its own (every supervisor instance, restarts
+    # included, and every descendant with its start time), independently of the rows that procLog logs: see test_world.py's pod_family_rows
+    self.watch = self.helper("procwatch.py", str(self.tmp / "procwatch.json"), str(self.tmp / "procwatch_stop"))
     self.helper("devicestate_pub.py", str(self.tmp / "sysfs"), str(started), str(stop))
     manager = self.popen([sys.executable, str(self.helpers_dir() / "manager_driver.py")], env=env, out=self.tmp / "terminal.out")
     (self.tmp / "loggerd_cwd").mkdir(exist_ok=True)
@@ -222,6 +225,11 @@ class World:
       # a C++ pod process that logs through common/swaglog.cc, the path podlinkd uses (mutant X5): built here, podlinkd is not touched
       self.popen([str(self.cpp_canary), str(self.duration)], env={"SIDEPOD_PROC": "1"}, out=self.tmp / "cpp_canary.out")
     self._crashes()
+    if self.pods:
+      # the three process shapes the compare by parent chain could not see (planted controls of the ancestry check): a transient and a zombie
+      # GRANDCHILD of a supervisor instance that is killed at 1.2 s, and the child of the restarted instance (helpers/podplant.py)
+      (self.tmp / "plant").mkdir(exist_ok=True)
+      self.popen([sys.executable, str(self.helpers_dir() / "podplant.py"), "launcher", str(self.tmp / "plant")], env={"SIDEPOD_PROC": "1"}, out=self.tmp / "podplant.out")
     time.sleep(self.duration)
     self.wait("apport reports processed", lambda: not list((self.tmp / "apport").glob("*.crash")), 90)
     time.sleep(1.0)
@@ -238,6 +246,11 @@ class World:
     manager.send_signal(signal.SIGTERM)
     manager.wait(60)
     (self.tmp / "stop").write_text("1")
+    (self.tmp / "procwatch_stop").write_text("1")
+    try:
+      self.watch.wait(30)                                 # the sampler writes its record when it sees the stop file
+    except subprocess.TimeoutExpired:
+      pass
     self.stop_all()
     self.terminal = (self.tmp / "terminal.out").read_bytes()
     self._bootlog()
