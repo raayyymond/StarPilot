@@ -135,7 +135,7 @@ MUTATIONS = [
     [SN], design="review 2 item 5e"),
   M("X14", "proclogd drops every row", [("system/proclogd.py", "procs = [r for r in _procs() if not pod_isolation.pid_is_pod(r['pid'])]", "procs = []")],
     [WD + "::test_w_diff_the_stock_procLog_rows_are_the_same_with_and_without_a_pod"], world=True, design="review 2 item 5a"),
-  M("X15", "proclogd drops the rows of the stock daemons", [("system/proclogd.py", "if not pod_isolation.pid_is_pod(r['pid'])]", "if not pod_isolation.pid_is_pod(r['pid']) and 'logmessaged' not in r['name'] and 'proclogd' not in r['name']]")],
+  M("X15", "proclogd drops the rows of the stock daemons (kernel comm `openpilot.syste`, the 15-character cut of their module name)", [("system/proclogd.py", "if not pod_isolation.pid_is_pod(r['pid'])]", "if not pod_isolation.pid_is_pod(r['pid']) and not r['name'].startswith('openpilot.syste')]")],
     [WD + "::test_w_diff_the_stock_procLog_rows_are_the_same_with_and_without_a_pod"], world=True, design="review 2 item 5a"),
   M("X16", "the lane-change hook blocks although the preference is off", [("starpilot/sidepod/blindspot.py", "    if not self.enabled:\n      return None\n", "")],
     [LC], design="review 2 item 5f (W-DIFF lane-change scene)"),
