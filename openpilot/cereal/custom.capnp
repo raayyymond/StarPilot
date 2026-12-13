@@ -1773,7 +1773,9 @@ struct PodLinkState @0x84af66a5a77e60f1 {
       throttleLevel @19 :UInt8;
     }
 
-    # Estimator of 5.3: pod clock - comma clock = offsetNs + driftPpb * 1e-9 * (t - tRefNs), t in comma time.
+    # Estimator of 5.3 (set membership). offsetNs / driftPpb / tRefNs are the DISPLAY LINE of the estimate only (never convert
+    # with them), in the comma link clock (CLOCK_MONOTONIC_RAW); acceptedBins = bins held, rejectedBins = 0 and lastAcceptedNs =
+    # the newest sample time (link clock) are kept for readers of the old layout. sigmaNs: RMS change of the estimate between rebuilds.
     struct Sync {
       state @0 :PodSyncState;
       offsetNs @1 :Int64;                # a
@@ -1790,6 +1792,9 @@ struct PodLinkState @0x84af66a5a77e60f1 {
       # Estimator bins closed since the previous podLinkState message, raw and not detrended, so an offline tool can
       # redo the whole fit. Only bins that closed with at least one two-sided bin in the fit window are listed.
       bins @12 :List(Bin);
+      modelViolations @13 :UInt32;       # 5.3 check c: the pod clock left the model (fault bit 9, or pair slopes beyond the rate limit)
+      txRegressions @14 :UInt32;         # 5.3 check b: a t_tx lower than the previous one (pod clock stepped back)
+      eMapNs @15 :UInt32;                # 5.1: bound on the link clock -> CLOCK_BOOTTIME map in force now; 0 = no map yet
 
       struct Bin {
         tBinNs @0 :UInt64;               # comma time of the start of the bin
@@ -1907,6 +1912,14 @@ struct PodFrame @0xb6dba5068e02457d {
   # (timesConverted == false) syncBoundNs is UINT64_MAX; timesConverted is false whenever syncBoundNs is UINT64_MAX.
   syncBoundNs @22 :UInt64;
   midExposureValid @23 :Bool;            # midExposureNs was computed (the row geometry and exposure were known and the times converted)
+  # 5.7: the sum of the CALIBRATED terms of the stamps' own code points, ns (bench measurements, 99.9th percentile:
+  # statistics, not proofs). An unmeasured term contributes 0 and sets its bit in timeFlags. A consumer that needs a total
+  # it can rely on requires timeFlags == 0 and uses syncBoundNs + stampBoundNs.
+  stampBoundNs @24 :UInt64;
+  # One bit per term that is NOT calibrated: 0 asymmetryUncalibrated, 1 sofUncalibrated, 2 rowTimingUncalibrated,
+  # 3 exposureUncertain, 4 videoFrameIdUnverified, 5 imuInt1Uncalibrated, 6 imuGroupDelayFromDatasheet,
+  # 7 clockModelUnverified, 8 clockModelViolated.
+  timeFlags @25 :UInt16;
 }
 
 # One per processed frame (DET). Records sorted by score, highest first.
@@ -1934,6 +1947,14 @@ struct PodDetections @0x8020f3d1408e640d {
   # Bound on the conversion error of the oldest stamp of this message, ns; UINT64_MAX with timesConverted == false (see PodFrame).
   syncBoundNs @20 :UInt64;
   detections @21 :List(Detection);
+  # 5.7: the sum of the CALIBRATED terms of the stamps' own code points, ns (bench measurements, 99.9th percentile:
+  # statistics, not proofs). An unmeasured term contributes 0 and sets its bit in timeFlags. A consumer that needs a total
+  # it can rely on requires timeFlags == 0 and uses syncBoundNs + stampBoundNs.
+  stampBoundNs @22 :UInt64;
+  # One bit per term that is NOT calibrated: 0 asymmetryUncalibrated, 1 sofUncalibrated, 2 rowTimingUncalibrated,
+  # 3 exposureUncertain, 4 videoFrameIdUnverified, 5 imuInt1Uncalibrated, 6 imuGroupDelayFromDatasheet,
+  # 7 clockModelUnverified, 8 clockModelViolated.
+  timeFlags @23 :UInt16;
 
   # Coordinates: full-resolution sensor pixels, pixel i covers [i, i+1). Keypoints: 4 footprint corners + centre.
   struct Detection {
@@ -1980,6 +2001,14 @@ struct PodLanes @0xcd87d6c8719b1fd5 {
   # Bound on the conversion error of the oldest stamp of this message, ns; UINT64_MAX with timesConverted == false (see PodFrame).
   syncBoundNs @20 :UInt64;
   lines @21 :List(Line);
+  # 5.7: the sum of the CALIBRATED terms of the stamps' own code points, ns (bench measurements, 99.9th percentile:
+  # statistics, not proofs). An unmeasured term contributes 0 and sets its bit in timeFlags. A consumer that needs a total
+  # it can rely on requires timeFlags == 0 and uses syncBoundNs + stampBoundNs.
+  stampBoundNs @22 :UInt64;
+  # One bit per term that is NOT calibrated: 0 asymmetryUncalibrated, 1 sofUncalibrated, 2 rowTimingUncalibrated,
+  # 3 exposureUncertain, 4 videoFrameIdUnverified, 5 imuInt1Uncalibrated, 6 imuGroupDelayFromDatasheet,
+  # 7 clockModelUnverified, 8 clockModelViolated.
+  timeFlags @23 :UInt16;
 
   # Points in the decoder's order along the line, full-resolution sensor pixels. No line types exist.
   struct Line {
@@ -2026,6 +2055,14 @@ struct PodImu @0x81037f030f0a633d {
   sampleNs @22 :List(UInt64);
   gyro @23 :List(Float32);               # rad/s
   accel @24 :List(Float32);              # m/s^2
+  # 5.7: the sum of the CALIBRATED terms of the stamps' own code points, ns (bench measurements, 99.9th percentile:
+  # statistics, not proofs). An unmeasured term contributes 0 and sets its bit in timeFlags. A consumer that needs a total
+  # it can rely on requires timeFlags == 0 and uses syncBoundNs + stampBoundNs.
+  stampBoundNs @25 :UInt64;
+  # One bit per term that is NOT calibrated: 0 asymmetryUncalibrated, 1 sofUncalibrated, 2 rowTimingUncalibrated,
+  # 3 exposureUncertain, 4 videoFrameIdUnverified, 5 imuInt1Uncalibrated, 6 imuGroupDelayFromDatasheet,
+  # 7 clockModelUnverified, 8 clockModelViolated.
+  timeFlags @26 :UInt16;
 }
 
 # One per video access unit written (or dropped) by podlinkd; names where it is in the pod_*.hevc files.
@@ -2060,6 +2097,14 @@ struct PodEncodeIdx @0xbf18a11f4f96b5d5 {
   # Bound on the conversion error of the oldest stamp of this message, ns; UINT64_MAX with timesConverted == false (see PodFrame).
   syncBoundNs @27 :UInt64;
   pubNs @28 :UInt64;
+  # 5.7: the sum of the CALIBRATED terms of the stamps' own code points, ns (bench measurements, 99.9th percentile:
+  # statistics, not proofs). An unmeasured term contributes 0 and sets its bit in timeFlags. A consumer that needs a total
+  # it can rely on requires timeFlags == 0 and uses syncBoundNs + stampBoundNs.
+  stampBoundNs @29 :UInt64;
+  # One bit per term that is NOT calibrated: 0 asymmetryUncalibrated, 1 sofUncalibrated, 2 rowTimingUncalibrated,
+  # 3 exposureUncertain, 4 videoFrameIdUnverified, 5 imuInt1Uncalibrated, 6 imuGroupDelayFromDatasheet,
+  # 7 clockModelUnverified, 8 clockModelViolated.
+  timeFlags @30 :UInt16;
 
   enum Codec {
     h264 @0;

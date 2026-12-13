@@ -106,7 +106,7 @@ def test_custom_struct_ids_are_unique_and_explicit():
 @pytest.mark.parametrize("name", STAMPED)
 def test_raw_and_converted_stamps_kept(name):
   fields = set(getattr(custom, name[0].upper() + name[1:]).schema.fields)
-  assert {"pod", "side", "syncState", "syncBoundNs", "timesConverted", "rxNs", "pubNs", "txPodNs", "txNs"} <= fields
+  assert {"pod", "side", "syncState", "syncBoundNs", "stampBoundNs", "timeFlags", "timesConverted", "rxNs", "pubNs", "txPodNs", "txNs"} <= fields
   assert any(f.endswith("PodNs") for f in fields) and any(f.endswith("Ns") and not f.endswith("PodNs") for f in fields)
 
 
@@ -126,6 +126,21 @@ def test_loss_counters_and_stream_statistics_exist():
   assert {"offsetNs", "driftPpb", "tRefNs", "boundNs", "sigmaNs", "state", "bins"} <= sync
   bins = set(custom.PodLinkState.Pod.Sync.Bin.schema.fields)
   assert {"tBinNs", "downMinNs", "downT1Ns", "downCount", "upMaxNs", "upRxNs", "upCount", "accepted"} <= bins
+
+
+def test_time_bound_terms_are_appended_only():
+  # design 5.7: stampBoundNs / timeFlags appended after the last field of each stamped message; Sync gains three counters
+  last = {"PodFrame": 23, "PodDetections": 21, "PodLanes": 21, "PodImu": 24, "PodEncodeIdx": 28}
+  for name, n in last.items():
+    f = getattr(custom, name).schema.fields
+    assert f["stampBoundNs"].proto.ordinal.explicit == n + 1 and f["timeFlags"].proto.ordinal.explicit == n + 2, name
+    assert f["stampBoundNs"].proto.slot.type.which() == "uint64" and f["timeFlags"].proto.slot.type.which() == "uint16", name
+    msg = messaging.new_message(name[0].lower() + name[1:])
+    body = getattr(msg, name[0].lower() + name[1:])
+    assert body.stampBoundNs == 0 and body.timeFlags == 0  # a default message claims nothing: no bits, no calibrated terms
+  sync = custom.PodLinkState.Pod.Sync.schema.fields
+  assert {"modelViolations", "txRegressions", "eMapNs"} <= set(sync)
+  assert [sync[k].proto.ordinal.explicit for k in ("bins", "modelViolations", "txRegressions", "eMapNs")] == [12, 13, 14, 15]
 
 
 def test_review_fields_are_appended_with_their_conventions():
