@@ -36,6 +36,8 @@ VISION_DISAGREE_DEG = 12.0
 NEED = {"a1": 2, "a2": 1, "b": 3}
 KEEP = {"a1": 60, "a2": 20, "b": 50}
 KNOCK_CLEAR = {"a1": 2, "b": 3}                  # fresh agreeing blocks that end the yaw inflation after an applied tilt
+KNOCK_RECENTRE_DEG = 0.5                         # an applied tilt this large (a knock, not a bump) is followed by a yaw that the old ring does not know:
+#                                                  the rings are RE-CENTRED on the fresh blocks (the old ones are only a fallback until then)
 
 
 class Ring:
@@ -143,6 +145,7 @@ class Estimate:
   g_active: bool = False             # the gravity roll G is fused in
   roll_disagree: bool = False        # A1 and G differ by more than 3 sigma
   sources_disagree: bool = False     # a source used in this estimate disagrees with its ring (inflated sigma) or A1 with G
+  sigma_settled: np.ndarray = None   # sigma without the pending-tilt transient (what the range ceiling is judged against)
   a1_scatter_deg: float = 0.0
   b_scatter_deg: float = 0.0
 
@@ -158,24 +161,64 @@ class Fusion:
     self.a2 = Ring(NEED["a2"], KEEP["a2"], RING_FLOOR["a2"])
     self.bp = Ring(NEED["b"], KEEP["b"], RING_FLOOR["b"])  # lane PAIR blocks: (pod direction m in B, heading in lane)
     self.singles = 0
-    self.knock, self.knock_fresh = 0.0, {"a1": 0, "b": 0}
+    self.kn = {"a1": 0.0, "b": 0.0}                 # rad of yaw inflation per source: what the last applied tilts say the ring does not know
+    self.kn_big = {"a1": False, "b": False}
+    self.kn_count = {"a1": 0, "b": 0}
+    self.knock_fresh = {"a1": [], "b": []}
     self.pending_tilt = 0.0                         # DP4 F4: rad, a tilt change seen by A3 and not applied yet
 
   # ------------------------------------------------------------------ block input
-  def _knock_block(self, kind, res):
-    if self.knock > 0:
-      if res == "recentre":
-        self.knock = 0.0
-      elif res == "ok":
-        self.knock_fresh[kind] += 1
-        if self.knock_fresh[kind] >= KNOCK_CLEAR[kind]:
-          self.knock = 0.0
+  @property
+  def knock(self):
+    """the largest open yaw inflation of any source (rad)"""
+    return max(self.kn.values())
+
+  @property
+  def knock_effective(self):
+    """the yaw inflation the published sigma carries: B's while B drives the yaw, else A1's (rad)"""
+    b_stale = self.kn_big["b"] and self.kn["b"] > 0 and self.kn["a1"] == 0 and self.a1.count >= NEED["a1"]
+    return self.kn["b"] if (self.bp.count >= NEED["b"] and not b_stale) else self.kn["a1"]
+
+  @knock.setter
+  def knock(self, v):
+    self.kn = {"a1": float(v), "b": float(v)}
+    self.kn_big = {"a1": False, "b": False}
+
+  def _knock_block(self, kind, res, value, ring, cen, dist):
+    """the yaw inflation of a source that follows an applied tilt ends when fresh blocks of THAT source agree.  A small tilt (a bump): 2 fresh
+    A1 / 3 fresh pair blocks inside the ring's tolerance.  A knock (>= 0.5 deg): the fresh blocks must agree with EACH OTHER and then replace
+    the ring (the old ring does not know the yaw the knock added; B's lane pairs are the only source that sees it to 0.6 deg); until then the
+    old ring serves with the inflated sigma."""
+    if self.kn[kind] <= 0:
+      return
+    if res == "recentre":
+      self.kn[kind], self.kn_big[kind] = 0.0, False
+      return
+    if not self.kn_big[kind]:
+      if res == "ok":
+        self.kn_count[kind] += 1
+        if self.kn_count[kind] >= KNOCK_CLEAR[kind]:
+          self.kn[kind] = 0.0
+      return
+    fresh = self.knock_fresh[kind]
+    fresh.append(value)
+    need = KNOCK_CLEAR[kind]
+    while len(fresh) >= need:
+      last = fresh[-need:]
+      c = cen(last)
+      if all(dist(c, v) <= ring.tol for v in last):
+        ring.items = list(fresh[-ring.keep:])
+        ring.pending, ring.cand, ring.disagree = [], [], 0.0
+        self.kn[kind], self.kn_big[kind] = 0.0, False
+        self.knock_fresh[kind] = []
+        return
+      fresh.pop(0)
 
   def add_a1(self, r_wb, r_vw=None):
     """a gyro mini-block (a W-frame rotation).  -> 'ok' | 'outlier' | 'disagree' | 'recentre'.  A fresh A1 heading always stands: it is
     never compared with a stored one (design 7.3)"""
     res = self.a1.offer(r_wb, _rot_cen, _rot_dist)
-    self._knock_block("a1", res)
+    self._knock_block("a1", res, r_wb, self.a1, _rot_cen, _rot_dist)
     return res
 
   def add_a2(self, r_wb, r_vw):
@@ -197,7 +240,7 @@ class Fusion:
     cen = lambda items: irls_mean([ang(i) for i in items])
     dist = lambda c, v: float(np.linalg.norm(ang(v) - c))
     res = self.bp.offer((m_b, chi), cen, dist)
-    self._knock_block("b", res)
+    self._knock_block("b", res, (m_b, chi), self.bp, cen, dist)
     return res
 
   def add_single(self):
@@ -215,8 +258,14 @@ class Fusion:
       self.bp.items = [(m @ d, chi) for d, chi in self.bp.items]
     for ring in (self.a1, self.a2, self.bp):
       ring.pending, ring.cand, ring.disagree = [], [], 0.0
-    self.knock = math.hypot(self.knock, rot.angle(q_w))
-    self.knock_fresh = {"a1": 0, "b": 0}
+    ang = rot.angle(q_w)
+    for kind in ("a1", "b"):
+      if kind == "b" and not self.bp.count:
+        continue                                           # no lane pair yet: there is nothing in B's ring that the knock made wrong
+      self.kn[kind] = math.hypot(self.kn[kind], ang)
+      self.kn_big[kind] = self.kn_big[kind] or ang >= KNOCK_RECENTRE_DEG * D
+      self.kn_count[kind] = 0
+      self.knock_fresh[kind] = []
 
   # ------------------------------------------------------------------ outputs
   def counts(self):
@@ -257,7 +306,10 @@ class Fusion:
     r_vb = r_vw @ r_wb0
     # ---- lane direction
     n_b = self.bp.count
-    full = n_b >= NEED["b"]
+    # a knock turned the pod: B's ring still holds the old direction.  Once A1 has re-centred on fresh blocks and B has not, A1 serves the yaw
+    # (its ring is the fresher one) until B's own fresh pair blocks agree and replace its ring
+    b_stale = self.kn_big["b"] and self.kn["b"] > 0 and self.kn["a1"] == 0 and self.a1.count >= NEED["a1"]
+    full = n_b >= NEED["b"] and not b_stale
     if full:
       a = np.array([_angles(r_vb, d, 1.0, chi) for d, chi in self.bp.items])
       az, el = irls_mean(a)
@@ -298,12 +350,15 @@ class Fusion:
     if src == "prelim" and self.a2.disagree > 0:
       yaw = math.hypot(yaw, self.a2.disagree / D)
       est.sources_disagree = True
-    if self.knock > 0:
-      yaw = math.hypot(yaw, self.knock / D)
+    kn = self.kn["b"] if est.b_active else self.kn["a1"]    # the source that drives the yaw
+    if kn > 0:
+      yaw = math.hypot(yaw, kn / D)
+    settled = np.array([roll, pitch, yaw])                  # without the transient of a tilt that is seen but not applied yet
     if self.pending_tilt > 0:
       pt = self.pending_tilt / D
-      roll, pitch = math.hypot(roll, pt), math.hypot(pitch, pt)
+      roll, pitch, yaw = math.hypot(roll, pt), math.hypot(pitch, pt), math.hypot(yaw, pt)   # a knock that tilts usually also turns
     if self.design_lens:
       pitch, yaw = max(pitch, FLOOR["design_lens"]), max(yaw, FLOOR["design_lens"])
     est.r_vb, est.sigma = r_vb, np.array([roll, pitch, yaw]) * D
+    est.sigma_settled = settled * D if not self.design_lens else np.maximum(settled * D, FLOOR["design_lens"] * D)
     return est

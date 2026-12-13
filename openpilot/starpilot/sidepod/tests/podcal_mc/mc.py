@@ -7,7 +7,7 @@ SET = clean (120 x 10 min) | imu (300 x 10 min = 50 h, IMU and link only) | remo
       side (1000 random mounts, IMU only).
 One JSONL line per run in results/<set>.jsonl (resumable: finished case ids are skipped); `report` derives results/<set>.csv and RESULTS.md.
 Every run is a deterministic function of its case (seeds are in the case); the library under test is the one in the tree.
-The factory record is the library default (the design-lens stub, `factory_source="design"`, which adds a 1.0 deg floor on pitch and yaw).
+The factory record is a jig record (`factory_source="jig"`): see make_cal.
 """
 import argparse
 import csv
@@ -27,11 +27,16 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "results")
 BAR_FA, BAR_SD = 1.2, 0.5
 DEG = 180.0 / math.pi
+D = math.pi / 180.0
 SIDES = ("left", "right")
 
 
-def make_cal(stub=False):
-  return PodCalibrator("P0")                       # the shipped record: the design-lens stub (factory_source "design")
+def make_cal():
+  """the acceptance numbers of design 2.2 / 10.1 (8 m, 7.5 m after a knock, B floors 0.5 / 0.6) presuppose a jig record; the design-lens stub
+  (`factory_source="design"`, adds a 1.0 deg floor on pitch and yaw) caps the range at 6.5 m.  MC_STUB=1 runs a set against the stub."""
+  if os.environ.get("MC_STUB") == "1":
+    return PodCalibrator("P0")
+  return PodCalibrator("P0", factory_source="jig", factory_crc=1)
 
 
 def rand_dev(rng, lim=4.0):
@@ -323,13 +328,20 @@ def run_knock(c):
   scn = scenario(c, inj)
   cal = make_cal()
   probe = Probe(cal)
-  clear_t = {}
+  clear_t, detect_t, applied_t = {}, {}, {}
+  base_n = {}
 
   def hook(t, outs):
     probe(t, outs)
     for k in c["knocks"]:
       if t >= k[0] + 90.0 and k[0] not in clear_t:
-        clear_t[k[0]] = cal.fusion.knock
+        clear_t[k[0]] = cal.fusion.knock_effective / D                  # deg of yaw inflation still carried 90 s after the knock
+      if t < k[0]:
+        base_n[k[0]] = cal.stats.get("tiltApplied", 0)
+      elif k[0] not in applied_t and cal.stats.get("tiltApplied", 0) > base_n.get(k[0], 0):
+        applied_t[k[0]] = t                                     # the tilt was APPLIED (A3: 0.5 s bin + 2 s window + 2 s hold)
+      if t >= k[0] and k[0] not in detect_t and cal.fusion.pending_tilt > 0:
+        detect_t[k[0]] = t                                      # the first bin in which the tilt change is SEEN (its sigma carries it from here)
 
   res = ps.drive(scn, {"P0": cal}, step_hook=hook)
   rows = ps.trace(res, "P0", stride=1)
@@ -338,13 +350,10 @@ def run_knock(c):
     m_tilt = math.hypot(d[0], d[1])
     before = [r for r in rows if r[0] < tk - 0.5][-1]
     e0 = np.array(before[2][:2])
-    t_app = None
-    for t, p, e, at in rows:
-      if t >= tk and np.linalg.norm(np.array(e[:2]) - e0) <= 0.4 + 1e-9:
-        t_app = t - tk
-        break
+    t_app = applied_t[tk] - tk if tk in applied_t else None
     r_before = max(cm.trustedRangeM for cm in before[1].cameras)
-    after = [r for r in rows if tk + 1.0 <= r[0] <= tk + 120.0]
+    t_det = detect_t.get(tk, tk + 4.5)
+    after = [r for r in rows if t_det <= r[0] <= tk + 120.0]
     zs = [max(abs(float(e[i])) / max(float(p.rpyStd[i]) * DEG, 1e-9) for i in range(3)) for t, p, e, at in after]
     z1 = [all(abs(float(e[i])) <= float(p.rpyStd[i]) * DEG for i in range(3)) for t, p, e, at in after]
     t_lo = tk + (t_app if t_app is not None else 120.0) + 0.5
@@ -353,7 +362,8 @@ def run_knock(c):
                               range_min_after=round(min((max(cm.trustedRangeM for cm in p.cameras) for t, p, e, at in rows if t_lo <= t <= tk + 120.0), default=0.0), 2),
                               range_min_between=round(min((max(cm.trustedRangeM for cm in p.cameras) for t, p, e, at in rows if tk <= t < t_lo), default=0.0), 2),
                               z_max_after=round(max(zs, default=0.0), 3), share_within_1sigma=round(float(np.mean(z1)), 3) if z1 else None,
-                              knock_cleared_90s=int(clear_t.get(tk, 1.0) == 0.0), status_after=after[0][1].status.name if after else None))
+                              t_detected=round(t_det - tk, 2), knock_deg_90s=round(clear_t.get(tk, 99.0), 3),
+                              knock_cleared_90s=int(clear_t.get(tk, 99.0) < 0.5), status_after=after[0][1].status.name if after else None))
   return out
 
 

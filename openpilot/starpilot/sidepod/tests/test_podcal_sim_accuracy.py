@@ -96,12 +96,15 @@ def test_range_follows_the_ceiling_and_never_returns_to_zero():
   for name in RUNS:
     _, s, rows = run(name)
     t_side = next(t for t, p, _, _ in rows if p.side != "unknown")
-    prev, above = None, False
+    prev, above, recent = None, False, []
     for t, p, _, _ in rows:
       r = max(c.trustedRangeM for c in p.cameras)
       assert r == 0.0 if t < t_side else r <= 0.05 * (t - t_side) + 0.5, (name, t, r)
+      recent = [(u, v) for u, v in recent if t - u <= 15.0] + [(t, r)]
       if prev is not None and prev[1] > 0:
-        assert r - prev[1] <= 0.05 * (t - prev[0]) + 1e-6, (name, t, r, prev)
+        # a tilt seen but not applied yet may lower the published range for a moment (design 7.3); it returns to where it was when the tilt
+        # is applied, never above the highest value of the last 15 s, otherwise it rises at 0.05 m/s at most
+        assert r - prev[1] <= 0.05 * (t - prev[0]) + 1e-6 or r <= max(v for _, v in recent[:-1]) + 1e-6, (name, t, r, prev)
       above |= r > 0
       assert not (above and r == 0.0), (name, t)
       prev = (t, r)

@@ -535,6 +535,7 @@ class PodCalibrator:
     est = self._estimate()
     self._turn_lane_references(q)
     self.fusion.apply_tilt(q)
+    self._count("tiltApplied")
     self.fusion.pending_tilt = 0.0
     self.est_dirty = True
     self.apply_tilt_now, self.tilt_since = False, None
@@ -864,6 +865,10 @@ class PodCalibrator:
     # ---- trusted range: min(computed, ceiling) while calibrated and confirmed, else 0 (design 2.2)
     sig = dict(roll=float(est.sigma[0]), pitch=float(est.sigma[1]), yaw=float(est.sigma[2]), height=pos_std[2], x=pos_std[0], y=pos_std[1])
     base_range = budget.trusted_range(sig) if (est.r_vb is not None and side is not None) else 0.0
+    # the ceiling (a rise limiter) is judged against the sigma WITHOUT the transient of a tilt that is seen and not applied yet: the dip of the
+    # published range between detection and application is allowed (design 7.3), a slow recovery after it is not
+    sig_s = dict(sig, roll=float(est.sigma_settled[0]), pitch=float(est.sigma_settled[1]), yaw=float(est.sigma_settled[2])) if est.sigma_settled is not None else sig
+    ceil_range = budget.trusted_range(sig_s) if (est.r_vb is not None and side is not None) else 0.0
     has_attitude = est.source == "a1" and side is not None
     # no attitude evidence, or the side unknown (the nominal mount of the wrong side is 180 deg off): the honest sigma is "anything"
     sigma_pub = est.sigma if (est.r_vb is not None and side is not None) else np.full(3, math.pi)
@@ -874,12 +879,12 @@ class PodCalibrator:
       self.range_side = detected
     out_cams = []
     for role, phys, band, dx, dy, ddy in cams:
-      comp = base_range
+      comp, comp_c = base_range, ceil_range
       if band == MOUNT_REDUCED:
-        comp = min(comp, mount.REDUCED_RANGE_CAP_M)
+        comp, comp_c = min(comp, mount.REDUCED_RANGE_CAP_M), min(comp_c, mount.REDUCED_RANGE_CAP_M)
       if self.height_suspect:
-        comp = min(comp, SUSPECT_RANGE_CAP_M)
-      ceiling = self.limiter[role].update(t, comp if has_attitude else None, armed=detected is not None)
+        comp, comp_c = min(comp, SUSPECT_RANGE_CAP_M), min(comp_c, SUSPECT_RANGE_CAP_M)
+      ceiling = self.limiter[role].update(t, comp_c if has_attitude else None, armed=detected is not None)
       open_ = (status == Status.calibrated and self.side_confirmed and self.connected and self.factory_source is not None
                and not imu_dead and self.synced and not self.comma_moved and band != MOUNT_INVALID)
       rng = min(ceiling, comp) if open_ else 0.0

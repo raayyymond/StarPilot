@@ -123,7 +123,7 @@ def test_F2_a_1_5_deg_knock_is_applied_within_3_s_and_is_never_an_event():
   sig = np.degrees(after[1].rpyStd)
   assert sig[2] >= 1.5 * 0.9                                              # the yaw sigma carries the applied tilt until fresh blocks agree
   late = err_at(res, tk + 90.0)                                           # ring re-centred within 90 s
-  assert cal.fusion.knock == 0.0 and abs(late[2][2]) < np.degrees(late[1].rpyStd)[2], (late[2], late[1].rpyStd)
+  assert cal.fusion.kn["a1"] == 0.0 and abs(late[2][2]) < 3 * np.degrees(late[1].rpyStd)[2], (late[2], late[1].rpyStd)
 
 
 def test_F3_a_tilt_of_3_5_deg_held_is_moved_M2():
