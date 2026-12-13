@@ -1,5 +1,7 @@
-"""W-DIFF, the lane-change scene (design 8.3; review 2 item 5f). The owner has NOT ruled on whether the pod's lane-change block may be visible in
-stock messages (design Q3); this test does not change the hook, it MEASURES and PINS it:
+"""W-DIFF, the lane-change scene (design 8.3; review 2 item 5f). The owner HAS ruled (2026-12-13): "Its about not adding more uploaded data.
+Changed paths and other similar changed data is expected." Stock message VALUES that change because the pod changed the car's behaviour
+(lane-change state, desire, path, controls, alerts) are allowed and are not leaks. What must NOT happen is ADDED data: a new message type or a new
+field. This test MEASURES and PINS the hook: the values that differ are listed, and the SET of fields and message types must be the stock fork's:
 
   * stock fork (package absent), package present with the preference OFF (whatever the pod reports), preference on with a free zone, an
     unmeasured calibration or a stale message: every stock output of the scene is content-identical to the stock fork's;
@@ -37,6 +39,13 @@ def scene(tmp_path, mode):
 
 def differing_fields(a, b):
   return {k for fa, fb in zip(a, b) for k in fa if fa[k] != fb[k]}
+
+
+@pytest.mark.parametrize("mode", ["off", "on_occupied", "on_free", "on_unmeasured", "on_stale"])
+def test_no_pod_state_adds_a_field_or_a_frame_to_the_stock_outputs(scenes, mode):
+  """Value changes are allowed (owner, 2026-12-13); a new field or a missing / extra frame is added data and fails."""
+  assert len(scenes[mode]) == len(scenes["stock"])
+  assert all(set(a) == set(b) for a, b in zip(scenes[mode], scenes["stock"])), "a stock output gained or lost a field"
 
 
 @pytest.fixture(scope="module")

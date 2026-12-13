@@ -48,6 +48,7 @@ class Result:
   swaglog_records: list = field(default_factory=list)  # parsed JSON records of the stock swaglog files
   pod_log_text: bytes = b""                          # everything the pod tree holds, decoded as far as it decodes (read while the sandbox still exists)
   tmp: str = ""                                      # the sandbox directory of this world (normalised away in content comparisons)
+  supervisor_pids: set = field(default_factory=set)  # pids of the pod supervisor in the world's own PID namespace (from the `ps` snapshot taken while it ran)
 
 
 ATHENA_NO_ARG = ("getVersion", "listDataDirectory", "listUploadQueue", "getPublicKey", "getSshAuthorizedKeys", "getGithubUsername", "getNotCar",
@@ -109,6 +110,7 @@ def summarize(w: World, res: Result):
   res.pod_crash_files = [f for f in res.pod_root_files if f.startswith("crash/")]
   res.sdk = dict(w.sdk_records)
   res.processes_after = w.ps_snapshot.splitlines()
+  res.supervisor_pids = {int(ln.split(None, 1)[0]) for ln in res.processes_after if "sidepod.supervisor" in ln and ln.split(None, 1)[0].isdigit()}
   res.terminal = w.terminal
   res.journal = (w.tmp / "journal.txt").read_text() if (w.tmp / "journal.txt").exists() else ""
   from openpilot.starpilot.connect.provider import cloudlog_root
@@ -455,6 +457,37 @@ def test_w_diff_a_run_without_the_row_filter_differs_only_by_pod_rows(w_pods, w_
   assert any("podlinkd" in name for name, _ in extra) and any("cpp_canary" in name for name, _ in extra)
 
 
+def supervisor_family(res: Result, file: str = "rlog") -> list[str]:
+  """EVERY procLog row of every message, whatever its state or how long it lives, that is the pod supervisor or whose ancestry (the ppid chain
+  inside the same message, and the ppid itself even when its row is absent) reaches it. Re-check 3, item 5a: the 90 % rule of persistent_rows
+  cannot fail on a transient or zombie row, and a supervisor row cached as stock in all messages was not seen at all."""
+  hits = []
+  for i, m in enumerate(res.msgs[("procLog", file)]):
+    rows = {p["pid"]: p for p in m.get("procs", [])}
+    for pid, p in rows.items():
+      cur, seen = p, set()
+      while cur is not None and cur["pid"] not in seen:
+        seen.add(cur["pid"])
+        if cur["pid"] in res.supervisor_pids or cur["ppid"] in res.supervisor_pids or "sidepod.supervisor" in " ".join(cur.get("cmdline", [])):
+          hits.append(f"{file}#{i} pid={pid} ppid={p['ppid']} state={chr(p['state'])} name={p['name']} cmd={' '.join(p.get('cmdline', [])[1:])[:100]}")
+          break
+        cur = rows.get(cur["ppid"])
+  return hits
+
+
+@pytest.mark.parametrize("file", ["rlog", "qlog"])
+def test_w_diff_no_procLog_row_is_the_supervisor_or_descends_from_it(w_pods, file):
+  assert w_pods.supervisor_pids, "the pod supervisor was not running when the world took its process snapshot: the proof saw nothing"
+  hits = supervisor_family(w_pods, file)
+  assert not hits, f"{len(hits)} procLog rows of the pod stack in {file} (transient rows and zombies count): {hits[:8]}"
+
+
+def test_w_diff_the_supervisor_family_check_sees_the_rows_when_the_filter_is_removed(w_nofilter):
+  """Positive control of the check above: with the row filter answering "stock" for every process, the supervisor and its children are found."""
+  hits = supervisor_family(w_nofilter, "rlog")
+  assert w_nofilter.supervisor_pids and any("sidepod.supervisor" in h for h in hits) and len(hits) >= 3, hits[:5]
+
+
 def stock_usb_content(res: Result):
   last = res.msgs[("deviceState", "rlog")][-1]
   devices = [{k: v for k, v in d.items() if k not in ("devnum", "busnum")} for d in last["usbState"]["devices"]]
@@ -500,6 +533,27 @@ def test_w_diff_stock_swaglog_texts_are_the_same_with_and_without_a_pod(w_pods, 
   """The design's comparison of the stock swaglog TEXTS (times, pids and counters removed): equal sets, so a pod changes neither a stock line nor adds one."""
   a, b = swaglog_texts(w_pods), swaglog_texts(w_nopod)
   assert len(b) >= 4 and any(STOCK_CANARY in t[3] for t in b)
+  assert a == b, f"only with pods: {sorted(a - b)}; only without: {sorted(b - a)}"
+
+
+def swaglog_ctxs(res: Result) -> set:
+  """The `ctx` object of every stock swaglog record (daemon, dongle id, build identity, device ...), normalised like the texts; keyed with the
+  record's file and function so a context added to ONE kind of line shows."""
+  out = set()
+  for rec in res.swaglog_records:
+    msg = rec.get("msg", rec.get("msg$s"))
+    if isinstance(msg, str) and msg.startswith(("starting ", "killing ")):
+      continue
+    ctx = rec.get("ctx")
+    text = re.sub(r"\d+(\.\d+)?", "#", normalise(json.dumps(ctx, sort_keys=True, default=repr), res))
+    out.add((rec.get("filename"), rec.get("funcName"), text))
+  return out
+
+
+def test_w_diff_stock_swaglog_ctx_is_the_same_with_and_without_a_pod(w_pods, w_nopod):
+  """Re-check 3, item 5b: the swaglog `ctx` of every stock line (set per file / function) is equal: a pod adds no key and no value to it."""
+  a, b = swaglog_ctxs(w_pods), swaglog_ctxs(w_nopod)
+  assert len(b) >= 3 and {t[0] for t in b} >= {"tombstoned.py"}, f"too few contexts to prove anything: {sorted(b)[:4]}"      # the stock swaglog ctx is mostly empty: any key a pod added shows
   assert a == b, f"only with pods: {sorted(a - b)}; only without: {sorted(b - a)}"
 
 

@@ -214,13 +214,24 @@ class World:
         # does not list it
         self.popen(["stdbuf", "-oL", str(self.fakepod), "--socket", f"{self.tmp}/pod{i}", "--serial", serial, "--truth-file", str(self.tmp / f"truth{i}")],
                    out=self.tmp / f"fakepod{i}.out", stdin=subprocess.PIPE, env={"SIDEPOD_PROC": "1"})
+      # Re-check 3, item 5c: a datagram sent before podlogd has bound the pod log socket is lost (sendto, MSG_DONTWAIT, no listener), so on a
+      # loaded machine (podlogd started late) the canaries' lines never reached the pod log. Start them only once the socket exists.
+      from openpilot.common import pod_isolation
+      self.wait("the pod log socket (podlogd)", lambda: os.path.exists(pod_isolation.pod_log_ipc()), 240)
       self.helper("pod_helper.py", str(self.duration), env={"SIDEPOD_PROC": "1"})
       # a C++ pod process that logs through common/swaglog.cc, the path podlinkd uses (mutant X5): built here, podlinkd is not touched
-      self.popen([str(hostbin.cpp_canary_binary()), str(self.duration)], env={"SIDEPOD_PROC": "1"}, out=self.tmp / "cpp_canary.out")
+      self.popen([str(self.cpp_canary), str(self.duration)], env={"SIDEPOD_PROC": "1"}, out=self.tmp / "cpp_canary.out")
     self._crashes()
     time.sleep(self.duration)
     self.wait("apport reports processed", lambda: not list((self.tmp / "apport").glob("*.crash")), 90)
     time.sleep(1.0)
+    if self.pods:
+      # the pod log is written by podlogd's drain: wait until the canaries' lines are in it (they were sent after the socket existed; this only waits for
+      # the drain), instead of hoping that the fixed sleep was long enough
+      pod_log = Path(self.pod_root) / "log" / "podlog.txt"
+      t0 = time.monotonic()                       # not fatal here: a canary that logs elsewhere (mutant X5) is for test_w_scan_a_cpp_pod_process... to report
+      while time.monotonic() - t0 < 60 and not (pod_log.exists() and b"cpp canary" in pod_log.read_bytes()):
+        time.sleep(0.2)
     if self.live_hook is not None:
       self.live_hook(self)                                # the publishers are still up: athenad answers are collected now
     self.ps_snapshot = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout
@@ -241,6 +252,9 @@ class World:
   def _build_pod_binaries(self):
     self.podlinkd = hostbin.podlinkd_binary()
     self.fakepod = hostbin.fakepod_binary()
+    # every host binary is built BEFORE the manager starts: a compiler run during the drive is a stock-looking process in procLog whose command
+    # line names the pod tree (seen when a changed header made the cached canary stale)
+    self.cpp_canary = hostbin.cpp_canary_binary()
 
   def _crashes(self):
     """Python crashes through the real capture_exception: the pod one only with a pod, the stock one always."""
