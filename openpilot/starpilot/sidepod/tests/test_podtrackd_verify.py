@@ -96,9 +96,35 @@ def test_nonfinite_or_absurd_gyroscope_is_refused():
   assert d.gyro_ns is None and d.counters.ego_refused == 3
 
 
-@pytest.mark.parametrize("bad", ["track_nan", "track_inf_cov", "zone_p_high", "zone_p_nan", "exist_high", "lane_nan"])
+def _bad_cov(kind):
+  """-> (cov 3x3, point_cov 4x4) of a published track: the 1e18 / indefinite covariance a rectangle filter started from a singular fit had
+  (finite, so the finiteness check passed it and the zone code then read a car in the zone as absent), and other invalid ones."""
+  cov, pcov = np.eye(3), np.eye(4)
+  if kind == "cov_indefinite_huge":
+    cov = np.array([[1.4e18, 1.4e18 + 1e3, 0.0], [1.4e18 + 1e3, 1.4e18, 0.0], [0.0, 0.0, 6.25]])
+  elif kind == "cov_negative_eig":
+    cov = np.diag([1.0, -0.5, 0.01])
+  elif kind == "cov_huge_pd":
+    cov = np.diag([1.4e18, 1.4e18, 6.25])
+  elif kind == "cov_pos_var_over_bound":
+    cov = np.diag([200.0 ** 2 * 1.01, 1.0, 0.01])
+  elif kind == "cov_asymmetric":
+    cov = np.array([[1.0, 0.5, 0.0], [-0.5, 1.0, 0.0], [0.0, 0.0, 0.01]])
+  elif kind == "point_cov_negative_eig":
+    pcov = np.diag([1.0, 1.0, -1.0, 1.0])
+  elif kind == "point_cov_huge":
+    pcov = np.diag([1e9, 1.0, 1.0, 1.0])
+  return cov, pcov
+
+
+BAD_COV = ["cov_indefinite_huge", "cov_negative_eig", "cov_huge_pd", "cov_pos_var_over_bound", "cov_asymmetric", "point_cov_negative_eig",
+           "point_cov_huge"]
+
+
+@pytest.mark.parametrize("bad", ["track_nan", "track_inf_cov", "zone_p_high", "zone_p_nan", "exist_high", "lane_nan", *BAD_COV])
 def test_a_core_output_with_nonfinite_or_out_of_range_values_is_never_published(bad):
-  # before: whatever the core returned was published (tracks at NaN, a zone probability of 1.5)
+  # before: whatever the core returned was published (tracks at NaN, a zone probability of 1.5; a track covariance of 1.4e18 or one that
+  # is not positive semi-definite: finite, so it passed)
   from openpilot.starpilot.sidepod.track.types import TrackOut
 
   class BadCore(FakeCore):
@@ -107,9 +133,10 @@ def test_a_core_output_with_nonfinite_or_out_of_range_values_is_never_published(
     def step(self, t, meas, ego):
       out = super().step(t, meas, ego)
       if BadCore.broken:
-        nan, p = float("nan"), (np.full((4, 4), math.inf) if bad == "track_inf_cov" else np.eye(4))
+        cov3, p = _bad_cov(bad)
+        nan, p = float("nan"), (np.full((4, 4), math.inf) if bad == "track_inf_cov" else p)
         tr = TrackOut(1, 0, {0: 1.0}, "confirmed", 1.5 if bad == "exist_high" else 0.9, nan if bad == "track_nan" else 1.0, 3.0, 0.0, 4.0, 1.8,
-                      0.0, np.eye(3), np.ones(4), p, (1.0, 3.0), True, False, True, False, (), 5, 5, 0, 5,
+                      0.0, cov3, np.ones(4), p, (1.0, 3.0), True, False, True, False, (), 5, 5, 0, 5,
                       None)
         out.tracks = [tr]
         if bad == "zone_p_high":
@@ -532,3 +559,15 @@ def test_the_virtual_image_still_covers_the_calibrated_pixels_it_accepts():
   for u, v in ((640, 360), (800, 330), (500, 400), (640, 200)):
     p = m.to_virtual(u, v)
     assert p is not None and np.allclose(m.from_virtual(*p), (u, v), atol=1e-6)
+
+
+def test_valid_covariance_accepts_what_a_healthy_filter_publishes_and_refuses_the_rest():
+  ok = podtrackd.valid_covariance
+  assert ok(np.eye(3)) and ok(np.zeros((3, 3))) and ok(np.pad(np.eye(2) * 0.25, ((0, 1), (0, 1))))      # a point track: zero heading row
+  assert ok(np.diag([200.0 ** 2, 200.0 ** 2, 1.0]))                                                       # exactly the bound
+  assert ok(np.array([[1.0, 1.0], [1.0, 1.0 - 1e-12]]))                                                   # rank-one up to rounding: PSD within tolerance
+  assert ok(np.array([[1e4, 1e4 - 1e-9], [1e4 - 1e-9, 1e4]]))                                             # singular, rounding-sized negative eigenvalue
+  assert not ok(np.diag([200.0 ** 2 * (1 + 1e-9), 1.0]))                                                  # just over the bound
+  assert not ok(np.array([[1.0, 2.0], [2.0, 1.0]]))                                                       # indefinite (eigenvalues 3, -1)
+  assert not ok(np.array([[1.0, 0.0], [1e-3, 1.0]]))                                                      # asymmetric
+  assert not ok(np.full((2, 2), np.nan)) and not ok(np.eye(3)[:2]) and not ok(np.ones(3)) and not ok(np.eye(1))

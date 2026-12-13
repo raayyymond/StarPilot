@@ -114,13 +114,35 @@ def _finite(*values):
   return all(math.isfinite(v) for v in values)
 
 
+POS_VAR_MAX = 200.0 ** 2     # m^2: a published position variance above this is not a position estimate (same bound as track/zone.py)
+COV_TOL = 1e-6               # relative tolerance of the symmetry / positive semi-definiteness check of a published covariance
+
+
+def valid_covariance(cov):
+  """a published covariance matrix that a consumer may trust: square, symmetric and positive semi-definite within COV_TOL
+  (relative to its largest entry, plus an absolute COV_TOL), and a position variance (the first two diagonal entries) of at most
+  POS_VAR_MAX.  A rectangle filter started from a singular fit published ~1e18 and indefinite: finite, so the finiteness check missed
+  it, and the zone code then read a car in the zone as absent."""
+  C = np.asarray(cov, float)
+  if C.ndim != 2 or C.shape[0] != C.shape[1] or C.shape[0] < 2 or not np.isfinite(C).all():
+    return False
+  tol = COV_TOL * (1.0 + float(np.abs(C).max()))
+  if float(np.abs(C - C.T).max()) > tol or float(np.linalg.eigvalsh(0.5 * (C + C.T))[0]) < -tol:
+    return False
+  return bool(C[0, 0] <= POS_VAR_MAX and C[1, 1] <= POS_VAR_MAX)
+
+
 def valid_output(out):
   """a core output that may be published: every track value and covariance finite, probabilities in [0, 1], zone states known; known
-  lane stations finite.  A core that produced anything else is faulty (NaN inputs it did not refuse, memory damage)."""
+  lane stations finite; every track covariance symmetric positive semi-definite with a position variance within (200 m)^2.  A core
+  that produced anything else is faulty (NaN inputs it did not refuse, memory damage, a degenerate filter): the caller publishes this
+  cycle as unknown (fault)."""
   try:
     for t in out.tracks:
       vals = [t.x, t.y, t.heading, t.length, t.width, t.speed, t.p_exist, *t.nearest, *np.ravel(t.cov), *np.ravel(t.point), *np.ravel(t.point_cov)]
       if not _finite(*vals) or not 0.0 <= t.p_exist <= 1.0 or not all(_finite(v) and 0.0 <= v <= 1.0 for v in t.class_probs.values()):
+        return False
+      if not valid_covariance(t.cov) or not valid_covariance(t.point_cov):
         return False
     for s in SIDES:
       z = out.zones[s]
