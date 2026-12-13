@@ -13,7 +13,7 @@ import time
 import pytest
 
 from openpilot.starpilot.sidepod.tests.test_podlinkd_basic import last_ok
-from openpilot.starpilot.sidepod.tests.test_podlinkd_util import make_bench, podlinkd_bin, fakepod_bin, prefs_doc, conversion_errors, seg_dir, step_timeline, audit_video_units, TF_CLOCK_MODEL_VIOLATED  # noqa: F401
+from openpilot.starpilot.sidepod.tests.test_podlinkd_util import make_bench, podlinkd_bin, fakepod_bin, prefs_doc, conversion_errors, seg_dir, step_timeline, audit_video_units, TF_CLOCK_MODEL_VIOLATED, POD_MARKER  # noqa: F401
 
 CORPUS = json.loads((Path(__file__).parent / "prefs_corpus.json").read_text())
 U64_MAX = 2**64 - 1
@@ -25,7 +25,8 @@ HOUR_NS = 3600 * 10**9
 def test_daemon_parser_agrees_with_the_corpus(case, podlinkd_bin, tmp_path):
   f = tmp_path / "doc.json"
   f.write_bytes(case["doc"].encode())
-  r = subprocess.run([podlinkd_bin, "--check-prefs", str(f)], capture_output=True, text=True, timeout=20)
+  r = subprocess.run([podlinkd_bin, "--check-prefs", str(f)], capture_output=True, text=True, timeout=20,
+                     env=dict(os.environ, **POD_MARKER))
   assert r.stdout.strip() == ("valid" if case["valid"] else "invalid"), (case["name"], r.stdout, r.stderr)
 
 

@@ -22,6 +22,8 @@ namespace {
 constexpr size_t kRingBytes = 4u << 20;     // per pod: 8 MiB in all (section 2.3)
 constexpr uint32_t kRingEntries = 256;      // power of two
 constexpr int64_t kKeyRequestGapNs = 500000000;
+constexpr int64_t kGrantMaxAgeNs = 10000000000ll;     // video only while the grant file is younger than this
+constexpr int64_t kGrantCheckGapNs = 1000000000ll;    // the file is looked at once per second
 
 inline int64_t now_ns() { return static_cast<int64_t>(nanos_since_boot()); }
 
@@ -73,6 +75,7 @@ Recorder::Recorder(const Options& opt, Publisher& pub)
         last_kf_req_[i * 2] = 0;
         last_kf_req_[i * 2 + 1] = 0;
     }
+    if (!opt.log_root.empty()) grant_path_ = opt.log_root + "/.grant";   // no log root: no grant, no video (closed by default)
     root_ = opt.record_dir.empty() ? (opt.log_root.empty() ? std::string() : opt.log_root) : std::string();
 }
 
@@ -95,6 +98,7 @@ void Recorder::start() {
                 LOGW("podlinkd: inotify on %s: %s (retried at the next route change)", root_.c_str(), strerror(errno));
         }
     }
+    check_grant();   // the first answer before any unit can arrive
     th_ = std::thread([this] { thread_main(); });
 }
 
@@ -129,6 +133,7 @@ void Recorder::pod_gone(int slot) {
 
 Recorder::Submit Recorder::submit(int slot, const AuInfo& info, const uint8_t* data, size_t len) {
     if (!target_valid_.load(std::memory_order_relaxed)) return Submit::NoTarget;
+    if (!granted_.load(std::memory_order_relaxed)) { dropped_[slot]++; return Submit::NoGrant; }
     Ring& r = *ring_[slot];
     const uint32_t eh = r.ehead.load(std::memory_order_relaxed);
     if (eh - r.etail.load(std::memory_order_acquire) >= kRingEntries || len > kRingBytes / 2) { dropped_[slot]++; return Submit::Full; }
@@ -166,6 +171,7 @@ void Recorder::thread_main() {
         poll(p, ifd_ >= 0 ? 2 : 1, 100);
         uint64_t junk;
         if (efd_ >= 0 && read(efd_, &junk, sizeof junk) < 0) {}
+        check_grant();
         if (route_ver_.load() != route_seen_) on_route_change();
         if (ifd_ >= 0) drain_inotify();
         for (int s = 0; s < kMaxPods; s++) {
@@ -187,6 +193,36 @@ void Recorder::thread_main() {
         }
     }
     close_all();
+}
+
+// The grant: podlogd touches <log root>/.grant on every pass that allows writing. Younger than 10 s (and not from the future by more than
+// that: a clock set back must not keep an old file alive): video may be written. Otherwise every open file is closed (so its segment
+// directory is released to the deleter and no unit can follow a gap inside a file) and units are dropped: submit() refuses new ones, process()
+// drops those already queued. When the grant returns the cameras have no file, so each waits for a keyframe with parameter sets (the writer
+// asks the pod for one) and opens a new file at it: a decoder always starts on a keyframe.
+void Recorder::check_grant() {
+    const int64_t t = now_ns();
+    if (t < next_grant_check_) return;
+    next_grant_check_ = t + kGrantCheckGapNs;
+    bool ok = false;
+    struct stat st;
+    if (!grant_path_.empty() && stat(grant_path_.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+        timespec now_rt;
+        clock_gettime(CLOCK_REALTIME, &now_rt);
+        const int64_t age = (static_cast<int64_t>(now_rt.tv_sec) - static_cast<int64_t>(st.st_mtim.tv_sec)) * 1000000000ll +
+                            (static_cast<int64_t>(now_rt.tv_nsec) - static_cast<int64_t>(st.st_mtim.tv_nsec));
+        ok = age < kGrantMaxAgeNs && age > -kGrantMaxAgeNs;
+    }
+    if (ok == granted_.load()) return;
+    granted_ = ok;
+    if (ok) {
+        LOGW("podlinkd: video grant present: recording resumes at the next keyframe");
+    } else {
+        LOGW("podlinkd: video grant missing or older than 10 s: video is dropped until it returns");
+        close_all();
+        std::lock_guard<std::mutex> lk(smu_);
+        for (auto& f : st_file_) f.clear();
+    }
 }
 
 void Recorder::on_route_change() {
@@ -351,7 +387,9 @@ void Recorder::process(int slot, const AuInfo& info, const uint8_t* data, size_t
     bool written = false;
     uint64_t offset = 0;
     int seg = -1;
-    if (target_valid_) {
+    if (target_valid_ && !granted_.load()) {
+        dropped_[slot]++;                              // queued before the grant lapsed: not written (no file is open either)
+    } else if (target_valid_) {
         const int ci = slot * 2 + (info.cam & 1);
         const int64_t t_now = now_ns();
         const bool stale = c.fd < 0 || c.dir_path != target_dir_ || c.codec != info.codec;

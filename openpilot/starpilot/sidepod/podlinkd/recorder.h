@@ -20,7 +20,7 @@ namespace podlinkd {
 
 class Recorder {
  public:
-    enum class Submit { Queued, NoTarget, Full };
+    enum class Submit { Queued, NoTarget, Full, NoGrant };   // NoGrant: video is not allowed now (see check_grant); counted in dropped
 
     Recorder(const Options& opt, Publisher& pub);
     ~Recorder();
@@ -58,6 +58,7 @@ class Recorder {
     bool open_cam(int slot, CamFile& c, const AuInfo& info);
     void close_cam(CamFile& c);
     void close_all();
+    void check_grant();                    // writer thread: once per second, the age of <log root>/.grant
 
     Options opt_;
     Publisher& pub_;
@@ -81,6 +82,10 @@ class Recorder {
     std::atomic<bool> gone_[kMaxPods];
     std::atomic<uint64_t> before_key_[kMaxPods];
     std::atomic<uint64_t> write_errors_{0};
+    // Space grant of podlogd (design, space budget): video is written only while <log root>/.grant is younger than kGrantMaxAgeNs.
+    std::string grant_path_;
+    std::atomic<bool> granted_{false};     // written by the writer thread, read by the link threads
+    int64_t next_grant_check_ = 0;         // writer thread (and start(), before the thread exists)
     // disk-error back-off per camera (writer thread only, except the counters)
     struct Fail { int64_t next_try = 0, backoff = 0, last_log = 0; uint64_t suppressed = 0; };
     Fail fail_[kMaxPods * 2];

@@ -168,7 +168,6 @@ def test_proc_every_python_entry_point_checks_the_marker(entry):
   assert re.search(r"(pod_isolation\.)?require_pod_process\(", text), f"{entry} starts without checking SIDEPOD_PROC"
 
 
-@pytest.mark.xfail(strict=True, reason="needs the podlinkd patch (podlinkd/** belongs to another agent): see the report, section podlinkd patch")
 def test_proc_podlinkd_main_checks_the_marker():
   assert "SIDEPOD_PROC" in (POD / "podlinkd" / "main.cc").read_text()
 

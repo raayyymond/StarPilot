@@ -3,7 +3,7 @@ import os
 import subprocess
 import time
 
-from openpilot.starpilot.sidepod.tests.test_podlinkd_util import make_bench, podlinkd_bin, fakepod_bin, prefs_doc  # noqa: F401
+from openpilot.starpilot.sidepod.tests.test_podlinkd_util import make_bench, podlinkd_bin, fakepod_bin, prefs_doc, POD_MARKER  # noqa: F401
 
 SOAK_S = float(os.environ.get("PODLINKD_SOAK_S", "120"))
 
@@ -51,7 +51,7 @@ def test_usb_transport_with_no_device_idles_quietly(tmp_path, podlinkd_bin, make
   b.set_prefs(prefs_doc({"PA": "left"}, video="off"))
   b.daemon_args = []
   b.daemon.proc = subprocess.Popen([podlinkd_bin, "--transport", "usb", "--log-root", str(b.logroot)],
-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(os.environ))
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(os.environ, **POD_MARKER))
   try:
     time.sleep(4.0)
     assert b.daemon.proc.poll() is None

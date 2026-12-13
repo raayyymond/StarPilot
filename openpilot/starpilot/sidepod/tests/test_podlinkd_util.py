@@ -30,6 +30,8 @@ PODLINKD_DIR = SIDEPOD / "podlinkd"
 SERVICES = ["podLinkState", "podFrame", "podDetections", "podLanes", "podImu", "podEncodeIdx"]
 MS = 1_000_000
 SEC = 1_000_000_000
+POD_MARKER = {"SIDEPOD_PROC": "1"}   # podlinkd refuses to start without it (the pod supervisor sets it at exec); pass it ONLY to the daemon
+GRANT_NAME = ".grant"
 _counter = itertools.count()
 
 
@@ -255,6 +257,51 @@ class Collector(threading.Thread):
     self.join(2)
 
 
+class GrantKeeper(threading.Thread):
+  """Stands in for podlogd: touches `<log root>/.grant` every 0.5 s while it is on. Default in every Bench: ON (the supervisor always runs
+  podlogd beside podlinkd, so a fresh grant is the normal state); the grant tests pause / resume / remove it. podlinkd writes video only
+  while the file is younger than 10 s."""
+
+  def __init__(self, root):
+    super().__init__(daemon=True)
+    self.path = Path(root) / GRANT_NAME
+    self.on = threading.Event()
+    self.stop_ev = threading.Event()
+    self.resume()
+    self.start()
+
+  def touch(self):
+    with open(self.path, "a"):
+      pass
+    os.utime(self.path)
+
+  def resume(self):
+    self.touch()
+    self.on.set()
+
+  def pause(self, age_s=None):
+    """No more refreshes; age_s sets the file's age now (default: leave it)."""
+    self.on.clear()
+    if age_s is not None:
+      t = time.time() - age_s
+      os.utime(self.path, (t, t))
+
+  def remove(self):
+    self.on.clear()
+    try:
+      self.path.unlink()
+    except FileNotFoundError:
+      pass
+
+  def run(self):
+    while not self.stop_ev.wait(0.5):
+      if self.on.is_set():
+        try:
+          self.touch()
+        except OSError:
+          pass
+
+
 class Daemon:
   def __init__(self, bench):
     self.bench = bench
@@ -266,7 +313,7 @@ class Daemon:
     prefixes = ",".join(f"unix:{p.prefix}" for p in b.pods)
     args = [b.podlinkd_bin, "--transport", prefixes, "--log-root", str(b.logroot), "--calibration-dir", str(b.dir / "cal"), *extra, *b.daemon_args]
     self.log = open(b.dir / "daemon.log", "ab")
-    self.proc = subprocess.Popen(args, stdout=self.log, stderr=subprocess.STDOUT, env=dict(os.environ))
+    self.proc = subprocess.Popen(args, stdout=self.log, stderr=subprocess.STDOUT, env=dict(os.environ, **b.daemon_env))
 
   def stop(self, sig=signal.SIGTERM, timeout=10):
     if self.proc and self.proc.poll() is None:
@@ -312,6 +359,8 @@ class Bench:
     self.pods = []
     self.daemon = Daemon(self)
     self.daemon_args = []
+    self.daemon_env = dict(POD_MARKER)          # the marker tests clear it
+    self.grant = GrantKeeper(self.logroot)
     self.collector = Collector()
 
   # -- setup
@@ -374,6 +423,7 @@ class Bench:
     time.sleep(seconds)
 
   def close(self):
+    self.grant.stop_ev.set()
     self.daemon.stop()
     for p in self.pods:
       p.stop()
@@ -477,3 +527,32 @@ def seg_dir(logroot, route, n):
   d = Path(logroot) / f"{route}--{n}"
   d.mkdir(parents=True, exist_ok=True)
   return d
+
+
+def check_files_decodable(bench, file_of):
+  """The recording checker shared by the recording tests: every written unit of the index lies inside its file, the units of one file are
+  contiguous from offset 0 to the end of the file (no truncated unit, no unit missing between two others), and the file's first unit and
+  every unit that follows a gap in the pod's access-unit sequence start with an Annex-B start code and are a keyframe carrying parameter
+  sets (flags bit 0 and 1), so a decoder resumes there. file_of(x) -> Path of the file a PodEncodeIdx record belongs to. Returns the number
+  of restarts after a gap."""
+  per = {}
+  for _, e in bench.collector.events("podEncodeIdx"):
+    x = e.podEncodeIdx
+    if x.written:
+      per.setdefault(file_of(x), []).append(x)
+  restarts = 0
+  for f, units in per.items():
+    data = f.read_bytes()
+    units.sort(key=lambda u: u.fileOffset)
+    pos, prev = 0, None
+    for u in units:
+      assert u.fileOffset == pos, (f, u.fileOffset, pos)
+      assert u.fileOffset + u.length <= len(data)
+      head = data[u.fileOffset:u.fileOffset + 4]
+      assert head == b"\x00\x00\x00\x01" or head[:3] == b"\x00\x00\x01", (f, u.fileOffset)
+      if prev is None or u.auSeq != prev + 1:
+        assert (u.flags & 3) == 3, (f, u.fileOffset, u.auSeq, u.flags)      # a restart is a keyframe with parameter sets
+        restarts += 1 if prev is not None else 0
+      pos, prev = u.fileOffset + u.length, u.auSeq
+    assert pos == len(data), (f, pos, len(data))
+  return restarts

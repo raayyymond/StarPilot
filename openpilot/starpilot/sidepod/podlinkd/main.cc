@@ -8,6 +8,9 @@
 // Threads: main (settings, discovery, 2 Hz podLinkState), one link thread per pod (which owns that pod's transport
 // event thread), one recorder (disk) thread.
 #include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/timex.h>
 #include <unistd.h>
 
@@ -68,6 +71,16 @@ std::vector<std::string> split_unix(const std::string& t) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // Upload isolation (docs/POD_UPLOAD_ISOLATION.md, I3): a pod process carries SIDEPOD_PROC=1, set by the pod supervisor at exec. Without it
+    // this daemon would log into the stock sink and be reported as a stock process, so it refuses before it opens anything (no files, no
+    // sockets, no USB, no msgq), also for --check-prefs.
+    {
+        const char* marker = getenv(pod_isolation_gen::kEnv);   // "SIDEPOD_PROC"
+        if (!marker || strcmp(marker, "1") != 0) {
+            fprintf(stderr, "podlinkd: refusing to start without SIDEPOD_PROC=1 (it is started by the pod supervisor)\n");
+            return 2;
+        }
+    }
     // swaglog prints WARNING and above with printf: to a file or a pipe stdio buffers 4 kB, so a warning ("session ended with N held
     // video unit(s)", a rejected config, a failed write) would reach the log long after it happened or not at all if the daemon is
     // killed. Line buffering makes each line visible at once.
