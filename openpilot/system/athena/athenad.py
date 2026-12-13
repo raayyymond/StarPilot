@@ -38,7 +38,7 @@ from websocket import (ABNF, WebSocket, WebSocketException, WebSocketTimeoutExce
 import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log
 from opendbc.car.structs import car
-from openpilot.cereal.services import SERVICE_LIST
+from openpilot.cereal.services import POD_SERVICES, SERVICE_LIST  # SIDEPOD: POD_SERVICES
 from openpilot.common.api import Api, get_key_pair
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.utils import CallbackReader, get_upload_stream
@@ -56,7 +56,6 @@ from openpilot.system.athena.rpc import (boolean, dict_of, dispatcher, dumps_cal
                                          list_of, loads, number, one_of, regex, struct)
 
 
-from openpilot.starpilot.sidepod.podlog.paths import is_pod_service
 from openpilot.starpilot.connect.provider import ROUTE_MARKER, active_provider, owns_recording, cloudlog_root, mark_recording
 
 CLOUD_PROVIDER = active_provider()
@@ -404,7 +403,7 @@ def _do_upload(upload_item: UploadItem, callback: Callable | None = None) -> req
 
 
 # security: user should be able to request any message from their car
-@dispatcher.add_method(service=one_of(*[s for s in SERVICE_LIST if not is_pod_service(s)]), timeout=integer(0, 10_000))  # side-pod data is local only
+@dispatcher.add_method(service=one_of(*[s for s in SERVICE_LIST if s not in POD_SERVICES]), timeout=integer(0, 10_000))  # SIDEPOD: pod data is local only
 def getMessage(service: str, timeout: int = 1000) -> dict:
   socket = messaging.sub_sock(service, timeout=timeout)
   try:
