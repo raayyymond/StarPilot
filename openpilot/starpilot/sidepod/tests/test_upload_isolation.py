@@ -27,7 +27,7 @@ from openpilot.common.basedir import BASEDIR
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
-from openpilot.starpilot.sidepod.podlog.paths import is_pod_service, pod_log_root
+from openpilot.starpilot.sidepod.podlog.paths import MARKERS_FILE, POD_MARKERS, is_pod_service, is_pod_text, pod_log_root
 from openpilot.starpilot.sidepod.podlog.podlogd import LOG_NAME, SEGMENT_RE, PodLog, read_podlog
 from openpilot.system.athena import athenad
 from openpilot.system.loggerd.uploader import Uploader
@@ -40,10 +40,10 @@ POD_SERVICES = sorted(s for s in SERVICE_LIST if is_pod_service(s))
 STOCK_SEGMENT_FILES = {"rlog.zst", "qlog.zst", "qcamera.ts", "fcamera.hevc", "dcamera.hevc", "ecamera.hevc", ".cloud-provider"}
 
 
-def ensure_host_loggerd():
+def ensure_host_loggerd(names=("loggerd", "encoderd")):
   """The tracked loggerd / encoderd are the device (aarch64) builds and the host sync restores them: build the host ones when needed."""
   want = {"x86_64": 0x3E, "aarch64": 0xB7}[platform.machine()]
-  targets = [f"openpilot/system/loggerd/{n}" for n in ("loggerd", "encoderd")]
+  targets = [f"openpilot/system/loggerd/{n}" for n in names]
   def machine(path):
     with open(os.path.join(BASEDIR, path), "rb") as f:
       return int.from_bytes(f.read(20)[18:20], "little")
@@ -265,6 +265,76 @@ class TestUploadIsolation(OpenpilotTestCase):
       except ValueError:
         continue
       raise AssertionError("a pod root inside the stock root was accepted")
+
+  # ---- bootlog: `journalctl -b` and the launch log go to comma connect (system/loggerd/bootlog.cc drops pod lines) ----
+  JOURNAL_STOCK = ["[   12.001] comma systemd[1]: Started comma.service.", "[   13.250] comma manager[812]: starting loggerd"]
+  JOURNAL_POD = [f"[   14.100] comma podlinkd[900]: link up serial {SERIAL.decode()}", "[   14.200] comma PodTrackd[901]: track 3 lost",
+                 "[   14.300] comma manager[812]: start Sidepod stack", "[   14.400] comma python3[902]: podlogd: retention 2 segments",
+                 "[   14.500] comma python3[903]: podinspect opened route"]
+
+  def _gen_bootlog(self, journal_lines, launch_lines, copy_elsewhere=False):
+    ensure_host_loggerd(("bootlog",))
+    fake = Path(os.environ.get("TMPDIR", "/tmp")) / f"fakejournal_{os.getpid()}"
+    fake.mkdir(exist_ok=True)
+    script = fake / "journalctl"
+    script.write_text("#!/bin/sh\ncat <<'EOF'\n" + "\n".join(journal_lines) + "\nEOF\n")
+    script.chmod(0o755)
+    Path("/tmp/launch_log").write_text("\n".join(launch_lines) + "\n")
+    env = {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}"}
+    cwd = os.path.join(BASEDIR, "openpilot/system/loggerd")
+    if copy_elsewhere:                                               # the word list is found relative to system/loggerd: not found from here
+      cwd = fake / "elsewhere"
+      cwd.mkdir(exist_ok=True)
+      shutil.copy(os.path.join(BASEDIR, "openpilot/system/loggerd/bootlog"), cwd / "bootlog")
+    subprocess.check_call(["./bootlog"], cwd=cwd, env=env, stdout=subprocess.DEVNULL)
+    boot_dir = Path(Paths.log_root()) / "boot"
+    return max((p for p in boot_dir.glob("*.zst") if not p.name.startswith(".")), key=lambda p: p.stat().st_mtime_ns)
+
+  @staticmethod
+  def check_bootlog(path):
+    """No pod marker in the boot message's command output and launch log, none of the serial anywhere, stock lines kept."""
+    events = list(LogReader(str(path)))
+    boot = next(e for e in events if e.which() == "boot").boot
+    texts = [bytes(c.value).decode() for c in boot.commands.entries] + [boot.launchLog]
+    for text in texts:
+      assert not is_pod_text(text), [ln for ln in text.splitlines() if is_pod_text(ln)]
+    assert SERIAL not in _bytes_of(Path(path))
+    assert all(any(line in t for t in texts) for line in TestUploadIsolation.JOURNAL_STOCK + ["launch stock line"]), texts
+
+  def test_bootlog_drops_pod_lines(self):
+    path = self._gen_bootlog(self.JOURNAL_STOCK + self.JOURNAL_POD, ["launch stock line", "launch podlinkd line"])
+    self.check_bootlog(path)
+
+  def test_bootlog_negative_control_unfiltered_text_fails_the_check(self):
+    path = self._gen_bootlog(self.JOURNAL_STOCK + self.JOURNAL_POD, ["launch stock line", "launch podlinkd line"])
+    self.check_bootlog(path)                                         # the real one passes
+    raw = "\n".join(self.JOURNAL_STOCK + self.JOURNAL_POD + ["launch stock line"]) + "\n"
+    out = []
+    for ev in LogReader(str(path)):                                   # the same log with the journal text as an unfiltered bootlog would carry it
+      b = ev.as_builder()
+      if b.which() == "boot":
+        b.boot.commands.entries[0].value = raw.encode()
+      out.append(b.to_bytes())
+    tampered = path.with_name("tampered.zst")
+    tampered.write_bytes(zstd.compress(b"".join(out), 3))
+    try:
+      self.check_bootlog(tampered)
+    except AssertionError:
+      pass
+    else:
+      raise AssertionError("check_bootlog did not notice unfiltered pod lines")
+
+  def test_bootlog_fails_closed_when_the_word_list_is_not_found(self):
+    path = self._gen_bootlog(self.JOURNAL_STOCK + self.JOURNAL_POD, ["launch stock line"], copy_elsewhere=True)
+    boot = next(e for e in LogReader(str(path)) if e.which() == "boot").boot
+    assert all(bytes(c.value) == b"" for c in boot.commands.entries) and boot.launchLog == ""
+
+  def test_bootlog_and_python_share_one_pod_word_list(self):
+    src = (Path(BASEDIR) / "openpilot/system/loggerd/bootlog.cc").read_text()
+    assert "pod_markers.txt" in src and not any(m in src.lower() for m in POD_MARKERS if m != "sidepod"), "a second copy of the words"
+    lines = MARKERS_FILE.read_text().splitlines()
+    assert lines and all(ln and ln == ln.strip().lower() for ln in lines), lines   # no blank / comment lines: the C++ reader takes every line
+    assert tuple(lines) == POD_MARKERS and is_pod_text("x PodLinkD y") and not is_pod_text("manager: starting loggerd")
 
   def test_pod_stack_is_configured_away_from_the_stock_tree(self):
     cmd = managed_processes["podlinkd"].cmdline

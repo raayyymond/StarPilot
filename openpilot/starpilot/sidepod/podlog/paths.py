@@ -7,8 +7,11 @@ from openpilot.common.hardware.hw import Paths
 
 DEVICE_ROOT = "/data/media/0/podlog"
 
-# Words that mark text as pod-related for the log sinks that must not carry it (swaglog, managerState, procLog, getMessage).
-POD_MARKERS = ("sidepod", "podlinkd", "podtrackd", "podcalibd", "podlogd", "podinspect")
+# Words that mark text as pod-related for the log sinks that must not carry it (swaglog, managerState, procLog, getMessage, bootlog).
+# The ONE definition is pod_markers.txt (one lowercase word per line, no blank lines, no comments): the C++ bootlog
+# (system/loggerd/bootlog.cc) reads the same file, so the Python and the C++ filter cannot drift apart.
+MARKERS_FILE = Path(__file__).with_name("pod_markers.txt")
+POD_MARKERS = tuple(line.strip().lower() for line in MARKERS_FILE.read_text().splitlines() if line.strip())
 
 
 def pod_log_root() -> str:
