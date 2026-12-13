@@ -1,30 +1,74 @@
-# Upload isolation: nothing pod-related reaches comma connect
+# Upload isolation: comma connect gets stock information only
 
-Owner rule (2026-12-12): "comma connect uploads should be stock information only". Replaces POD_LINK_DESIGN D9 / 7.3 (pod files inside
-loggerd's segment folders). Map of every path by which data leaves the device in this fork, and how each is closed.
-Proof: `tests/test_upload_isolation.py` (real loggerd + fake pod publishers + podlog; negative controls).
+Owner rule (2026-12-12): "comma connect uploads should be stock information only". The rule, the mechanism, the proof and the open questions are in
+`docs/POD_UPLOAD_ISOLATION.md` of the pppilot planning repo (branch `pod-link`, commit 1d8e612). This file is what stays with the code: the short
+form of the rule and the device checklist.
 
-## Pod tree
-`/data/media/0/podlog/<route>--<segment>/` (PC: `~/.comma<prefix>/media/0/podlog`, env `POD_LOG_ROOT`), a sibling of the stock root
-`/data/media/0/realdata/`. Holds `podlog.zst` (pod capnp events), `segment.json`, `pod_*.hevc|h264` (podlinkd, `--log-root`), `swaglog.txt`
-(log lines of the pod stack). Directory names equal the stock segment of the same moment; podlog only LISTS the stock root.
-Retention (podlogd): cap 16 GiB, oldest first, plus the stock deleter's floor (5 GiB and 10 % free); skips a directory podlinkd has
-flock'ed; touches only `<route>--<n>` directories inside its own root; pauses writing if the disk is still tight.
+## The rule in one paragraph
 
-## Paths and how they are closed
-| path | what it can carry | closed by |
-|---|---|---|
-| loggerd rlog / qlog (`should_log`, `decimation` in `cereal/services.py`) | any service with should_log; qlog only with a decimation | every `pod*` service is `should_log=False`, no decimation; test iterates the table |
-| uploader (`system/loggerd/uploader.py`) | files of route dirs under `Paths.log_root()` with the provider marker | pod data is not under that root; the listing is asserted stock-only |
-| athenad `listDataDirectory`, `uploadFileToUrl(s)` | paths relative to `Paths.log_root()`; regex `DATA_PATH` forbids `..` and a leading `/`; `owns_recording` resolves symlinks and requires the path inside the root | pod tree is outside the root (`owns_recording`: `relative_to(log_root)` fails) and unreachable by `..`; tested |
-| athenad `getMessage` (live read of any service) | any `SERVICE_LIST` entry | validator now excludes `pod*` (edit in athenad.py) |
-| athenad `forwardLogs` (swaglog files in `/data/log`) and logMessage in rlog | log lines of every daemon, serials in `podlinkd` warnings | `logmessaged` diverts any line mentioning the pod stack to `<pod root>/swaglog.txt` (edit) |
-| managerState (qlog), manager debug line | process names `podlinkd`, `podtrackd`, `podlogd` | manager filters pod names (edit) |
-| procLog (qlog, decimated) | name, exe, cmdline of every process | proclogd skips pod processes (edit) |
-| initData params / bootlog (`logger.cc`: `!(flag & DONT_LOG)`) | every Params key without DONT_LOG | all SidePod* keys are `DONT_LOG` (`SidePodPreferences`, `SidePodCalibration`, `SidePodCalibrationReset`, `SidePodMountOverride`, `SidePodImuOnlyZones`) |
-| Sentry / Bugsink (`system/sentry.py`, tombstoned) | tag `daemon` = process name, traceback, exe path, newest qlog | NOT closed (crash of a pod process names it); qlog attachment is clean. See report |
-| bootlog (`journalctl -b`, `/tmp/launch_log`) | journal text incl. process names | NOT closed |
-| `starpilot/analytics` usage stats (stats.firestar.link) | Params that have a settings row | no SidePod* settings row exists; keep it so |
-| Galaxy diagnostic bundle (user-initiated, Discord / log relay) | `ps` command lines, journals | NOT closed; user-initiated, not comma connect |
-| Galaxy HTTP (local, session-guarded) | recordings under `Paths.log_root()`, crash dir, starport logs | pod tree not served; `/api/sidepod/*` takes route names only |
-| sentry mode notifications | camera JPEGs of parked events | unrelated to pods |
+Nothing about the side pods may be in anything comma connect can receive or return: rlog / qlog (also their `initData` and `logMessage`), the
+swaglog files, `managerState`, `procLog`, `deviceState.usbState`, the bootlog (journal, launch log, pstore), the `crash/` folder and Sentry, the
+athenad answers and the upload queue. The pod stack keeps its own log, crash store and video under `<pod root>` (`/data/media/0/podlog`), which is
+never inside the stock log root.
+
+Each kind of pod information is cut where its identity is a fact, not by a word filter:
+
+| cut | identity |
+|---|---|
+| processes | the supervisor starts every pod process with `SIDEPOD_PROC=1` in the environment of the exec; `Paths.swaglog_ipc()` then returns the pod socket |
+| USB | vendor / product ids OR the product / manufacturer strings of the registry (`common/pod_isolation.py`) |
+| Params | the key prefix `SidePod` (all `DONT_LOG`, and removed from `initData` by `logger.cc`) |
+| services | `POD_SERVICES` (`cereal/services.py`, built from a table that cannot express `should_log` or a decimation) |
+| bootlog text | `pod_isolation::scrub` (token, port-session and orphan-identity rules) |
+| crashes | `take_exception` (marker or a frame in the pod package), `take_tombstone` (executable / path of the report) |
+| stock to pod calls | `pod_isolation.call(name, default, ...)`: any failure returns the default and is reported to the pod log only |
+
+Stock files contain only `pod_isolation` calls marked `SIDEPOD` (at most about five lines each); the logic is in the pod module.
+
+## The proof
+
+`tests/isolation/`: `test_static.py` (T-SVC, T-PARAM, T-PROC, T-IMPORT, T-FLOW, T-GEN, T-BOUNDARY, T-RELEASE, T-SINKHASH), `test_scrub.py` (corpus),
+`test_registry.py`, `test_sinks.py`, `test_bootlog.py`, `test_supervisor.py`, `test_podlog_robust.py`, and the world test `test_world.py` (real
+sinks with a pod stack in simulation, a forbidden-token scan over everything uploadable, a with / without pod differential, stock canaries).
+The world test must be started through `tests/isolation/run_world.sh` (own PID namespace, bare file name: proclogd reports every process of the machine, and the test runner's own command line names the pod package). `mutations.py` is the gate: it breaks one cut at a time and requires a named test to fail; it writes `sink_hashes.json` (T-SINKHASH). Run it after
+every merge of upstream into the stock sink files: `python -m openpilot.starpilot.sidepod.tests.isolation.mutations`.
+
+## Pod entry points
+
+`podlogd`, `podtrackd` (through `entry_podtrackd`), the supervisor and the inspector refuse to start without `SIDEPOD_PROC=1`. By hand:
+`SIDEPOD_PROC=1 python -m openpilot.starpilot.sidepod.podinspect ...`. podlinkd's `main()` needs the same check (a patch in the report; the
+podlinkd tree belongs to another work package).
+
+## Device checks (not provable on a PC)
+
+Do them with the owner's hardware; append the results to the design document.
+
+- [ ] **D1** Point uploader and athenad at a capture endpoint (a local server that stores every uploaded file and every athenad answer). Drive 10 min
+  with both pods recording; crash podlinkd (`kill -SEGV`) and podtrackd (injected exception) during the drive; reboot once; let everything upload. Run
+  the forbidden-token scan (`tests/isolation/scan.py`) over the capture. Pass: no forbidden token; stock canary routes complete.
+- [ ] **D2** Save `journalctl -b`, `journalctl -k` and all of `/sys/fs/pstore` after: pod attach at boot, hot re-plug, hub power cycle, podlinkd
+  crash, a reboot from a kernel panic. Add them to the scrub corpus. Pass: T-SCRUB green on the device texts; the pstore file format (plain or
+  compressed) is handled.
+- [ ] **D3** Real apport reports for podlinkd and for a Python pod daemon killed with SIGSEGV: file name, `ExecutablePath`, `ProcCmdline`,
+  `ProcMaps`. Pass: `take_tombstone` takes both; a stock crash (kill loggerd) lands in `crash/`.
+- [ ] **D4** `procLog` and `managerState` from the drive's qlog; `ps -eo comm` beside it; `/proc/<pid>/environ` readable for pod processes by
+  proclogd's user. Pass: no pod row; kernel comm names of the Python pod daemons recorded in the design document.
+- [ ] **D5** `deviceState.usbState` with hub and pods attached; panda and chestnut detection unchanged. Pass: pods absent, stock devices present.
+- [ ] **D6** Supervisor under the real manager: onroad / offroad cycles, preference toggled, `kill -9` of the manager, update / reboot. Pass: no
+  orphan pod process; nothing pod-related on the manager's terminal or in `/tmp/launch_log`.
+- [ ] **D7** Disk: fill `/data` to the stock floor, drive with pods. Pass: the pod tree shrinks to G before the stock deleter removes a route that it
+  would have kept without pods beyond G; video stops when the grant stops (needs the podlinkd grant patch).
+- [ ] **D8** Sentry: DSN pointed at a capture server; pod crash and stock crash. Pass: only the stock crash arrives (Q4 default).
+- [ ] **D9** CPU and memory of supervisor + podlogd on the comma, onroad. Pass: recorded; no stock process misses its rate.
+- [ ] **D10** A device that ran the first implementation: remove old `crash/` files and legacy pod files in stock segment folders by hand before its
+  next upload. Pass: the scan over `log_root()` is clean.
+- [ ] **D11** Production USB ids, strings and hub: enter into the registry (`common/pod_isolation.py`), regenerate the header
+  (`python common/pod_isolation.py --emit-header > common/pod_isolation_gen.h`), rerun D1, D2, D5. Pass: green.
+
+Also before shipping: rebuild the tracked device binaries (`loggerd`, `bootlog`, `podlinkd`) from the sources of the commit that carries this file.
+
+## Open owner questions (the meantime behaviour is implemented, nothing else)
+
+- Q3 (pod-driven lane-change block): `blockLaneChange` stays as it is (default off); with it on, the pod can add a block to a stock lane-change
+  decision. No code change.
+- Q4 (other destinations): no pod crash goes to Sentry; the usage-stats collector skips `SidePod*` settings.
