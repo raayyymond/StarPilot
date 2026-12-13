@@ -62,6 +62,8 @@ from openpilot.starpilot.sidepod.track import CameraFrame, CommaLanes, EgoSample
 # ---- constants (provisional ones are marked)
 CYCLE_S = 0.100            # PROVISIONAL: one tracker step per window of this length (see module docstring)
 CYCLE_NS = 100_000_000
+# SUPERSEDED (owner, 2026-12-13): the target is 100 ms photon-to-action in total; this fixed wait after each window (measurements 120-220 ms old when
+# published) is replaced by a per-frame, event-driven design that is being written.  Kept as the single named parameter until then.
 LATENCY_BUDGET_S = 0.100   # D: a window closes this long after its end (TIMING A.2: budget - p99 of the product-like link >= 30 ms)
 LATENCY_BUDGET_ENV = "PODTRACKD_LATENCY_BUDGET_MS"     # development override (4K boards with video: 150), read once at start
 LATENCY_BUDGET_MIN_MS, LATENCY_BUDGET_MAX_MS = 60.0, 250.0
