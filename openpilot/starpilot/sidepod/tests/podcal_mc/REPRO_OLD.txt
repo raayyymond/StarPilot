@@ -1,0 +1,16 @@
+package podcal_old: 16 clean 10-minute drives (9 town, 7 straight)
+false mount events: 27 events in 14 of 16 runs [('town', 100, 2), ('town', 101, 1), ('town', 103, 1), ('town', 104, 2), ('town', 105, 6), ('town', 106, 2), ('town', 107, 2), ('town', 108, 3), ('straight', 200, 1), ('straight', 201, 1), ('straight', 202, 1), ('straight', 203, 1), ('straight', 204, 2), ('straight', 206, 2)]
+  roll: share of samples within 1 / 2 / 3 sigma: 66 / 93 / 100 %
+  pitch: share of samples within 1 / 2 / 3 sigma: 88 / 100 / 100 %
+  yaw: share of samples within 1 / 2 / 3 sigma: 100 / 100 / 100 %
+roll rms error (deg) per run: [0.0, 1.08, 0.11, 0.81, 0.32, 0.0, 0.84, 0.2, 0.32, 1.63, 0.0, 0.0, 0.0, 0.0, 1.87, 0.06]   median published roll sigma [0.0, 0.91, 0.91, 0.91, 0.91, 0.0, 0.98, 0.91, 0.94, 0.92, 0.0, 0.0, 0.0, 0.0, 0.91, 0.91]
+time to calibrated town: 5 of 9 runs reached it; median 447.45; max 555.45
+time to calibrated straight: 1 of 7 runs reached it; median 506.2; max 506.2
+samples with status calibrated and progress 0: 438 of 1410
+spacing rejections of the gated frames (forward / rear camera role), straight and town:
+  straight: forward 21831, rear 0
+  town: forward 11366, rear 0
+shared sign error town seed 301 roles told: final status invalid side right confirmed False sideContradicted at 32.2; final reasons ['needTurns', 'needStraightRoad', 'sideContradicted']
+shared sign error town seed 302 roles truth: final status recalibrating side right confirmed False sideContradicted at None; final reasons ['needTurns', 'needLaneLines', 'mountChanged']
+shared sign error town seed 303 roles truth: final status recalibrating side right confirmed False sideContradicted at None; final reasons ['needTurns', 'needLaneLines', 'mountChanged']
+one future timestamp in feed_car: the library clock is now 1000000.0 (it should be 5.0)

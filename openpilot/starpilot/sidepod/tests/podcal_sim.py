@@ -1,23 +1,29 @@
-"""Adversarial simulator for the pod calibration (design 10.1 / C3).  Importable by the tests; also a CLI:
+"""Adversarial simulator for the pod calibration (design 10.1 / C3, revision 4).  Importable by the tests; also a CLI:
 
-    python3 podcal_sim.py [profile] [minutes] [seed]      (profiles: town motorway straight unmarked stopgo reverse_first)
+    python3 podcal_sim.py [profile] [minutes] [seed]
+    profiles: town motorway straight unmarked stopgo reverse_first slowlane town_nolines rough
 
 It generates time-consistent inputs for one car and one or two pods (any side, any true mounting) and feeds them to
 `podcal.facade.PodCalibrator` objects in time order.  It must NOT share the library's assumptions, so it contains its OWN rotation
 maths (Rodrigues), its own camera basis (built from vectors, not from Euler products), its own fisheye projection (written from the
 lens formula theta_d = theta (1 + k1 theta^2 + ...)) and its own sensor axis map (the inverse of what locationd does, from the recorded
-facts: at rest the sensord numbers read (+g, 0, 0)).  Only the data classes `LaneLine` (the library's input type) are imported.
+facts: at rest the sensord numbers read (+g, 0, 0)).  Only the data class `LaneLine` (the library's input type) is imported.
 
-Noise models are the reviewers' (/tmp/rv/mcA.py `profile`, `sensor`, `lever`; /tmp/rv/mcB.py lane geometry; /tmp/rv2/e3_gyro.py bump
-rates): cross-axis and scale 1 %, accelerometer offsets 40 mg (comma) / 12 mg (pod), gyro biases, vibration that differs between the
-panel and the windshield, 5 ms pod time offset, a 1 deg comma roll that the comma's calibration does not know, lane points with noise and
-a slowly drifting bias, tapers / merges, vertical curvature, a road crown, grade, wrong position priors, a lens that differs from the
-factory record, knocks, a yaw-only re-mount at link-up, and the SHARED SIGN ERROR (a half turn about the vertical in the comma's
-chain: gyro and accelerometer agree with each other and with the pod, only the world is turned round).
+THE DEFAULTS OF `Inject` ARE THE ACCEPTANCE CONDITIONS of design 10.1 item 2 and may not be weakened per test: tapers 1:50 for 12 % of
+the time, vertical curvature 3e-4 1/m, grade +-8 %, a one-sided cross slope of 1.1 deg +- 30 % that is reversed for 20 % of the time,
+1 % cross-axis and scale on all four sensors, 40 / 12 mg offsets, comma roll 1 deg, a lens that differs from the record, wrong position
+priors (10 cm, 30 cm), a drifting 1 px lane bias, future / backward timestamps.  Options that are NOT defaults (shared sign error, pod
+chain sign error, knocks, removals, ...) are scenario features.
+
+What the pod says and what it is told: the pod's declared camera role follows the side it was last TOLD (the side the library
+published, delayed by 0.5 s), never the truth; before it is told it runs no lane model (no lane frames, no objects).  Lane and object
+events carry the PHYSICAL camera index; `declared_role_mode` = "told" (default) | "truth" (the pod labels by the true side: the
+condition under which the review's library silently dropped frames) | "inverted".
 
 Everything is seeded: the same Scenario gives byte-identical inputs.
 """
 from dataclasses import dataclass, field
+import inspect
 import math
 import sys
 
@@ -29,7 +35,9 @@ G = 9.80665
 DEG = math.pi / 180.0
 BASE_HZ = 208                          # physics rate; the IMUs sample every 2nd step (104 Hz)
 LANE_WIDTH = 3.6
-PROFILES = ("town", "motorway", "straight", "unmarked", "stopgo", "reverse_first")
+PROFILES = ("town", "motorway", "straight", "unmarked", "stopgo", "reverse_first", "slowlane", "town_nolines", "rough")
+_BASE = {"town_nolines": "town", "slowlane": "motorway", "rough": "straight"}       # movement model of the profile
+TOLD_DELAY_S = 0.5
 
 
 # ======================================================================================== own geometry
@@ -70,6 +78,11 @@ def project(lens, cam_pts):
 FACTORY_LENS = dict(f=815.0, cx=960.0, cy=640.0, k1=0.0, k2=0.0, w=1920, h=1280)
 
 
+def role_true(side, phys):
+  """the simulator's own map: the left pod's physical camera 0 looks forward, the right pod's physical camera 0 looks rearward"""
+  return phys if side == "left" else 1 - phys
+
+
 # ======================================================================================== scenario
 @dataclass
 class PodSpec:
@@ -77,6 +90,17 @@ class PodSpec:
   side: str                                  # "left" | "right"
   dev_deg: tuple = (0.0, 0.0, 0.0)           # true mounting deviation about V x, y, z (roll, pitch, yaw) from the nominal side mount
   swapped_roles: bool = False
+
+
+@dataclass
+class Removal:
+  """pod 0 is taken off the car and put back: kind "unplug" (link down for `dur_s`, new mount `dev_deg` added when re-plugged), "slide"
+  (the same with a yaw-only change), "cable_in" (the cable stays in; the pod is handled for 3 s and left with `dev_deg` added).  The
+  car is held at a standstill from 6 s before to 6 s after the whole action."""
+  t: float
+  kind: str = "unplug"
+  dur_s: float = 20.0
+  dev_deg: tuple = (0.0, 0.0, 0.0)
 
 
 @dataclass
@@ -94,9 +118,10 @@ class Inject:
   lane_bias_tau_s: float = 5.0
   lane_slope_bias: float = 0.004             # per camera, N(0, this): lane model range bias
   taper_share: float = 0.12                  # share of the time the far line merges at 1:50
-  vert_curv: float = 1e-4                    # 1/m
-  crown_deg: float = 1.1
-  grade_pct: float = 4.0
+  vert_curv: float = 3e-4                    # 1/m
+  crown_deg: float = 1.1                     # one-sided cross slope 1.1 deg +- 30 %
+  cross_reverse_share: float = 0.2           # ... reversed for 20 % of the time
+  grade_pct: float = 8.0                     # grade +-8 %
   time_offset_s: float = 0.005
   comma_vib: float = 0.12                    # m/s^2 per sample, windshield
   pod_vib: float = 0.25                      # panel
@@ -104,9 +129,21 @@ class Inject:
   pos_height_err: float = 0.10               # wrong position priors: the truth differs from the priors by this
   pos_x_err: float = 0.30
   pos_y_err: float = 0.03
+  clock_glitches_per_min: float = 1.0        # future / backward timestamps on carState, comma lane, object feeds
+  # ---- not defaults: scenario features
   knocks: tuple = ()                         # ((t_s, (droll, dpitch, dyaw) deg), ...) of serial 0: the pod is knocked mid-drive
-  remounts: tuple = ()                       # ((t_s, yaw_deg), ...): yaw-only re-mounts of pod 0 (dark pod: its yaw changes, then link-up)
+  remounts: tuple = ()                       # ((t_s, yaw_deg), ...): yaw-only re-mounts of pod 0 (its yaw changes, then link-up, no outage)
+  removals: tuple = ()                       # (Removal, ...) of pod 0
+  link_outages: tuple = ()                   # ((t_s, duration_s), ...) of pod 0 (a data gap; the mount does not change)
+  slams: tuple = ()                          # (t_s, ...) door slams (a shock on both IMUs); give times inside a stop
+  hard_brakes: tuple = ()                    # (t_s, ...) braking to a stop at 0.8 g
+  kerbs_per_min: float = 0.0                 # kerb strikes / potholes: 1 deg pitch + roll bumps of 0.3 s
+  bump_scale: float = 1.0                    # 3.0 = rough road
+  stops: tuple = ()                          # ((t_s, duration_s), ...) forced standstills
   shared_sign_error: bool = False            # the comma's x and y axes (V frame) negated for gyro and accelerometer
+  pod_sign_error: bool = False               # the pod chain: its IMU frame is a half turn about z from what the library assumes
+  declared_role_mode: str = "told"           # "told" | "truth" | "inverted"
+  object_rate_hz: float = 1.0                # tracked-object events per camera
 
 
 @dataclass
@@ -143,6 +180,12 @@ def _ar(rng, n, fs, tau, sigma):
   return x
 
 
+def _removal_window(r):
+  """(t_start, t_end) of the pod's absence / handling and the end of the standstill"""
+  span = 3.0 if r.kind == "cable_in" else r.dur_s
+  return r.t, r.t + span
+
+
 class World:
   """one drive: the car's motion and the road; sensors and cameras are derived from it per pod"""
 
@@ -154,39 +197,56 @@ class World:
     dt = self.dt = 1.0 / BASE_HZ
     self.t = np.arange(n) * dt
     prof = scn.profile
-    self.marked = prof != "unmarked" if scn.marked is None else scn.marked
+    base = _BASE.get(prof, prof)
+    self.base = base
+    hw = base == "motorway"
+    self.marked = prof not in ("unmarked", "town_nolines") if scn.marked is None else scn.marked
     # ---------------- longitudinal
     target = np.zeros(n)
     amax_up, amax_dn = 2.2, 3.0
-    reverse_s = 8.0 if prof == "reverse_first" else 0.0
+    reverse_s = 8.0 if base == "reverse_first" else 0.0
     i = int(reverse_s * BASE_HZ)
-    speeds = {"town": (8, 14), "motorway": (27, 30), "straight": (15, 25), "unmarked": (15, 25), "stopgo": (3, 8), "reverse_first": (12, 20)}[prof]
-    cur = 0.0 if prof in ("town", "stopgo", "reverse_first", "straight", "unmarked") else 28.0
+    speeds = {"town": (8, 14), "motorway": (27, 30), "straight": (15, 25), "unmarked": (15, 25), "stopgo": (3, 8), "reverse_first": (12, 20)}[base]
+    if prof == "slowlane":
+      speeds = (20, 24)
+    if prof == "rough":
+      speeds = (12, 22)
+    cur = 0.0 if base in ("town", "stopgo", "reverse_first", "straight", "unmarked") else float(np.mean(speeds)) + 1.0
     while i < n:
-      if prof in ("town", "stopgo"):
+      if base in ("town", "stopgo"):
         stop = int(rng.uniform(3, 7) * BASE_HZ)
         target[i:i + stop] = 0.0
         i += stop
-        go = int(rng.uniform(12, 25) * BASE_HZ) if prof == "town" else int(rng.uniform(5, 10) * BASE_HZ)
+        go = int(rng.uniform(12, 25) * BASE_HZ) if base == "town" else int(rng.uniform(5, 10) * BASE_HZ)
         target[i:i + go] = rng.uniform(*speeds)
         i += go
-      elif prof == "motorway":
+      elif hw:
         seg = int(rng.uniform(60, 120) * BASE_HZ)
         cur = float(np.clip(cur + rng.normal(0, 1.0), *speeds))
         target[i:i + seg] = cur
         i += seg
       else:
         seg = int(rng.uniform(25, 50) * BASE_HZ)
-        stop = prof in ("straight", "unmarked", "reverse_first") and rng.random() < 0.3
+        stop = base in ("straight", "unmarked", "reverse_first") and rng.random() < 0.3
         target[i:i + seg] = 0.0 if stop else rng.uniform(*speeds)
         i += seg
-    if prof == "motorway":
+    if hw:
       amax_up, amax_dn = 0.5, 0.8
+    a_dn = np.full(n, amax_dn)
+    for (ts, dur) in inj.stops:
+      target[int(ts * BASE_HZ):int((ts + dur) * BASE_HZ)] = 0.0
+    for r in inj.removals:                                   # the car stands still around a removal
+      a0, a1 = _removal_window(r)
+      target[int(max(0.0, a0 - 6.0) * BASE_HZ):int((a1 + 6.0) * BASE_HZ)] = 0.0
+    for tb in inj.hard_brakes:                               # braking at 0.8 g to a stop, held 5 s
+      ib = int(tb * BASE_HZ)
+      target[ib:ib + int(14 * BASE_HZ)] = 0.0
+      a_dn[ib:ib + int(14 * BASE_HZ)] = 7.8
     v = np.empty(n)
-    v[0] = cur if prof == "motorway" else 0.0
+    v[0] = cur if hw else 0.0
     for k in range(1, n):
-      v[k] = v[k - 1] + float(np.clip((target[k] - v[k - 1]) * 0.8, -amax_dn, amax_up)) * dt
-    v = _smooth(v, int(0.8 * BASE_HZ))
+      v[k] = v[k - 1] + float(np.clip((target[k] - v[k - 1]) * (8.0 if a_dn[k] > 5 else 0.8), -a_dn[k], amax_up)) * dt
+    v = _smooth(v, int(0.8 * BASE_HZ) if inj.hard_brakes == () else 5)
     nrev = int(reverse_s * BASE_HZ)
     if nrev:                                     # reversing out: backwards with a start and a stop, a pause, then the profile
       t_r = self.t[:nrev]
@@ -200,22 +260,28 @@ class World:
     while i < n:
       L = int(rng.uniform(3, 8) * BASE_HZ)
       gap = int(rng.uniform(10, 40) * BASE_HZ)
-      if prof != "motorway":
+      if not hw:
         L = int(rng.uniform(4, 8) * BASE_HZ)
         turn = rng.choice([-1, 1]) * (math.pi / 2 if rng.random() < 0.7 else math.pi / 4)      # corners: mostly right angles
-        w = 2 * turn / (L / BASE_HZ) if (prof == "town" or rng.random() < 0.35) else 0.0       # sin^2 window: angle = peak * duration / 2
+        w = 2 * turn / (L / BASE_HZ) if (base == "town" or rng.random() < 0.35) else 0.0       # sin^2 window: angle = peak * duration / 2
         om[i:i + L] = (w * np.sin(np.linspace(0, np.pi, L)) ** 2)[:n - i]
-      elif prof == "motorway":
+      else:
         c = rng.normal(0, 0.0007)
         L = int(rng.uniform(15, 40) * BASE_HZ)
         kap[i:i + L] = (c * np.sin(np.linspace(0, np.pi, L)) ** 2)[:n - i]
       i += L + gap
     om += self.v * kap
+    # the car does not turn while standing still around a removal (the corners above were drawn first: keep the random stream identical)
+    for (ts, dur) in inj.stops:
+      om[int(ts * BASE_HZ):int((ts + dur) * BASE_HZ)] = 0.0
+    for r in inj.removals:
+      a0, a1 = _removal_window(r)
+      om[int(max(0.0, a0 - 6.0) * BASE_HZ):int((a1 + 6.0) * BASE_HZ)] = 0.0
     # ---------------- lateral: lane index, lane changes, wander
-    y_abs = np.zeros(n)
-    wander = _noise(rng, n, BASE_HZ, 0.04, 0.14) * (0.12 if prof != "motorway" else 0.18)     # heading in lane about 0.15 deg rms at 25 m/s
+    wander = _noise(rng, n, BASE_HZ, 0.04, 0.14) * (0.12 if not hw else 0.18)     # heading in lane about 0.15 deg rms at 25 m/s
     lane_change = np.zeros(n)
-    if prof in ("motorway", "straight", "unmarked", "town"):
+    self._lc = []
+    if base in ("motorway", "straight", "unmarked", "town"):
       i = int(rng.uniform(15, 30) * BASE_HZ)
       dirn = 1
       while i < n - 6 * BASE_HZ:
@@ -225,7 +291,7 @@ class World:
           lane_change[i:i + m] += shape * LANE_WIDTH * dirn
           lane_change[i + m:] += LANE_WIDTH * dirn
           dirn = -dirn
-          self._lc = getattr(self, "_lc", []) + [(i * dt, (i + m) * dt)]
+          self._lc.append((i * dt, (i + m) * dt))
         i += int(rng.uniform(35, 60) * BASE_HZ)
     y_abs = wander + lane_change
     chi = np.gradient(y_abs, dt) / np.maximum(np.abs(v), 3.0) * (np.abs(v) > 1.0)
@@ -235,27 +301,59 @@ class World:
     self.om = om
     self.kap = kap
     self.lane_c = np.round(y_abs / LANE_WIDTH) * LANE_WIDTH
-    self.lc_spans = getattr(self, "_lc", [])
+    self.lc_spans = self._lc
     # ---------------- body attitude: suspension, bumps, grade, cross slope
     a_lat = v * om
     grade = _smooth(0.5 * (inj.grade_pct / 100) * np.sin(2 * np.pi * self.t / rng.uniform(60, 200) + rng.uniform(0, 6)) +
                     0.5 * (inj.grade_pct / 100) * np.sin(2 * np.pi * self.t / rng.uniform(300, 900) + rng.uniform(0, 6)), 5)
     cross = (inj.crown_deg * DEG) * (1.0 + 0.3 * np.sin(2 * np.pi * self.t / rng.uniform(100, 400) + rng.uniform(0, 6)))
-    bump_amp = (1.5 if prof in ("town", "stopgo") else 0.8) * DEG                # rate rms, rad/s
+    sign = np.ones(n)                                                       # the slope is reversed for 20 % of the time, in 20-60 s stretches
+    i = 0
+    while i < n:
+      L = int(rng.uniform(20, 60) * BASE_HZ)
+      if rng.random() < inj.cross_reverse_share:
+        sign[i:i + L] = -1.0
+      i += L
+    cross = cross * _smooth(sign, int(2 * BASE_HZ))
+    self.cross = cross
+    bump_amp = (1.5 if base in ("town", "stopgo") else 0.8) * DEG * inj.bump_scale      # rate rms, rad/s
     bump_rate = 1.5
     phi_b = _noise(rng, n, BASE_HZ, 0.5, 3.0) * bump_amp / (2 * np.pi * bump_rate)
     th_b = _noise(rng, n, BASE_HZ, 0.5, 3.0) * bump_amp / (2 * np.pi * bump_rate)
+    # kerb strikes / potholes (1 deg pitch + roll over 0.3 s), only while moving
+    if inj.kerbs_per_min > 0:
+      kr = np.random.default_rng(scn.seed + 9)
+      for tk in np.sort(kr.uniform(0, scn.duration_s - 1, int(inj.kerbs_per_min * scn.duration_s / 60))):
+        k0 = int(tk * BASE_HZ)
+        if abs(v[k0]) > 2.0:
+          m = int(0.3 * BASE_HZ)
+          bump = np.sin(np.linspace(0, np.pi, m)) ** 2
+          sg = kr.choice([-1, 1], 2)
+          th_b[k0:k0 + m] += sg[0] * 1.0 * DEG * bump[:len(th_b[k0:k0 + m])]
+          phi_b[k0:k0 + m] += sg[1] * 1.0 * DEG * bump[:len(phi_b[k0:k0 + m])]
     self.theta_susp = -0.5 * DEG * self.a + th_b           # pitch down positive (about +y), relative to the road
     self.phi_susp = 0.5 * DEG * a_lat + phi_b              # roll positive = right side down
     theta = self.theta_susp - grade                         # nose up on a climb: grade > 0
     phi = self.phi_susp + cross
-    az = _noise(rng, n, BASE_HZ, 0.5, 6.0) * 0.3
+    az = _noise(rng, n, BASE_HZ, 0.5, 6.0) * 0.3 * inj.bump_scale
     # body angular rates (V axes) and specific force at the reference point
     self.w = np.stack([np.gradient(phi, dt), np.gradient(theta, dt), om], 1)
     self.wd = np.gradient(self.w, dt, axis=0)
     gb = G * np.stack([-np.sin(theta), np.cos(theta) * np.sin(phi), np.cos(theta) * np.cos(phi)], 1)
     self.f0 = gb + np.stack([self.a, a_lat, az], 1)
     self.r0 = np.array([1.0, 0.0, 0.5])
+    # door slams at standstill: a damped shock on the whole body (0.3 deg of jolt at the peak, 3 m/s^2)
+    for ts in inj.slams:
+      k0 = int(ts * BASE_HZ)
+      m = int(0.4 * BASE_HZ)
+      tt = np.arange(m) * dt
+      ring = np.exp(-tt / 0.06) * np.sin(2 * np.pi * 12.0 * tt)
+      sl = slice(k0, k0 + m)
+      mm = len(self.f0[sl])
+      self.f0[sl, 1] += 3.0 * ring[:mm]
+      self.f0[sl, 2] += 2.0 * ring[:mm]
+      self.w[sl, 0] += 0.3 * DEG * 2 * np.pi * 12.0 * ring[:mm] * 0.3
+      self.wd[sl, 0] += 0.0
     # ---------------- comma
     self.comma_pos = np.array([1.8, 0.05, 1.25])
     roll_c = inj.comma_roll_deg * DEG
@@ -314,18 +412,37 @@ class World:
     return self.t[idx], acc, gyro
 
   # ------------------------------------------------------------------ pods
-  def r_vb(self, spec, t, k_idx=0):
-    """true pod rotation at time t: nominal side mount, mounting deviation, knocks and re-mount (about V axes)"""
-    nominal = np.eye(3) if spec.side == "left" else _rot([0, 0, 1], math.pi)
+  def _mount_dev(self, spec, t):
     dev = np.array(spec.dev_deg, float)
-    if spec is self.scn.pods[0]:
-      for (tk, d) in self.scn.inject.knocks:
-        if t >= tk:
-          dev = dev + np.array(d, float)
-      for (tr, yaw) in self.scn.inject.remounts:
-        if t >= tr:
-          dev = dev + np.array([0.0, 0.0, yaw])
-    return _zyx(dev[0] * DEG, dev[1] * DEG, dev[2] * DEG) @ nominal
+    if spec is not self.scn.pods[0]:
+      return dev, None
+    inj = self.scn.inject
+    for (tk, d) in inj.knocks:
+      if t >= tk:
+        dev = dev + np.array(d, float)
+    for (tr, yaw) in inj.remounts:
+      if t >= tr:
+        dev = dev + np.array([0.0, 0.0, yaw])
+    handling = None
+    for r in inj.removals:
+      a0, a1 = _removal_window(r)
+      d = np.array(r.dev_deg, float)
+      if t >= a1:
+        dev = dev + d
+      elif r.kind == "cable_in" and t >= a0:
+        u = (t - a0) / (a1 - a0)
+        dev = dev + d * (3 * u * u - 2 * u ** 3)
+        handling = u
+    return dev, handling
+
+  def r_vb(self, spec, t, k_idx=0):
+    """true pod rotation at time t: nominal side mount, mounting deviation, knocks, re-mounts, removals (the lift of a handled pod included)"""
+    nominal = np.eye(3) if spec.side == "left" else _rot([0, 0, 1], math.pi)
+    dev, handling = self._mount_dev(spec, t)
+    r = _zyx(dev[0] * DEG, dev[1] * DEG, dev[2] * DEG) @ nominal
+    if handling is not None:                                 # the pod is lifted and turned by hand: 25 deg out and back
+      r = _rot([0.6, 0.5, 0.6], 25.0 * DEG * math.sin(math.pi * handling) ** 2) @ r
+    return r
 
   def pod_position(self, spec):
     inj = self.scn.inject
@@ -339,10 +456,11 @@ class World:
     idx = np.arange(1, self.n, 2)
     f = self.lever(self.pod_position(spec))[idx]
     w = self.w[idx]
-    seg = [self.r_vb(spec, tt) for tt in (self.t[idx[0]],)]
-    # rotation changes only at knocks / re-mount: build per sample cheaply
     times = self.t[idx]
-    change = sorted({0.0} | {k[0] for k in inj.knocks} | {r[0] for r in inj.remounts})
+    change = {0.0} | {k[0] for k in inj.knocks} | {r[0] for r in inj.remounts}
+    for r in inj.removals:
+      change |= set(_removal_window(r))
+    change = sorted(change)
     fb = np.empty_like(f)
     wb = np.empty_like(w)
     for j, t0 in enumerate(change):
@@ -351,8 +469,32 @@ class World:
       r = self.r_vb(spec, t0)
       fb[m] = f[m] @ r
       wb[m] = w[m] @ r
+    if spec is self.scn.pods[0]:                              # handled pods: rotation changes continuously
+      for rm in inj.removals:
+        if rm.kind != "cable_in":
+          continue
+        a0, a1 = _removal_window(rm)
+        for i in np.nonzero((times >= a0) & (times < a1))[0]:
+          t_i = times[i]
+          r0 = self.r_vb(spec, t_i)
+          r1 = self.r_vb(spec, t_i + 0.005)
+          omega_v = _log_rot(r1 @ r0.T) / 0.005
+          fb[i] = f[i] @ r0
+          wb[i] = (w[i] + omega_v) @ r0
+    if inj.pod_sign_error:                                    # the IMU frame is a half turn about z from `bodyFromImu`
+      half = np.diag([-1.0, -1.0, 1.0])
+      fb, wb = fb @ half, wb @ half
     acc, gyro = self._sensor(rng, fb, wb, inj.pod_acc_off_mg, inj.pod_vib, inj.pod_gyro_vib_dps)
     return times + inj.time_offset_s, acc, gyro
+
+
+def _log_rot(r):
+  c = max(-1.0, min(1.0, (np.trace(r) - 1) / 2))
+  a = math.acos(c)
+  if a < 1e-9:
+    return np.zeros(3)
+  v = np.array([r[2, 1] - r[1, 2], r[0, 2] - r[2, 0], r[1, 0] - r[0, 1]])
+  return v / (2 * math.sin(a)) * a
 
 
 # ======================================================================================== lane model output
@@ -360,16 +502,16 @@ def _sgn(side):
   return (1.0 if side == "left" else -1.0)
 
 
-def lane_frame(world, spec, role, k, state):
-  """lines of one camera at base index k: [LaneLine] (sensor pixels of the TRUE lens, with noise and a drifting bias)"""
+def lane_frame(world, spec, phys, k, state):
+  """lines of one PHYSICAL camera at base index k: [LaneLine] (sensor pixels of the TRUE lens, with noise and a drifting bias)"""
   scn, inj = world.scn, world.scn.inject
   if not world.marked:
     return []
   rng = state["rng"]
   s = _sgn(spec.side)
+  role = role_true(spec.side, phys)                        # forward / rear in the TRUE sense
   t = world.t[k]
   r_vb = world.r_vb(spec, t)
-  phys = (0 if role == 0 else 1) if spec.side == "left" else (1 if role == 0 else 0)
   yaw_c = (45.0 if phys == 0 else 135.0) * DEG
   r_vc = r_vb @ camera_axes(yaw_c, 30 * DEG)
   cam = world.pod_position(spec)
@@ -405,15 +547,31 @@ def lane_frame(world, spec, role, k, state):
   return lines
 
 
+# object traffic: parked / oncoming / overtaking / being overtaken, seen by a physical camera.  `expanding` is what the camera SEES
+OBJECT_MIX = {"town": (0.55, 0.25, 0.10, 0.10), "motorway": (0.0, 0.40, 0.35, 0.25), "slowlane": (0.0, 0.25, 0.65, 0.10),
+              "straight": (0.30, 0.40, 0.15, 0.15), "stopgo": (0.60, 0.10, 0.10, 0.20)}     # parked, oncoming, overtaking us, we overtake
+
+
+def object_event(rng, base, true_role):
+  mix = OBJECT_MIX.get(base, OBJECT_MIX["town"])
+  cat = rng.choice(4, p=np.array(mix) / sum(mix))
+  fwd = true_role == 0
+  # parked / oncoming approach the forward camera and recede in the rear one; an overtaker expands in the REAR camera (before it
+  # passes) and contracts in the forward one; a car we overtake expands in the forward camera
+  expanding = {0: fwd, 1: fwd, 2: not fwd, 3: fwd}[int(cat)]
+  return bool(expanding) if rng.random() > 0.05 else (not expanding)
+
+
 # ======================================================================================== driving the library
 @dataclass
 class Result:
   steps: list = field(default_factory=list)          # [(t, {serial: Pod})] at 4 Hz
   world: World = None
   specs: tuple = ()
+  removal_log: list = field(default_factory=list)    # [(kind, t_down, t_up)]
 
 
-def _events(world, specs):
+def _events(world, specs, lanes=True):
   """all input events as (time, order, kind, payload) sorted by time"""
   inj = world.scn.inject
   ev = []
@@ -430,23 +588,53 @@ def _events(world, specs):
   for j, k in enumerate(fr):
     ev.append((world.t[k], 0, "car", k))
     ev.append((world.t[k] + 0.001, 0, "comma_lane", k))
+    if lanes:
+      for sp in specs:
+        for phys in (0, 1):
+          ev.append((world.t[k] + 0.002, 3, ("lane", sp.serial, phys), k))
+  orng = np.random.default_rng(world.scn.seed + 606)
+  if inj.object_rate_hz > 0:
     for sp in specs:
-      for role in (0, 1):
-        ev.append((world.t[k] + 0.002, 3, ("lane", sp.serial, role), k))
+      for phys in (0, 1):
+        n_obj = int(world.scn.duration_s * inj.object_rate_hz)
+        for tt in np.sort(orng.uniform(0, world.scn.duration_s, n_obj)):
+          ev.append((float(tt) + 0.0025, 3, ("object", sp.serial, phys), int(tt * BASE_HZ)))
+  grng = np.random.default_rng(world.scn.seed + 707)
+  for tt in np.sort(grng.uniform(0, world.scn.duration_s, int(inj.clock_glitches_per_min * world.scn.duration_s / 60))):
+    ev.append((float(tt) + 0.0035, 0, "glitch", int(grng.integers(3))))
   for j in range(int(world.scn.duration_s * 4)):
     ev.append((j * 0.25 + 0.003, 0, "calib", None))
     ev.append((j * 0.25 + 0.2, 4, "step", None))
   for tr, _ in inj.remounts:
     ev.append((tr + 0.01, 0, "link_up", None))
+  for r in inj.removals:
+    a0, a1 = _removal_window(r)
+    if r.kind != "cable_in":
+      ev.append((a0, 0, "link_down", ("removal", r.kind)))
+      ev.append((a1 + 0.01, 0, "link_up", None))
+  for (to, dur) in inj.link_outages:
+    ev.append((to, 0, "link_down", ("outage", "outage")))
+    ev.append((to + dur, 0, "link_up", None))
   ev.sort(key=lambda e: (e[0], e[1]))
   return ev, (t, a, g), pod_streams
 
 
-def drive(scn, calibrators, step_hook=None, peers=True, limit_s=None):
-  """Feed one drive to the calibrators ({serial: PodCalibrator}).  -> Result with the 4 Hz outputs.  step_hook(t, outputs) may inspect."""
+def _api(cal):
+  """the facade's signatures: the simulator runs against the review's library (feed_pod_lanes(t, role, physical, lines)) and against
+  revision 4 (feed_pod_lanes(t, physical, lines, declared_role=None)) alike"""
+  p = inspect.signature(cal.feed_pod_lanes).parameters
+  new = "declared_role" in p
+  return dict(new=new, disconnect_t=len(inspect.signature(cal.disconnect).parameters) > 0,
+              applied=hasattr(cal, "set_applied_side"), objects=hasattr(cal, "feed_object"))
+
+
+def drive(scn, calibrators, step_hook=None, peers=True, limit_s=None, lanes=True):
+  """Feed one drive to the calibrators ({serial: PodCalibrator}).  -> Result with the 4 Hz outputs.  step_hook(t, outputs) may inspect.
+  lanes=False: IMU, link and car signals only (the 50-hour run)."""
   world = World(scn)
   specs = scn.pods
-  ev, (ct, ca, cg), pods = _events(world, specs)
+  inj = scn.inject
+  ev, (ct, ca, cg), pods = _events(world, specs, lanes)
   rng = np.random.default_rng(scn.seed + 303)
   states = {sp.serial: dict(rng=np.random.default_rng(scn.seed + 404 + i), bias={0: [np.zeros(2), np.zeros(2)], 1: [np.zeros(2), np.zeros(2)]},
                             slope={0: rng.normal(0, scn.inject.lane_slope_bias), 1: rng.normal(0, scn.inject.lane_slope_bias)})
@@ -454,6 +642,28 @@ def drive(scn, calibrators, step_hook=None, peers=True, limit_s=None):
   by_serial = {sp.serial: sp for sp in specs}
   res = Result(world=world, specs=specs)
   cal_noise = np.random.default_rng(scn.seed + 505)
+  api = {s: _api(c) for s, c in calibrators.items()}
+  pub = {sp.serial: [(-1e9, None)] for sp in specs}            # published side history of each pod: what the pod will be told
+  linked = {sp.serial: True for sp in specs}
+  last_down = {}
+  orng = np.random.default_rng(scn.seed + 808)
+
+  def told_side(serial, t):
+    side = None
+    for (ts, s) in reversed(pub[serial]):
+      if ts <= t - TOLD_DELAY_S:
+        side = s
+        break
+    return side
+
+  def declared_role(sp, phys, told):
+    mode = inj.declared_role_mode
+    if mode == "truth":
+      return role_true(sp.side, phys)
+    if told is None:
+      return None
+    return role_true(told, phys) if mode == "told" else 1 - role_true(told, phys)
+
   for t, _, kind, payload in ev:
     if limit_s is not None and t > limit_s:
       break
@@ -472,28 +682,70 @@ def drive(scn, calibrators, step_hook=None, peers=True, limit_s=None):
       for c in calibrators.values():
         c.feed_comma_lanes(t, lc + LANE_WIDTH / 2 - y + noise[0], p, lc - LANE_WIDTH / 2 - y + noise[1], p,
                            float(world.chi[k] + cal_noise.normal(0, 0.1 * DEG)))
+    elif kind == "glitch":                                       # a stamp 10 s ahead / 30 s behind on one feed: the library must ignore it
+      for c in calibrators.values():
+        if payload == 0:
+          c.feed_car(t + 10.0, 15.0, False, True, 0.0, False)
+        elif payload == 1:
+          c.feed_comma_lanes(t + 3.0, 1.8, 0.9, -1.8, 0.9, 0.0)
+        elif payload == 2:
+          c.feed_car(t - 30.0, 0.0, True, True, 0.0, False)
     elif kind == "calib":
       for c in calibrators.values():
         c.feed_comma_calibration(tuple(world.comma_cal), True)
+    elif kind == "link_down":
+      s0 = specs[0].serial
+      linked[s0] = False
+      last_down[s0] = t
+      cal0 = calibrators[s0]
+      cal0.disconnect(t) if api[s0]["disconnect_t"] else cal0.disconnect()
     elif kind == "link_up":
-      calibrators[specs[0].serial].connect(t)
+      s0 = specs[0].serial
+      linked[s0] = True
+      if last_down.get(s0) is not None:
+        res.removal_log.append((last_down[s0], t))
+      calibrators[s0].connect(t)
     elif kind == "step":
       out = {s: c.step(t) for s, c in calibrators.items()}
       if peers and len(out) == 2:
         (sa, a_), (sb, b_) = out.items()
         calibrators[sa].set_peer(b_.side if b_.side != "unknown" else None, calibrators[sb].tilt_change_deg)
         calibrators[sb].set_peer(a_.side if a_.side != "unknown" else None, calibrators[sa].tilt_change_deg)
+      for s, p in out.items():
+        pub[s].append((t, p.side if p.side in ("left", "right") else None))
+        del pub[s][:-6]
+        if api[s]["applied"]:
+          calibrators[s].set_applied_side(t, told_side(s, t))
       res.steps.append((t, out))
       if step_hook:
         step_hook(t, out)
     elif kind[0] == "pod_imu":
-      pa, pg = pods[kind[1]]
-      calibrators[kind[1]].feed_pod_imu(t, pa[payload], pg[payload])
+      if linked[kind[1]]:
+        pa, pg = pods[kind[1]]
+        calibrators[kind[1]].feed_pod_imu(t, pa[payload], pg[payload])
     elif kind[0] == "lane":
       sp = by_serial[kind[1]]
+      told = told_side(kind[1], t)
+      if not linked[kind[1]] or told is None and inj.declared_role_mode != "truth":
+        continue                                               # no side told: the pod runs no lane model
       lines = lane_frame(world, sp, kind[2], payload, states[kind[1]])
-      phys = (kind[2] if sp.side == "left" else 1 - kind[2])
-      calibrators[kind[1]].feed_pod_lanes(t, kind[2], phys, lines)
+      dr = declared_role(sp, kind[2], told)
+      cal = calibrators[kind[1]]
+      if api[kind[1]]["new"]:
+        cal.feed_pod_lanes(t, kind[2], lines, dr)
+      elif dr is not None:
+        cal.feed_pod_lanes(t, dr, kind[2], lines)
+    elif kind[0] == "object":
+      sp = by_serial[kind[1]]
+      told = told_side(kind[1], t)
+      if not linked[kind[1]] or told is None or abs(world.v[payload]) < 3.0:
+        continue
+      expanding = object_event(orng, world.base, role_true(sp.side, kind[2]))
+      cal = calibrators[kind[1]]
+      if api[kind[1]]["new"]:
+        cal.feed_object(t, kind[2], expanding)
+      elif api[kind[1]]["objects"] and declared_role(sp, kind[2], told) is not None:
+        cal.feed_object(t, declared_role(sp, kind[2], told), expanding)
   return res
 
 
@@ -534,11 +786,12 @@ def unproject(lens, u, v):
 
 
 def position_error(world, spec, role, r_vb_true, r_vb_est, pos_used, d, lateral=1.7):
-  """(fore-aft, sideways) error in metres at a ground point d m ahead (forward role) / behind (rear role) of the pod and `lateral` m
-  outside the pod: the point is projected with the TRUTH (true rotation, true lens, true position) and ray-cast with the ESTIMATE
-  (estimated rotation, FACTORY lens, the position in use), then intersected with the ground plane under the position in use."""
+  """(fore-aft, sideways) error in metres at a ground point d m ahead (role 0) / behind (role 1) of the pod and `lateral` m outside the
+  pod: the point is projected with the TRUTH (true rotation, true lens, true position) and ray-cast with the ESTIMATE (estimated
+  rotation, FACTORY lens, the position in use), then intersected with the ground plane under the position in use.  `role` is the role
+  in the TRUE sense; the camera is the one of the TRUE side that looks that way."""
   s = _sgn(spec.side)
-  phys = (0 if role == 0 else 1) if spec.side == "left" else (1 if role == 0 else 0)
+  phys = role_true(spec.side, role)
   axes = camera_axes((45.0 if phys == 0 else 135.0) * DEG, 30 * DEG)
   cam = world.pod_position(spec)
   pt = np.array([cam[0] + (1.0 if role == 0 else -1.0) * d, cam[1] + s * lateral, 0.0])
@@ -562,6 +815,11 @@ def first_time(res, serial, pred):
   return t_first
 
 
+def true_roles_of_cameras(spec, pod):
+  """[(published camera, role in the TRUE sense)]: the library's cameras are listed by its role; the truth is by the physical index"""
+  return [(c, role_true(spec.side, c.physical)) for c in pod.cameras]
+
+
 def trace(res, serial, stride=4):
   """[(t, pod, attitude error deg (3), [(fore-aft, sideways) true error at each camera's published range])] every `stride` steps (4 Hz)"""
   sp = next(s for s in res.specs if s.serial == serial)
@@ -570,8 +828,8 @@ def trace(res, serial, stride=4):
     p = out[serial]
     r_true = res.world.r_vb(sp, t)
     err = attitude_error_deg(p.rpy, r_true)
-    at = [position_error(res.world, sp, c.role, r_true, _zyx(*p.rpy), p.position, c.trustedRangeM) if c.trustedRangeM > 0 else (0.0, 0.0)
-          for c in p.cameras]
+    at = [position_error(res.world, sp, rt, r_true, _zyx(*p.rpy), p.position, c.trustedRangeM) if c.trustedRangeM > 0 else (0.0, 0.0)
+          for c, rt in true_roles_of_cameras(sp, p)]
     rows.append((t, p, err, at))
   return rows
 
@@ -585,10 +843,10 @@ def summary(res, serial):
   err = attitude_error_deg(p.rpy, r_true)
   sig = np.degrees(np.array(p.rpyStd))
   rng_true = []
-  for cam in p.cameras:
+  for cam, rt in true_roles_of_cameras(sp, p):
     rr = cam.trustedRangeM
     if rr > 0:
-      rng_true.append(position_error(res.world, sp, cam.role, r_true, _zyx(*p.rpy), p.position, rr))
+      rng_true.append(position_error(res.world, sp, rt, r_true, _zyx(*p.rpy), p.position, rr))
     else:
       rng_true.append((0.0, 0.0))
   return dict(t_end=t, status=p.status.name, side=p.side, confirmed=p.sideConfirmed, progress=p.progress, err=err, sigma=sig,
