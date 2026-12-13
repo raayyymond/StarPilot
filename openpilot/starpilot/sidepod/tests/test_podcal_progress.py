@@ -42,7 +42,7 @@ def test_P1b_status_rows_and_refinement_rows_are_separate(handled):
   cal, res = handled
   p = res.steps[-1][1]["P0"]
   status_rows = {r.kind for r in p.requirements if r.group == 0}
-  assert status_rows == {Req.sideDecision, Req.headingEvents, Req.rotation, Req.sideCheck, Req.commaReady}
+  assert status_rows == {Req.sideDecision, Req.headingEvents, Req.rotation, Req.sideCheck, Req.commaReady, Req.laneBlock}   # [4.2] laneBlock is a status row (8.2)
   ref_rows = {r.kind for r in p.requirements if r.group == 1}
   assert {Req.lanePairs, Req.laneFront, Req.laneRear, Req.gravityRoll, Req.rotation} == ref_rows
   assert 0 <= p.refinement <= 100
