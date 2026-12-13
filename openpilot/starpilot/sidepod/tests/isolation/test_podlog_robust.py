@@ -256,6 +256,30 @@ def test_ret_the_grant_goes_stale_when_podlogd_stops_granting(tmp_path):
   assert grant.stat().st_mtime == t1, "a denied pass does not touch the file: podlinkd sees it age and stops recording video"
 
 
+def test_ret_the_budget_margin_covers_the_video_podlinkd_writes_after_the_grant_stops(tmp_path):
+  """Re-check 3, item 7: podlinkd keeps writing video up to ~11 s after the grant file stops being touched (about 29 s if the clock steps back), at
+  most the link's maximum rate. podlinkd is another work package; the pod tree's budget (here) must hold that overshoot: the stock floor margin and the
+  free-space condition of the grant both include the worst case of 30 s at the maximum link budget."""
+  from openpilot.starpilot.sidepod.preferences import LINK_BUDGET_KBPS
+  worst = int(LINK_BUDGET_KBPS[1] * 1000 / 8 * 30)
+  assert podlogd.OVERSHOOT_BYTES == worst == 1_200_000_000
+  assert podlogd.PodLog(str(tmp_path / "a"), str(tmp_path / "s"), STOCK_SERVICES, lambda: "r").margin == podlogd.MARGIN_BYTES + worst
+  floor = podlogd.stock_floor(32 * GIB)
+  # free space above the stock floor + the old margin, but not above floor + margin + the overshoot: the limit must already be G
+  free = (floor + podlogd.MARGIN_BYTES + worst // 2) / GIB
+  pl = make_podlog(tmp_path / "b", cap_bytes=10**12, statvfs=fs(32, free), guaranteed_bytes=4000)
+  assert pl.limit_and_free()[0] == 4000, "video that is still being written after the grant stopped would eat into the stock floor"
+  pl = make_podlog(tmp_path / "c", cap_bytes=10**12, statvfs=fs(32, (floor + podlogd.MARGIN_BYTES + worst) / GIB + 0.5), guaranteed_bytes=4000)
+  assert pl.limit_and_free()[0] > 4000
+  # the grant itself needs the minimum free space PLUS the overshoot
+  pl = make_podlog(tmp_path / "d", cap_bytes=10**12, statvfs=fs(128, (podlogd.MIN_FREE_BYTES + worst) / GIB - 0.1))
+  pl.retention()
+  assert not pl.granted
+  pl = make_podlog(tmp_path / "e", cap_bytes=10**12, statvfs=fs(128, 100))
+  pl.retention()
+  assert pl.granted
+
+
 def test_ret_never_deletes_outside_its_root_and_never_the_open_segment(tmp_path):
   stock = tmp_path / "stock"
   (stock / "r--0").mkdir(parents=True)

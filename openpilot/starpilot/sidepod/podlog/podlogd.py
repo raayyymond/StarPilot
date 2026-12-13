@@ -19,6 +19,7 @@ import time
 from openpilot.common.hardware.hw import Paths
 from openpilot.common import pod_isolation
 from openpilot.starpilot.sidepod.podlog.paths import inside, pod_log_root
+from openpilot.starpilot.sidepod.preferences import LINK_BUDGET_KBPS
 
 SEGMENT_RE = re.compile(r"(.+)--(0|[1-9][0-9]{0,5})")
 LOG_NAME = "podlog.zst"            # the legacy single file name: still read
@@ -30,6 +31,11 @@ KNOWN_SERIALS_NAME = "known_serials"   # every pod serial podLinkState has named
 DEFAULT_CAP_BYTES = 16 * 2**30     # Q is min(this, 10 % of the filesystem)
 GUARANTEED_BYTES = 2 * 2**30       # G: the only amount of stock retention the pods may ever cost
 MARGIN_BYTES = 2**30               # above the stock floor
+# podlinkd (another work package, not edited here) keeps writing video after podlogd stops touching `.grant`: up to ~11 s measured, ~29 s when the
+# clock steps back, at most the link's maximum rate. The budget therefore reserves the worst case: 30 s at the largest linkBudgetKbps. It is part of
+# the margin above the stock floor and of the free space a grant needs (re-check 3, item 7).
+OVERSHOOT_S = 30.0
+OVERSHOOT_BYTES = int(LINK_BUDGET_KBPS[1] * 1000 / 8 * OVERSHOOT_S)
 MIN_FREE_BYTES = 2**30             # no write is granted below this
 FLUSH_S = 1.0                      # a zstd frame is cut at least this often, so a crash loses at most this much
 RETENTION_S = 2.0
@@ -125,7 +131,7 @@ class PodLog:
     if inside(pod_root, stock_root) or inside(stock_root, pod_root):
       raise ValueError(f"pod log root {pod_root} must be outside the stock log root {stock_root}")
     self.root, self.stock, self.cap = pod_root, stock_root, cap_bytes
-    self.guaranteed, self.margin, self.min_free = guaranteed_bytes, margin_bytes, min_free_bytes
+    self.guaranteed, self.margin, self.min_free = guaranteed_bytes, margin_bytes + OVERSHOOT_BYTES, min_free_bytes
     self.services = list(services)
     self.route_fn = route_fn
     self.clock, self.statvfs, self.wall = clock, statvfs, wall
@@ -287,7 +293,7 @@ class PodLog:
       if self._delete(path):
         total -= size
         deleted += 1
-    self.granted = total < limit and free >= self.min_free
+    self.granted = total < limit and free >= self.min_free + OVERSHOOT_BYTES
     if self.granted:
       try:
         with open(os.path.join(self.root, GRANT_NAME), "a"):
