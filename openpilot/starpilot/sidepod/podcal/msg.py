@@ -30,6 +30,9 @@ class Req(IntEnum):
   laneRear = 3
   sideCheck = 4
   commaReady = 5
+  lanePairs = 6
+  sideDecision = 7
+  gravityRoll = 8
 
 
 class Reason(IntEnum):
@@ -69,6 +72,7 @@ class Requirement:
   kind: Req
   have: int
   need: int
+  group: int = 0                     # 0 status rows (progress), 1 refinement rows (refinement)
 
 
 @dataclass
@@ -107,13 +111,15 @@ class Pod:
   cameras: list                      # Camera
   requirements: list                 # Requirement
   waitingFor: list                   # Req
-  mountEvents: int
+  mountEvents: int                   # "moved" events (M1-M3) only
   sinceNs: int                       # input-clock time at which the current status began, ns
+  refinement: int = 0                # min have / need over the refinement rows, percent: how far from the best accuracy and range
+  tiltMaxDeg: float = 0.0            # largest A3 tilt change seen this drive (must stay under 1.8 deg)
 
 
 @dataclass
 class PodCalibration:
-  version: int = 1
+  version: int = 2
   resetGeneration: str = ""
   commaCalibrated: bool = False
   pods: list = field(default_factory=list)

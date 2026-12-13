@@ -39,14 +39,17 @@ class BandState:
   def reset(self):
     self.level = dict.fromkeys(self.level, 0)
 
-  def update(self, angles_deg, side):
-    """angles_deg = (roll, pitch, yaw).  -> (band, [Reason])"""
+  def update(self, angles_deg, side, roll_sigma_deg=0.0):
+    """angles_deg = (roll, pitch, yaw).  -> (band, [Reason]).  The roll limits are limits on the TRUE roll while the estimate is known
+    only to 1.0-1.5 deg, so the roll is tested on |estimate| + sigma (full up to 7.0 deg at sigma 1.0; 6.5 at 1.5; design 4.1)"""
     ang = {"roll": angles_deg[0], "pitch": angles_deg[1], "yaw": angles_deg[2]}
     reasons = []
     for axis, a in ang.items():
       full, reduced = LIMITS_DEG[axis]
       lvl = self.level[axis]
       m = abs(a) if math.isfinite(a) else math.inf
+      if axis == "roll" and math.isfinite(roll_sigma_deg):
+        m += abs(roll_sigma_deg)
       want = 0 if m <= full else 1 if m <= reduced else 2
       if want > lvl:
         lvl = want

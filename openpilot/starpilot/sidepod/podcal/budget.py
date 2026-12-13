@@ -47,7 +47,9 @@ def trusted_range(sigma, bar_fa=BAR_FOREAFT_M, bar_side=BAR_SIDEWAYS_M):
 
 
 class RangeLimiter:
-  """falls at once, rises by at most 0.5 m per 10 s of input time"""
+  """the CEILING of design 2.2: starts at 0, rises at 0.05 m/s from the moment the side is decided (evidence accumulates from then on,
+  whether or not the pod is `calibrated` yet), drops to the computed range at once whenever that is lower, restarts at 0 at a link-up that
+  counts, a redo, a "moved" event or a side change.  The published range is min(computed, ceiling), 0 while not calibrated and confirmed."""
 
   def __init__(self):
     self.value, self.t = 0.0, None
@@ -55,14 +57,22 @@ class RangeLimiter:
   def reset(self, value=0.0):
     self.value, self.t = value, None
 
+  def restart(self):
+    """back to 0 (the time base stays)"""
+    self.value = 0.0
+
   def reanchor(self, t):
     """the clock was re-anchored: the value stays, the time base moves, nothing rises"""
     self.t = t
 
-  def update(self, t, wanted):
-    """first call, or time going backwards: nothing may rise"""
-    rise = RISE_M_PER_S * (t - self.t) if self.t is not None and t >= self.t else 0.0
+  def update(self, t, computed, armed=True):
+    """computed = the range the sigmas allow (None while there is no attitude evidence to compute it from); armed = the side is decided.
+    First call, or time going backwards: nothing may rise"""
+    rise = RISE_M_PER_S * (t - self.t) if (armed and self.t is not None and t >= self.t) else 0.0
     if self.t is None or t > self.t:
       self.t = t
-    self.value = wanted if wanted <= self.value else min(wanted, self.value + rise)
+    v = self.value + rise
+    if computed is not None:
+      v = min(v, computed)
+    self.value = max(0.0, v)
     return self.value

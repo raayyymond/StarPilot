@@ -17,15 +17,52 @@ def sig(pitch, yaw, roll, h, x, y):
   return dict(pitch=pitch * D, yaw=yaw * D, roll=roll * D, height=h / 100, x=x / 100, y=y / 100)
 
 
-@pytest.mark.parametrize("row,expect", [
-  ((0.9, 1.0, 0.9, 10, 30, 6), 7.0),
-  ((0.5, 0.6, 0.9, 10, 30, 6), 8.0),
-  ((0.5, 0.6, 0.9, 2, 5, 3), 11.0),
-  ((0.5, 4.0, 0.9, 10, 30, 6), 6.0),
-  ((0.5, 2.0, 0.9, 10, 30, 6), 8.0),
+@pytest.mark.parametrize("row,expect", [                     # (pitch, yaw, roll deg; height, x, y cm) -> m: the table of design 2.2, revision 4
+  ((1.2, 1.3, 1.5, 10, 30, 6), 6.0),                         # first A1 evidence (2 mini-blocks)
+  ((1.06, 1.15, 1.5, 10, 30, 6), 6.5),                       # A1 with 5-8 mini-blocks
+  ((0.9, 1.0, 1.5, 10, 30, 6), 7.0),                         # IMU alignment mature, no lane lines
+  ((0.55, 0.65, 1.5, 10, 30, 6), 7.5),                       # + lane direction B from its first 3 pairs, before G
+  ((0.5, 0.6, 1.0, 10, 30, 6), 8.0),                         # + B and G, generic priors: the normal prototype state
+  ((0.5, 0.6, 1.0, 2, 5, 3), 11.0),                          # + developer height override
+  ((0.5, 0.6, 1.5, 2, 5, 3), 10.5),                          # ... before G
+  ((0.5, 4.0, 1.0, 10, 30, 6), 6.0),                         # after a re-mount, heading sigma 4 deg
+  ((0.5, 2.0, 1.0, 10, 30, 6), 8.0),                         # heading sigma 2 deg
 ])
 def test_range_table_of_design_2_2(row, expect):
   assert budget.trusted_range(sig(*row)) == expect
+
+
+def test_ceiling_starts_at_zero_rises_from_the_decided_side_and_restarts():
+  lim = budget.RangeLimiter()
+  for t in range(0, 20):
+    assert lim.update(float(t), None, armed=False) == 0.0      # side not decided: nothing rises
+  assert lim.update(20.0, None, armed=True) == pytest.approx(0.05)
+  assert lim.update(60.0, None, armed=True) == pytest.approx(2.05)    # 0.05 m/s from the moment the side is decided, whatever the sigmas
+  assert lim.update(61.0, 6.0, armed=True) == pytest.approx(2.10)
+  assert lim.update(62.0, 1.0, armed=True) == 1.0              # drops to the computed value at once
+  lim.restart()
+  assert lim.update(63.0, 8.0, armed=True) == pytest.approx(0.05)
+
+
+def test_roll_band_is_tested_on_the_estimate_plus_sigma():
+  for sigma, full_to in ((1.0, 7.0), (1.5, 6.5)):
+    b = mount.BandState()
+    assert b.update((full_to - 0.1, 0, 0), frames.LEFT, sigma)[0] == MOUNT_FULL
+    b = mount.BandState()
+    assert b.update((full_to + 0.1, 0, 0), frames.LEFT, sigma)[0] == MOUNT_REDUCED
+  b = mount.BandState()
+  assert b.update((10.4, 0, 0), frames.LEFT, 1.0)[0] == MOUNT_REDUCED and b.update((10.6, 0, 0), frames.LEFT, 1.0)[0] == MOUNT_REDUCED
+  assert b.update((11.1, 0, 0), frames.LEFT, 1.0)[0] == MOUNT_INVALID
+  assert mount.BandState().update((0, 9.9, 0), frames.LEFT, 1.5)[0] == MOUNT_FULL      # pitch and yaw are tested on the estimate alone
+
+
+def test_store_version_2_and_an_old_record_needs_calibration():
+  assert store.VERSION == 2
+  raw = store.dumps([_record("P0")], car="X")
+  old = raw.replace(b'"version": 2', b'"version": 1')
+  assert old != raw
+  out, why = store.loads(old, car="X")
+  assert out == {} and why == "version"
 
 
 def test_range_garbage_and_limiter():

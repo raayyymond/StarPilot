@@ -55,7 +55,10 @@ MAX_ACCEL, MAX_GYRO = 200.0, 35.0                # m/s^2, rad/s
 ROLE_MISMATCH_FRAMES, ROLE_OK_FRAMES, APPLIED_WAIT_S = 100, 40, 10.0
 G_MIN_SPEED = 6.7                                # m/s: the gravity roll only above this (design 3.4)
 
-WAITING_REASON = {Req.headingEvents: Reason.needAcceleration, Req.rotation: Reason.needTurns, Req.commaReady: Reason.commaNotCalibrated}
+SIDE_DECISION_NEED = 24              # (m/s^2)^2 of A2 excitation in the open block: about one firm start or stop
+REFINE_A1_NEED = 10                  # A1 mini-blocks for the refinement row
+WAITING_REASON = {Req.sideDecision: Reason.needAcceleration, Req.headingEvents: Reason.needAcceleration, Req.rotation: Reason.needTurns,
+                  Req.commaReady: Reason.commaNotCalibrated}
 GATE_REASONS = {"speed", "curvature", "vertical", "blinker", "heading", "spacing", "block_geometry", "block_residual"}
 
 
@@ -80,6 +83,8 @@ class PodCalibrator:
     self.down_t, self.down_standstill = None, False
     self.clock = None                              # newest step time: the library's clock
     self.applied_side, self.applied_known = None, False
+    self.moved_log = []                            # (t, trigger) of every "moved" event: M1 / M2 / M3 only (kept across resets)
+    self.tilt_log_max = 0.0                        # largest A3 tilt change seen (published as tiltMaxDeg)
     self._full_reset()
 
   # ================================================================== state
@@ -110,9 +115,9 @@ class PodCalibrator:
     self.last_fit, self.tilt_deg = None, 0.0
     self.psi_a1 = None
     self.est, self.est_dirty = None, True
-    self.tilt_since, self.tilt_max, self.tilt_big_since, self.tilt_log_max = None, 0.0, None, 0.0
+    self.tilt_since, self.tilt_max, self.tilt_big_since = None, 0.0, None
+    self.range_side = None
     self.handling = deque(maxlen=40)                # (t, excess rotation of the pod over the comma, rad) per 0.1 s bin at standstill
-    self.moved_log = []                             # (t, trigger) of every "moved" event: M1 / M2 / M3 only
     self.link_pending, self.prev_side, self.prev_side_event = False, None, False
     self.apply_tilt_now = False
     self.comma_moved = False
@@ -171,6 +176,8 @@ class PodCalibrator:
     else:
       self.fusion.reset()
     self.apply_tilt_now, self.tilt_since = True, None
+    for lim in self.limiter.values():
+      lim.restart()                                   # a link-up that counts restarts the range ceiling (design 2.2)
     self.fresh_blocks, self.lines_seen_since_link = 0, False
     self.rm_bad = self.rm_good = 0
     self.role_mismatch = False
@@ -416,7 +423,7 @@ class PodCalibrator:
     keep_comma = self.comma_ready
     self._full_reset()
     self.comma_ready = keep_comma
-    self.fusion.mount_events = mevents + 1
+    self.fusion.mount_events = mevents              # a side flip is not a moved event: mountEvents counts M1-M3 only
     self.decider.candidate, self.decider.streak, self.decider.side = sd.sector(psi), 2, sd.sector(psi)
     self.recal = True
     self._count("sideFlips")
@@ -447,6 +454,8 @@ class PodCalibrator:
       self._redecide_side()
     self.mount_changed, self.recal = True, True
     self.link_pending = False
+    for lim in self.limiter.values():
+      lim.restart()                                   # the range ceiling restarts at 0
     for a in self.acc.values():
       a.reset()
     for s in self.steer.values():
@@ -515,7 +524,7 @@ class PodCalibrator:
     elif link_moved:                                    # M1 (gravity)
       self._moved(t, "M1tilt")
     elif self.tilt_max > TILT_RETRACK_DEG:              # applied above 1.0 deg: the tracker is re-created, the status stays
-      self.fusion.mount_events += 1
+      self._count("tiltRetrack")
     est = self._estimate()
     if est.r_wb is not None:
       self.tilt.rebase(est.r_wb)
@@ -756,7 +765,7 @@ class PodCalibrator:
       if est.r_vb is not None and side is not None:
         r_vc = est.r_vb @ r_bc
         r_design = frames.nominal_vehicle_from_camera(side, phys)
-        band, br = self.bands[role].update(mount.attitude_error_deg(r_vc, r_design), side)
+        band, br = self.bands[role].update(mount.attitude_error_deg(r_vc, r_design), side, math.degrees(float(est.sigma[0])))
         wanted_reasons.update(br)
         wx, wy, wd, limited = mount.wanted_window(self.lens, r_vc, r_design, role)
         if limited and band == MOUNT_FULL:
@@ -772,13 +781,23 @@ class PodCalibrator:
     rot_have = counts["a1"]
     if est.source == "base" and est.yaw_tier in ("a2_4", "a2_2", "b"):          # remount mode: a tier of fresh evidence stands for the A1 blocks
       rot_have = max(rot_have, NEED["a1"])
-    reqs = [Requirement(Req.headingEvents, counts["a2"], NEED["a2"]), Requirement(Req.rotation, rot_have, NEED["a1"]),
-            Requirement(Req.laneFront, counts["bf"], NEED["b"]), Requirement(Req.laneRear, counts["br"], NEED["b"]),
-            Requirement(Req.sideCheck, sc_have, sc_need), Requirement(Req.commaReady, int(self.comma_ready), 1)]
+    exc = self.last_fit.excitation if self.last_fit is not None and math.isfinite(self.last_fit.excitation) else 0.0
+    sd_have = SIDE_DECISION_NEED if detected is not None else int(max(0.0, min(exc, SIDE_DECISION_NEED - 1)))
+    # status rows (design 7.2): `calibrated` <=> all met (with the side confirmed and no invalid reason) <=> progress 100
+    reqs = [Requirement(Req.sideDecision, sd_have, SIDE_DECISION_NEED), Requirement(Req.headingEvents, counts["a2"], NEED["a2"]),
+            Requirement(Req.rotation, rot_have, NEED["a1"]), Requirement(Req.sideCheck, sc_have, sc_need),
+            Requirement(Req.commaReady, int(self.comma_ready), 1)]
     waiting = [r.kind for r in reqs if r.have < r.need]
-    progress = int(min(min(r.have, r.need) / r.need for r in reqs) * 100)
-    core_ok = all(r.have >= r.need for r in reqs if r.kind not in (Req.laneFront, Req.laneRear))
-    reasons |= self._waiting_reasons(t, waiting)
+    core_ok = not waiting
+    # refinement rows: how far from the best accuracy and range (a "moved" event clears lane pairs: refinement falls, progress does not)
+    refs = [Requirement(Req.lanePairs, counts["pairs"], NEED["b"], 1),
+            Requirement(Req.laneFront, len(self.acc[frames.ROLE_FORWARD].pending), ld.PAIR_SUBS, 1),
+            Requirement(Req.laneRear, len(self.acc[frames.ROLE_REAR].pending), ld.PAIR_SUBS, 1),
+            Requirement(Req.gravityRoll, self.gravity_roll.count, GravityRoll.NEED, 1),
+            Requirement(Req.rotation, counts["a1"], REFINE_A1_NEED, 1)]
+    refinement = int(min(min(r.have, r.need) / r.need for r in refs) * 100)
+    reqs = reqs + refs
+    reasons |= self._waiting_reasons(t, waiting + [r.kind for r in refs if r.kind == Req.lanePairs and r.have < r.need])
     if self.factory_source is None:
       reasons.add(Reason.noFactoryRecord)
     if self.redo_pending:
@@ -815,24 +834,34 @@ class PodCalibrator:
       self.status, self.status_since = status, t
     if status != Status.calibrating:
       reasons.discard(Reason.none)
+    if status == Status.calibrated:                       # both clear exactly when the status is calibrated (this very message)
+      reasons.discard(Reason.mountChanged)
+      reasons.discard(Reason.redoRequested)
+    # progress is the minimum over the status rows; 100 <=> calibrated, in every state (a full set of rows with the pod invalid is 99)
+    progress = 100 if status == Status.calibrated else min(99, int(min(min(r.have, r.need) / r.need for r in reqs if r.group == 0) * 100))
 
-    # ---- trusted range
+    # ---- trusted range: min(computed, ceiling) while calibrated and confirmed, else 0 (design 2.2)
     sig = dict(roll=float(est.sigma[0]), pitch=float(est.sigma[1]), yaw=float(est.sigma[2]), height=pos_std[2], x=pos_std[0], y=pos_std[1])
-    base_range = budget.trusted_range(sig)
-    evidence = est.b_active or self.imu_only_feeds_zones
+    base_range = budget.trusted_range(sig) if (est.r_vb is not None and side is not None) else 0.0
+    has_attitude = est.source in ("a1", "base") and side is not None
     # no attitude evidence, or the side unknown (the nominal mount of the wrong side is 180 deg off): the honest sigma is "anything"
     sigma_pub = est.sigma if (est.r_vb is not None and side is not None) else np.full(3, math.pi)
+    if detected != self.range_side:                      # a side change restarts the ceiling; the first decision only arms it
+      if self.range_side is not None and detected is not None:
+        for lim in self.limiter.values():
+          lim.restart()
+      self.range_side = detected
     out_cams = []
     for role, phys, band, dx, dy, ddy in cams:
-      want = base_range
-      if status != Status.calibrated or not self.side_confirmed or not self.connected or not evidence or self.factory_source is None \
-         or imu_dead or not self.synced or self.comma_moved or band == MOUNT_INVALID:
-        want = 0.0
+      comp = base_range
       if band == MOUNT_REDUCED:
-        want = min(want, mount.REDUCED_RANGE_CAP_M)
+        comp = min(comp, mount.REDUCED_RANGE_CAP_M)
       if self.height_suspect:
-        want = min(want, SUSPECT_RANGE_CAP_M)
-      rng = self.limiter[role].update(t, want)
+        comp = min(comp, SUSPECT_RANGE_CAP_M)
+      ceiling = self.limiter[role].update(t, comp if has_attitude else None, armed=detected is not None)
+      open_ = (status == Status.calibrated and self.side_confirmed and self.connected and self.factory_source is not None
+               and not imu_dead and self.synced and not self.comma_moved and band != MOUNT_INVALID)
+      rng = min(ceiling, comp) if open_ else 0.0
       r_vc = (est.r_vb @ frames.body_from_camera(phys)) if est.r_vb is not None else np.eye(3)
       acc = self.acc[role]
       out_cams.append(Camera(role, phys, tuple(float(x) for x in r_vc.ravel()), tuple(float(sigma_pub[i]) for i in range(3)), float(rng),
@@ -843,7 +872,7 @@ class PodCalibrator:
     return Pod(self.serial, self.slot, self.connected, status, progress, sorted(reasons), side or "unknown", side_source, self.side_confirmed,
                tuple(float(x) for x in rpy), tuple(float(x) for x in sigma_pub), tuple(float(x) for x in pos), tuple(float(x) for x in pos_std),
                pos_src, int(self.factory_crc), self.factory_source or "", out_cams, reqs, waiting, self.fusion.mount_events,
-               int(round(self.status_since * 1e9)))
+               int(round(self.status_since * 1e9)), refinement, float(self.tilt_log_max))
 
   def _a2_yaw(self):
     ys = np.array([rot.to_euler(self.r_vw @ r)[2] for r in self.fusion.a2.items])
@@ -854,7 +883,7 @@ class PodCalibrator:
     for w in waiting:
       if w in WAITING_REASON:
         out.add(WAITING_REASON[w])
-    lane_wait = {Req.laneFront, Req.laneRear, Req.sideCheck} & set(waiting)
+    lane_wait = {Req.lanePairs, Req.sideCheck} & set(waiting)
     if lane_wait:
       recent = t - self.lane_why[0] <= LANE_WHY_S
       seen = t - self.lines_seen_t <= LANE_WHY_S               # frames WITH lane lines (an unmarked road sends frames without any)

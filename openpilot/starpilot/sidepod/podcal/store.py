@@ -11,7 +11,7 @@ import zlib
 
 import numpy as np
 
-VERSION = 1
+VERSION = 2                # 2: revision 4 (A1 mini-blocks, fresh-evidence counts); a version-1 record loads as "needs calibration"
 MAX_PODS = 8
 MAX_BYTES = 16384
 _SERIAL = re.compile(r"[A-Za-z0-9_-]{1,64}")
