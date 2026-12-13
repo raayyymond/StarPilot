@@ -18,6 +18,23 @@ class Service:
     self.queue_size = queue_size
 
 
+# SIDEPOD side pods: (frequency[, queue size]). Rates are totals over 2 pods x 2 cameras x 20 Hz. This table cannot express `should_log` or a decimation,
+# so loggerd never writes a pod service to rlog / qlog (comma connect gets stock data only; docs POD_UPLOAD_ISOLATION.md); starpilot/sidepod/podlog
+# records them in its own tree. Queue sizes cover >= 4 s of a stalled reader at worst-case size: lanes 8 kB x 80 Hz BIG, detections 6 kB x 80 Hz and
+# imu ~0.4 kB x 100 Hz MEDIUM, tracks 64 x 0.3 kB x 20 Hz MEDIUM, the rest ~0.4 kB or less SMALL.
+_pod_services: dict[str, tuple] = {
+  "podLinkState": (2.,),
+  "podFrame": (80.,),
+  "podDetections": (80., QueueSize.MEDIUM),
+  "podLanes": (80., QueueSize.BIG),
+  "podImu": (100., QueueSize.MEDIUM),
+  "podEncodeIdx": (80.,),
+  "podTracks": (20., QueueSize.MEDIUM),
+  "podCalibration": (4.,),
+}
+POD_SERVICES = frozenset(_pod_services)
+
+
 _services: dict[str, tuple] = {
   "starpilotNavigation": (True, 1., 1),
   # service: (should_log, frequency, qlog decimation (optional))
@@ -111,18 +128,7 @@ _services: dict[str, tuple] = {
   "wideRoadEncodeData": (False, 20., None, QueueSize.BIG),
   "qNarrowRoadEncodeData": (False, 20., None, QueueSize.BIG),
 
-  # side pods (sidepod); rates are totals over 2 pods x 2 cameras x 20 Hz
-  # UPLOAD ISOLATION: should_log is False and there is no qlog decimation for every "pod*" service, so loggerd never writes them
-  # to rlog / qlog (comma connect gets stock data only); starpilot/sidepod/podlog records them in its own tree. A test enforces it.
-  # queue sizes cover >= 4 s of a stalled reader at worst-case size: lanes 8 kB x 80 Hz (0.65 MB/s) BIG, detections 6 kB x 80 Hz and imu ~0.4 kB x 100 Hz MEDIUM, tracks 64 x 0.3 kB x 20 Hz MEDIUM, the rest ~0.4 kB or less SMALL
-  "podLinkState": (False, 2.),
-  "podFrame": (False, 80.),
-  "podDetections": (False, 80., None, QueueSize.MEDIUM),
-  "podLanes": (False, 80., None, QueueSize.BIG),
-  "podImu": (False, 100., None, QueueSize.MEDIUM),
-  "podEncodeIdx": (False, 80.),
-  "podTracks": (False, 20., None, QueueSize.MEDIUM),
-  "podCalibration": (False, 4.),
+  **{k: (False, v[0], None, *v[1:]) for k, v in _pod_services.items()},  # SIDEPOD: never logged, no qlog decimation: not expressible in this table
 
   # debug
   "uiDebug": (True, 0., 1),
