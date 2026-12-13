@@ -266,7 +266,7 @@ class World:
     v[0] = cur if hw else 0.0
     for k in range(1, n):
       v[k] = v[k - 1] + float(np.clip((target[k] - v[k - 1]) * (8.0 if a_dn[k] > 5 else 0.8), -a_dn[k], amax_up)) * dt
-    v = _smooth(v, int(0.8 * BASE_HZ) if inj.hard_brakes == () else 5)
+    v = _smooth(v, int(0.8 * BASE_HZ) if inj.hard_brakes == () else int(0.25 * BASE_HZ))      # R4c-patch H1: was 5 samples (24 ms): pitch jumped 3.9 deg at every stop
     nrev = int(reverse_s * BASE_HZ)
     if nrev:                                     # reversing out: backwards with a start and a stop, a pause, then the profile
       t_r = self.t[:nrev]
