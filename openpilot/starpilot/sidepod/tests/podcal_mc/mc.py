@@ -271,7 +271,9 @@ def run_clean(c):
   probe = Probe(cal)
   res = ps.drive(scn, {"P0": cal}, step_hook=probe)
   rows = ps.trace(res, "P0", stride=4)
-  return clean_metrics(c, res, cal, probe, rows)
+  out = clean_metrics(c, res, cal, probe, rows)
+  out["nodm"] = bool(c.get("nodm"))                       # the report separates the 20 `nodm` runs from the 120
+  return out
 
 
 def run_imu(c):
