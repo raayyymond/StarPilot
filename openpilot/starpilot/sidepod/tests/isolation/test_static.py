@@ -3,6 +3,7 @@
 T-SVC, T-PARAM, T-PROC, T-IMPORT, T-FLOW, T-GEN, T-BOUNDARY, T-RELEASE, T-SINKHASH.
 """
 import ast
+import os
 import hashlib
 import importlib
 import json
@@ -215,6 +216,43 @@ def test_import_pod_package_uses_neither_the_stock_logger_nor_sentry():
     if hits:
       bad[rel(p)] = hits
   assert not bad, bad
+
+
+# ------------------------------------------------------------------------------------------------------------------- T-RELMARK (re-check 3, 6b)
+def test_release_markers_exist_in_the_isolation_sources():
+  """The strings that device_release/ searches for in the committed binaries are really in the sources that get compiled into them."""
+  from openpilot.starpilot.sidepod.tests.isolation.release_markers import DEVICE_BINARIES
+  assert {e["path"] for e in DEVICE_BINARIES} >= {"system/loggerd/loggerd", "system/loggerd/bootlog"}
+  for entry in DEVICE_BINARIES:
+    text = "".join((OP / s).read_text(errors="replace") for s in entry["sources"])
+    absent = [m for m in entry["markers"] if m not in text]
+    assert not absent, f"{entry['path']}: marker strings {absent} are in none of {entry['sources']}: the device-release check would be blind"
+
+
+def test_the_device_release_group_is_not_in_the_default_suite():
+  r = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", str(Path(__file__).parent / "device_release")],
+                     capture_output=True, text=True, cwd=BASEDIR, env={k: v for k, v in os.environ.items() if k != "SIDEPOD_DEVICE_RELEASE"}, timeout=120)
+  assert "test_device_release.py::" not in r.stdout, "the device release check is collected by default"
+  r = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", str(Path(__file__).parent / "device_release")],
+                     capture_output=True, text=True, cwd=BASEDIR, env={**os.environ, "SIDEPOD_DEVICE_RELEASE": "1"}, timeout=120)
+  assert "test_device_release.py::" in r.stdout, r.stdout[-800:] + r.stderr[-800:]
+
+
+# ------------------------------------------------------------------------------------------------------------------- T-SVCH (re-check 3, 6a)
+def test_svch_generated_services_header_is_not_stale():
+  """`cereal/services.h` is a build product (gitignored; the scons rule `cereal/SConscript` runs `python3 cereal/services.py > services.h`). A header
+  made before the pod services were added to `services.py` has every pod service with should_log true: the C++ loggerd would then record them in
+  rlog / qlog. The default world builds loggerd through scons (which regenerates it), so only this test sees a non-scons build."""
+  header = OP / "cereal" / "services.h"
+  if not header.exists():
+    pytest.skip("cereal/services.h is not built in this tree (scons creates it)")
+  r = subprocess.run([sys.executable, str(OP / "cereal" / "services.py")], capture_output=True, text=True, cwd=BASEDIR, timeout=60,
+                     env={**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [BASEDIR, os.environ.get("PYTHONPATH", "")]))})
+  assert r.returncode == 0, r.stderr[-1500:]
+  have, want = header.read_text(), r.stdout
+  assert have == want, (f"STALE {header}: it differs from the output of `python3 cereal/services.py` (the scons rule's command). Regenerate it: "
+                        f"`python3 cereal/services.py > cereal/services.h` or any scons build that depends on it. Lines only in the file: "
+                        f"{sorted(set(have.splitlines()) - set(want.splitlines()))[:4]}; only in the generator: {sorted(set(want.splitlines()) - set(have.splitlines()))[:4]}")
 
 
 # ------------------------------------------------------------------------------------------------------------- T-PROCTITLE (re-check 3, item 3)

@@ -76,8 +76,10 @@ every merge of upstream into the stock sink files: `python -m openpilot.starpilo
 
 ## W-DIFF, the lane-change scene (measured, pinned by `tests/isolation/test_lane_change_diff.py`)
 
-The real stock `DesireHelper` through the real hook over a scripted lane change (30 m/s, auto lane change, left blinker, 160 frames of 50 ms). Owner
-has not ruled on Q3; nothing was changed, only measured.
+The real stock `DesireHelper` through the real hook over a scripted lane change (30 m/s, auto lane change, left blinker, 160 frames of 50 ms). The owner has
+ruled (2026-12-13): "Its about not adding more uploaded data. Changed paths and other similar changed data is expected." Changed VALUES of stock
+messages are allowed; the test keeps asserting that no field and no message type is added (`test_no_pod_state_adds_a_field_or_a_frame...`, and the
+world's event-type sets).
 
 - Preference off (any pod verdict), preference on with a free zone, an unmeasured calibration, or a stale message: every stock output is
   content-identical to the stock fork's (pod package absent).
@@ -138,7 +140,40 @@ Side effect of the USB cut to remember at D5 and D11: the development ids of the
 device that carries them from `deviceState.usbState` (the stock `get_usb_state` skips it as a pod; the kernel lines of such a device are scrubbed too).
 The production ids and strings of D11 replace them.
 
-Also before shipping: rebuild the tracked device binaries (`loggerd`, `bootlog`, `podlinkd`) from the sources of the commit that carries this file.
+## Before any device test (third check, 2026-12-13)
+
+KNOWN TODAY: the committed aarch64 `system/loggerd/loggerd` and `system/loggerd/bootlog` (built 2026-12-06) contain none of the isolation code
+(no pod log socket routing, no scrub, no initData cut: none of the marker strings of `tests/isolation/release_markers.py`), and the file `prebuilt`
+at the repository root is TRACKED: `launch_chffrplus.sh` runs `build.py` only when `prebuilt` is missing, so a device that checks out this branch
+runs the old binaries and logs pod data into the stock sinks. They cannot be rebuilt on the PC (no aarch64 toolchain). Do this on the device (or a
+host with the aarch64 toolchain), in the checkout of the commit that carries this file:
+
+1. Delete: `rm -f prebuilt` (the flag), the stale products `rm -f openpilot/system/loggerd/loggerd openpilot/system/loggerd/bootlog
+   openpilot/cereal/services.h openpilot/starpilot/sidepod/podlinkd/podlinkd` and the objects under `openpilot/starpilot/sidepod/podlinkd/*.o`.
+   (Do not `git commit` the new binaries or the flag from the device; after any later `git checkout` / update, which restores the committed stale
+   `loggerd`, `bootlog` and `prebuilt`, repeat this step.)
+2. Build: `cd openpilot/system/manager && ./build.py` (scons; regenerates `cereal/services.h` from `services.py`, builds loggerd, bootlog and
+   podlinkd with the isolation code). The manager may also do it at start once `prebuilt` is gone.
+3. Verify, all three must pass:
+   a. `python3 openpilot/cereal/services.py | diff - openpilot/cereal/services.h` prints nothing (also the default test `test_svch_...`);
+   b. `SIDEPOD_DEVICE_RELEASE=1 python3 -m pytest openpilot/starpilot/sidepod/tests/isolation/device_release -q`: every binary carries its markers
+      and the `prebuilt` check passes (on a device without pytest: `strings <binary> | grep -c -e /tmp/podlogmessage -e SIDEPOD_PROC` is non-zero for
+      `loggerd` and `bootlog`, and `strings bootlog | grep -e known_serials -e 'scrub error'` finds both);
+   c. `tests/isolation/` default suite on the device (or the PC) is green, then do the device checks D1 to D16 below.
+Only then connect the device to the real comma connect. The group `device_release/` is not part of the default suite (it fails by design on the
+committed binaries); `SIDEPOD_DEVICE_RELEASE=1` includes it.
+
+## Space budget and podlinkd's grant overshoot (third check, item 7)
+
+podlinkd stops writing video only about 11 s after podlogd stops touching `<pod root>/.grant` (it reads the age once per second and uses a grace
+period), and up to about 29 s if the clock steps back. That code is not part of this work package (`sidepod/podlinkd/**` is another agent's), so
+podlogd reserves the overshoot instead: `OVERSHOOT_BYTES` = 30 s at the largest `linkBudgetKbps` (320000 kbit/s = 40 MB/s): 1.2 GB. It is added to the
+margin above the stock floor (the limit falls to G when `free < stock floor + margin + overshoot`) and to the free space a grant needs
+(`free >= min free + overshoot`), so video still being written after the grant stops cannot take the disk below the stock floor. The tree's own cap
+Q and share G may be exceeded by at most that overshoot until the next retention pass (2 s) deletes the oldest segments.
+
+Also before shipping: rebuild the tracked device binaries (`loggerd`, `bootlog`, `podlinkd`) from the sources of the commit that carries this file
+(see "Before any device test").
 
 ## Open owner questions (the meantime behaviour is implemented, nothing else)
 
