@@ -6,34 +6,10 @@
 
 #include "openpilot/cereal/messaging/messaging.h"
 #include "common/params.h"
+#include "common/pod_isolation.h"  // SIDEPOD
 #include "common/swaglog.h"
 #include "system/loggerd/logger.h"
 #include "system/loggerd/zstd_writer.h"
-
-// SIDEPOD (upload isolation, starpilot/sidepod/podlog/UPLOADS.md): the bootlog goes to comma connect, so journal / launch-log lines
-// that name the side-pod stack are dropped. The words are starpilot/sidepod/podlog/pod_markers.txt, the file python's
-// is_pod_text() uses (run from system/loggerd, like the manager does). If the file cannot be read the text is dropped whole.
-static std::string drop_pod_lines(const std::string &text) {
-  static const std::string kMarkers = "../../starpilot/sidepod/podlog/pod_markers.txt";
-  std::vector<std::string> markers;
-  std::istringstream mf(util::read_file(kMarkers));
-  for (std::string m; std::getline(mf, m);) {
-    std::transform(m.begin(), m.end(), m.begin(), ::tolower);
-    if (!m.empty()) markers.push_back(m);
-  }
-  if (markers.empty()) return "";
-  std::string out;
-  for (size_t pos = 0; pos < text.size();) {  // lines keep their own line ending, so text without a pod word is returned unchanged
-    size_t end = text.find('\n', pos);
-    end = (end == std::string::npos) ? text.size() : end + 1;
-    std::string line = text.substr(pos, end - pos), low = line;
-    std::transform(low.begin(), low.end(), low.begin(), ::tolower);
-    bool pod = std::any_of(markers.begin(), markers.end(), [&](const std::string &m) { return low.find(m) != std::string::npos; });
-    if (!pod) out += line;
-    pos = end;
-  }
-  return out;
-}
 
 static kj::Array<capnp::word> build_boot_log() {
   MessageBuilder msg;
@@ -48,6 +24,7 @@ static kj::Array<capnp::word> build_boot_log() {
   auto lpstore = boot.initPstore().initEntries(pstore_map.size());
   for (auto& kv : pstore_map) {
     auto lentry = lpstore[i];
+    kv.second = pod_isolation::scrub(kv.second);  // SIDEPOD: comma connect gets stock information only
     lentry.setKey(kv.first);
     lentry.setValue(capnp::Data::Reader((const kj::byte*)kv.second.data(), kv.second.size()));
     i++;
@@ -65,11 +42,11 @@ static kj::Array<capnp::word> build_boot_log() {
 
     lentry.setKey(bootlog_commands[j]);
 
-    const std::string result = drop_pod_lines(util::check_output(bootlog_commands[j]));  // SIDEPOD
+    const std::string result = pod_isolation::scrub(util::check_output(bootlog_commands[j]));  // SIDEPOD
     lentry.setValue(capnp::Data::Reader((const kj::byte*)result.data(), result.size()));
   }
 
-  boot.setLaunchLog(drop_pod_lines(util::read_file("/tmp/launch_log")));  // SIDEPOD
+  boot.setLaunchLog(pod_isolation::scrub(util::read_file("/tmp/launch_log")));  // SIDEPOD
   return capnp::messageToFlatArray(msg);
 }
 
