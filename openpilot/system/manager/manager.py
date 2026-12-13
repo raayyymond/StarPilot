@@ -24,7 +24,7 @@ from openpilot.common.swaglog import cloudlog, add_file_handler
 from openpilot.common.version import get_build_metadata
 from openpilot.common.hardware.hw import Paths
 from openpilot.system import sentry
-from openpilot.starpilot.sidepod.podlog.paths import is_pod_text
+from openpilot.common import pod_isolation  # SIDEPOD
 from openpilot.starpilot.state_migration import prepare_manager_start
 from openpilot.starpilot.storage import starpilot_storage_root
 from openpilot.starpilot.software import save_me
@@ -151,6 +151,7 @@ def manager_cleanup() -> None:
   # ensure all are killed
   for p in managed_processes.values():
     p.stop(block=True)
+  pod_isolation.call("manager_stop", None)  # SIDEPOD
 
   cloudlog.info("everything is dead")
 
@@ -207,6 +208,7 @@ def manager_thread(nvme_fallback: NvmeFallback | None = None) -> bool:
     if nvme_fallback is not None:
       nvme_fallback.update(managed_processes, cloudlog)
     ensure_running(managed_processes.values(), started, params=params, CP=sm['carParams'], not_run=ignore)
+    pod_isolation.call("manager_tick", None, started, params)  # SIDEPOD: the pod supervisor, no pod process is known here
     if not started:
       # Stops can be nonblocking. Repeat the cheap unlink offroad to retire late writes.
       clear_bookmark_checkpoint()
@@ -214,11 +216,11 @@ def manager_thread(nvme_fallback: NvmeFallback | None = None) -> bool:
     running = ' '.join("{}{}\u001b[0m".format("\u001b[32m" if p.proc.is_alive() else "\u001b[31m", p.name)
                        for p in managed_processes.values() if p.proc)
     print(running)
-    cloudlog.debug(" ".join(w for w in running.split(" ") if not is_pod_text(w)))
+    cloudlog.debug(running)
 
     # send managerState
     msg = messaging.new_message('managerState', valid=True)
-    msg.managerState.processes = [p.get_process_state_msg() for p in managed_processes.values() if not is_pod_text(p.name)]  # pod stack stays off comma connect
+    msg.managerState.processes = [p.get_process_state_msg() for p in managed_processes.values()]
     pm.send('managerState', msg)
 
     # kick AGNOS power monitoring watchdog

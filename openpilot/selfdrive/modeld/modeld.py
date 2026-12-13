@@ -48,7 +48,7 @@ from openpilot.common.transformations.model import get_warp_matrix
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
 from openpilot.starpilot.lateral.blendful_runtime import BlendfulHost
 from openpilot.starpilot.lateral.lane_change_preferences import LiveLaneChangePolicy
-from openpilot.starpilot.sidepod.blindspot import PodBlindspot
+from openpilot.common import pod_isolation  # SIDEPOD
 from openpilot.starpilot.lateral.auto_lane_change import (
   ClockEpochGuard, auto_evidence, auto_trigger_engaged, paired_clocks_ns, session_policy, steering_capable,
 )
@@ -540,7 +540,6 @@ def main(demo=False):
   sm = SubMaster(["deviceState", "carState", "narrowRoadCameraState", "extrinsicsCalibration", "driverMonitoringState",
                   "carControl", "controlsState", "lateralDelay", "starpilotNavigation", "longitudinalPlan", "podTracks"],
                  ignore_alive=["podTracks"], ignore_avg_freq=["podTracks"], ignore_valid=["podTracks"])  # podTracks: own freshness test
-  pod_blindspot = PodBlindspot(Params())
 
   publish_state = PublishState()
   params = Params()
@@ -788,7 +787,7 @@ def main(demo=False):
                 auto_evidence=auto_ready, engaged=auto_trigger_engaged(sm, runtime_lane_policy,
                   openpilot_longitudinal=bool(CP.openpilotLongitudinalControl), now_mono_ns=mono_now_ns),
                 navigation_turn=signal_turn, route_turn=matching_turn_signal(sm, mono_now_ns, supported=navigation_turn.automatic_turn_enabled),
-                pod_blindspot=pod_blindspot.sample(sm, mono_now_ns))
+                pod_blindspot=pod_isolation.call("blindspot_sample", None, sm, mono_now_ns))  # SIDEPOD
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
 

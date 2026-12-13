@@ -138,15 +138,14 @@ def collect_athena(w: World, res: Result):
 def build(tmp_path_factory, name, **kw) -> Result:
   tmp = tmp_path_factory.mktemp(name)
   shim = None
-  with World(tmp, **kw) as w:
+  res = Result(items={})
+  with World(tmp, live_hook=lambda w: collect_athena(w, res), **kw) as w:
     if kw.get("missing"):
       from openpilot.starpilot.sidepod.tests.isolation.helpers import block_import  # installs the finder in this process too
       shim = block_import
     try:
       w.run()
-      res = Result(items={})
       summarize(w, res)
-      collect_athena(w, res)
       w.athena.update(res.athena)                           # the athenad answers are part of the scanned set
       res.items = scan.scan_set(w.scan_roots(), w.blobs())
       if (Path(w.pod_root)).exists():
@@ -282,7 +281,8 @@ def test_w_fault_a_failing_pod_api_never_reaches_a_stock_process(w_pods):
 def test_w_diff_identifier_sets_do_not_change_with_a_pod(w_pods, w_nopod):
   assert w_pods.param_keys == w_nopod.param_keys, sorted(w_pods.param_keys ^ w_nopod.param_keys)
   assert w_pods.manager_names == w_nopod.manager_names, sorted(w_pods.manager_names ^ w_nopod.manager_names)
-  assert (w_pods.proc_names - w_nopod.proc_names) <= {"fakepod", "stdbuf"}, sorted(w_pods.proc_names - w_nopod.proc_names)
+  extra = {n for n in w_pods.proc_names - w_nopod.proc_names if not re.fullmatch(r"Relay\(\d+\)", n)}      # WSL interop relays of the tool session: noise
+  assert extra <= {"fakepod", "stdbuf"}, sorted(extra)
   stock_usb = lambda r: sorted({(d["vendorId"], d["productId"], d["product"]) for devs in r.usb_states for d in devs})  # noqa: E731
   assert stock_usb(w_pods) == stock_usb(w_nopod)
   strip = lambda names: sorted(re.sub(r"^\d{4}-\d\d-\d\d--\d\d-\d\d-\d\d(-\d+)?", "DATE", n) for n in names)  # noqa: E731

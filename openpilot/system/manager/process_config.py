@@ -12,8 +12,7 @@ from openpilot.starpilot.system.jetlink.process import JetlinkProcess
 from openpilot.starpilot.sentry_mode.preferences import enabled as sentry_enabled
 from openpilot.starpilot.galaxy.camera_request import requested as camera_requested
 from openpilot.starpilot.spot_monitor.preferences import enabled as vasm_enabled
-from openpilot.starpilot.sidepod.preferences import enabled as sidepod_prefs_enabled
-from openpilot.starpilot.sidepod.podlog.paths import pod_log_root
+from openpilot.common import pod_isolation  # SIDEPOD
 from openpilot.starpilot.spot_monitor.inference import DEFAULT_MODEL_PATH
 
 WEBCAM = os.getenv("USE_WEBCAM") is not None
@@ -102,7 +101,7 @@ def starport_enabled(started: bool, params: Params, CP: car.CarParams) -> bool:
   from openpilot.starpilot.system.starport.settings import enabled
 
   # the comma's one USB-C port is a gadget for starport and a host for the side pods: the pods win
-  return COMMA_HARDWARE and platform.system() == "Linux" and not sidepod_prefs_enabled(params) and enabled(params)
+  return COMMA_HARDWARE and platform.system() == "Linux" and not pod_isolation.call("prefs_enabled", False, params) and enabled(params)
 
 
 def spotify_enabled(started: bool, params: Params, CP: car.CarParams) -> bool:
@@ -114,7 +113,7 @@ def spotify_enabled(started: bool, params: Params, CP: car.CarParams) -> bool:
 def jetlink_enabled(started: bool, params: Params, CP: car.CarParams) -> bool:
   if not COMMA_HARDWARE or platform.system() != 'Linux':
     return False
-  if sidepod_prefs_enabled(params):  # same USB-C port as the side pods (host role)
+  if pod_isolation.call("prefs_enabled", False, params):  # SIDEPOD: same USB-C port as the side pods (host role)
     return False
   from openpilot.starpilot.system.jetlink.lifecycle import enabled
 
@@ -136,15 +135,6 @@ def sentry_motion(started: bool, params: Params, CP: car.CarParams) -> bool:
 def vasm_monitor(started: bool, params: Params, CP: car.CarParams) -> bool:
   model_path = os.getenv("STARPILOT_VASM_MODEL_PATH", str(DEFAULT_MODEL_PATH))
   return started and bool(model_path) and os.path.isabs(model_path) and os.path.isfile(model_path) and vasm_enabled(params, development=True)
-
-
-def sidepod_enabled(started: bool, params: Params, CP: car.CarParams) -> bool:
-  # podlinkd also runs offroad: the pods are configured STANDBY there
-  return sidepod_prefs_enabled(params)
-
-
-def sidepod_tracking(started: bool, params: Params, CP: car.CarParams) -> bool:
-  return started and sidepod_prefs_enabled(params)
 
 
 def sensord_run(started: bool, params: Params, CP: car.CarParams) -> bool:
@@ -227,11 +217,6 @@ procs = [
   PythonProcess("map_snapshot_operations", "openpilot.starpilot.maps.operation_owner", only_offroad, enabled=platform.system() == "Linux"),
   NativeProcess("_pandad", "openpilot/selfdrive/pandad", ["./pandad"], always_run, enabled=False),
   PythonProcess("calibrationd", "openpilot.selfdrive.locationd.calibrationd", only_onroad),
-  # upload isolation: podlinkd records pod video into the pod log tree (it follows the `<route>--<n>` directories podlogd mirrors there),
-  # never into loggerd's segment directories
-  NativeProcess("podlinkd", "openpilot/starpilot/sidepod/podlinkd", ["./podlinkd", "--log-root", pod_log_root()], sidepod_enabled),
-  PythonProcess("podlogd", "openpilot.starpilot.sidepod.podlog.podlogd", sidepod_enabled),
-  PythonProcess("podtrackd", "openpilot.starpilot.sidepod.podtrackd", sidepod_tracking, restart_on_exit=True),
   PythonProcess("torqued", "openpilot.selfdrive.locationd.torqued", only_onroad),
   PythonProcess("steerlearnerd", "openpilot.starpilot.flm.offroad_daemon", steering_learning, restart_on_exit=True),
   PythonProcess("controlsd", "openpilot.selfdrive.controls.controlsd", and_(not_joystick, iscar)),

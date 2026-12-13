@@ -34,7 +34,10 @@ from openpilot.starpilot.galaxy.drive_history import DriveHistory, DriveHistoryU
 from openpilot.starpilot.galaxy.drive_stats import DriveStatsOwner
 from openpilot.starpilot.galaxy.recording_media import RecordingMedia, RecordingMediaUnavailable
 from openpilot.starpilot.galaxy.recording_http import camera_video, send_recording
-from openpilot.starpilot.galaxy import sidepod_http
+try:  # SIDEPOD: the pod inspector is optional, Galaxy runs without the pod package
+  from openpilot.starpilot.galaxy import sidepod_http
+except ImportError:
+  sidepod_http = None
 from openpilot.starpilot.galaxy.replay_http import ReplayHTTP, ReplayHTTPError
 from openpilot.starpilot.galaxy.route_inventory import CatalogError
 from openpilot.starpilot.galaxy.segment_summary import SegmentSummary, SegmentSummaryChanged, SegmentSummaryUnavailable
@@ -813,7 +816,7 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
       if path.startswith('/api/replay/'):
         replay_api.get(self, path)
         return
-      if path.startswith(sidepod_http.PREFIX):
+      if sidepod_http is not None and path.startswith(sidepod_http.PREFIX):
         sidepod_http.get(self, path)
         return
       if path.startswith('/api/recordings/route/'):

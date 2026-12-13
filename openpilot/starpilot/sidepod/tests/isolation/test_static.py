@@ -28,6 +28,9 @@ def pod_files(suffixes=SOURCE_SUFFIXES):
           and "vendor" not in p.parts and "native_golden" not in p.parts]
 
 
+GENERATED = {"cereal/services.h"}                              # `python services.py > services.h` at build time
+
+
 def other_files(suffixes=(".py", ".cc", ".h", ".cpp", ".hpp", ".pyx")):
   """Source files outside the pod package, of the stock tree and the fork (no tests, no vendored repos, no web assets)."""
   out = []
@@ -38,6 +41,8 @@ def other_files(suffixes=(".py", ".cc", ".h", ".cpp", ".hpp", ".pyx")):
     if rel.parts[0] == "starpilot" and rel.parts[1:2] == ("sidepod",):
       continue
     if any(part in ("tests", "test", "__pycache__", "node_modules", "web") for part in rel.parts) or rel.name.startswith("test_"):
+      continue
+    if rel.as_posix() in GENERATED or (rel.name.startswith("_") and p.suffix in (".cpp", ".h")):   # build products, not sources
       continue
     out.append(p)
   return out
@@ -218,6 +223,10 @@ def test_import_pod_package_uses_neither_the_stock_logger_nor_sentry():
 # package or the registry must be here: an unlisted file fails, so a new reader is reviewed by whoever adds it.
 POD_AWARE_FILES = {
   "cereal/services.py": ("the pod service table", "service list (never logged)"),
+  "common/hardware/hw.h": ("the pod log socket (C++)", "pod processes' log datagrams"),
+  "system/loggerd/logger.cc": ("is_pod_param", "erases SidePod* keys from the initData of rlog / qlog"),
+  "system/loggerd/bootlog.cc": ("scrub", "pod lines / identity removed from the bootlog text and pstore"),
+  "selfdrive/controls/lib/desire_helper.py": ("pod_blindspot input", "adds a lane-change block only (design Q3)"),
   "common/params_keys.h": ("SidePod* keys", "Params table; DONT_LOG on all"),
   "common/pod_isolation.py": ("the registry", "everything below"),
   "common/hardware/hw.py": ("the pod log socket", "pod processes' log datagrams"),
@@ -231,7 +240,7 @@ POD_AWARE_FILES = {
   "selfdrive/modeld/modeld.py": ("podTracks, pod_isolation.call(blindspot_sample)", "desire helper: lane-change block (design Q3)"),
   "starpilot/galaxy/sidepod_http.py": ("the pod inspector", "local Galaxy only"),
   "starpilot/galaxy/server.py": ("sidepod_http", "local Galaxy only"),
-  "starpilot/analytics/collector.py": ("Params with a settings row", "skips the SidePod prefix (design Q4)"),
+  "starpilot/analytics/settings.py": ("Params with a settings row", "skips the SidePod prefix (design Q4)"),
 }
 FLOW_PATTERN = re.compile(r"sidepod|podlog|pod_isolation|POD_SERVICES|\bpod[A-Z][A-Za-z]+|SidePod|PodBlindspot", re.IGNORECASE)
 FLOW_PATTERN_CASED = re.compile(r"\bpod[A-Z][A-Za-z]+|SidePod|POD_SERVICES|pod_isolation|[Pp]od[Bb]lindspot")

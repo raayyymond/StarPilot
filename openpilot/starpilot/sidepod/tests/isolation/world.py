@@ -62,7 +62,8 @@ class World:
   words: stock log lines that contain pod words (C-BRANCH)."""
 
   def __init__(self, tmp: Path, *, pods: bool, branch: str = "release-stock", origin: str = "github.com/x/stock-fork", block_lane_change: bool = False,
-               missing: bool = False, words: bool = False, duration: float = 3 * SEG_S + 2):
+               missing: bool = False, words: bool = False, duration: float = 3 * SEG_S + 2, live_hook=None):
+    self.live_hook = live_hook
     self.tmp, self.pods, self.branch, self.origin = Path(tmp), pods, branch, origin
     self.block_lane_change, self.missing, self.words, self.duration = block_lane_change, missing, words, duration
     self.procs: list[subprocess.Popen] = []
@@ -103,7 +104,7 @@ class World:
     return False
 
   def popen(self, argv, *, env=None, out=None, **kw) -> subprocess.Popen:
-    e = {**os.environ, **(env or {})}
+    e = {k: v for k, v in {**os.environ, **(env or {})}.items() if k != "PYTEST_CURRENT_TEST"}      # the manager logs its environment: no test path in it
     f = open(out, "wb") if out else subprocess.DEVNULL
     kw.setdefault("cwd", BASEDIR)
     p = subprocess.Popen(argv, env=e, stdout=f, stderr=subprocess.STDOUT, **kw)
@@ -186,19 +187,24 @@ class World:
     self.popen([str(self.bins["loggerd"])], env={"MANAGER_DAEMON": "loggerd"}, out=self.tmp / "loggerd.out", cwd=self.tmp / "loggerd_cwd")  # cached host copy
     self.wait("loggerd route", lambda: Params().get("CurrentRoute"), 120)
     self.wait("swaglog socket", lambda: os.path.exists(Paths.swaglog_ipc()), 30)
-    self.write_apport()
     self.helper("tombstone_driver.py", str(self.tmp / "apport"), '100000', str(self.tmp / "sdk_tombstone.jsonl"))
+    time.sleep(2.0)                                       # tombstoned clears the apport folder at start and ignores what was there before
+    self.write_apport()
     stim = ["--stock"] + (["--pods"] if self.pods else []) + (["--words"] if self.words else [])
     self.helper("stimulus.py", str(self.duration), *stim)
     if self.pods:
       for i, serial in enumerate(SERIALS):
+        # fakepod stands for the pod HARDWARE, which is not a process of the comma: it carries the marker so the sandbox's own procLog (the host's /proc)
+        # does not list it
         self.popen(["stdbuf", "-oL", str(self.fakepod), "--socket", f"{self.tmp}/pod{i}", "--serial", serial, "--truth-file", str(self.tmp / f"truth{i}")],
-                   out=self.tmp / f"fakepod{i}.out", stdin=subprocess.PIPE)
+                   out=self.tmp / f"fakepod{i}.out", stdin=subprocess.PIPE, env={"SIDEPOD_PROC": "1"})
       self.helper("pod_helper.py", str(self.duration), env={"SIDEPOD_PROC": "1"})
     self._crashes()
     time.sleep(self.duration)
     self.wait("apport reports processed", lambda: not list((self.tmp / "apport").glob("*.crash")), 90)
     time.sleep(1.0)
+    if self.live_hook is not None:
+      self.live_hook(self)                                # the publishers are still up: athenad answers are collected now
     self.ps_snapshot = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout
     manager.send_signal(signal.SIGTERM)
     manager.wait(60)
@@ -270,5 +276,7 @@ class World:
     from openpilot.starpilot.sidepod.tests.isolation.scan import to_blob
     out = {"terminal": self.terminal, "launch_log": Path("/tmp/launch_log").read_bytes() if Path("/tmp/launch_log").exists() else b"",
            "sdk": to_blob(self.sdk_records)}
-    out.update({f"athena/{k}": to_blob(v) for k, v in self.athena.items()})
+    # an answer that echoes the path the request itself named (athenad's "failed": [fn]) tells the requester nothing new
+    out.update({f"athena/{k}": to_blob(v).replace(k[len("upload/"):].encode(), b"<requested path>") if k.startswith("upload/") else to_blob(v)
+                for k, v in self.athena.items()})
     return out

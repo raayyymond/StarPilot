@@ -1,5 +1,5 @@
 import sys
 
-from openpilot.starpilot.sidepod.podinspect.cli import main
+from openpilot.starpilot.sidepod.podinspect.cli import entry
 
-sys.exit(main())
+sys.exit(entry())

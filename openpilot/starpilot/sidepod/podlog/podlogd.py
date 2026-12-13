@@ -14,7 +14,8 @@ import shutil
 import time
 
 from openpilot.common.hardware.hw import Paths
-from openpilot.starpilot.sidepod.podlog.paths import inside, is_pod_service, pod_log_root
+from openpilot.common import pod_isolation
+from openpilot.starpilot.sidepod.podlog.paths import inside, pod_log_root
 
 SEGMENT_RE = re.compile(r"(.+)--(0|[1-9][0-9]{0,5})")
 LOG_NAME = "podlog.zst"
@@ -199,24 +200,69 @@ class PodLog:
     self._close_segment()
 
 
+class PodSwaglog:
+  """The pod stack's own swaglog: owns the pod log socket (`Paths.swaglog_ipc()` of a process with the marker) and appends the datagrams to
+  `<pod root>/log/podlog.txt` (rotated once at 4 MB). Never logmessaged, never the stock swaglog directory."""
+  MAX_BYTES = 4_000_000
+
+  def __init__(self, pod_root: str):
+    import socket
+    self.dir = os.path.join(pod_root, "log")
+    os.makedirs(self.dir, exist_ok=True)
+    self.path = os.path.join(self.dir, "podlog.txt")
+    ipc = pod_isolation.pod_log_ipc()
+    if os.path.exists(ipc):
+      os.unlink(ipc)
+    self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    self.sock.bind(ipc)
+    self.sock.setblocking(False)
+    self.file = open(self.path, "ab")
+
+  def drain(self, limit: int = 500):
+    for _ in range(limit):
+      try:
+        data = self.sock.recv(1 << 20)
+      except (BlockingIOError, OSError):
+        break
+      if len(data) > 1:
+        self.file.write(data[1:] + b"\n")
+    self.file.flush()
+    if self.file.tell() > self.MAX_BYTES:
+      self.file.close()
+      os.replace(self.path, self.path + ".1")
+      self.file = open(self.path, "ab")
+
+  def close(self):
+    self.sock.close()
+    self.file.close()
+    try:
+      os.unlink(pod_isolation.pod_log_ipc())
+    except OSError:
+      pass
+
+
 def main():
+  pod_isolation.require_pod_process("podlogd")
   import openpilot.cereal.messaging as messaging
-  from openpilot.cereal.services import SERVICE_LIST
+  from openpilot.cereal.services import POD_SERVICES
   from openpilot.common.params import Params
   params = Params()
 
   def route():
     return "" if params.get_bool("IsOffroad") else params.get("CurrentRoute")
 
-  names = [s for s in SERVICE_LIST if is_pod_service(s)]
+  names = sorted(POD_SERVICES)
   socks = [messaging.sub_sock(s, conflate=False, timeout=0) for s in names]
+  swaglog = PodSwaglog(pod_log_root())
   podlog = PodLog(pod_log_root(), Paths.log_root(), names, route, sockets=socks)
   try:
     while True:
       podlog.step()
+      swaglog.drain()
       time.sleep(0.02)
   finally:
     podlog.close()
+    swaglog.close()
 
 
 if __name__ == "__main__":

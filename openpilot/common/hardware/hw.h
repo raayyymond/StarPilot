@@ -4,6 +4,7 @@
 
 #include "common/hardware/base.h"
 #include "common/util.h"
+#include "common/pod_isolation_gen.h"
 
 #if __COMMA_HARDWARE__
 #include "common/hardware/comma/hardware.h"
@@ -38,6 +39,8 @@ namespace Path {
   }
 
   inline std::string swaglog_ipc() {
+    const char *pod = getenv(pod_isolation_gen::kEnv);  // SIDEPOD: pod processes log to the pod socket (common/pod_isolation.py)
+    if (pod && std::string(pod) == "1") return std::string(pod_isolation_gen::kLogIpcBase) + Path::openpilot_prefix();
     return "/tmp/logmessage" + Path::openpilot_prefix();
   }
 

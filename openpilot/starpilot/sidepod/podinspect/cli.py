@@ -2,6 +2,7 @@ import argparse
 import json
 import sys
 
+from openpilot.common import pod_isolation
 from openpilot.starpilot.sidepod.podinspect import commands as C
 from openpilot.starpilot.sidepod.podinspect.store import POD_ROOT, SCHEMA_VERSION, InspectError
 
@@ -121,6 +122,12 @@ def run(args):
       return {"schema_version": SCHEMA_VERSION, "command": "export"}, C.export_csv_text(select(args.route, root), lim)
     return C.cmd_export(args.route, root, args.limit if args.out else lim, args.out), None
   raise InspectError("bad_command", c)
+
+
+def entry():
+  """The command line (`SIDEPOD_PROC=1 python -m openpilot.starpilot.sidepod.podinspect ...`): like every pod entry point it needs the marker."""
+  pod_isolation.require_pod_process("podinspect")
+  return main()
 
 
 def main(argv=None):

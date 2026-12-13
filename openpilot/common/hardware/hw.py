@@ -3,6 +3,7 @@ import platform
 from pathlib import Path
 
 from openpilot.common.hardware import PC
+from openpilot.common import pod_isolation  # SIDEPOD
 
 DEFAULT_DOWNLOAD_CACHE_ROOT = "/tmp/comma_download_cache"
 
@@ -29,6 +30,8 @@ class Paths:
 
   @staticmethod
   def swaglog_ipc() -> str:
+    if pod_isolation.is_pod_process():  # SIDEPOD: pod processes log to the pod socket, never to logmessaged
+      return pod_isolation.pod_log_ipc()
     return "/tmp/logmessage" + os.environ.get("OPENPILOT_PREFIX", "")
 
   @staticmethod

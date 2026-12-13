@@ -52,6 +52,19 @@ def raise_in_pod_code():
   raise RuntimeError(f"pod fault serial {SERIALS[0]} in /opt/starpilot/sidepod/podtrackd.py")
 
 
+def stock_raise(message):
+  """An exception of a stock daemon: raised from code whose file is outside the pod package."""
+  exec(compile(f"def stock_daemon():\n  raise RuntimeError({message!r})\nstock_daemon()", "/data/openpilot/openpilot/selfdrive/stock_daemon.py", "exec"), {})
+
+
+def without_helper_frames(exc):
+  """The frames of this helper (which lives in the pod package's test tree) are not part of what a stock daemon's traceback holds."""
+  tb = exc.__traceback__
+  while tb is not None and tb.tb_frame.f_code.co_filename == __file__:
+    tb = tb.tb_next
+  return exc.with_traceback(tb)
+
+
 def main():
   kind, record = sys.argv[1:3]
   sentry.sdk = FakeSdk(record)
@@ -59,7 +72,7 @@ def main():
     if kind == "pod":
       raise_in_pod_code()
     elif kind == "stock":
-      raise RuntimeError(f"{STOCK_CANARY}crash")
+      stock_raise(f"{STOCK_CANARY}crash")
     elif kind in ("hook", "hook_fault"):
       from openpilot.common import pod_isolation
       if kind == "hook_fault":
@@ -70,9 +83,9 @@ def main():
         got = pod_isolation.call("blindspot_sample", "DEFAULT", None, 0)
         assert got == "DEFAULT" or kind == "hook", got                              # the declared default, never an exception
       print("HOOK_OK", flush=True)
-      raise RuntimeError(f"{STOCK_CANARY}crash after the hook")
+      stock_raise(f"{STOCK_CANARY}crash after the hook")
   except Exception as exc:
-    sentry.capture_exception(exc)
+    sentry.capture_exception(exc if kind.startswith("pod") else without_helper_frames(exc))
     print("exit 1 after capture", flush=True)
     sys.exit(1)
 
