@@ -87,7 +87,7 @@ def test_a_clock_step_is_flagged_and_published_converted_outside_the_bound_only_
   """A forward step shows in the first one-way message (u = t_tx - t_rx rises above the corridor): no message may be
   outside its bound. A backward step shows only in a SYNC response (d = t2 - t1 falls below the corridor), so messages
   converted in the up to ~one normal SYNC period after the step can be off by the step: that window is documented
-  (POD_LINK_DESIGN 5.3) and bounded here at 150 ms. A step smaller than the corridor is inside the bound by itself."""
+  (POD_LINK_DESIGN 5.3) and bounded here at 150 ms. A step smaller than the corridor is not provable (see below)."""
   b = make_bench()
   pod = b.add_pod("PA", offset_ns=HOUR_NS, delay_us=100, down_delay_us=100, jitter_us=10)
   b.set_prefs(prefs_doc({"PA": "left"}, video="off"))
@@ -102,7 +102,11 @@ def test_a_clock_step_is_flagged_and_published_converted_outside_the_bound_only_
   errs = conversion_errors(b, pod.truth, 0, "podFrame", ("sof", "tx"), n0)
   assert errs
   bad = [x for x in errs if abs(x[1]) > x[2]]
-  if step_ns > 0 or abs(step_ns) < 1_000_000:
+  if abs(step_ns) < 1_000_000:
+    # smaller than the corridor the data cannot show it (design 5.3, test_sync_bound a_step_smaller_than_the_corridor_is_not_provable):
+    # the error stays within the step plus the bound until the old bins age out, which is all that can be promised
+    assert all(abs(e) <= abs(step_ns) + bd for _, e, bd in errs)
+  elif step_ns > 0:
     assert not bad, (step_ns, len(bad), len(errs), bad[:3])
   else:
     assert len(bad) <= 6, (len(bad), bad[:3])                      # at most the messages of one SYNC period
