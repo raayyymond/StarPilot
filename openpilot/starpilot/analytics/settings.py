@@ -6,6 +6,8 @@ import math
 import re
 from collections.abc import Iterable
 
+from openpilot.common import pod_isolation  # SIDEPOD
+
 MAX_SETTINGS = 512
 MAX_BYTES = 128 * 1024
 MAX_FIELDS = 2048
@@ -63,7 +65,7 @@ def _fields(rows: Iterable[tuple[str, object]]) -> dict[str, Scalar]:
   identities = {}
   collisions = set()
   for page, row in rows:
-    if not _eligible(row):
+    if not _eligible(row) or pod_isolation.is_pod_param(row.key):  # SIDEPOD (Q4): pod settings are not sent to the usage-stats service
       continue
     identity = (page, row.key)
     suffix = re.sub(r"[^A-Za-z0-9_]", "_", f"{page}_{row.key}")
