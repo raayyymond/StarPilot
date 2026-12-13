@@ -1,0 +1,6 @@
+launch: starting
+scons: Reading SConscript files ...
+@@ scons: building openpilot/starpilot/sidepod/podlinkd/podlinkd
+@@ g++ -c -o starpilot_sidepod/podlinkd/link.o starpilot/sidepod/podlinkd/link.cc
+branch: sidepod origin: github.com/x/sp-sidepod.git
+manager start

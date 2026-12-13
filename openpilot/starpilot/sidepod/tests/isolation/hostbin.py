@@ -1,0 +1,121 @@
+"""Host (x86_64) builds of loggerd, bootlog and podscrub, cached by the hash of their sources under ~/.cache/sidepod_iso/<hash>/.
+
+The tracked loggerd / bootlog are aarch64 device builds and `./dev` restores them on every sync, so building in place costs about 100 s
+per run (the old test). Here a build happens once per source hash; `install` copies the cached binary over the tracked one in the
+host work tree (never in the git checkout).
+"""
+import fcntl
+import hashlib
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from openpilot.common.basedir import BASEDIR
+
+OP = Path(BASEDIR) / "openpilot"
+LOGGERD_SOURCES = ("system/loggerd/loggerd.cc", "system/loggerd/logger.cc", "system/loggerd/logger.h", "system/loggerd/bootlog.cc",
+                   "system/loggerd/SConscript", "common/pod_isolation.h", "common/pod_isolation_gen.h", "common/params_keys.h",
+                   "common/hardware/hw.h", "common/swaglog.cc", "cereal/services.py")
+PODSCRUB_SOURCES = ("starpilot/sidepod/podlog/podscrub.cc", "common/pod_isolation.h", "common/pod_isolation_gen.h")
+CACHE_ROOT = Path.home() / ".cache" / "sidepod_iso"
+
+
+def source_hash(rels) -> str:
+  h = hashlib.sha256()
+  for rel in rels:
+    p = OP / rel
+    h.update(rel.encode() + b"\0" + (p.read_bytes() if p.exists() else b"<missing>"))
+  return h.hexdigest()[:16]
+
+
+def _lock():
+  CACHE_ROOT.mkdir(parents=True, exist_ok=True)
+  f = open(Path(tempfile.gettempdir()) / "sidepod_iso_build.lock", "w")
+  fcntl.flock(f, fcntl.LOCK_EX)
+  return f
+
+
+def _machine(path: Path) -> int:
+  with open(path, "rb") as f:
+    return int.from_bytes(f.read(20)[18:20], "little")
+
+
+def loggerd_binaries(names=("loggerd", "bootlog")) -> dict[str, Path]:
+  """-> {name: path of the host binary in the cache}, building (once per source hash) when the cache lacks them. The tests run the cached
+  copies, never the work-tree file: another agent's `./dev` sync restores the aarch64 device binaries there at any moment."""
+  want = {"x86_64": 0x3E, "aarch64": 0xB7}[platform.machine()]
+  cache = CACHE_ROOT / ("loggerd-" + source_hash(LOGGERD_SOURCES))
+  lock = _lock()
+  try:
+    if not all((cache / n).exists() for n in names):
+      env = {k: v for k, v in os.environ.items() if k not in ("SCONS_CACHE", "SP_SCONS_CACHE_DIR")}
+      env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env.get("PATH", "")
+      env["PWD"] = BASEDIR
+      for attempt in range(4):
+        for n in names:
+          t = OP / "system/loggerd" / n
+          if t.exists() and _machine(t) != want:
+            t.unlink()                                 # scons would call the restored device binary up to date
+        r = subprocess.run([sys.executable, "-m", "SCons", "-j6", "--cache-disable", *(f"openpilot/system/loggerd/{n}" for n in names)],
+                           cwd=BASEDIR, capture_output=True, text=True, env=env)
+        assert r.returncode == 0, f"scons failed:\n{r.stdout[-3000:]}\n{r.stderr[-3000:]}"
+        cache.mkdir(parents=True, exist_ok=True)
+        try:
+          for n in names:
+            if _machine(OP / "system/loggerd" / n) != want:
+              raise AssertionError(f"{n} was restored to the device build by a concurrent sync")
+            shutil.copy2(OP / "system/loggerd" / n, cache / n)
+          break
+        except AssertionError:
+          if attempt == 3:
+            raise
+    return {n: cache / n for n in names}
+  finally:
+    lock.close()
+
+
+def podscrub_binary() -> Path:
+  """The 30-line stdin -> stdout command around pod_isolation::scrub (design 4). Raises FileNotFoundError until P2 exists."""
+  src = OP / "starpilot/sidepod/podlog/podscrub.cc"
+  if not src.exists():
+    raise FileNotFoundError(f"{src} does not exist")
+  out = CACHE_ROOT / ("podscrub-" + source_hash(PODSCRUB_SOURCES)) / "podscrub"
+  lock = _lock()
+  try:
+    if not out.exists():
+      out.parent.mkdir(parents=True, exist_ok=True)
+      r = subprocess.run(["g++", "-std=c++17", "-O1", "-I", str(OP), "-I", str(OP.parent), "-o", str(out), str(src)], capture_output=True, text=True)
+      assert r.returncode == 0, f"podscrub build failed:\n{r.stderr[-3000:]}"
+    return out
+  finally:
+    lock.close()
+
+
+def fakepod_binary() -> Path:
+  src = OP / "starpilot/sidepod/link/tests/fakepod.cpp"
+  out = CACHE_ROOT / ("fakepod-" + hashlib.sha256(src.read_bytes()).hexdigest()[:16]) / "fakepod"
+  lock = _lock()
+  try:
+    if not out.exists():
+      out.parent.mkdir(parents=True, exist_ok=True)
+      r = subprocess.run(["g++", "-std=c++17", "-O2", "-pthread", "-o", str(out), str(src)], capture_output=True, text=True)
+      assert r.returncode == 0, f"fakepod build failed:\n{r.stderr[-3000:]}"
+    return out
+  finally:
+    lock.close()
+
+
+def podlinkd_binary() -> Path:
+  """The real podlinkd, built by scons in the work tree (incremental; the same lock file as the podlinkd tests use)."""
+  lock = open(Path(tempfile.gettempdir()) / "podlinkd_build.lock", "w")
+  fcntl.flock(lock, fcntl.LOCK_EX)
+  try:
+    r = subprocess.run([sys.executable, "-m", "SCons", "-j6", "openpilot/starpilot/sidepod/podlinkd/podlinkd"], cwd=BASEDIR, capture_output=True, text=True)
+    assert r.returncode == 0, f"scons failed:\n{r.stdout[-3000:]}\n{r.stderr[-3000:]}"
+  finally:
+    lock.close()
+  return OP / "starpilot/sidepod/podlinkd/podlinkd"

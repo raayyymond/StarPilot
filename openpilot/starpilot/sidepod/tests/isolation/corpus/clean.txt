@@ -1,0 +1,9 @@
+[    1.000000] comma systemd[1]: Started comma.service.
+[    2.000000] usb 1-1: New USB device found, idVendor=2109, idProduct=2817, bcdDevice= 6.b3
+[    2.000100] usb 1-1: Product: USB2.0 Hub
+[    2.100000] usb 1-1.3: New USB device found, idVendor=bbaa, idProduct=ddcc, bcdDevice= 2.01
+[    2.100100] usb 1-1.3: SerialNumber: 4a0036000c51303136383232
+[    3.000000] comma manager[812]: branch sidepod commit abcdef0 origin github.com/x/sp-sidepod.git
+[    3.000100] comma manager[812]: starting loggerd
+no trailing newline on the last line
+last line without newline

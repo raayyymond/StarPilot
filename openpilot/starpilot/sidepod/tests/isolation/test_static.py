@@ -1,0 +1,304 @@
+"""Static, table-driven tests of the upload-isolation proof (design 8.1): milliseconds, and they make new things fail by default.
+
+T-SVC, T-PARAM, T-PROC, T-IMPORT, T-FLOW, T-GEN, T-BOUNDARY, T-RELEASE, T-SINKHASH.
+"""
+import ast
+import hashlib
+import importlib
+import json
+import re
+import subprocess
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+from openpilot.common.basedir import BASEDIR
+from openpilot.starpilot.sidepod.tests.isolation.tokens import FORBIDDEN
+
+OP = Path(BASEDIR) / "openpilot"
+POD = OP / "starpilot" / "sidepod"
+SOURCE_SUFFIXES = (".py", ".cc", ".h", ".cpp", ".hpp", ".pyx")
+
+
+def pod_files(suffixes=SOURCE_SUFFIXES):
+  """Every source file of the pod package that is product code (not tests, not generated, not build output)."""
+  return [p for p in POD.rglob("*") if p.suffix in suffixes and "tests" not in p.parts and "__pycache__" not in p.parts
+          and "vendor" not in p.parts and "native_golden" not in p.parts]
+
+
+def other_files(suffixes=(".py", ".cc", ".h", ".cpp", ".hpp", ".pyx")):
+  """Source files outside the pod package, of the stock tree and the fork (no tests, no vendored repos, no web assets)."""
+  out = []
+  for p in OP.rglob("*"):
+    if p.suffix not in suffixes or not p.is_file():
+      continue
+    rel = p.relative_to(OP)
+    if rel.parts[0] == "starpilot" and rel.parts[1:2] == ("sidepod",):
+      continue
+    if any(part in ("tests", "test", "__pycache__", "node_modules", "web") for part in rel.parts) or rel.name.startswith("test_"):
+      continue
+    out.append(p)
+  return out
+
+
+def rel(p: Path) -> str:
+  return str(p.relative_to(OP))
+
+
+def registry():
+  return importlib.import_module("openpilot.common.pod_isolation")
+
+
+# ------------------------------------------------------------------------------------------------------------------- T-SVC
+def test_svc_pod_services_are_never_logged():
+  from openpilot.cereal.services import POD_SERVICES, SERVICE_LIST
+  assert POD_SERVICES and POD_SERVICES <= set(SERVICE_LIST)
+  for name in POD_SERVICES:
+    assert not SERVICE_LIST[name].should_log and SERVICE_LIST[name].decimation is None, f"{name} would reach rlog / qlog"
+
+
+def published_services() -> dict[str, set[str]]:
+  """{service: {files}} that pod code publishes: PubMaster([...]) / pub_sock(...) / new_message(...) in Python, PubMaster({...}) in C++."""
+  found: dict[str, set[str]] = {}
+  for p in pod_files():
+    text = p.read_text(errors="replace")
+    names: set[str] = set()
+    if p.suffix == ".py":
+      for node in ast.walk(ast.parse(text)):
+        if isinstance(node, ast.Call):
+          fn = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+          if fn in ("PubMaster", "pub_sock", "new_message") and node.args:
+            for sub in ast.walk(node.args[0]):
+              if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                names.add(sub.value)
+    else:
+      for m in re.finditer(r"PubMaster\s*\(\s*\{([^}]*)\}", text):
+        names |= set(re.findall(r'"(\w+)"', m.group(1)))
+    for n in names:
+      if re.fullmatch(r"[a-z][A-Za-z0-9]*", n) and n not in ("pods",):
+        found.setdefault(n, set()).add(rel(p))
+  return found
+
+
+def test_svc_pod_code_publishes_only_registered_services():
+  from openpilot.cereal.services import POD_SERVICES, SERVICE_LIST
+  pubs = {n: f for n, f in published_services().items() if n in SERVICE_LIST or n.startswith("pod")}
+  assert pubs, "found no publisher: the scan is broken"
+  rogue = {n: sorted(f) for n, f in pubs.items() if n not in POD_SERVICES}
+  assert not rogue, f"pod code publishes services outside POD_SERVICES: {rogue}"
+
+
+# ----------------------------------------------------------------------------------------------------------------- T-PARAM
+PARAM_METHODS = {"get", "put", "get_bool", "put_bool", "remove", "get_int", "put_int", "get_float", "put_nonblocking", "put_bool_nonblocking",
+                 "check_key", "get_default_value", "get_key_type", "get_key_flag"}
+STOCK_KEYS_POD_MAY_READ = {"IsOffroad", "CurrentRoute", "IsMetric", "DongleId"}
+
+
+def param_keys_in(p: Path) -> set[str]:
+  text = p.read_text(errors="replace")
+  keys: set[str] = set()
+  if p.suffix == ".py":
+    for node in ast.walk(ast.parse(text)):
+      if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in PARAM_METHODS and node.args:
+        a = node.args[0]
+        if isinstance(a, ast.Constant) and isinstance(a.value, str) and re.fullmatch(r"[A-Z][A-Za-z0-9]+", a.value):
+          keys.add(a.value)
+  else:
+    keys |= set(re.findall(r'(?:params|Params\(\))\s*[.>-]+\s*\w+\(\s*"([A-Z][A-Za-z0-9]+)"', text))
+  return keys
+
+
+def test_param_pod_code_uses_only_prefixed_keys():
+  used = {k: rel(p) for p in pod_files() for k in param_keys_in(p)}
+  bad = {k: f for k, f in used.items() if not (k.startswith("SidePod") or k in STOCK_KEYS_POD_MAY_READ)}
+  assert not bad, f"pod code uses Params keys without the SidePod prefix: {bad}"
+  assert any(k.startswith("SidePod") for k in used), "found no pod key: the scan is broken"
+
+
+def test_param_every_pod_key_is_dont_log():
+  text = (OP / "common" / "params_keys.h").read_text()
+  entries = re.findall(r'\{"(SidePod\w*)",\s*\{([^}]*)\}', text)
+  assert len(entries) >= 5, entries
+  assert [k for k, flags in entries if "DONT_LOG" not in flags] == []
+
+
+def test_param_registry_agrees_with_the_key_table():
+  iso = registry()
+  keys = re.findall(r'\{"(\w+)",\s*\{', (OP / "common" / "params_keys.h").read_text())
+  assert all(iso.is_pod_param(k) == k.startswith("SidePod") for k in keys)
+  assert not iso.is_pod_param("sidepodlike") and not iso.is_pod_param("IsOffroad")
+
+
+# ------------------------------------------------------------------------------------------------------------------ T-PROC
+def test_proc_exe_names_equal_the_native_entries_of_the_supervisor():
+  from openpilot.starpilot.sidepod import supervisor
+  native = {p.cmdline[0].removeprefix("./") for p in supervisor.table() if hasattr(p, "cmdline")}
+  assert set(registry().POD_EXE_NAMES) == native
+
+
+def test_proc_process_config_has_no_pod_process():
+  text = (OP / "system/manager/process_config.py").read_text()
+  tree = ast.parse(text)
+  for node in ast.walk(tree):
+    if isinstance(node, ast.Call) and getattr(node.func, "id", "") in ("PythonProcess", "NativeProcess"):
+      dump = ast.dump(node)
+      assert "sidepod" not in dump.lower() and "pod_log_root" not in dump, f"pod process in process_config.py: line {node.lineno}"
+  assert "podlogd" not in text and "podlinkd" not in text and "podtrackd" not in text
+
+
+ENTRY_POINTS = ("starpilot/sidepod/podlog/podlogd.py", "starpilot/sidepod/supervisor.py", "starpilot/sidepod/podinspect/cli.py",
+                "starpilot/sidepod/entry_podtrackd.py")
+
+
+@pytest.mark.parametrize("entry", ENTRY_POINTS)
+def test_proc_every_python_entry_point_checks_the_marker(entry):
+  text = (OP / entry).read_text()
+  assert re.search(r"(pod_isolation\.)?require_pod_process\(", text), f"{entry} starts without checking SIDEPOD_PROC"
+
+
+@pytest.mark.xfail(strict=True, reason="needs the podlinkd patch (podlinkd/** belongs to another agent): see the report, section podlinkd patch")
+def test_proc_podlinkd_main_checks_the_marker():
+  assert "SIDEPOD_PROC" in (POD / "podlinkd" / "main.cc").read_text()
+
+
+# ---------------------------------------------------------------------------------------------------------------- T-IMPORT
+IMPORT_EXEMPT = {"starpilot/galaxy/sidepod_http.py"}    # the pod's own local web UI (fork file, not a stock process); loaded lazily by server.py
+
+
+def imports_of(p: Path) -> set[str]:
+  out = set()
+  for node in ast.walk(ast.parse(p.read_text(errors="replace"))):
+    if isinstance(node, ast.Import):
+      out |= {a.name for a in node.names}
+    elif isinstance(node, ast.ImportFrom) and node.module:
+      out.add(node.module)
+      out |= {f"{node.module}.{a.name}" for a in node.names}
+  return out
+
+
+def test_import_no_file_outside_the_pod_package_imports_it():
+  bad = {}
+  for p in other_files((".py",)):
+    if rel(p) in IMPORT_EXEMPT or rel(p).startswith(("tools/", "scripts/")):
+      continue
+    hits = sorted(m for m in imports_of(p) if m.startswith("openpilot.starpilot.sidepod") and not m.startswith("openpilot.starpilot.sidepod.tests"))
+    if hits:
+      bad[rel(p)] = hits
+  assert not bad, f"stock / fork files import the pod package directly (use pod_isolation.call): {bad}"
+
+
+def test_import_registry_is_standard_library_only():
+  allowed = set(sys.stdlib_module_names)
+  p = OP / "common" / "pod_isolation.py"
+  assert p.exists(), "common/pod_isolation.py does not exist"
+  bad = {m for m in imports_of(p) if m.split(".")[0] not in allowed}
+  assert not bad, bad
+
+
+def test_import_pod_package_uses_neither_the_stock_logger_nor_sentry():
+  bad = {}
+  for p in pod_files((".py",)):
+    if rel(p) == "starpilot/sidepod/podlog/log.py":
+      continue
+    hits = sorted(m for m in imports_of(p) if m.startswith(("openpilot.common.swaglog", "openpilot.system.sentry")))
+    if hits:
+      bad[rel(p)] = hits
+  assert not bad, bad
+
+
+# ------------------------------------------------------------------------------------------------------------------ T-FLOW
+# file -> (what it reads or names, where the result goes). A file outside the pod package that names a pod service, a `SidePod` key, the pod
+# package or the registry must be here: an unlisted file fails, so a new reader is reviewed by whoever adds it.
+POD_AWARE_FILES = {
+  "cereal/services.py": ("the pod service table", "service list (never logged)"),
+  "common/params_keys.h": ("SidePod* keys", "Params table; DONT_LOG on all"),
+  "common/pod_isolation.py": ("the registry", "everything below"),
+  "common/hardware/hw.py": ("the pod log socket", "pod processes' log datagrams"),
+  "common/hardware/usb.py": ("USB identity", "drops the pod entry from usbState"),
+  "system/manager/manager.py": ("pod_isolation.call(manager_tick / manager_stop)", "starts or stops the pod supervisor; nothing logged"),
+  "system/manager/process_config.py": ("pod_isolation.call(prefs_enabled)", "starportd / jetlink exclusion: the hub port is the pods'"),
+  "system/proclogd.py": ("process identity", "drops pod rows from procLog"),
+  "system/athena/athenad.py": ("POD_SERVICES", "getMessage validator excludes them"),
+  "system/tombstoned.py": ("pod_isolation.take_tombstone", "moves a pod crash report to the pod tree"),
+  "system/sentry.py": ("pod_isolation.take_exception", "moves a pod exception to the pod tree"),
+  "selfdrive/modeld/modeld.py": ("podTracks, pod_isolation.call(blindspot_sample)", "desire helper: lane-change block (design Q3)"),
+  "starpilot/galaxy/sidepod_http.py": ("the pod inspector", "local Galaxy only"),
+  "starpilot/galaxy/server.py": ("sidepod_http", "local Galaxy only"),
+  "starpilot/analytics/collector.py": ("Params with a settings row", "skips the SidePod prefix (design Q4)"),
+}
+FLOW_PATTERN = re.compile(r"sidepod|podlog|pod_isolation|POD_SERVICES|\bpod[A-Z][A-Za-z]+|SidePod|PodBlindspot", re.IGNORECASE)
+FLOW_PATTERN_CASED = re.compile(r"\bpod[A-Z][A-Za-z]+|SidePod|POD_SERVICES|pod_isolation|[Pp]od[Bb]lindspot")
+
+
+def test_flow_pod_aware_files_are_reviewed():
+  found = {}
+  for p in other_files():
+    text = p.read_text(errors="replace")
+    if FLOW_PATTERN.search(text) and (FLOW_PATTERN_CASED.search(text) or re.search(r"sidepod|podlog", text)):
+      found[rel(p)] = FLOW_PATTERN.search(text).group(0)
+  # pod_isolation.h / _gen.h / podscrub live beside the registry; the tables are the registry's C++ half
+  unlisted = {f: w for f, w in found.items() if f not in POD_AWARE_FILES and not f.startswith("common/pod_isolation")}
+  assert not unlisted, f"files that name pod things but are not in POD_AWARE_FILES (review them, then list them): {unlisted}"
+
+
+# ------------------------------------------------------------------------------------------------------------------- T-GEN
+def test_gen_header_equals_the_registry():
+  out = subprocess.run([sys.executable, str(OP / "common/pod_isolation.py"), "--emit-header"], capture_output=True, text=True, check=True).stdout
+  assert out == (OP / "common/pod_isolation_gen.h").read_text()
+
+
+# ------------------------------------------------------------------------------------------------------------------ T-BOUNDARY
+def test_boundary_call_returns_the_default_on_every_failure(monkeypatch):
+  iso = registry()
+  name = "openpilot.starpilot.sidepod.stock_api"
+  monkeypatch.delitem(sys.modules, name, raising=False)
+  # the API module is missing
+  monkeypatch.setattr(importlib, "import_module", lambda n, *a, **k: (_ for _ in ()).throw(ModuleNotFoundError(n)) if n == name else None)
+  assert iso.call("anything", "D", 1) == "D"
+  # it raises at import
+  monkeypatch.setattr(importlib, "import_module", lambda n, *a, **k: (_ for _ in ()).throw(RuntimeError("boom at import")) if n == name else None)
+  assert iso.call("anything", "D", 1) == "D"
+  # a function raises
+  broken = types.ModuleType(name)
+  broken.f = lambda *a: (_ for _ in ()).throw(ValueError("pod bug"))
+  monkeypatch.setattr(importlib, "import_module", lambda n, *a, **k: broken if n == name else None)
+  assert iso.call("f", "D") == "D"
+  # a missing function, and a working one
+  assert iso.call("nothere", "D") == "D"
+  broken.g = lambda x: x + 1
+  assert iso.call("g", "D", 41) == 42
+
+
+def test_boundary_stock_api_maps_no_pod_native_library():
+  code = ("import openpilot.starpilot.sidepod.stock_api\nprint(''.join(open('/proc/self/maps')))")
+  out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, cwd=BASEDIR).stdout
+  assert "starpilot/sidepod" not in out.replace("starpilot/sidepod/__pycache__", "") or ".so" not in "".join(
+    ln for ln in out.splitlines() if "starpilot/sidepod" in ln)
+
+
+# ------------------------------------------------------------------------------------------------------------------ T-RELEASE
+def test_release_build_metadata_names_no_registry_identifier():
+  from openpilot.common.version import get_build_metadata
+  meta = get_build_metadata()
+  text = f"{meta.channel} {meta.openpilot.git_origin}".lower()
+  idents = [t for t, cs in FORBIDDEN if not cs and t not in ("/podlog", "pod_index") and re.fullmatch(r"[a-z0-9._:/=-]+", t.lower())]
+  assert [t for t in idents if t.lower() in text] == []
+
+
+# ---------------------------------------------------------------------------------------------------------------- T-SINKHASH
+SINK_FILES = ("system/logmessaged.py", "system/manager/manager.py", "system/manager/process_config.py", "system/proclogd.py",
+              "system/athena/athenad.py", "system/loggerd/bootlog.cc", "system/loggerd/logger.cc", "common/hardware/usb.py",
+              "common/hardware/hw.py", "common/hardware/hw.h", "common/swaglog.py", "common/swaglog.cc", "system/tombstoned.py",
+              "system/sentry.py", "cereal/services.py", "selfdrive/modeld/modeld.py", "system/loggerd/uploader.py", "system/loggerd/loggerd.cc",
+              "system/hardware/hardwared.py", "system/loggerd/deleter.py")
+
+
+def test_sinkhash_stock_sink_files_equal_the_gate_record():
+  record = Path(__file__).with_name("sink_hashes.json")
+  assert record.exists(), "sink_hashes.json is written by the mutation gate (mutations.py)"
+  want = json.loads(record.read_text())
+  have = {f: hashlib.sha256((OP / f).read_bytes()).hexdigest() for f in SINK_FILES}
+  changed = sorted(f for f in have if want.get(f) != have[f])
+  assert not changed, f"stock sink files changed since the mutation gate ran: rerun `python -m ...isolation.mutations`: {changed}"

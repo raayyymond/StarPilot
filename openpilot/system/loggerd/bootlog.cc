@@ -41,7 +41,7 @@ static kj::Array<capnp::word> build_boot_log() {
 
   boot.setWallTimeNanos(nanos_since_epoch());
 
-  std::string pstore = "/sys/fs/pstore";
+  std::string pstore = util::getenv("PSTORE_PATH", "/sys/fs/pstore");  // SIDEPOD: overridable so the real binary can be tested
   std::map<std::string, std::string> pstore_map = util::read_files_in_dir(pstore);
 
   int i = 0;

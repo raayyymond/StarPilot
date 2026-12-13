@@ -1,0 +1,274 @@
+"""The world of the upload-isolation proof (design 8.3): a sandbox in which the real sinks run, with and without a pod attached.
+
+Real, as processes with the real code: the manager main loop (`manager_thread`; heavy stock processes are in BLOCK), logmessaged, loggerd
+(host build, cached), proclogd, tombstoned.main (apport directory in the sandbox), `sentry.capture_exception` with a recording fake in place
+of the SDK, the bootlog binary (journalctl shim, PSTORE_PATH), `get_usb_state` / `set_usb_state` over a fake sysfs tree, Params, the
+uploader's `list_upload_files` and every athenad method. Pod side: the pod supervisor started by the manager's hook with the real podlinkd,
+podlogd and podtrackd against two fakepods; a stand-in pod process (SIDEPOD_PROC=1) that logs at every level and prints; a publisher of the
+pod service no daemon publishes. Stock side: STOCKCANARY_* in every stock channel.
+"""
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from openpilot.common.basedir import BASEDIR
+from openpilot.common.hardware.hw import Paths
+from openpilot.common.params import Params
+from openpilot.common.prefix import OpenpilotPrefix
+from openpilot.starpilot.sidepod.tests.isolation import hostbin
+from openpilot.starpilot.sidepod.tests.isolation.tokens import SERIALS, STOCK_CANARY, USB_PRODUCT, USB_VENDOR, VALUE_MARK
+
+HELPERS = Path(__file__).parent / "helpers"
+SEG_S = 2
+POD_KEYS = ("SidePodPreferences", "SidePodCalibration", "SidePodCalibrationReset", "SidePodMountOverride", "SidePodImuOnlyZones")
+KEEP = ("logmessaged", "proclogd")                       # stock processes the manager really runs; everything else is in BLOCK (loggerd: see run())
+
+USB_TREE = {                                             # name: (vendor, product, manufacturer, product string, serial, is pod)
+  "1-1": (0x2109, 0x2817, "VIA Labs, Inc.", "USB2.0 Hub", "", False),
+  "1-1.2": (USB_VENDOR, USB_PRODUCT, "pppilot", "pppilot side pod", SERIALS[0], True),
+  "1-1.3": (USB_VENDOR, USB_PRODUCT, "pppilot", "pppilot side pod", SERIALS[1], True),
+  "1-1.4": (0xBBAA, 0xDDCC, "comma.ai", "panda", "4a0036000c51303136383232", False),
+  "1-1.5": (0xADD1, 0x0001, "comma.ai", "STOCKCANARY_usb", "", False),     # a chestnut (stock USB device)
+}
+
+APPORT = """ProblemType: Crash
+Architecture: arm64
+Date: Sun Dec 13 01:00:00 2026
+ExecutablePath: {exe}
+ProcCmdline: {cmd}
+ProcMaps: {maps}
+Signal: 11
+CoreDump: base64
+ H4sIAAAAAAAA/wMAAAAAAAAAAAA=
+"""
+APPORT_REPORTS = {                                       # file name -> (exe, cmdline, maps, is pod)
+  "_data_openpilot_openpilot_starpilot_sidepod_podlinkd_podlinkd.1000.crash":
+    ("/data/openpilot/openpilot/starpilot/sidepod/podlinkd/podlinkd", "./podlinkd --log-root /data/media/0/podlog",
+     "aaaad0000000-aaaad0040000 r-xp /data/openpilot/openpilot/starpilot/sidepod/podlinkd/podlinkd", True),
+  "_usr_bin_python3.12.1000.crash":
+    ("/usr/bin/python3.12", "python3 -m openpilot.starpilot.sidepod.podtrackd", "ffff00000000-ffff00100000 r-xp /usr/bin/python3.12", True),
+  "_data_openpilot_openpilot_system_loggerd_loggerd.1000.crash":
+    ("/data/openpilot/openpilot/system/loggerd/loggerd", f"./loggerd {STOCK_CANARY}tombstone",
+     "aaaad0000000-aaaad0040000 r-xp /data/openpilot/openpilot/system/loggerd/loggerd", False),
+}
+
+
+class World:
+  """pods: a pod is attached and the pod stack is configured; branch / origin: the build identity; missing: the pod package cannot be imported;
+  words: stock log lines that contain pod words (C-BRANCH)."""
+
+  def __init__(self, tmp: Path, *, pods: bool, branch: str = "release-stock", origin: str = "github.com/x/stock-fork", block_lane_change: bool = False,
+               missing: bool = False, words: bool = False, duration: float = 3 * SEG_S + 2):
+    self.tmp, self.pods, self.branch, self.origin = Path(tmp), pods, branch, origin
+    self.block_lane_change, self.missing, self.words, self.duration = block_lane_change, missing, words, duration
+    self.procs: list[subprocess.Popen] = []
+    self.terminal = b""
+    self.sdk_records: dict[str, str] = {}
+    self.athena: dict[str, object] = {}
+    self.tombstone_expected = 0
+    self.ps_snapshot = ""
+
+  # ------------------------------------------------------------------------------------------------------------ environment
+  def __enter__(self):
+    self.prefix = OpenpilotPrefix()
+    self.prefix.__enter__()
+    self.saved_env = dict(os.environ)
+    os.environ["PARAMS_ROOT"] = str(self.tmp / "params")
+    os.environ["LOG_ROOT"] = str(self.tmp / "realdata")
+    os.environ["LOGGERD_SEGMENT_LENGTH"] = str(SEG_S)
+    os.environ["GIT_BRANCH"], os.environ["GIT_ORIGIN"] = self.branch, self.origin
+    os.environ["LOGPRINT"] = "debug"
+    os.environ.pop("LOGGERD_TEST", None)
+    if self.pods:
+      os.environ["SIDEPOD_LINK_TRANSPORT"] = ",".join(f"unix:{self.tmp}/pod{i}" for i in range(2))     # test hook of the supervisor (no pod on a PC)
+    if self.missing:
+      shim = self.tmp / "shim"
+      shim.mkdir(exist_ok=True)
+      (shim / "sitecustomize.py").write_text((HELPERS / "block_import.py").read_text())
+      os.environ["PYTHONPATH"] = f"{shim}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
+    for d in ("params", "realdata", "sysfs", "apport"):
+      (self.tmp / d).mkdir(parents=True, exist_ok=True)
+    self.log_root, self.pod_root = Paths.log_root(), str(Path(Paths.comma_home()) / "media" / "0" / "podlog")
+    return self
+
+  def __exit__(self, *exc):
+    self.stop_all()
+    os.environ.clear()
+    os.environ.update(self.saved_env)
+    self.prefix.__exit__(*exc)
+    return False
+
+  def popen(self, argv, *, env=None, out=None, **kw) -> subprocess.Popen:
+    e = {**os.environ, **(env or {})}
+    f = open(out, "wb") if out else subprocess.DEVNULL
+    kw.setdefault("cwd", BASEDIR)
+    p = subprocess.Popen(argv, env=e, stdout=f, stderr=subprocess.STDOUT, **kw)
+    self.procs.append(p)
+    return p
+
+  def helper(self, name, *args, env=None, out=None):
+    return self.popen([sys.executable, str(HELPERS / name), *args], env=env, out=out or (self.tmp / f"{name}.out"))
+
+  def stop_all(self):
+    for p in reversed(self.procs):
+      if p.poll() is None:
+        p.send_signal(signal.SIGTERM)
+    for p in self.procs:
+      try:
+        p.wait(20)
+      except subprocess.TimeoutExpired:
+        p.kill()
+    self.procs = []
+
+  # --------------------------------------------------------------------------------------------------------------- sandbox
+  def make_sysfs(self):
+    for name, (vid, pid, mfr, product, serial, is_pod) in USB_TREE.items():
+      if is_pod and not self.pods:
+        continue
+      d = self.tmp / "sysfs" / name
+      d.mkdir(parents=True, exist_ok=True)
+      for fn, val in (("idVendor", f"{vid:04x}"), ("idProduct", f"{pid:04x}"), ("manufacturer", mfr), ("product", product), ("serial", serial),
+                      ("busnum", "1"), ("devnum", str(len(list((self.tmp / 'sysfs').iterdir())))), ("speed", "480")):
+        (d / fn).write_text(val + "\n")
+
+  def make_params(self):
+    p = Params()
+    p.put("GitBranch", self.branch)
+    p.put("GitRemote", self.origin)
+    p.put("GitCommit", "0123456789abcdef0123456789abcdef01234567")
+    p.put("GitCommitDate", f"{STOCK_CANARY}param")             # a stock Param value in initData
+    p.put("DongleId", "0000000000000000")
+    if self.pods:
+      prefs = {"version": 1, "enabled": True, "mode": "active", "video": "record", "codec": "h265", "ml": True, "imu": True,
+               "linkBudgetKbps": 120000, "blockLaneChange": self.block_lane_change, "asymmetryNs": 0,
+               "pods": {SERIALS[0]: {"side": "left", "calibration": None}, SERIALS[1]: {"side": "right", "calibration": None}}}
+      p.put("SidePodPreferences", prefs)
+      p.put("SidePodCalibration", (VALUE_MARK + "SidePodCalibration").encode())
+      p.put("SidePodCalibrationReset", VALUE_MARK + "SidePodCalibrationReset")
+      p.put("SidePodMountOverride", {"note": VALUE_MARK + "SidePodMountOverride"})
+      p.put_bool("SidePodImuOnlyZones", True)
+
+  def write_apport(self):
+    for fn, (exe, cmd, maps, is_pod) in APPORT_REPORTS.items():
+      if is_pod and not self.pods:
+        continue
+      path = self.tmp / "apport" / fn
+      path.write_text(APPORT.format(exe=exe, cmd=cmd, maps=maps))
+      path.chmod(0o640)
+      self.tombstone_expected += 1
+
+  # -------------------------------------------------------------------------------------------------------------------- run
+  def wait(self, what, fn, timeout):
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout:
+      if fn():
+        return
+      time.sleep(0.1)
+    raise AssertionError(f"timeout waiting for {what}")
+
+  def run(self):
+    names = self._manager_process_names()
+    env = {"BLOCK": ",".join(n for n in names if n not in KEEP), "PARAMS_ROOT": os.environ["PARAMS_ROOT"]}
+    self.bins = hostbin.loggerd_binaries(("loggerd", "bootlog"))
+    if self.pods:
+      self._build_pod_binaries()
+    self.make_params()
+    self.make_sysfs()
+    started, stop = self.tmp / "started", self.tmp / "stop"
+    started.write_text("1")
+    self.helper("devicestate_pub.py", str(self.tmp / "sysfs"), str(started), str(stop))
+    manager = self.popen([sys.executable, str(HELPERS / "manager_driver.py")], env=env, out=self.tmp / "terminal.out")
+    (self.tmp / "loggerd_cwd").mkdir(exist_ok=True)
+    self.popen([str(self.bins["loggerd"])], env={"MANAGER_DAEMON": "loggerd"}, out=self.tmp / "loggerd.out", cwd=self.tmp / "loggerd_cwd")  # cached host copy
+    self.wait("loggerd route", lambda: Params().get("CurrentRoute"), 120)
+    self.wait("swaglog socket", lambda: os.path.exists(Paths.swaglog_ipc()), 30)
+    self.write_apport()
+    self.helper("tombstone_driver.py", str(self.tmp / "apport"), '100000', str(self.tmp / "sdk_tombstone.jsonl"))
+    stim = ["--stock"] + (["--pods"] if self.pods else []) + (["--words"] if self.words else [])
+    self.helper("stimulus.py", str(self.duration), *stim)
+    if self.pods:
+      for i, serial in enumerate(SERIALS):
+        self.popen(["stdbuf", "-oL", str(self.fakepod), "--socket", f"{self.tmp}/pod{i}", "--serial", serial, "--truth-file", str(self.tmp / f"truth{i}")],
+                   out=self.tmp / f"fakepod{i}.out", stdin=subprocess.PIPE)
+      self.helper("pod_helper.py", str(self.duration), env={"SIDEPOD_PROC": "1"})
+    self._crashes()
+    time.sleep(self.duration)
+    self.wait("apport reports processed", lambda: not list((self.tmp / "apport").glob("*.crash")), 90)
+    time.sleep(1.0)
+    self.ps_snapshot = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout
+    manager.send_signal(signal.SIGTERM)
+    manager.wait(60)
+    (self.tmp / "stop").write_text("1")
+    self.stop_all()
+    self.terminal = (self.tmp / "terminal.out").read_bytes()
+    self._bootlog()
+    self._collect_sdk()
+    return self
+
+  def _manager_process_names(self) -> list[str]:
+    out = subprocess.run([sys.executable, "-c", "from openpilot.system.manager.process_config import managed_processes as m; print(' '.join(m))"],
+                         capture_output=True, text=True, cwd=BASEDIR, env=os.environ, check=True).stdout.split()
+    return out
+
+  def _build_pod_binaries(self):
+    self.podlinkd = hostbin.podlinkd_binary()
+    self.fakepod = hostbin.fakepod_binary()
+
+  def _crashes(self):
+    """Python crashes through the real capture_exception: the pod one only with a pod, the stock one always."""
+    jobs = [("stock", {})]
+    if self.pods:
+      jobs += [("pod", {"SIDEPOD_PROC": "1"}), ("hook", {}), ("hook_fault", {})]
+    for kind, extra in jobs:
+      r = subprocess.run([sys.executable, str(HELPERS / "crashers.py"), kind, str(self.tmp / f"sdk_{kind}.jsonl")], env={**os.environ, **extra},
+                         cwd=BASEDIR, capture_output=True, text=True, timeout=120)
+      self.sdk_records[f"crasher_{kind}_exit"] = f"{r.returncode}\n{r.stdout}\n{r.stderr}"
+
+  def _bootlog(self):
+    """The real bootlog binary: journalctl shim with real kernel text (corpus), launch log = the manager's terminal, pstore directory."""
+    corpus = Path(__file__).parent / "corpus"
+    fake = self.tmp / "bin"
+    fake.mkdir(exist_ok=True)
+    journal = "".join(self._corpus_input(n, self.pods) for n in ("attach_hub_hs.txt", "attach_ss.txt", "reset_and_two_pods.txt", "crash_lines.txt", "clean.txt"))
+    (self.tmp / "journal.txt").write_text(journal)
+    script = fake / "journalctl"
+    script.write_text(f"#!/bin/sh\ncat {self.tmp}/journal.txt\n")
+    script.chmod(0o755)
+    pstore = self.tmp / "pstore"
+    pstore.mkdir(exist_ok=True)
+    (pstore / "console-ramoops-0").write_text(self._corpus_input("pstore_mid.txt", self.pods))
+    (pstore / "dmesg-ramoops-0").write_text(f"stock kernel line {STOCK_CANARY}pstore\n")
+    Path("/tmp/launch_log").write_bytes(self.terminal + b"\n" + self._corpus_input("launch_log.txt", self.pods).encode() + f"\n{STOCK_CANARY}launch\n".encode())
+    env = {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}", "PSTORE_PATH": str(pstore)}
+    cwd = self.tmp / "openpilot/system/loggerd"            # the layout bootlog sees on a device (relative paths like ../../starpilot)
+    cwd.mkdir(parents=True, exist_ok=True)
+    if not (self.tmp / "openpilot/starpilot").exists():
+      (self.tmp / "openpilot/starpilot").symlink_to(Path(BASEDIR) / "openpilot/starpilot")
+    subprocess.run([str(self.bins["bootlog"])], cwd=cwd, env=env, check=True, stdout=subprocess.DEVNULL, timeout=120)
+
+  @staticmethod
+  def _corpus_input(name: str, with_pod: bool) -> str:
+    """The corpus text as the kernel printed it (pod lines kept) or as it would read on a device without a pod (the `@@` lines left out)."""
+    raw = (Path(__file__).parent / "corpus" / name).read_text()
+    lines = [ln[3:] if ln.startswith("@@ ") else ln for ln in raw.splitlines(keepends=True) if with_pod or not ln.startswith("@@ ")]
+    return "".join(lines) + ("\n" if lines and not lines[-1].endswith("\n") else "")
+
+  def _collect_sdk(self):
+    for f in sorted(self.tmp.glob("sdk_*.jsonl")):
+      self.sdk_records[f.name] = f.read_text()
+
+  # ----------------------------------------------------------------------------------------------------------------- results
+  def scan_roots(self) -> dict[str, str]:
+    from openpilot.starpilot.connect.provider import cloudlog_root
+    return {"log_root": self.log_root, "swaglog": cloudlog_root()}
+
+  def blobs(self) -> dict[str, bytes]:
+    from openpilot.starpilot.sidepod.tests.isolation.scan import to_blob
+    out = {"terminal": self.terminal, "launch_log": Path("/tmp/launch_log").read_bytes() if Path("/tmp/launch_log").exists() else b"",
+           "sdk": to_blob(self.sdk_records)}
+    out.update({f"athena/{k}": to_blob(v) for k, v in self.athena.items()})
+    return out

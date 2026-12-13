@@ -1,0 +1,23 @@
+[    5.123456] usb 1-1: new high-speed USB device number 2 using xhci-hcd
+[    5.250000] usb 1-1: New USB device found, idVendor=2109, idProduct=2817, bcdDevice= 6.b3
+[    5.250100] usb 1-1: New USB device strings: Mfr=1, Product=2, SerialNumber=0
+[    5.250200] usb 1-1: Product: USB2.0 Hub
+[    5.250300] usb 1-1: Manufacturer: VIA Labs, Inc.
+[    5.260000] hub 1-1:1.0: USB hub found
+[    5.270000] hub 1-1:1.0: 4 ports detected
+@@ [    5.900000] usb 1-1.2: new high-speed USB device number 3 using xhci-hcd
+@@ [    6.020000] usb 1-1.2: New USB device found, idVendor=2207, idProduct=0020, bcdDevice= 1.00
+@@ [    6.020100] usb 1-1.2: New USB device strings: Mfr=1, Product=2, SerialNumber=3
+@@ [    6.020200] usb 1-1.2: Product: pppilot side pod
+@@ [    6.020300] usb 1-1.2: Manufacturer: pppilot
+@@ [    6.020400] usb 1-1.2: SerialNumber: PODSN7F3A91C2
+[    6.100000] usb 1-1.3: new high-speed USB device number 4 using xhci-hcd
+[    6.220000] usb 1-1.3: New USB device found, idVendor=bbaa, idProduct=ddcc, bcdDevice= 2.01
+[    6.220100] usb 1-1.3: New USB device strings: Mfr=1, Product=2, SerialNumber=3
+[    6.220200] usb 1-1.3: Product: panda
+[    6.220300] usb 1-1.3: Manufacturer: comma.ai
+[    6.220400] usb 1-1.3: SerialNumber: 4a0036000c51303136383232
+[    9.500000] comma systemd[1]: Started comma.service.
+@@ [   12.000000] usb 1-1.2: error -71 reading descriptor
+@@ [   40.000000] usb 1-1.2: USB disconnect, device number 3
+[   41.000000] comma manager[812]: starting loggerd

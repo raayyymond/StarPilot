@@ -1,0 +1,6 @@
+[  100.000000] comma loggerd[800]: rotated to /data/media/0/realdata/2026-12-13--01-00-00--1
+@@ [  101.000000] podlinkd[912]: segfault at 0 ip 0000aaaadeadbeef sp 0000ffffbeef0000 error 4 in podlinkd[aaaad0000000+40000]
+@@ [  101.000100] usbfs: process 912 (podlinkd) did not claim interface 0 before use
+@@ [  101.000200] Comm: podlinkd Not tainted 5.15.0-agnos #1
+@@ [  101.000300] comma kernel: Process podlinkd (pid: 912, stack limit = 0x000000001a2b3c4d)
+[  102.000000] comma systemd[1]: Started Apport.

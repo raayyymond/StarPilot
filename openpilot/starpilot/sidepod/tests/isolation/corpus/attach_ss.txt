@@ -1,0 +1,16 @@
+[    4.000000] usb 2-1: new SuperSpeed USB device number 2 using xhci-hcd
+[    4.050000] usb 2-1: New USB device found, idVendor=2109, idProduct=0817, bcdDevice= 6.b3
+[    4.050100] usb 2-1: Product: USB3.0 Hub
+@@ [    4.700000] usb 2-1.2: new SuperSpeed USB device number 3 using xhci-hcd
+@@ [    4.720000] usb 2-1.2: New USB device found, idVendor=2207, idProduct=0020, bcdDevice= 1.00
+@@ [    4.720100] usb 2-1.2: New USB device strings: Mfr=1, Product=2, SerialNumber=3
+@@ [    4.720200] usb 2-1.2: Product: pppilot side pod
+@@ [    4.720300] usb 2-1.2: Manufacturer: pppilot
+@@ [    4.720400] usb 2-1.2: SerialNumber: PODSN11D0E5B8
+@@ [    4.730000] usb 2-1.2: usbfs: process 912 (x) did not claim interface 0 before use
+[    4.800000] usb 2-1.4: new SuperSpeed USB device number 4 using xhci-hcd
+[    4.820000] usb 2-1.4: New USB device found, idVendor=04e8, idProduct=4001, bcdDevice= 1.00
+[    4.820100] usb 2-1.4: Product: PSSD T7
+[    4.820200] usb 2-1.4: Manufacturer: Samsung
+[    4.820300] usb 2-1.4: SerialNumber: S5SXNS0W123456A
+[    5.000000] scsi host0: uas
