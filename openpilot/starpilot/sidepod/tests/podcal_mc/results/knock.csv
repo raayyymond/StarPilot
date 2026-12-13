@@ -1,0 +1,2 @@
+id,set,profile,moved,tilt_max,knocks,cpu_s,error
+knock-000,knock,town,0,0.8,"[{""tk"": 305.0, ""tilt"": 0.772, ""yaw"": 0.772, ""t_applied"": 4.7, ""range_before"": 6.5, ""range_min_after"": 6.5, ""z_max_after"": 1.744, ""share_within_1sigma"": 0.0, ""knock_cleared_90s"": 1, ""status_after"": ""calibrated""}, {""tk"": 348.5, ""tilt"": 0.726, ""yaw"": 0.726, ""t_applied"": 20.2, ""range_before"": 6.5, ""range_min_after"": 6.5, ""z_max_after"": 1.744, ""share_within_1sigma"": 0.0, ""knock_cleared_90s"": 1, ""status_after"": ""calibrated""}]",41.6,
