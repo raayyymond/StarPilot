@@ -207,7 +207,9 @@ class World:
     amax_up, amax_dn = 2.2, 3.0
     reverse_s = 8.0 if base == "reverse_first" else 0.0
     i = int(reverse_s * BASE_HZ)
-    speeds = {"town": (8, 14), "motorway": (27, 30), "straight": (15, 25), "unmarked": (15, 25), "stopgo": (3, 8), "reverse_first": (12, 20)}[base]
+    if base in ("straight", "unmarked"):                     # a drive starts at rest: the pull-away that decides the side comes after it
+      i = max(i, int(rng.uniform(5.0, 9.0) * BASE_HZ))
+    speeds ={"town": (8, 14), "motorway": (27, 30), "straight": (15, 25), "unmarked": (15, 25), "stopgo": (3, 8), "reverse_first": (12, 20)}[base]
     if prof == "slowlane":
       speeds = (20, 24)
     if prof == "rough":
@@ -272,6 +274,7 @@ class World:
         kap[i:i + L] = (c * np.sin(np.linspace(0, np.pi, L)) ** 2)[:n - i]
       i += L + gap
     om += self.v * kap
+    om *= np.clip(np.abs(self.v) / 1.0, 0.0, 1.0)            # a car cannot yaw while standing (the corners above ran at 0 m/s too)
     # the car does not turn while standing still around a removal (the corners above were drawn first: keep the random stream identical)
     for (ts, dur) in inj.stops:
       om[int(ts * BASE_HZ):int((ts + dur) * BASE_HZ)] = 0.0
