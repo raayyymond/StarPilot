@@ -359,3 +359,33 @@ def test_TA4_a_coarse_block_is_never_offered_to_the_fusion():
   ps.drive(scn, {"P0": cal})
   assert cal.stats.get("coarseBlock", 0) >= 1
   assert len(offered) <= len(fine), (len(offered), len(fine))              # everything the fusion got came through the fine path
+
+
+def test_TD4a_GravityRoll_rotate_turns_the_blocks_and_the_open_block_with_the_pod():
+  from openpilot.starpilot.sidepod.podcal.imu_align import GravityRoll
+  g = GravityRoll()
+  base = np.array([0.01, -0.02, 1.0]) * 9.81
+  for _ in range(GravityRoll.NEED * GravityRoll.BLOCK_BINS + 5):
+    g.add_bin(base, 10.0)
+  v0 = g.vector()
+  assert v0 is not None and g.cur
+  m = rot.rot_x(2.0 * DEG).T                                               # the pod rolled 2 deg: its gravity in B turns the other way
+  g.rotate(m)
+  assert np.allclose(g.vector(), rot.unit(m @ v0), atol=1e-6)
+  assert np.allclose(g.cur[0], m @ rot.unit(base), atol=1e-6)
+
+
+@pytest.mark.parametrize("seed", [24, 29])
+def test_TD4_a_2_deg_roll_knock_with_G_active_leaves_the_roll_error_within_0_5_deg_of_its_value_before(seed):
+  """design L5 (iii): G's blocks are in B and turn with the pod; red before: the stale blocks pulled the roll 1.0-1.2 deg off (seeds 24: +3-20 s, 29: +20 s)"""
+  tk = ps.steady_moments(ps.Scenario(profile="straight", duration_s=900, seed=seed), start=420.0)[0]
+  scn = ps.Scenario(profile="straight", duration_s=tk + 60, seed=seed, inject=ps.Inject(knocks=((tk, (2.0, 0.0, 0.0)),)),
+                    pods=(ps.PodSpec("P0", "left", dev_deg=(1.0, -2.0, 3.0)),))
+  cal = PodCalibrator("P0")
+  res = ps.drive(scn, {"P0": cal})
+  rows = ps.trace(res, "P0")
+  assert cal.gravity_roll.count >= 5
+  before = min(rows, key=lambda r: abs(r[0] - (tk - 4)))[2][0]
+  for dt in (10, 20, 40):
+    after = min(rows, key=lambda r: abs(r[0] - (tk + dt)))[2][0]
+    assert abs(after - before) <= 0.5, (seed, dt, before, after)

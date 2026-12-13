@@ -242,6 +242,13 @@ class GravityRoll:
       self.blocks.append((np.median(np.array(self.cur), axis=0), self.odo))
       self.cur = []
 
+  def rotate(self, m):
+    """[4.2] an applied tilt turned the pod: its gravity vectors in B turn with it (m = R0^T Q^T R0, as the lane ring of B does), so the
+    blocks from before a knock do not pull the roll back (design 7.3 L5 iii, T-D4)"""
+    m = np.asarray(m, float)
+    self.blocks = deque(((m @ v, odo) for v, odo in self.blocks), maxlen=self.KEEP)
+    self.cur = [m @ v for v in self.cur]
+
   @property
   def count(self):
     return len(self.blocks)

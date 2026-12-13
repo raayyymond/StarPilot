@@ -683,6 +683,9 @@ class PodCalibrator:
     self.comma_moved = False
     est = self._estimate()
     self._turn_lane_references(q)
+    r0 = self.fusion._r_wb0()[0]
+    if r0 is not None:                                   # [4.2] G's vectors are in B: they turn with the pod, as the rings do
+      self.gravity_roll.rotate(r0.T @ q.T @ r0)
     self.fusion.apply_tilt(q)
     self._count("tiltApplied")
     self.fusion.pending_tilt = 0.0
