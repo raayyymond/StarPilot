@@ -2250,6 +2250,8 @@ struct PodCalibration @0x94fc195041b90f22 {
     sinceNs @20 :UInt64;                 # input-clock time at which the current status began
     refinement @21 :UInt8;               # percent over the refinement rows
     tiltMaxDeg @22 :Float32;             # largest A3 tilt change this drive
+    handlingMaxDeg @23 :Float32;         # [4.2] largest M3 integral (pod against comma, 2 s) this drive; no handling: under 2.5
+    disturbances @24 :UInt16;            # [4.2] S1 openings (a pod that turned by itself at rest): never events, nothing on screen
   }
 
   struct Camera {
@@ -2283,6 +2285,7 @@ struct PodCalibration @0x94fc195041b90f22 {
     lanePairs @6;
     sideDecision @7;
     gravityRoll @8;
+    laneBlock @9;                        # [4.2] design 6.4 (b): one lane block since this link-up
   }
 
   enum Status {

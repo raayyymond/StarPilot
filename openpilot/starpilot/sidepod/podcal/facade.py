@@ -40,6 +40,7 @@ HANDLING_MOVED_DEG, HANDLING_WINDOW_S, BIN_S = 5.0, 2.0, 0.1       # M3
 HANDLING_MAX_SPEED = 2.0             # m/s: M3 runs while the car moves at walking pace or less (the SPEED, not the standstill flag)
 S1_OPEN_DEG, S1_QUIET_DPS, S1_QUIET_S, S1_HOLD_S, S1_AFTER_M3_S = 1.0, 0.3, 1.0, 2.5, 10.0   # S1 (design 7.3): never an event, nothing on screen
 S1_REST_SPEED, S1_REST_S, S1_COMMA_DPS, S1_WINDOW_S = 0.3, 1.0, 1.0, 2.0
+COARSE_MIN_SPEED, COARSE_CURV, COARSE_CHI_DEG, COARSE_SUBS, VISION_AGREE_DEG = 2.0, 0.005, 5.0, 5, 12.0   # the coarse lane block of 6.4 (b)
 HANDLING_SAME_S = 10.0               # M3 triggers within this long of the previous one are the SAME event (one handling is one event)
 PEER_SAME_DEG = 0.3                  # both pods show the same tilt change: the comma moved
 HEADING_AGREE_DEG = 20.0             # A1 against A2 for sideConfirmed
@@ -111,6 +112,10 @@ class PodCalibrator:
     self.dec_block, self.dec_centre = HeadingBlock(), None  # DP4: the side-decision block (open until decided)
     self.lanes = ld.PodLanes(self.lens)
     self.acc = self.lanes.cam                       # role -> CameraLanes
+    self.coarse = {0: ld.CameraLanes(self.lens), 1: ld.CameraLanes(self.lens)}    # [4.2] the coarse block of 6.4 (b): feeds nothing but (b)
+    self.a2_recent = deque(maxlen=5)                # [4.2] rotations of the last 5 CLOSED A2 blocks (6.4 a is judged on their medoid)
+    self.vision_block_bad = False                   # [4.2] the latest block that counts for (b) lies more than 12 deg from the expected direction
+    self.a_agree = False
     self.pair_deltas = deque(maxlen=50)             # (delta_az, delta_el) of the pair blocks: the lane model's range bias, in the stats
     self.bands = {r: mount.BandState() for r in self.acc}
     self.steer = {r: mount.WindowSteer() for r in self.acc}
@@ -192,6 +197,10 @@ class PodCalibrator:
     self.psi_a1 = None
     for a in self.acc.values():
       a.reset()
+    for a in self.coarse.values():
+      a.reset()
+    self.a2_recent.clear()
+    self.vision_block_bad = False
     for s_ in self.steer.values():
       s_.reset()
     self.fusion.reset()
@@ -579,6 +588,7 @@ class PodCalibrator:
         self.not_mounted = True
       elif ev is None and fit.sigma < sd.SIGMA_MAX:
         self.not_mounted = False
+      self.a2_recent.append(fit.r_wb)                  # [4.2] every CLOSED block, whether or not the fusion's ring accepts it
       self._block_result(self.fusion.add_a2(fit.r_wb, self.r_vw), "a2", t)
 
   def _flip(self, psi):
@@ -735,6 +745,7 @@ class PodCalibrator:
     if why is not None:
       acc.reject(why)
       self.lane_why = (t, why)
+      self._coarse_frame(t, side, role, physical, lines, chi, have_comma, est)
     else:
       res, events = self.lanes.add_frame(role, lines, chi)
       if res is not None:
@@ -750,6 +761,40 @@ class PodCalibrator:
     if role == frames.ROLE_FORWARD:
       self._side_check_frame(t, side, lines, r_vc, pos, have_comma)
 
+  def _block_direction_deg(self, d_cam, physical, est):
+    """angle in deg between a lane block's direction (camera frame; its sign is unknown) and the car's x axis, with the CURRENT rotation;
+    None while the rotation is not A1's"""
+    if est.source != "a1" or est.r_vb is None:
+      return None
+    mv = (est.r_vb @ frames.body_from_camera(physical)) @ d_cam
+    return math.degrees(math.acos(max(-1.0, min(1.0, abs(float(mv[0]))))))
+
+  def _coarse_frame(self, t, side, role, physical, lines, chi, have_comma, est):
+    """[4.2] the COARSE lane block of 6.4 (b): frames the fine gates refuse (stop-and-go: under 6.7 m/s) but a stop-and-go drive still delivers,
+    5 accepted sub-blocks of EITHER camera; only while no block exists since this link-up; its direction must lie within 12 deg of the
+    expected one.  It feeds nothing but (b): never the fusion"""
+    if self.fresh_blocks > 0 or est.source != "a1" or not self.gear_forward or self.v <= COARSE_MIN_SPEED \
+       or abs(self.yaw_rate) / self.v >= COARSE_CURV or (have_comma and abs(chi) >= COARSE_CHI_DEG * D):
+      return
+    cc = self.coarse[role]
+    cc.sub_frames = self.acc[role].sub_frames
+    cc.add_frame(lines, chi)
+    if len(cc.pending) < COARSE_SUBS:
+      return
+    out = cc.close_pending()
+    if out is None:
+      return
+    ang = self._block_direction_deg(out[0], physical, est)
+    if ang is None:
+      return
+    if ang <= VISION_AGREE_DEG:
+      self.fresh_blocks += 1
+      self.vision_block_bad = False
+      self._count("coarseBlock")
+    else:
+      self.vision_block_bad = True
+      self._count("coarseDisagree")
+
   def _turn_lane_references(self, q_w):
     """an applied tilt change turns the road direction seen by each camera (T2's reference, design 3.3)"""
     r0, side = self.fusion._r_wb0()[0], self.decider.side
@@ -764,6 +809,9 @@ class PodCalibrator:
     """a pair block (both cameras) or a single block: T3 on the pair, then the pod direction goes to the fusion"""
     if ev[0] == "single":
       self.fresh_blocks += 1                              # checks only (6.4 b, 7.3); no estimate from one camera
+      ang = self._block_direction_deg(ev[2], frames.physical_of_role(side, ev[1]), est)
+      if ang is not None:
+        self.vision_block_bad = ang > VISION_AGREE_DEG    # [4.2] the 12 deg test is applied to EVERY block that counts for (b)
       self.fusion.add_single()
       return
     _, d_f, d_r, chi = ev
@@ -777,6 +825,10 @@ class PodCalibrator:
       self.lane_why = (t, "pairRejected")
       return
     self.fresh_blocks += 1
+    angs = [self._block_direction_deg(d_f, frames.physical_of_role(side, frames.ROLE_FORWARD), est),
+            self._block_direction_deg(d_r, frames.physical_of_role(side, frames.ROLE_REAR), est)]
+    if all(a is not None for a in angs):
+      self.vision_block_bad = max(angs) > VISION_AGREE_DEG
     self._block_result(self.fusion.add_pair(m, chi, self.r_vw), "b")
 
   def _check_declared_role(self, side, role, declared):
@@ -902,7 +954,7 @@ class PodCalibrator:
     c = sd.conflict_reason(detected, self.peer_side, self.preference)
     if c is not None:
       invalid.add(c)
-    if est.vision_disagrees:
+    if est.vision_disagrees or self.vision_block_bad:
       invalid.add(Reason.visionDisagrees)
     if detected != self.side_pub:                                    # the published side changed: when the pod must have it applied
       self.side_pub, self.side_pub_t = detected, t
@@ -910,9 +962,11 @@ class PodCalibrator:
                        and t - self.side_pub_t > APPLIED_WAIT_S)       # told, but not applied 10 s later
     if self.role_mismatch or not_applied:
       invalid.add(Reason.roleMismatch)
-    a_agree = self.psi_a1 is not None and self.fusion.a2.count >= 1 and abs(wrap(self.psi_a1 - self._a2_yaw())) <= HEADING_AGREE_DEG * D
+    # [4.2] 6.4 (a) is judged on the MEDOID of the last 5 closed A2 blocks (the ring's first block is accepted unseen and defines its centre)
+    a_agree = self.psi_a1 is not None and len(self.a2_recent) >= 1 and abs(wrap(self.psi_a1 - self._a2_medoid())) <= HEADING_AGREE_DEG * D
+    self.a_agree = a_agree
     self.side_confirmed = sd.confirmation(detected, a_agree, self.check.passed, self.lever.passed, self.fresh_blocks, self.lines_seen_since_link,
-                                          est.vision_disagrees, contradicted, bad) and not invalid
+                                          est.vision_disagrees or self.vision_block_bad, contradicted, bad) and not invalid
     if self.not_mounted or bad == Reason.notMounted:
       reasons.add(Reason.notMounted)
     reasons |= invalid
@@ -946,9 +1000,18 @@ class PodCalibrator:
     exc = self.last_fit.excitation if self.last_fit is not None and math.isfinite(self.last_fit.excitation) else 0.0
     sd_have = SIDE_DECISION_NEED if detected is not None else int(max(0.0, min(exc, SIDE_DECISION_NEED - 1)))
     # status rows (design 7.2): `calibrated` <=> all met (with the side confirmed and no invalid reason) <=> progress 100
-    reqs = [Requirement(Req.sideDecision, sd_have, SIDE_DECISION_NEED), Requirement(Req.headingEvents, counts["a2"], NEED["a2"]),
+    # [4.2] every condition of `sideConfirmed` is a row: (a) is `headingEvents`, (b) is `laneBlock` (6.4 b: counted in accepted sub-blocks toward
+    # the first block, fine or coarse, at most 4 until a block agrees; waived as in 6.4), (c) is `sideCheck`
+    waived = self.lever.passed and not self.lines_seen_since_link
+    if self.fresh_blocks >= 1 or waived:
+      lb_have = ld.PAIR_SUBS
+    else:
+      fine = min(len(self.acc[0].pending), len(self.acc[1].pending))
+      coarse = max(len(self.coarse[0].pending), len(self.coarse[1].pending))
+      lb_have = min(ld.PAIR_SUBS - 1, max(fine, coarse))
+    reqs = [Requirement(Req.sideDecision, sd_have, SIDE_DECISION_NEED), Requirement(Req.headingEvents, int(self.a_agree), 1),
             Requirement(Req.rotation, rot_have, NEED["a1"]), Requirement(Req.sideCheck, sc_have, sc_need),
-            Requirement(Req.commaReady, int(self.comma_ready), 1)]
+            Requirement(Req.commaReady, int(self.comma_ready), 1), Requirement(Req.laneBlock, lb_have, ld.PAIR_SUBS)]
     waiting = [r.kind for r in reqs if r.have < r.need]
     core_ok = not waiting
     # refinement rows: how far from the best accuracy and range (a "moved" event clears lane pairs: refinement falls, progress does not)
@@ -1037,7 +1100,12 @@ class PodCalibrator:
     return Pod(self.serial, self.slot, self.connected, status, progress, sorted(reasons), side or "unknown", side_source, self.side_confirmed,
                tuple(float(x) for x in rpy), tuple(float(x) for x in sigma_pub), tuple(float(x) for x in pos), tuple(float(x) for x in pos_std),
                pos_src, int(self.factory_crc), self.factory_source or "", out_cams, reqs, waiting, self.fusion.mount_events,
-               int(round(self.status_since * 1e9)), refinement, float(self.tilt_log_max))
+               int(round(self.status_since * 1e9)), refinement, float(self.tilt_log_max), float(self.handling_max_deg), int(self.stats.get("disturbances", 0)))
+
+  def _a2_medoid(self):
+    """the yaw (rad, in V) of the closed A2 block with the smallest summed distance to the others: an outlier first block cannot be the centre"""
+    ys = [rot.to_euler(self.r_vw @ r)[2] for r in self.a2_recent]
+    return min(ys, key=lambda y: sum(abs(wrap(y - z)) for z in ys))
 
   def _a2_yaw(self):
     ys = np.array([rot.to_euler(self.r_vw @ r)[2] for r in self.fusion.a2.items])
@@ -1048,7 +1116,7 @@ class PodCalibrator:
     for w in waiting:
       if w in WAITING_REASON:
         out.add(WAITING_REASON[w])
-    lane_wait = {Req.lanePairs, Req.sideCheck} & set(waiting)
+    lane_wait = {Req.lanePairs, Req.sideCheck, Req.laneBlock} & set(waiting)
     if lane_wait:
       recent = t - self.lane_why[0] <= LANE_WHY_S
       seen = t - self.lines_seen_t <= LANE_WHY_S               # frames WITH lane lines (an unmarked road sends frames without any)

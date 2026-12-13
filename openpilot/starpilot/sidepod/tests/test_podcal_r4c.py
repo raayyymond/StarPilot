@@ -292,3 +292,70 @@ def test_the_range_after_a_knock_is_the_table_of_7_3(name, before, expected):
   for k, want in zip((0.7, 1.5, 2.0, 2.5, 3.0), expected):
     sig = dict(roll=roll * DEG, pitch=pitch * DEG, yaw=math.hypot(yaw, k) * DEG, height=0.10, x=0.30, y=0.06)
     assert budget.trusted_range(sig) == want, (name, k, budget.trusted_range(sig))
+
+
+# ---------------------------------------------------------------------------------------------------- L6: stop-and-go (laneBlock row, coarse block, A2 medoid)
+from openpilot.starpilot.sidepod.podcal.msg import Req, Status
+
+
+def test_TA1_stop_and_go_calibrates_within_120_s_and_the_rows_tell_the_truth():
+  scn = ps.Scenario(profile="stopgo", duration_s=200, seed=10110, pods=(ps.PodSpec("P0", "right", dev_deg=(0.466, 0.159, -3.953)),))
+  cal = PodCalibrator("P0", factory_source="jig", factory_crc=1)
+  res = ps.drive(scn, {"P0": cal})
+  t_cal = None
+  for t, out in res.steps:
+    p = out["P0"]
+    assert (p.progress == 100) == (p.status == Status.calibrated), (t, p.progress, p.status)
+    if p.progress < 100 and p.status in (Status.calibrating, Status.uncalibrated):
+      assert p.waitingFor or p.requirements, (t, p.progress)
+      assert p.waitingFor, (t, p.progress, "99 % with nothing listed")
+    if p.status == Status.calibrated and t_cal is None:
+      t_cal = t
+  assert t_cal is not None and t_cal < 120.0, t_cal
+
+
+def test_TA2_a_bad_first_A2_block_does_not_hold_6_4_a():
+  cal = PodCalibrator("P0", factory_source="jig", factory_crc=1)
+  cal.psi_a1 = 0.0
+  cal.r_vw = np.eye(3)
+  good, bad = rot.from_euler(0, 0, 2 * DEG), rot.from_euler(0, 0, 40 * DEG)
+  cal.a2_recent.append(bad)
+  assert abs(cal._a2_medoid() - 40 * DEG) < 1e-6                           # one block: it is the medoid
+  cal.a2_recent.append(good)
+  cal.a2_recent.append(good)
+  assert abs(cal._a2_medoid() - 2 * DEG) < 1e-6, "met at the third block"
+  for _ in range(2):
+    cal.a2_recent.append(good)
+  assert abs(cal._a2_medoid() - 2 * DEG) < 1e-6
+
+
+def test_TA3_cameras_turned_20_deg_are_flagged_from_the_first_coarse_block_and_never_calibrate():
+  inj = ps.Inject()
+  scn = ps.Scenario(profile="stopgo", duration_s=200, seed=10110, inject=inj, pods=(ps.PodSpec("P0", "right", dev_deg=(0.466, 0.159, -3.953)),))
+  cal = PodCalibrator("P0", factory_source="jig", factory_crc=1)
+  # the factory record says the cameras look where they do not: the same drive, the library's camera frames turned 20 deg about the vertical
+  from openpilot.starpilot.sidepod.podcal import frames
+  orig = frames.body_from_camera
+
+  def turned(physical):
+    return rot.rot_z(20 * DEG) @ orig(physical)
+  frames.body_from_camera = turned
+  try:
+    res = ps.drive(scn, {"P0": cal})
+  finally:
+    frames.body_from_camera = orig
+  assert cal.stats.get("coarseDisagree", 0) >= 1 and cal.vision_block_bad
+  assert all(out["P0"].status != Status.calibrated for _, out in res.steps)
+
+
+def test_TA4_a_coarse_block_is_never_offered_to_the_fusion():
+  scn = ps.Scenario(profile="stopgo", duration_s=120, seed=10110, pods=(ps.PodSpec("P0", "right", dev_deg=(0.466, 0.159, -3.953)),))
+  cal = PodCalibrator("P0", factory_source="jig", factory_crc=1)
+  fine, offered = [], []
+  orig_blk, orig_pair, orig_single = cal._on_lane_block, cal.fusion.add_pair, cal.fusion.add_single
+  cal._on_lane_block = lambda *a, **k: (fine.append(1), orig_blk(*a, **k))[1]
+  cal.fusion.add_pair = lambda *a, **k: (offered.append(1), orig_pair(*a, **k))[1]
+  cal.fusion.add_single = lambda *a, **k: (offered.append(1), orig_single(*a, **k))[1]
+  ps.drive(scn, {"P0": cal})
+  assert cal.stats.get("coarseBlock", 0) >= 1
+  assert len(offered) <= len(fine), (len(offered), len(fine))              # everything the fusion got came through the fine path

@@ -33,6 +33,7 @@ class Req(IntEnum):
   lanePairs = 6
   sideDecision = 7
   gravityRoll = 8
+  laneBlock = 9                      # [4.2] design 6.4 (b): one lane block since this link-up (a status row; was hidden)
 
 
 class Reason(IntEnum):
@@ -114,7 +115,9 @@ class Pod:
   mountEvents: int                   # "moved" events (M1-M3) only
   sinceNs: int                       # input-clock time at which the current status began, ns
   refinement: int = 0                # min have / need over the refinement rows, percent: how far from the best accuracy and range
-  tiltMaxDeg: float = 0.0            # largest A3 tilt change seen this drive (must stay under 1.8 deg)
+  tiltMaxDeg: float = 0.0            # largest A3 tilt change seen this drive (must stay under 2.0 deg)
+  handlingMaxDeg: float = 0.0        # [4.2] largest 2 s integral of the pod against the comma (M3 fires at 5.0; no handling: under 2.5)
+  disturbances: int = 0              # [4.2] S1 openings: never events
 
 
 @dataclass
