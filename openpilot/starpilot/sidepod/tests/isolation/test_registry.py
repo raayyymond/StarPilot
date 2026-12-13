@@ -240,6 +240,88 @@ def test_a_zombie_named_like_a_pod_executable_is_pod_even_with_an_unknown_parent
     parent.wait()
 
 
+def test_a_stock_answer_taken_between_fork_and_exec_is_not_remembered():
+  """Re-check 3, item 1 (HIGH): between fork and exec the child has the parent's environment (no marker) and the same start time as after the exec;
+  a "stock" answer taken in that window used to be cached for the life of the process, so the pod supervisor's own row reached rlog and qlog."""
+  fresh()
+  parent_env = {k: v for k, v in os.environ.items() if k != iso.POD_ENV}
+  pid = os.fork()
+  if pid == 0:
+    try:
+      time.sleep(0.6)
+      os.execve(sys.executable, [sys.executable, "-c", "import time; time.sleep(30)"], {**parent_env, iso.POD_ENV: "1"})
+    finally:
+      os._exit(127)
+  try:
+    time.sleep(0.2)
+    assert not iso.pid_is_pod(pid), "before the exec the child is stock (the answer of that instant)"
+    assert pid in proc_log_rows()
+    t0 = time.monotonic()
+    while b"SIDEPOD_PROC=1" not in open(f"/proc/{pid}/environ", "rb").read().split(b"\0") and time.monotonic() - t0 < 10:
+      time.sleep(0.02)
+    assert iso.pid_is_pod(pid), "the row must disappear from the next sample once the exec has happened"
+    assert pid not in proc_log_rows()
+  finally:
+    os.kill(pid, 9)
+    os.waitpid(pid, 0)
+
+
+def test_only_pod_answers_are_remembered():
+  fresh()
+  stock = subprocess.Popen(["sleep", "30"], env={k: v for k, v in os.environ.items() if k != iso.POD_ENV})
+  pod = subprocess.Popen(["sleep", "30"], env={**os.environ, iso.POD_ENV: "1"})
+  try:
+    assert not iso.pid_is_pod(stock.pid) and iso.pid_is_pod(pod.pid)
+    assert all(iso._POD_PIDS.values()) and len(iso._POD_PIDS) == 1, "the memory holds pod answers only"
+  finally:
+    stock.kill()
+    pod.kill()
+    stock.wait()
+    pod.wait()
+
+
+def test_an_empty_live_environment_is_judged_by_parent_chain_or_name(tmp_path, monkeypatch):
+  """Re-check 3, item 2: an empty environment (mid-exit, wiped) used to be "stock" blindly. Same evidence as a zombie: a parent chain that reaches a
+  pod process, or a native pod name. `env -i` under a stock parent stays stock."""
+  fresh()
+  # the empty environment is produced portably by reading with a stand-in: carries_marker is monkeypatched to answer None for the pids of the test
+  real = iso.carries_marker
+  empty = set()
+  monkeypatch.setattr(iso, "carries_marker", lambda pid: None if int(pid) in empty else real(pid))
+  pod_parent = subprocess.Popen([sys.executable, "-c", "import subprocess, time; subprocess.Popen(['sleep', '30']); time.sleep(30)"],
+                                env={**os.environ, iso.POD_ENV: "1"})
+  stock_child = subprocess.Popen(["sleep", "30"], env={k: v for k, v in os.environ.items() if k != iso.POD_ENV})
+  try:
+    time.sleep(0.5)
+    kids = [int(x) for x in open(f"/proc/{pod_parent.pid}/task/{pod_parent.pid}/children").read().split()]
+    assert kids, "the marked parent has a child"
+    pod_child = kids[0]
+    assert iso.pid_is_pod(pod_parent.pid)
+    empty.update({pod_child, stock_child.pid})
+    fresh()
+    assert iso.pid_is_pod(pod_child), "an empty environment under a pod parent is pod (a pod process in the middle of exiting is hidden)"
+    assert pod_child not in proc_log_rows()
+    assert not iso.pid_is_pod(stock_child.pid), "an empty environment under a stock parent is stock (`env -i` is still listed)"
+    assert stock_child.pid in proc_log_rows()
+  finally:
+    pod_parent.kill()
+    stock_child.kill()
+    pod_parent.wait()
+    stock_child.wait()
+  empty_name = tmp_path / "podlinkd"
+  import shutil
+  shutil.copy("/bin/sleep", empty_name)
+  named = subprocess.Popen([str(empty_name), "30"], env={k: v for k, v in os.environ.items() if k != iso.POD_ENV})
+  try:
+    time.sleep(0.3)
+    empty.add(named.pid)
+    fresh()
+    assert iso.pid_is_pod(named.pid), "an empty environment and a native pod name: pod"
+  finally:
+    named.kill()
+    named.wait()
+
+
 def test_a_live_unmarked_process_is_stock_whatever_its_name(tmp_path):
   """The name is evidence only for a zombie (its environment is gone); a live process is decided by its environment."""
   fresh()

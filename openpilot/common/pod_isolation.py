@@ -57,7 +57,7 @@ def require_pod_process(name: str = "pod process") -> None:
     sys.exit(2)
 
 
-_POD_PIDS: dict[tuple[int, int], bool] = {}        # (pid, start time) -> pod? decided while the process was alive and its environment readable
+_POD_PIDS: dict[tuple[int, int], bool] = {}        # (pid, start time) -> True: pod answers only (decided while the process was alive and its environment readable)
 _POD_PIDS_MAX = 4096
 
 
@@ -83,12 +83,14 @@ def carries_marker(pid: int):
 def pid_is_pod(pid: int, name: str = "", _depth: int = 0) -> bool:
   """Is this process part of the pod stack (proclogd drops the row)? The rule, in order:
   1. gone / not a pid: True (privacy first; the row is lost, the process is gone anyway).
-  2. (pid, start time) was classified earlier: that answer. It was decided while the process was alive and its environment readable, so a later
-     zombie or unreadable state keeps it.
-  3. alive: a non-empty readable environment decides (the marker is in it or not) and is remembered. An EMPTY or unreadable environment of a live
-     process (`env -i`, a kernel thread, another user's process) is stock and not remembered (a pod process inside exec reads empty for an instant).
-  4. a zombie never seen alive (its environment is gone): pod if its stat names a pod executable, or its PARENT is a pod process (the supervisor's
-     children are pod; a stock process' child is stock). A zombie with parent 1 and an unknown name is stock.
+  2. (pid, start time) was classified POD earlier: pod. Only pod answers are remembered (the start time does not change at exec, and between
+     fork and exec a child has its parent's environment: a "stock" answer of that window must not outlive it). A later zombie or unreadable
+     state keeps a pod answer.
+  3. alive: a non-empty readable environment decides (the marker is in it or not); a pod answer is remembered, a stock answer is worked out
+     again at the next sample.
+  4. no environment to read (a zombie, a process in the middle of exiting, an empty or unreadable environment: `env -i`, a kernel thread, another
+     user's process): pod if its stat names a pod executable, or its PARENT chain is a pod process (the supervisor's children are pod; a stock
+     process' child is stock). Parent 1 and an unknown name: stock.
   """
   try:
     pid = int(pid)
@@ -97,7 +99,7 @@ def pid_is_pod(pid: int, name: str = "", _depth: int = 0) -> bool:
     return True
   key = (pid, start)
   if key in _POD_PIDS:
-    return _POD_PIDS[key]
+    return True
   decision = None
   if state != "Z":
     marked = carries_marker(pid)
@@ -105,16 +107,16 @@ def pid_is_pod(pid: int, name: str = "", _depth: int = 0) -> bool:
       decision = marked
     else:
       try:
-        if _proc_stat(pid)[0] != "Z":
-          return False
+        _proc_stat(pid)
       except Exception:
         return True
   if decision is None:
     decision = comm.lower() in native_names() or (ppid > 1 and _depth < 8 and pid_is_pod(ppid, "", _depth + 1))
-  if len(_POD_PIDS) >= _POD_PIDS_MAX:
-    for k in list(_POD_PIDS)[:_POD_PIDS_MAX // 2]:
-      del _POD_PIDS[k]
-  _POD_PIDS[key] = decision
+  if decision:                                       # ONLY pod answers are remembered (re-check 3): "stock" is worked out again at every sample
+    if len(_POD_PIDS) >= _POD_PIDS_MAX:
+      for k in list(_POD_PIDS)[:_POD_PIDS_MAX // 2]:
+        del _POD_PIDS[k]
+    _POD_PIDS[key] = True
   return decision
 
 

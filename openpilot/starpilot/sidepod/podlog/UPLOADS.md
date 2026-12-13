@@ -35,10 +35,14 @@ every merge of upstream into the stock sink files: `python -m openpilot.starpilo
 
 ## Rules fixed by the second review (2026-12-13)
 
-- **Process identity** (`pod_isolation.pid_is_pod`, used by proclogd): a non-empty readable environment of a live process decides (marker or not) and is
-  remembered by (pid, start time). An EMPTY or unreadable environment of a live process (`env -i`, kernel thread, another user) is stock and not
-  remembered. A zombie never seen alive (its environment is gone) is pod when its stat names a pod executable (`native_names`) or its PARENT is a pod
-  process; a zombie of a stock parent is stock. A remembered answer survives the zombie state, so a crashed pod process never appears under its name.
+- **Process identity** (`pod_isolation.pid_is_pod`, used by proclogd; rules of the third check, 2026-12-13): a non-empty readable environment of a
+  live process decides (marker or not). ONLY "pod" answers are remembered, by (pid, start time); "stock" is worked out again at every sample (between
+  fork and exec a child has its parent's environment and the same start time as after the exec, so a remembered "stock" hid nothing for the life
+  of the process: the supervisor's own row was listed in all procLog messages of one run). A process with NO readable environment (a zombie, a
+  process in the middle of exiting, an empty or unreadable environment: `env -i`, kernel thread, another user) is pod when its stat names a pod
+  executable (`native_names`) or its PARENT chain reaches a pod process; otherwise stock (`env -i` under a stock parent is still listed). A
+  remembered pod answer survives the zombie state, so a crashed pod process never appears under its name. Residual: a zombie re-parented to pid 1
+  with an unknown name is stock; a pid reused within one clock tick is misread (negligible on a device).
 - **Orphan reaping** (`supervisor.reap_orphans`): only a process whose environment is READABLE and holds the marker, with parent 1, is killed.
 - **Native names** (`pod_isolation.native_names`): derived from the pod tree (SConscript / Makefile targets, built libraries and ELF executables), not
   hand-kept; they feed the scrub table (`pod_isolation_gen.h`, regenerate after adding a native target; a test fails otherwise), the tombstone check
