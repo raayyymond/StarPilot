@@ -12,7 +12,7 @@ import time
 import pytest
 
 from openpilot.starpilot.sidepod.tests.test_podlinkd_basic import last_ok
-from openpilot.starpilot.sidepod.tests.test_podlinkd_util import make_bench, podlinkd_bin, fakepod_bin, prefs_doc, conversion_errors, seg_dir  # noqa: F401
+from openpilot.starpilot.sidepod.tests.test_podlinkd_util import make_bench, podlinkd_bin, fakepod_bin, prefs_doc, conversion_errors, seg_dir, step_timeline, TF_CLOCK_MODEL_VIOLATED  # noqa: F401
 
 CORPUS = json.loads((Path(__file__).parent / "prefs_corpus.json").read_text())
 U64_MAX = 2**64 - 1
@@ -95,10 +95,22 @@ def test_a_clock_step_is_flagged_and_published_converted_outside_the_bound_only_
   b.wait_locked("PA")
   time.sleep(4.0)
   n0 = b.collector.count("podFrame")
-  pod.cmd(f"step {step_ns}")
-  time.sleep(6.0)
   if abs(step_ns) >= 1_000_000:
+    # Detected, then NOT converted at all while clockModelViolated is set (design 5.3: the estimate is invalid until 60 s after
+    # the last violation; it used to relock within 0.2 s and publish wrong times). Forward: caught by the first message after
+    # the step; backward: by the next SYNC response (<= 60 ms) or a t_tx regression, so the first unconverted message follows
+    # within one SYNC period plus one frame period. Converted again 60 s after the violation, correct again.
+    t_detect, t_resume, evs = step_timeline(b, pod, step_ns, n0)
     assert b.pod_state("PA").sync.stepCount >= 1
+    assert t_detect is not None and t_detect < 0.25, t_detect
+    assert t_resume is not None and 55.0 <= t_resume - t_detect <= 70.0, (t_detect, t_resume)
+    held = [m for t, m in evs if t_detect <= t < t_resume]
+    assert len(held) > 500 and all(not m.timesConverted and m.syncBoundNs == U64_MAX for m in held)
+    assert all(m.timeFlags & TF_CLOCK_MODEL_VIOLATED for m in held)
+    print(f"step {step_ns} ns: detected {t_detect * 1000:.0f} ms after the command, converted again after {t_resume:.1f} s")
+  else:
+    pod.cmd(f"step {step_ns}")
+    time.sleep(6.0)
   errs = conversion_errors(b, pod.truth, 0, "podFrame", ("sof", "tx"), n0)
   assert errs
   bad = [x for x in errs if abs(x[1]) > x[2]]
@@ -272,7 +284,7 @@ def test_video_unit_that_overtakes_its_metadata_is_indexed_with_the_mid_exposure
   idx, run = _encode_idx_after_settle(b, tmp_path / "rec", 10)
   assert len(idx) >= 30 * run * 0.8, len(idx)                               # 2 cameras x 20 Hz: nothing lost to the hold
   bad = [x for x in idx if not x.midExposureValid or x.midExposureNs == 0]
-  assert not bad, (len(bad), len(idx))
+  assert not bad, (len(bad), len(idx), [(x.cam, x.frameId, (x.pubNs - x.rxNs) // 1_000_000, x.timesConverted, str(x.syncState), x.timeFlags) for x in bad[:6]])   # (cam, frame, ms held, converted, sync, flags)
   assert all(x.timesConverted and x.written for x in idx)
   assert all(x.pubNs - x.rxNs < 100_000_000 for x in idx)                    # the hold is bounded (30 ms) and the writer is quick
 

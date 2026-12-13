@@ -395,6 +395,7 @@ void PodLink::new_pod_session(const pl::HelloInfo& h, int64_t now) {
         s.frame_gap[i].reset(); s.au_gap[i].reset();
         s.skip_to_key[i] = false;
         s.mid_head[i] = 0;
+        s.last_meta_id[i] = 0; s.last_meta_rx[i] = 0;   // the new session's frame ids start again: "metadata in flight" starts from nothing
         for (auto& m : s.mid[i]) m = Session::Mid();
         for (int k = 0; k < 2; k++) s.cov[i][k] = pl::MlCoverage();
     }
@@ -453,6 +454,11 @@ void PodLink::on_hello(const pl::RxMsg& m) {
     if (!pl::parse_hello(m.payload, m.h.payload_len, &h) || h.role != PL_ROLE_POD) return;
     const bool fresh = !s.have_pod || h.session_id != s.pod.session_id || strncmp(h.serial, s.pod.serial, sizeof h.serial) != 0;
     if (fresh) {
+        // A pod process restart does not drop the link: it arrives here as a new session id on the same connection. That is a
+        // session end for the units still held for their metadata of the old session: written and counted now, with the old
+        // session's estimate and counters, before new_pod_session() resets them (they would otherwise wait for metadata that
+        // can never come, or be written under the new session's frame ids).
+        if (s.have_pod) flush_pending_at_end();
         new_pod_session(h, m.t_rx_ns);
         s.rt_gap.observe(m.h.seq);   // adopt the sequence of this first message
         backoff_ms_ = 1000;

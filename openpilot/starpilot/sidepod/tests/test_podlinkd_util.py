@@ -391,6 +391,29 @@ def conversion_errors(bench, truth, serial_slot, service="podFrame", fields=("so
   return res
 
 
+TF_CLOCK_MODEL_VIOLATED = 1 << 8
+
+
+def step_timeline(bench, pod, step_ns, n0, horizon_s=80.0):
+  """Step the pod clock by step_ns and follow the podFrame stream until it is converted again (or horizon_s). Returns
+  (t_detect, t_resume, evs): t_detect = seconds from the step command to the first unconverted podFrame, t_resume = seconds
+  to the first converted podFrame after that (None if it did not resume within the horizon); evs = [(t_s, podFrame)] from n0,
+  t_s relative to the step command (collector receive times)."""
+  t_cmd = time.monotonic_ns()
+  pod.cmd(f"step {step_ns}")
+  t_detect = t_resume = None
+  evs = []
+  while time.monotonic_ns() - t_cmd < horizon_s * 1e9:
+    time.sleep(0.5)
+    evs = [((t - t_cmd) / 1e9, e.podFrame) for t, e in bench.collector.events("podFrame", n0)]
+    t_detect = next((t for t, m in evs if t > 0 and not m.timesConverted), None)
+    if t_detect is not None:
+      t_resume = next((t for t, m in evs if t > t_detect and m.timesConverted), None)
+      if t_resume is not None:
+        break
+  return t_detect, t_resume, evs
+
+
 def seg_dir(logroot, route, n):
   d = Path(logroot) / f"{route}--{n}"
   d.mkdir(parents=True, exist_ok=True)

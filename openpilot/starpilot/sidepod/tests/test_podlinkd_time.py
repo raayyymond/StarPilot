@@ -1,7 +1,7 @@
 """podlinkd time conversion against the simulator's truth: offset and drift, asymmetry, clock step, pod restart, sync.bins."""
 import time
 
-from openpilot.starpilot.sidepod.tests.test_podlinkd_util import make_bench, podlinkd_bin, fakepod_bin, prefs_doc, conversion_errors, host_boot_minus_raw_ppb, host_boot_minus_raw_ns  # noqa: F401
+from openpilot.starpilot.sidepod.tests.test_podlinkd_util import make_bench, podlinkd_bin, fakepod_bin, prefs_doc, conversion_errors, host_boot_minus_raw_ppb, host_boot_minus_raw_ns, step_timeline, TF_CLOCK_MODEL_VIOLATED  # noqa: F401
 
 HOUR_NS = 3600 * 10**9
 
@@ -53,16 +53,21 @@ def test_forward_clock_step_is_detected_and_never_published_converted_wrongly(ma
   b.wait_locked("PA")
   time.sleep(3.0)
   n0 = b.collector.count("podFrame")
-  pod.cmd("step 40000000")                                    # the pod clock jumps forward by 40 ms
-  time.sleep(6.0)
+  # The pod clock jumps forward by 40 ms. Design 5.3: a forward step is caught by the first message after it (the estimate is
+  # discarded, clockModelViolated is set), and while the flag is set the estimate is NOT valid: nothing is converted. The flag
+  # clears 60 s after the violation, and only then does the stream convert again (what is trusted is one clean 60 s window).
+  t_detect, t_resume, evs = step_timeline(b, pod, 40_000_000, n0)
   assert b.pod_state("PA").sync.stepCount >= 1
+  assert t_detect is not None and t_detect < 0.25, t_detect                    # detected at the first message after the step
+  assert t_resume is not None and 55.0 <= t_resume - t_detect <= 70.0, (t_detect, t_resume)   # not earlier than ~60 s, not much later
+  held = [m for t, m in evs if t_detect <= t < t_resume]
+  assert len(held) > 500 and all(not m.timesConverted and m.syncBoundNs == 2**64 - 1 for m in held)   # nothing converted meanwhile
+  assert all(m.timeFlags & TF_CLOCK_MODEL_VIOLATED for m in held)             # and every one says why
   errs = conversion_errors(b, pod.truth, 0, "podFrame", ("sof",), n0)
-  assert errs
+  assert errs                                                                 # converted before the step and again after the resume
   assert all(abs(e) <= bd for _, e, bd in errs), [x for x in errs if abs(x[1]) > x[2]][:3]
-  # messages in the disturbed window were published unconverted, the stream is converted again afterwards
-  evs = [e.podFrame for _, e in b.collector.events("podFrame", n0)]
-  assert any(not m.timesConverted for m in evs)
-  assert evs[-1].timesConverted
+  assert evs[-1][1].timesConverted and not evs[-1][1].timeFlags & TF_CLOCK_MODEL_VIOLATED
+  print(f"forward 40 ms step: detected {t_detect * 1000:.0f} ms after the command, converted again after {t_resume:.1f} s")
 
 
 def test_pod_restart_gives_a_new_session_and_a_clean_conversion(make_bench):

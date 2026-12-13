@@ -68,6 +68,10 @@ std::vector<std::string> split_unix(const std::string& t) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // swaglog prints WARNING and above with printf: to a file or a pipe stdio buffers 4 kB, so a warning ("session ended with N held
+    // video unit(s)", a rejected config, a failed write) would reach the log long after it happened or not at all if the daemon is
+    // killed. Line buffering makes each line visible at once.
+    setvbuf(stdout, nullptr, _IOLBF, 0);
     Options opt;
     if (!parse_args(argc, argv, &opt)) return 2;
     if (!opt.check_prefs.empty()) {   // test hook: judge one preferences document with the daemon's own parser; prints valid / invalid
