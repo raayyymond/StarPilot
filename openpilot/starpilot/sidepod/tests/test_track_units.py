@@ -173,3 +173,40 @@ def test_box_velocity_weight_is_half_for_any_gap():
     new_v = 20.0 / gap
     got = tk.tracks[0].boxes["c"][2][0]
     assert abs(got - (0.5 * new_v + 0.5 * old_v)) < 1e-9, (gap, got)
+
+
+def _two_duplicates(groups):
+  """two tracks that agree exactly, both last updated by camera 'a' (never updated by the same image)."""
+  from openpilot.starpilot.sidepod.track.kalman import EgoMotion
+  from openpilot.starpilot.sidepod.track.tracker import Params, Track, Tracker
+  tk = Tracker()
+  tk.groups = groups
+  tk.predict(1.0, EgoMotion(0.0, 0.0, 0.0, 0.0, speed=0.0, yaw_rate=0.0))
+  m = dict(zv=np.array([6.0, 3.0]), Rv=np.eye(2) * 0.1, hb=np.zeros(2), Rtot=np.eye(2) * 0.1, score=0.9, cls=0, box=[1, 1, 2, 2], cam="a", kind="rect",
+           yaw_v=None)
+  tk.tracks = [Track(1, m, 1.0, np.zeros(2), Params()), Track(2, m, 1.0, np.zeros(2), Params())]
+  return tk
+
+
+def test_merge_is_examined_only_by_images_of_the_group_of_the_pair():
+  """docs/POD_TRACKER_TIMING.md D: an image of a group that observes neither track neither starts, completes nor breaks a merge hold."""
+  tk = _two_duplicates({"a": 0, "b": 1})
+  tk._merge("b")
+  assert all(not t.merge_t for t in tk.tracks)                       # no start from the other pod's image
+  tk._merge("a")
+  assert tk.tracks[0].merge_t == {2: 1.0}                            # the pod that observes them starts the hold
+  tk.t = 1.05
+  tk._merge("b")
+  assert len(tk.tracks) == 2                                          # and the other pod cannot complete it ...
+  tk._merge("a")
+  assert len(tk.tracks) == 1                                          # ... its own image does
+  # one group (research, replay): every image examines every pair, as before
+  tk = _two_duplicates({"a": 0, "b": 0})
+  tk._merge("b")
+  assert tk.tracks[0].merge_t == {2: 1.0}
+  tk.t = 1.05
+  tk._merge("b")
+  assert len(tk.tracks) == 1
+  tk = _two_duplicates({})
+  tk._merge("zz")
+  assert tk.tracks[0].merge_t == {2: 1.0}

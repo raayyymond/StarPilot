@@ -129,6 +129,7 @@ class Tracker:
     self.frame = 0
     self.deleted = []       # (track id, time, reason, state, x, y, p_exist, n_meas): diagnostics
     self.distinct = set()   # track id pairs updated from the same image: never merged
+    self.groups = {}        # camera name -> camera group (pod); a camera without an entry is in group 0 (docs/POD_TRACKER_TIMING.md D)
     self._next_id = 1
 
   # ---------------------------------------------------------------- prediction
@@ -254,7 +255,7 @@ class Tracker:
       for t in upd:
         self.distinct.add((t.id, nt.id))
       self.tracks.append(nt)
-    self._merge()
+    self._merge(cam)
 
   def end_frame(self, dt_frame, t_frame_start):
     """called once per frame after all camera batches: misses, existence decay, deletion."""
@@ -367,15 +368,20 @@ class Tracker:
         return tau
     return P.TAU_INVIEW[-1][1]
 
-  def _merge(self):
+  def _merge(self, cam=None):
     """Two tracks that were never updated from the same image and agree in position and velocity for MERGE_HOLD_S seconds without a break
-    are one object seen twice (e.g. started from two cameras): keep the confirmed / older.  (Research: 3 consecutive batches.)"""
+    are one object seen twice (e.g. started from two cameras): keep the confirmed / older.  (Research: 3 consecutive batches.)
+    Camera groups (docs/POD_TRACKER_TIMING.md D): a pair is examined only by an image of a group that last updated one of the two tracks (`kf.src`);
+    an image of a pod that observes neither can neither start, complete nor break a hold.  One group (research, replay): every image examines every pair."""
     ts = self.tracks
     drop = set()
+    g = self.groups.get(cam, 0)
     for i in range(len(ts)):
       for j in range(i + 1, len(ts)):
         a, b = ts[i], ts[j]
         if id(a) in drop or id(b) in drop or (min(a.id, b.id), max(a.id, b.id)) in self.distinct:
+          continue
+        if g != self.groups.get(a.kf.src, 0) and g != self.groups.get(b.kf.src, 0):
           continue
         y = a.kf.x[:4] - b.kf.x[:4]
         if y[0] * y[0] + y[1] * y[1] > 9.0 * (a.kf.P[0, 0] + a.kf.P[1, 1] + b.kf.P[0, 0] + b.kf.P[1, 1]):

@@ -56,6 +56,7 @@ PT_API void pt_config_default(pt_config* c) {
   c->plane_enabled = 1; c->plane_imu = 1; c->plane_scene = 1;
   c->kconf = 0.3; c->use_rect_img = 1; c->min_score = 0.1; c->imu_window_s = 5.0;
   c->has_frame_dt = 1; c->frame_dt = 0.1; c->view_max_age_s = 0.35;
+  c->rect_consistency = 1;
 }
 
 PT_API void pt_calib_finish(pt_camera_calib* c) {

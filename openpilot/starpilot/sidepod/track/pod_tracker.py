@@ -76,7 +76,8 @@ class PodTracker:
     """power-on / restart: forget every track, lane state and the road planes; the zone is `unknown` for warmup_s."""
     cfg = self.cfg
     L = cfg.lane
-    self.tracker = RectTracker(cfg.params, cfg.rect)
+    self.tracker = RectTracker(cfg.params, cfg.rect, consistency=cfg.rect_consistency)
+    self._sync_groups()
     self.lm = MapR(KEYS, NOMINAL, L.confirm, L.q_miss, lane_change=True, spacing=L.spacing, carry=L.carry,
                    max_gap=L.lane_max_gap, max_extrap=L.lane_max_extrap)
     self.em = MapR(EKEYS, E_NOM, L.confirm, L.q_miss, spacing=L.spacing, carry=L.carry,
@@ -91,6 +92,9 @@ class PodTracker:
     self.t_start = None
     self.cycle = 0
     self.st = defaultdict(float)
+
+  def _sync_groups(self):
+    self.tracker.groups = {n: int(c.group) for n, c in self.cams.items()}
 
   # ---------------------------------------------------------------- live reconfiguration (POD_TRACKER_HANDOVER.md 3.2, 4.1, 5)
   @staticmethod
@@ -144,6 +148,7 @@ class PodTracker:
       rt, fw = plane_basis(c.plane_n)
       self.pe[c.name].rebase(c.plane_n, c.plane_h, rt, fw)
     self.cams[c.name] = c
+    self._sync_groups()
     self.calib_seq += 1
     return slot
 
@@ -154,6 +159,7 @@ class PodTracker:
     self._drop_camera_state(name)
     del self.cams[name]
     del self.slots[name]
+    self._sync_groups()
     self.calib_seq += 1
 
   def _drop_camera_state(self, name):

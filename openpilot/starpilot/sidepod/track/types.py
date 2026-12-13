@@ -50,6 +50,9 @@ class TrackerConfig:
   frame_dt: float | None = 0.1
   # a camera whose newest image is older than this is not counted as "in view" (research: every camera delivers each frame)
   view_max_age_s: float = 0.35
+  # docs/POD_TRACKER_TIMING.md G: a rectangle start must pass the association pre-gate against its own detection, and the zone counts a track whose
+  # point and rectangle states disagree if EITHER overlaps.  False = the code as before (the "nothing else changed" proofs, the record).
+  rect_consistency: bool = True
 
 
 # ======================================================================== calibration
@@ -70,6 +73,8 @@ class CameraCalib:
   plane_h: float | None = None
   ego_mask_row: float | None = None
   trusted_range_m: float | None = None     # None, <= 0 or +inf: no limit.  Stored with the calibration; the zone rule that uses it is not in the core yet
+  group: int = 0                           # camera group = the pod the camera belongs to (one clock, one stagger pattern); research / replay: all 0.
+                                           # Only the duplicate-track merge looks at it (docs/POD_TRACKER_TIMING.md D); podtrackd: left pod 0, right pod 1
 
   def __post_init__(self):
     self.K = np.asarray(self.K, float).reshape(3, 3)

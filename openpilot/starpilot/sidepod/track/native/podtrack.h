@@ -31,7 +31,9 @@ extern "C" {
 #define PT_API
 #endif
 
-#define PT_ABI_VERSION 2   /* 2: pt_set_camera / pt_remove_camera, trusted_range_m, calib_seq / reseat_retired */
+#define PT_ABI_VERSION 3   /* 2: pt_set_camera / pt_remove_camera, trusted_range_m, calib_seq / reseat_retired;
+                              3: pt_camera_calib.group (camera group = pod, duplicate-merge examination), pt_config.rect_consistency
+                                 (rectangle start gate + either-state zone probability); docs/POD_TRACKER_TIMING.md D, G */
 
 /* ---- capacities (bounded containers; the Python reference has no hard caps, these are generous) ------------------- */
 #define PT_MAX_CAMERAS 8        /* calibrated cameras in one tracker */
@@ -116,6 +118,7 @@ typedef struct {               /* types.TrackerConfig */
   int has_frame_dt;            /* 0: frame_dt is None (real elapsed time) */
   double frame_dt;
   double view_max_age_s;
+  int rect_consistency;        /* default 1: rectangle start gate + either-state zone probability (docs/POD_TRACKER_TIMING.md G); 0 = the code as before */
 } pt_config;
 
 PT_API void pt_config_default(pt_config* cfg);
@@ -127,6 +130,8 @@ typedef struct {
   double T_cam_to_vehicle[12]; /* row-major 3x4 [R | t] */
   int width, height;
   int has_plane;               /* 0: plane_n / plane_h are derived from the extrinsics by pt_calib_finish() */
+  int group;                   /* camera group = the pod the camera belongs to; default 0 (pt_calib_finish leaves it).  Only the duplicate-track
+                                  merge looks at it: a pair is examined by images of a group that last updated one of the two tracks */
   double plane_n[3];
   double plane_h;
   int has_ego_mask_row;

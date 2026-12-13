@@ -52,8 +52,13 @@ bool Core::init(const pt_config* c, const pt_camera_calib* calib, int n) {
   for (int i = 0; i < MAXC; i++) active[i] = i < n;
   for (int i = 0; i < n; i++) cams[i] = calib[i];
   tracker.init(&cfg.params, &cfg.rect);
+  sync_groups();
   reset();
   return true;
+}
+
+void Core::sync_groups() {
+  for (int i = 0; i < MAXC; i++) tracker.cam_group[i] = active[i] ? cams[i].group : 0;
 }
 
 void Core::reset() {
@@ -140,6 +145,7 @@ int Core::set_camera(const pt_camera_calib* c, int mode) {
     }
     cams[slot] = *c;
   }
+  sync_groups();
   calib_seq++;
   return slot;
 }
@@ -153,6 +159,7 @@ int Core::remove_camera(const char* name) {
   }
   drop_camera_state(slot);
   active[slot] = false;
+  sync_groups();
   calib_seq++;
   return PT_OK;
 }

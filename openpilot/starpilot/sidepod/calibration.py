@@ -331,7 +331,13 @@ class PodCalibration:
 
   def calibs(self, side):
     """{tracker camera name: CameraCalib}; names are `l0 l1 r0 r1` (side initial + wire cam)."""
-    return {camera_name(side, c): m.calib(camera_name(side, c)) for c, m in self.cameras.items()}
+    group = 0 if side == "left" else 1          # camera group = pod (docs/POD_TRACKER_TIMING.md D)
+    out = {}
+    for c, m in self.cameras.items():
+      cal = m.calib(camera_name(side, c))
+      cal.group = group
+      out[camera_name(side, c)] = cal
+    return out
 
 
 def camera_name(side, cam):

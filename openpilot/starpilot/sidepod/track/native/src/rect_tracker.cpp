@@ -261,7 +261,7 @@ void RectTracker::tracker_update(Meas* meas, int nm, int cam) {
     for (int k = 0; k < nmatched; k++) distinct_add(mt[k]->id, nw.id);
     nt++;
   }
-  merge_tracks();
+  merge_tracks(cam);
 }
 
 void RectTracker::init_track(Track& trk, int tid, const Meas& m) {
@@ -300,13 +300,17 @@ void RectTracker::init_track(Track& trk, int tid, const Meas& m) {
 }
 
 // ---------------------------------------------------------------------------------------------- merging
-void RectTracker::merge_tracks() {
+// Camera groups (docs/POD_TRACKER_TIMING.md D): a pair is examined only by an image of a group that last updated one of the two tracks.
+void RectTracker::merge_tracks(int cam) {
   bool drop[MAXT] = {false};
   bool any = false;
+  const int g = (cam >= 0 && cam < MAXC) ? cam_group[cam] : 0;
+  auto group_of = [&](int src) { return (src >= 0 && src < MAXC) ? cam_group[src] : 0; };
   for (int i = 0; i < nt; i++)
     for (int j = i + 1; j < nt; j++) {
       Track &a = tracks[i], &b = tracks[j];
       if (drop[i] || drop[j] || distinct_has(a.id, b.id)) continue;
+      if (g != group_of(a.kf.src) && g != group_of(b.kf.src)) continue;
       double y[4];
       for (int k = 0; k < 4; k++) y[k] = a.kf.x[k] - b.kf.x[k];
       if (y[0] * y[0] + y[1] * y[1] > 9.0 * (a.kf.P[0][0] + a.kf.P[1][1] + b.kf.P[0][0] + b.kf.P[1][1])) {
@@ -343,6 +347,7 @@ void RectTracker::merge_tracks() {
         if (m != i) tracks[m] = tracks[i];
         m++;
       }
+    stat_add(S_merged, static_cast<double>(nt - m));
     nt = m;
   }
 }

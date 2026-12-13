@@ -41,7 +41,7 @@ def named(name):
 @needs_lib
 def test_abi_version_and_exports():
   L = N.lib()
-  assert L.pt_abi_version() == N.ABI_VERSION == 2
+  assert L.pt_abi_version() == N.ABI_VERSION == 3
   assert hasattr(L, 'pt_set_camera') and hasattr(L, 'pt_remove_camera')
   assert L.pt_sizeof(1) == C.sizeof(N.CamCalib) and L.pt_sizeof(5) == C.sizeof(N.OutputC)
 
@@ -55,7 +55,9 @@ def test_header_constants_and_field_offsets_match_the_binding(tmp_path):
   src.write_text('#include <cstdio>\n#include <cstddef>\n#include "podtrack.h"\nint main() {\n'
                  '  std::printf("ERR_FULL %d\\nERR_ARG %d\\nREFINE %d\\nRESEAT %d\\nMAXC %d\\n", PT_ERR_FULL, PT_ERR_ARG, PT_CAL_REFINE, PT_CAL_RESEAT, PT_MAX_CAMERAS);\n'
                  '  std::printf("trusted %zu\\ncalib_seq %zu\\nreseat_retired %zu\\n", offsetof(pt_camera_calib, trusted_range_m),\n'
-                 '              offsetof(pt_health_out, calib_seq), offsetof(pt_health_out, reseat_retired));\n  return 0;\n}\n')
+                 '              offsetof(pt_health_out, calib_seq), offsetof(pt_health_out, reseat_retired));\n'
+                 '  std::printf("group %zu\\ncalib_size %zu\\nconsistency %zu\\ncfg_size %zu\\n", offsetof(pt_camera_calib, group), sizeof(pt_camera_calib),\n'
+                 '              offsetof(pt_config, rect_consistency), sizeof(pt_config));\n  return 0;\n}\n')
   exe = tmp_path / 'abi2'
   subprocess.run([cxx, '-std=c++17', f'-I{HEADER_DIR}', str(src), '-o', str(exe)], check=True, capture_output=True)
   out = dict(line.split() for line in subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.splitlines())
@@ -63,6 +65,9 @@ def test_header_constants_and_field_offsets_match_the_binding(tmp_path):
          (N.PT_ERR_FULL, N.PT_ERR_ARG, N.PT_CAL_REFINE, N.PT_CAL_RESEAT, N.MAX_CAMERAS)
   assert int(out['trusted']) == N.CamCalib.trusted_range_m.offset
   assert int(out['calib_seq']) == N.HealthOutC.calib_seq.offset and int(out['reseat_retired']) == N.HealthOutC.reseat_retired.offset
+  # ABI 3: `group` sits in the former padding (the size check cannot see it), `rect_consistency` is the last field of pt_config
+  assert int(out['group']) == N.CamCalib.group.offset and int(out['calib_size']) == C.sizeof(N.CamCalib)
+  assert int(out['consistency']) == N.Config.rect_consistency.offset and int(out['cfg_size']) == C.sizeof(N.Config)
 
 
 @needs_lib

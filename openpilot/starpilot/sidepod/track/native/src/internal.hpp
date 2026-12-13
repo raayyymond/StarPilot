@@ -296,7 +296,7 @@ enum Stat {
   S_line_init, S_matched_kd_lt1, S_matched_kd_1_3, S_matched_kd_3_9, S_matched_kd_ge9, S_rect_reinit_kd, S_long_by_votes,
   S_long_by_extent, S_rect_reinit, S_rect_reinit_lt15m, S_rect_reinit_15_30m, S_rect_reinit_ge30m, S_rect_update_lt15m,
   S_rect_update_15_30m, S_rect_update_ge30m, S_slaved, S_rect_init, S_dup_new_merged, S_pregate_reject, S_kp_reject,
-  S_kp_fallback, S_acc_reject, S_kp_cost_used, S_COUNT
+  S_kp_fallback, S_acc_reject, S_kp_cost_used, S_merged, S_COUNT
 };
 extern const char* const STAT_NAMES[S_COUNT];
 
@@ -322,6 +322,7 @@ struct RectTracker {
   int frame = 0;
   int next_id = 1;
   std::vector<unsigned long long> distinct;  // track id pairs updated from the same image: never merged
+  int cam_group[MAXC] = {0};                 // camera slot -> camera group (pod): see merge_tracks
   double stat_val[S_COUNT];
   int stat_seq[S_COUNT];
   int stat_next = 0;
@@ -359,7 +360,7 @@ struct RectTracker {
   void tracker_update(Meas* meas, int nm, int cam);
   void init_track(Track& trk, int tid, const Meas& m);
   double tau(Track& trk, const int* confirmed, int nconf, int self_idx);
-  void merge_tracks();
+  void merge_tracks(int cam);
   void dedup_new(Meas* meas, int nm, int cam);
   bool distinct_has(int a, int b) const;
   void distinct_add(int a, int b);
@@ -523,6 +524,7 @@ struct Core {
   int set_camera(const pt_camera_calib* c, int mode);
   int remove_camera(const char* name);
   void drop_camera_state(int slot);
+  void sync_groups();   // RectTracker::cam_group from the calibrations
   void cam_geom(const pt_camera_calib& calib, const double T[12], const double* n, const double* h, CamGeom& g) const;
   void plane_update(const pt_camera_frame& f, int cam, const CamGeom& g0, const std::vector<Meas>* /*unused*/, const double* dets_box,
                     const double* dets_kp, const int* dets_cls, const double* dets_score, int ndet, double n_out[3], double* sig,

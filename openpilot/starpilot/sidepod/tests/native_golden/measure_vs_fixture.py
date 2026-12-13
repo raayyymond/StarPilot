@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from openpilot.starpilot.sidepod.tests import test_track_parity as TP
+from openpilot.starpilot.sidepod.track import TrackerConfig
 
 STATES = TP.STATES
 # columns of e_tr_f: p_exist, yaw, x(x y vx vy), P2(4), rect(x y psi L W dh v), rect_P(3x3)
@@ -26,13 +27,13 @@ def pct(a):
   return 'n=%d  median %.3g  p90 %.3g  p99 %.3g  max %.3g' % (a.size, *np.percentile(a, [50, 90, 99]), a.max())
 
 
-def run(path, which='python', cycles=None):
+def run(path, which='python', cycles=None, rect_consistency=False):
   F = TP.load_fixture(Path(path))
   if which == 'native':
     from openpilot.starpilot.sidepod.tests.test_track_native_replay import native_replay
-    got = list(native_replay(F, cycles=cycles))
+    got = list(native_replay(F, TrackerConfig(rect_consistency=rect_consistency), cycles=cycles))
   else:
-    got = list(TP.replay(F, cycles=cycles))
+    got = list(TP.replay(F, TrackerConfig(rect_consistency=rect_consistency), cycles=cycles))
   ti, tf, ai, af = F['e_tr_i'], F['e_tr_f'], F['e_al_i'], F['e_al_f']
   seq = F['c_seq']
   disc, dev = [], {k: [] for k in QUANT}
@@ -113,4 +114,4 @@ if __name__ == '__main__':
   if len(sys.argv) > 3:
     a, b = sys.argv[3].split(':')
     cyc = range(int(a), int(b))
-  run(sys.argv[1] if len(sys.argv) > 1 else str(TP.FIXTURE), sys.argv[2] if len(sys.argv) > 2 else 'python', cyc)
+  run(sys.argv[1] if len(sys.argv) > 1 else str(TP.FIXTURE), sys.argv[2] if len(sys.argv) > 2 else 'python', cyc, len(sys.argv) > 4 and sys.argv[4] == 'on')

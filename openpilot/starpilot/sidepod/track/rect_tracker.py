@@ -71,6 +71,18 @@ class RectTracker(Tracker):
     super().predict(t, ego)
 
   def _v0(self, psi):
+  def _start_ok(self, f, m):
+    """G.3 (a): the fitted rectangle may start only within the association pre-gate of the detection it was fitted from (the plane point m['zv'])."""
+    C = self.cfg
+    zv = np.asarray(m['zv'], float)
+    return float(np.hypot(*(np.asarray(f['s'][:2], float) - zv))) <= max(C.pre_m, C.pre_rel * float(np.hypot(*zv)))
+
+  def _merge(self, cam=None):
+    n = len(self.tracks)
+    super()._merge(cam)
+    if len(self.tracks) != n:
+      self.stats['merged'] += n - len(self.tracks)
+
     e = float(self.ego_v[0])
     return 0.5 * e * (abs(math.cos(psi)) if self.cfg.v0 == 'abs' else math.cos(psi))
 
