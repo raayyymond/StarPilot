@@ -56,8 +56,11 @@ int64_t Publisher::emit(Scratch& s, const char* name, bool valid, Build&& build,
 
 int64_t Publisher::frame(Scratch& s, int slot, uint8_t side, const pl_frame_meta& fm, uint32_t seq, uint64_t tx_pod, int64_t rx,
                          const Times& tm, int64_t mid_pod) {
-    const bool conv = tm.fits(std::min<int64_t>({static_cast<int64_t>(fm.t_sof_ns), static_cast<int64_t>(fm.t_isp_ns), static_cast<int64_t>(tx_pod),
-                                                 mid_pod ? mid_pod : INT64_MAX}));
+    // every stamp of the message converts with a valid bound, or none does (Times::convert_all); boot[0..3] = sof, isp, tx, [mid]
+    size_t ns = 0;
+    s.pod[ns++] = static_cast<int64_t>(fm.t_sof_ns); s.pod[ns++] = static_cast<int64_t>(fm.t_isp_ns); s.pod[ns++] = static_cast<int64_t>(tx_pod);
+    if (mid_pod) s.pod[ns++] = mid_pod;
+    const bool conv = tm.convert_all(s.pod.data(), ns, s.boot.data());
     return emit(s, "podFrame", conv,
         [&](cereal::Event::Builder& e) {
             auto m = e.initPodFrame();
@@ -73,13 +76,13 @@ int64_t Publisher::frame(Scratch& s, int slot, uint8_t side, const pl_frame_meta
             m.setTxPodNs(tx_pod);
             m.setTimesConverted(conv);
             if (conv) {
-                m.setSofNs(u64(tm.to_comma(static_cast<int64_t>(fm.t_sof_ns))));
-                m.setIspNs(u64(tm.to_comma(static_cast<int64_t>(fm.t_isp_ns))));
-                m.setTxNs(u64(tm.to_comma(static_cast<int64_t>(tx_pod))));
-                if (mid_pod) m.setMidExposureNs(u64(tm.to_comma(mid_pod)));
+                m.setSofNs(u64(s.boot[0]));
+                m.setIspNs(u64(s.boot[1]));
+                m.setTxNs(u64(s.boot[2]));
+                if (mid_pod) m.setMidExposureNs(u64(s.boot[3]));
             }
             m.setMidExposureValid(conv && mid_pod != 0);
-            m.setRxNs(u64(tm.rx_boot()));
+            m.setRxNs(tm.rx_boot_ns());
             m.setExposureUs(fm.exposure_us);
             m.setGain(static_cast<float>(fm.gain_q8) / 256.0f);
             m.setWidth(fm.width);
@@ -94,8 +97,10 @@ int64_t Publisher::frame(Scratch& s, int slot, uint8_t side, const pl_frame_meta
 
 int64_t Publisher::detections(Scratch& s, int slot, uint8_t side, const pl::ListView& v, uint32_t seq, uint64_t tx_pod, int64_t rx,
                               const Times& tm, int64_t mid_pod, bool mid_valid) {
-    const bool conv = tm.fits(std::min<int64_t>({static_cast<int64_t>(v.h.t_sof_ns), static_cast<int64_t>(v.h.t_done_ns), static_cast<int64_t>(tx_pod),
-                                                 mid_valid ? mid_pod : INT64_MAX}));
+    size_t ns = 0;   // sof, done, tx, [mid]
+    s.pod[ns++] = static_cast<int64_t>(v.h.t_sof_ns); s.pod[ns++] = static_cast<int64_t>(v.h.t_done_ns); s.pod[ns++] = static_cast<int64_t>(tx_pod);
+    if (mid_valid) s.pod[ns++] = mid_pod;
+    const bool conv = tm.convert_all(s.pod.data(), ns, s.boot.data());
     return emit(s, "podDetections", conv,
         [&](cereal::Event::Builder& e) {
             auto m = e.initPodDetections();
@@ -113,12 +118,12 @@ int64_t Publisher::detections(Scratch& s, int slot, uint8_t side, const pl::List
             m.setTimesConverted(conv);
             m.setMidExposureValid(conv && mid_valid);
             if (conv) {
-                m.setSofNs(u64(tm.to_comma(static_cast<int64_t>(v.h.t_sof_ns))));
-                if (mid_valid) m.setMidExposureNs(u64(tm.to_comma(mid_pod)));
-                m.setDoneNs(u64(tm.to_comma(static_cast<int64_t>(v.h.t_done_ns))));
-                m.setTxNs(u64(tm.to_comma(static_cast<int64_t>(tx_pod))));
+                m.setSofNs(u64(s.boot[0]));
+                if (mid_valid) m.setMidExposureNs(u64(s.boot[3]));
+                m.setDoneNs(u64(s.boot[1]));
+                m.setTxNs(u64(s.boot[2]));
             }
-            m.setRxNs(u64(tm.rx_boot()));
+            m.setRxNs(tm.rx_boot_ns());
             m.setSyncState(sync_enum(tm.state()));
             m.setSyncBoundNs(conv ? tm.bound() : UINT64_MAX);
             m.setStampBoundNs(static_cast<uint64_t>(std::max<int64_t>(0, tm.stamp_bound_ns)));
@@ -142,8 +147,10 @@ int64_t Publisher::detections(Scratch& s, int slot, uint8_t side, const pl::List
 
 int64_t Publisher::lanes(Scratch& s, int slot, uint8_t side, const pl::ListView& v, uint32_t seq, uint64_t tx_pod, int64_t rx,
                          const Times& tm, int64_t mid_pod, bool mid_valid) {
-    const bool conv = tm.fits(std::min<int64_t>({static_cast<int64_t>(v.h.t_sof_ns), static_cast<int64_t>(v.h.t_done_ns), static_cast<int64_t>(tx_pod),
-                                                 mid_valid ? mid_pod : INT64_MAX}));
+    size_t ns = 0;   // sof, done, tx, [mid]
+    s.pod[ns++] = static_cast<int64_t>(v.h.t_sof_ns); s.pod[ns++] = static_cast<int64_t>(v.h.t_done_ns); s.pod[ns++] = static_cast<int64_t>(tx_pod);
+    if (mid_valid) s.pod[ns++] = mid_pod;
+    const bool conv = tm.convert_all(s.pod.data(), ns, s.boot.data());
     return emit(s, "podLanes", conv,
         [&](cereal::Event::Builder& e) {
             auto m = e.initPodLanes();
@@ -161,12 +168,12 @@ int64_t Publisher::lanes(Scratch& s, int slot, uint8_t side, const pl::ListView&
             m.setTimesConverted(conv);
             m.setMidExposureValid(conv && mid_valid);
             if (conv) {
-                m.setSofNs(u64(tm.to_comma(static_cast<int64_t>(v.h.t_sof_ns))));
-                if (mid_valid) m.setMidExposureNs(u64(tm.to_comma(mid_pod)));
-                m.setDoneNs(u64(tm.to_comma(static_cast<int64_t>(v.h.t_done_ns))));
-                m.setTxNs(u64(tm.to_comma(static_cast<int64_t>(tx_pod))));
+                m.setSofNs(u64(s.boot[0]));
+                if (mid_valid) m.setMidExposureNs(u64(s.boot[3]));
+                m.setDoneNs(u64(s.boot[1]));
+                m.setTxNs(u64(s.boot[2]));
             }
-            m.setRxNs(u64(tm.rx_boot()));
+            m.setRxNs(tm.rx_boot_ns());
             m.setSyncState(sync_enum(tm.state()));
             m.setSyncBoundNs(conv ? tm.bound() : UINT64_MAX);
             m.setStampBoundNs(static_cast<uint64_t>(std::max<int64_t>(0, tm.stamp_bound_ns)));
@@ -195,9 +202,14 @@ int64_t Publisher::lanes(Scratch& s, int slot, uint8_t side, const pl::ListView&
 
 int64_t Publisher::imu(Scratch& s, int slot, uint8_t side, const pl::ImuView& v, uint32_t seq, uint64_t tx_pod, int64_t rx,
                        const Times& tm, const int64_t* sample_pod_ns) {
-    int64_t oldest = std::min<int64_t>(static_cast<int64_t>(v.h.t_int_ns), static_cast<int64_t>(tx_pod));
-    if (sample_pod_ns && v.h.count) oldest = std::min(oldest, sample_pod_ns[0]);
-    const bool conv = sample_pod_ns != nullptr && tm.fits(oldest);
+    // int, tx, then every sample: all convert with a valid bound or none does
+    bool conv = sample_pod_ns != nullptr && static_cast<size_t>(v.h.count) + 2 <= s.pod.size();
+    if (conv) {
+        size_t ns = 0;
+        s.pod[ns++] = static_cast<int64_t>(v.h.t_int_ns); s.pod[ns++] = static_cast<int64_t>(tx_pod);
+        for (unsigned i = 0; i < v.h.count; i++) s.pod[ns++] = sample_pod_ns[i];
+        conv = tm.convert_all(s.pod.data(), ns, s.boot.data());
+    } else tm.failed = true;
     return emit(s, "podImu", conv,
         [&](cereal::Event::Builder& e) {
             auto m = e.initPodImu();
@@ -217,10 +229,10 @@ int64_t Publisher::imu(Scratch& s, int slot, uint8_t side, const pl::ImuView& v,
             m.setTxPodNs(tx_pod);
             m.setTimesConverted(conv);
             if (conv) {
-                m.setIntNs(u64(tm.to_comma(static_cast<int64_t>(v.h.t_int_ns))));
-                m.setTxNs(u64(tm.to_comma(static_cast<int64_t>(tx_pod))));
+                m.setIntNs(u64(s.boot[0]));
+                m.setTxNs(u64(s.boot[1]));
             }
-            m.setRxNs(u64(tm.rx_boot()));
+            m.setRxNs(tm.rx_boot_ns());
             m.setSyncState(sync_enum(tm.state()));
             // the IMU clock's own term (envelope slack + tick [+ INT1 half-range]) is stampBoundNs, not part of the sync bound (5.7)
             m.setStampBoundNs(static_cast<uint64_t>(std::max<int64_t>(0, tm.stamp_bound_ns)));
@@ -235,7 +247,7 @@ int64_t Publisher::imu(Scratch& s, int slot, uint8_t side, const pl::ImuView& v,
             for (unsigned i = 0; i < n; i++) {
                 const pl_imu_rec r = pl::imu_at(v, i);
                 ticks.set(i, r.tick);
-                ns.set(i, conv ? u64(tm.to_comma(sample_pod_ns[i])) : 0);
+                ns.set(i, conv ? u64(s.boot[2 + i]) : 0);
                 for (unsigned a = 0; a < 3; a++) {
                     gyro.set(3 * i + a, static_cast<float>(static_cast<double>(r.gyro[a]) * gscale));
                     accel.set(3 * i + a, static_cast<float>(static_cast<double>(r.accel[a]) * ascale));

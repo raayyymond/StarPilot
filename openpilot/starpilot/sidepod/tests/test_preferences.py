@@ -30,7 +30,7 @@ def test_safe_defaults_are_disabled_and_do_not_block():
   assert defaults.mode == "auto" and defaults.asymmetry_ns == 0
   assert json.loads(encode(defaults)) == {
     "version": 1, "enabled": False, "mode": "auto", "video": "record", "codec": "h265", "ml": True, "imu": True,
-    "linkBudgetKbps": 120000, "blockLaneChange": False, "asymmetryNs": 0, "pods": {}}
+    "linkBudgetKbps": 120000, "blockLaneChange": False, "asymmetryNs": 0, "asymmetryCalibrated": False, "pods": {}}
   assert decode(encode(defaults)) == defaults
 
 
@@ -121,6 +121,23 @@ def test_encode_refuses_invalid():
               Preferences(pods=(("a", PodEntry("up")),)), Preferences(enabled=1)):
     with pytest.raises(ValueError):
       encode(bad)
+
+
+def test_asymmetry_calibrated_is_optional_defaults_false_and_roundtrips():
+  """A measured asymmetry of exactly 0 is a calibration; podlinkd keys its asymmetryUncalibrated flag on this, not on the value."""
+  doc = _valid_document()
+  del doc["asymmetryCalibrated"]
+  old = decode(json.dumps(doc).encode())  # a document saved before the key existed stays valid
+  assert old is not None and old.asymmetry_calibrated is False
+  doc["asymmetryCalibrated"] = True
+  doc["asymmetryNs"] = 0
+  new = decode(json.dumps(doc).encode())
+  assert new is not None and new.asymmetry_calibrated is True and new.asymmetry_ns == 0
+  assert decode(encode(new)) == new and json.loads(encode(new))["asymmetryCalibrated"] is True
+  doc["asymmetryCalibrated"] = 1
+  assert decode(json.dumps(doc).encode()) is None
+  with pytest.raises(ValueError):
+    encode(Preferences(asymmetry_calibrated=1))
 
 
 _CORPUS = json.loads((Path(__file__).parent / "prefs_corpus.json").read_text())

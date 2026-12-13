@@ -71,6 +71,7 @@ class PodLink {
     bool ladder(int64_t now);                       // false: step 3 done, leave the session
     void clock_violation(int64_t now);
     void new_pod_session(const pl::HelloInfo& h, int64_t now);
+    void flush_pending_at_end();
 
     Times make_times(int64_t t_rx);
     int64_t mid_lookup(int cam, uint32_t frame_id, bool* ok, bool* exposure_ok) const;
@@ -110,7 +111,9 @@ class PodLink {
     uint8_t snap_side() const { return side_.load(); }
     pl::TxSeq rt_seq_;
     std::atomic<uint8_t> side_{0};
+    bool no_mid_ = false;            // process_video: ignore the metadata (units flushed at the end of a session)
     int64_t snap_asym_ = 0;
+    bool snap_asym_cal_ = false;     // the preferences say a calibration record of snap_asym_ exists
     uint32_t comma_session_ = 0;
     uint32_t last_cfg_seq_ = 0;
     int64_t backoff_ms_ = 1000;

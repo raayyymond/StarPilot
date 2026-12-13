@@ -292,3 +292,53 @@ def test_video_unit_whose_metadata_never_arrives_in_time_is_published_unresolved
   waits = sorted(x.pubNs - x.rxNs for x in idx)
   assert waits[-1] < 90_000_000, waits[-5:]                                 # 30 ms bound + writer + scheduling, not 120 ms
   assert waits[len(waits) // 2] > 25_000_000                                # and they did wait: the bound is real
+
+
+def test_video_units_held_when_the_session_ends_are_written_counted_and_unresolved(make_bench, tmp_path):
+  # Metadata 120 ms late so units wait their 30 ms; the pod restarts (the session ends) while some are held. A held unit is
+  # never lost silently: it is written and indexed with the metadata invalid, and the daemon logs how many it flushed.
+  b = make_bench()
+  pod = b.add_pod("PA")
+  b.daemon_args = ["--record-dir", str(tmp_path / "rec")]
+  b.set_prefs(prefs_doc({"PA": "left"}, video="record"))
+  b.start()
+  b.wait_locked("PA")
+  b.wait_active("PA")
+  pod.cmd("rt-late 120")
+  time.sleep(1.0)
+  flushed = 0
+  for _ in range(14):
+    sid = b.pod_state("PA").sessionId
+    pod.cmd("restart")
+    b.wait_for(lambda: b.pod_state("PA").sessionId != sid and b.pod_state("PA").sync.state == "locked", 30, "new session locked")
+    flushed = sum(int(ln.split("session ended with ")[1].split()[0]) for ln in (b.dir / "daemon.log").read_text().splitlines()
+                  if "session ended with " in ln and "held video unit" in ln)
+    if flushed:
+      break
+    b.wait_active("PA")
+    pod.cmd("rt-late 120")
+    time.sleep(0.6)
+  assert flushed >= 1, "no session ended with a held unit in 14 tries"
+  idx = [e.podEncodeIdx for _, e in b.collector.events("podEncodeIdx")]
+  assert idx
+  assert any(not x.midExposureValid and x.midExposureNs == 0 for x in idx)
+
+
+# ---------------------------------------------------------------- asymmetryUncalibrated keyed on a calibration record, not on the value
+def _frame_flags(b, n0=0):
+  return {e.podFrame.timeFlags for _, e in b.collector.events("podFrame", n0) if e.podFrame.timesConverted}
+
+
+@pytest.mark.parametrize("calibrated,asym,expect_flag", [(False, 0, True), (False, 250_000, True), (True, 0, False), (True, 250_000, False)])
+def test_asymmetry_uncalibrated_follows_the_calibration_record_not_the_value(make_bench, calibrated, asym, expect_flag):
+  b = make_bench()
+  b.add_pod("PA")
+  doc = prefs_doc({"PA": "left"}, video="off", asym=asym)
+  doc["asymmetryCalibrated"] = calibrated
+  b.set_prefs(doc)
+  b.start()
+  b.wait_locked("PA")
+  time.sleep(2.0)
+  flags = _frame_flags(b)
+  assert flags
+  assert all(bool(f & 1) == expect_flag for f in flags), flags   # timeFlags bit 0 = asymmetryUncalibrated

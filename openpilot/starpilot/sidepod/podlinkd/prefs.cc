@@ -120,8 +120,10 @@ bool parse_prefs(const std::string& raw, Prefs* out) {
     const auto& o = j.object_items();
     static const char* keys[] = {"version", "enabled", "mode", "video", "codec", "ml", "imu", "linkBudgetKbps", "blockLaneChange",
                                  "asymmetryNs", "pods"};
-    if (o.size() != sizeof keys / sizeof keys[0]) return false;
+    const bool has_cal = o.count("asymmetryCalibrated") != 0;   // the one optional key (absent = false)
+    if (o.size() != sizeof keys / sizeof keys[0] + (has_cal ? 1 : 0)) return false;
     for (const char* k : keys) if (!o.count(k)) return false;
+    if (has_cal && !o.at("asymmetryCalibrated").is_bool()) return false;
     Prefs p;
     int64_t v = 0;
     if (!as_int(o.at("version"), 1, 1, &v)) return false;
@@ -135,6 +137,7 @@ bool parse_prefs(const std::string& raw, Prefs* out) {
     p.link_budget_kbps = static_cast<int>(v);
     if (!as_int(o.at("asymmetryNs"), -1000000, 1000000, &v)) return false;
     p.asymmetry_ns = v;
+    p.asymmetry_calibrated = has_cal && o.at("asymmetryCalibrated").bool_value();
     if (!o.at("pods").is_object() || o.at("pods").object_items().size() > static_cast<size_t>(kMaxPrefPods)) return false;
     std::set<uint8_t> sides;
     for (const auto& kv : o.at("pods").object_items()) {   // std::map: sorted by serial

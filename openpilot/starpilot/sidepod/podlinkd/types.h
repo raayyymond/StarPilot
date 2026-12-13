@@ -49,6 +49,7 @@ struct Prefs {
     bool ml = true, imu = true, block_lane_change = false;
     int link_budget_kbps = 120000;
     int64_t asymmetry_ns = 0;
+    bool asymmetry_calibrated = false;   // a calibration record of asymmetry_ns exists (optional key asymmetryCalibrated; absent = false)
     std::vector<PodPref> pods;
     const PodPref* find(const std::string& serial) const {
         for (const auto& p : pods) if (p.serial == serial) return &p;

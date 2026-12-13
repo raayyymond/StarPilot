@@ -85,7 +85,7 @@ struct PodLink::Session {
     uint32_t last_meta_id[2] = {0, 0};
     int64_t last_meta_rx[2] = {0, 0};
     std::deque<PendingAu> pend[2];
-    uint64_t au_held = 0, au_released_unresolved = 0;
+    uint64_t au_held = 0, au_released_unresolved = 0, au_flushed_at_end = 0;
     bool fault_clock_seen = false;
     int64_t fault_clock_noted = 0;
     // configuration
@@ -183,6 +183,7 @@ void PodLink::thread_main() {
         usb_ = usb_mode() ? t.get() : nullptr;
         link_ups_++;
         const bool ok = run_session(*t);
+        flush_pending_at_end();
         rec_.pod_gone(slot_);
         tr_ = nullptr;
         usb_ = nullptr;
@@ -196,6 +197,28 @@ void PodLink::thread_main() {
         const int64_t until = clk_.now_ns() + wait_ms * kMs;
         while (!stop_ && clk_.now_ns() < until) usleep(20000);
     }
+}
+
+// A session ends (link lost, ladder exhausted, shutdown) with video units still held for their metadata: they are written and
+// indexed now, with the metadata unresolved (midExposureValid false, midExposureNs 0), and counted - never lost silently.
+void PodLink::flush_pending_at_end() {
+    if (!s_) return;
+    Session& s = *s_;
+    uint64_t n = 0;
+    no_mid_ = true;
+    for (int c = 0; c < 2; c++) {
+        while (!s.pend[c].empty()) {
+            s.au_released_unresolved++;
+            s.au_flushed_at_end++;
+            n++;
+            process_video(s.pend[c].front().m);
+            s.pend[c].pop_front();
+        }
+    }
+    no_mid_ = false;
+    if (n) LOGW("podlinkd[%d]: session ended with %llu held video unit(s): written with metadata unresolved (held %llu, unresolved %llu, flushed at end %llu in this session)",
+                slot_, static_cast<unsigned long long>(n), static_cast<unsigned long long>(s.au_held),
+                static_cast<unsigned long long>(s.au_released_unresolved), static_cast<unsigned long long>(s.au_flushed_at_end));
 }
 
 void PodLink::disconnected_snapshot() {
@@ -304,6 +327,7 @@ void PodLink::refresh_settings() {
     const PodPref* pref = s.settings.prefs.find(s.pod.serial);
     side_ = pref ? pref->side : 0;
     snap_asym_ = s.settings.prefs.valid ? s.settings.prefs.asymmetry_ns : 0;
+    snap_asym_cal_ = s.settings.prefs.valid && s.settings.prefs.asymmetry_calibrated;
     s.sync.set_asymmetry_ns(snap_asym_);
     std::lock_guard<std::mutex> lk(tmu_);
     snap_.listed = pref != nullptr;
@@ -443,10 +467,10 @@ Times PodLink::make_times(int64_t t_rx) {
     tm.ok = tm.est.valid;
     tm.t_rx = t_rx;
     tm.map = &map_;
-    // timeFlags (design 5.7) that hold for every message of this pod: the asymmetry is the per-host preference (0 = never
-    // measured: no calibration record exists on this side), the clock model is unverified until 5.6 step 6 has passed for this
+    // timeFlags (design 5.7) that hold for every message of this pod: the asymmetry is the per-host preference (uncalibrated
+    // unless the preferences say a calibration record exists: a measured constant can be 0), the clock model is unverified until 5.6 step 6 has passed for this
     // hardware revision (no such record exists yet), and 5.3 check c may have fired.
-    tm.flags = static_cast<uint16_t>((snap_asym_ == 0 ? TF_ASYMMETRY_UNCAL : 0) | TF_CLOCK_MODEL_UNVERIFIED |
+    tm.flags = static_cast<uint16_t>((snap_asym_cal_ ? 0 : TF_ASYMMETRY_UNCAL) | TF_CLOCK_MODEL_UNVERIFIED |
                                      (tm.est.clock_model_violated ? TF_CLOCK_MODEL_VIOLATED : 0));
     return tm;
 }
@@ -498,7 +522,7 @@ void PodLink::note(int k, int64_t t_rx, uint32_t lost, bool conv, const Times& t
     }
     // t_rx and the link-clock stamps are in one domain; t_pub (and the BOOTTIME conversion of the reference stamp) in the other
     int64_t ref_boot = 0, b = 0, e = 0;
-    const bool mapped = conv && tm.ok && tm.map && tm.map->to_boot(tm.to_link(ref_pod), &ref_boot, &e) && tm.map->to_boot(t_rx, &b, &e);
+    const bool mapped = conv && tm.ok && !tm.failed && tm.map && tm.map->to_boot(tm.to_link(ref_pod), &ref_boot, &e) && tm.map->to_boot(t_rx, &b, &e);
     if (mapped) s_->stats[k].record(t_rx, t_rx - tm.to_link(tx_pod), t_pub - ref_boot, tm.to_link(sof_pod), stream_id, tm.est.epoch);
     else s_->stats[k].break_chain();   // an unconverted stretch is not a period
 }
@@ -689,7 +713,7 @@ void PodLink::release_pending(int cam, int64_t now) {
         pl::AuView v;
         bool mid_ok = false;
         if (pl::parse_video_au(p.m.payload, p.m.h.payload_len, &v)) mid_lookup(cam, v.h.frame_id, &mid_ok, nullptr);
-        const bool expired = now >= p.deadline || q.size() > kMaxPendingAu;
+        const bool expired = now >= p.deadline || q.size() >= kMaxPendingAu;
         if (!mid_ok && !expired) break;
         if (!mid_ok) s.au_released_unresolved++;
         process_video(p.m);
@@ -705,7 +729,7 @@ void PodLink::process_video(const pl::RxMsg& m) {
     const uint32_t lost = s.au_gap[cam].observe(v.h.au_seq);
     Times tm = make_times(m.t_rx_ns);
     bool mid_ok = false, exp_ok = false;
-    const int64_t mid_pod = mid_lookup(static_cast<int>(cam), v.h.frame_id, &mid_ok, &exp_ok);
+    const int64_t mid_pod = no_mid_ ? 0 : mid_lookup(static_cast<int>(cam), v.h.frame_id, &mid_ok, &exp_ok);
     AuInfo a;
     a.slot = static_cast<uint8_t>(slot_);
     a.side = snap_side();
@@ -721,16 +745,20 @@ void PodLink::process_video(const pl::RxMsg& m) {
     a.sof_pod = v.h.t_sof_ns;
     a.enc_pod = v.h.t_enc_ns;
     a.tx_pod = m.h.t_tx_ns;
-    const int64_t oldest = std::min<int64_t>({u2i(v.h.t_sof_ns), u2i(v.h.t_enc_ns), u2i(m.h.t_tx_ns), mid_ok ? mid_pod : INT64_MAX});
-    a.converted = tm.fits(oldest);
-    a.rx_ns = static_cast<uint64_t>(std::max<int64_t>(0, tm.rx_boot()));
+    // sof, enc, tx, [mid]: all convert with a valid bound or none does (Times::convert_all)
+    int64_t pod_st[4], boot_st[4];
+    size_t nst = 0;
+    pod_st[nst++] = u2i(v.h.t_sof_ns); pod_st[nst++] = u2i(v.h.t_enc_ns); pod_st[nst++] = u2i(m.h.t_tx_ns);
+    if (mid_ok) pod_st[nst++] = mid_pod;
+    a.converted = tm.convert_all(pod_st, nst, boot_st);
+    a.rx_ns = tm.rx_boot_ns();   // UINT64_MAX (invalid) when the BOOTTIME map does not reach the receive time, not 0
     a.sync_state = tm.state();
     a.mid_valid = a.converted && mid_ok;
     if (a.converted) {
-        a.sof_ns = static_cast<uint64_t>(std::max<int64_t>(0, tm.to_comma(u2i(v.h.t_sof_ns))));
-        a.enc_ns = static_cast<uint64_t>(std::max<int64_t>(0, tm.to_comma(u2i(v.h.t_enc_ns))));
-        a.tx_ns = static_cast<uint64_t>(std::max<int64_t>(0, tm.to_comma(u2i(m.h.t_tx_ns))));
-        if (mid_ok) a.mid_ns = static_cast<uint64_t>(std::max<int64_t>(0, tm.to_comma(mid_pod)));
+        a.sof_ns = static_cast<uint64_t>(std::max<int64_t>(0, boot_st[0]));
+        a.enc_ns = static_cast<uint64_t>(std::max<int64_t>(0, boot_st[1]));
+        a.tx_ns = static_cast<uint64_t>(std::max<int64_t>(0, boot_st[2]));
+        if (mid_ok) a.mid_ns = static_cast<uint64_t>(std::max<int64_t>(0, boot_st[3]));
     }
     a.bound = tm.bound();   // after the conversions: the maximum over the stamps converted
     a.stamp_bound = 0;

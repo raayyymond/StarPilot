@@ -26,6 +26,10 @@ _SERIAL = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _CALIBRATION = re.compile(r"[A-Za-z0-9_-]{1,64}\.json")
 _KEYS = {"version", "enabled", "mode", "video", "codec", "ml", "imu", "linkBudgetKbps", "blockLaneChange",
          "asymmetryNs", "pods"}
+# Optional (absent = false): a calibration record of asymmetryNs exists (the per-host constant was measured, design 5.3/5.7). Saved
+# documents from before the key stay valid. Without it podlinkd marks every stamp asymmetryUncalibrated, whatever the value is
+# (a measured constant can be exactly 0).
+_OPTIONAL_KEYS = {"asymmetryCalibrated"}
 
 
 @dataclass(frozen=True)
@@ -47,6 +51,7 @@ class Preferences:
   block_lane_change: bool = False
   asymmetry_ns: int = 0
   pods: tuple[tuple[str, PodEntry], ...] = ()  # sorted by serial; a pod not listed is connected and kept in STANDBY
+  asymmetry_calibrated: bool = False  # asymmetry_ns comes from a calibration record (not the default)
 
   def pod(self, serial: str) -> PodEntry | None:
     return dict(self.pods).get(serial)
@@ -83,7 +88,7 @@ def _int(value: object, low: int, high: int) -> bool:
 
 def _valid(p: Preferences) -> bool:
   if type(p) is not Preferences or type(p.enabled) is not bool or type(p.ml) is not bool or \
-     type(p.imu) is not bool or type(p.block_lane_change) is not bool:
+     type(p.imu) is not bool or type(p.block_lane_change) is not bool or type(p.asymmetry_calibrated) is not bool:
     return False
   if p.mode not in MODES or p.video not in VIDEO_PRESETS or p.codec not in CODECS:
     return False
@@ -112,7 +117,8 @@ def decode(raw: bytes) -> Preferences | None:
     return None
   try:
     data = json.loads(raw, object_pairs_hook=_unique, parse_constant=_nonfinite)
-    if type(data) is not dict or set(data) != _KEYS or type(data["version"]) is not int or data["version"] != VERSION:
+    if type(data) is not dict or not _KEYS <= set(data) <= _KEYS | _OPTIONAL_KEYS or type(data["version"]) is not int \
+       or data["version"] != VERSION:
       return None
     pods = data["pods"]
     if type(pods) is not dict:
@@ -124,7 +130,8 @@ def decode(raw: bytes) -> Preferences | None:
         return None
       entries.append((serial, PodEntry(entry["side"], entry["calibration"])))
     preferences = Preferences(data["enabled"], data["mode"], data["video"], data["codec"], data["ml"], data["imu"],
-                              data["linkBudgetKbps"], data["blockLaneChange"], data["asymmetryNs"], tuple(entries))
+                              data["linkBudgetKbps"], data["blockLaneChange"], data["asymmetryNs"], tuple(entries),
+                              data.get("asymmetryCalibrated", False))
   except (UnicodeDecodeError, ValueError, TypeError, OverflowError, RecursionError):
     return None
   return preferences if _valid(preferences) else None
@@ -137,6 +144,7 @@ def encode(preferences: Preferences) -> bytes:
                     "video": preferences.video, "codec": preferences.codec, "ml": preferences.ml,
                     "imu": preferences.imu, "linkBudgetKbps": preferences.link_budget_kbps,
                     "blockLaneChange": preferences.block_lane_change, "asymmetryNs": preferences.asymmetry_ns,
+                    "asymmetryCalibrated": preferences.asymmetry_calibrated,
                     "pods": {serial: {"side": entry.side, "calibration": entry.calibration}
                              for serial, entry in preferences.pods}},
                    sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
