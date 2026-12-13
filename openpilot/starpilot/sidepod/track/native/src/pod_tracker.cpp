@@ -49,7 +49,7 @@ Core::~Core() { delete out; }
 
 bool Core::init(const pt_config* c, const pt_camera_calib* calib, int n) {
   cfg = *c;
-  ncam = n;
+  for (int i = 0; i < MAXC; i++) active[i] = i < n;
   for (int i = 0; i < n; i++) cams[i] = calib[i];
   tracker.init(&cfg.params, &cfg.rect);
   reset();
@@ -70,6 +70,104 @@ void Core::reset() {
   has_t_prev = has_t_lane = has_t_cycle = has_t_start = false;
   cycle = 0;
   refused = dropped_dets = dropped_other = 0;
+}
+
+// ---------------------------------------------------------------- live reconfiguration (PodTracker.set_camera / remove_camera)
+int Core::find_camera(const char* name) const {
+  for (int i = 0; i < MAXC; i++)
+    if (active[i] && std::strncmp(cams[i].name, name, PT_NAME_LEN) == 0) return i;
+  return -1;
+}
+
+// PodTracker._checked_calib: what pt_set_camera refuses with PT_ERR_ARG (nothing is changed)
+int Core::check_calib(const pt_camera_calib* c) {
+  auto bad = [&](const char* msg) { std::snprintf(err, sizeof err, "pt_set_camera: %s", msg); return PT_ERR_ARG; };
+  if (!c) return bad("null calibration");
+  if (!c->has_plane) return bad("call pt_calib_finish() first");
+  if (std::memchr(c->name, 0, PT_NAME_LEN) == nullptr || c->name[0] == 0) return bad("camera name must be 1..31 bytes");
+  for (int i = 0; i < 9; i++) if (!std::isfinite(c->K[i])) return bad("K not finite");
+  for (int i = 0; i < 12; i++) if (!std::isfinite(c->T_cam_to_vehicle[i])) return bad("T_cam_to_vehicle not finite");
+  for (int i = 0; i < 3; i++) if (!std::isfinite(c->plane_n[i])) return bad("plane_n not finite");
+  if (!std::isfinite(c->plane_h)) return bad("plane_h not finite");
+  if (c->has_ego_mask_row && !std::isfinite(c->ego_mask_row)) return bad("ego_mask_row not finite");
+  if (std::isnan(c->trusted_range_m)) return bad("trusted_range_m is NaN");
+  double dev = 0.0;                                    // max |R^T R - I|
+  for (int i = 0; i < 3; i++)
+    for (int j = 0; j < 3; j++) {
+      double s = 0.0;
+      for (int k = 0; k < 3; k++) s += c->T_cam_to_vehicle[k * 4 + i] * c->T_cam_to_vehicle[k * 4 + j];
+      dev = std::max(dev, std::fabs(s - (i == j ? 1.0 : 0.0)));
+    }
+  if (dev > 1e-6) return bad("rotation part not orthonormal");
+  if (!(c->width > 0 && c->height > 0)) return bad("image size must be positive");
+  return PT_OK;
+}
+
+int Core::set_camera(const pt_camera_calib* c, int mode) {
+  err[0] = 0;
+  if (mode != PT_CAL_REFINE && mode != PT_CAL_RESEAT) {
+    std::snprintf(err, sizeof err, "pt_set_camera: mode must be PT_CAL_REFINE or PT_CAL_RESEAT");
+    return PT_ERR_ARG;
+  }
+  int rc = check_calib(c);
+  if (rc != PT_OK) return rc;
+  int slot = find_camera(c->name);
+  if (slot < 0) {
+    for (int i = 0; i < MAXC && slot < 0; i++) if (!active[i]) slot = i;
+    if (slot < 0) {
+      std::snprintf(err, sizeof err, "pt_set_camera: no free camera slot");
+      return PT_ERR_FULL;
+    }
+    // ---- commit (nothing below can fail); a free slot holds no state (cleared by remove_camera / reset)
+    cams[slot] = *c;
+    active[slot] = true;
+  } else {
+    const pt_camera_calib& o = cams[slot];
+    if (mode == PT_CAL_REFINE) {
+      bool same = o.width == c->width && o.height == c->height;
+      for (int i = 0; i < 9; i++) same = same && o.K[i] == c->K[i];
+      if (!same) {
+        std::snprintf(err, sizeof err, "pt_set_camera: a refinement must not change K or the image size");
+        return PT_ERR_ARG;
+      }
+      if (pe_init[slot]) {
+        double rt[3], fw[3];
+        plane_basis(c->plane_n, rt, fw);
+        pe[slot].rebase(c->plane_n, c->plane_h, rt, fw);
+      }
+    } else {
+      drop_camera_state(slot);
+    }
+    cams[slot] = *c;
+  }
+  calib_seq++;
+  return slot;
+}
+
+int Core::remove_camera(const char* name) {
+  err[0] = 0;
+  int slot = name ? find_camera(name) : -1;
+  if (slot < 0) {
+    std::snprintf(err, sizeof err, "pt_remove_camera: unknown camera");
+    return PT_ERR_ARG;
+  }
+  drop_camera_state(slot);
+  active[slot] = false;
+  calib_seq++;
+  return PT_OK;
+}
+
+// PodTracker._drop_camera_state: RESEAT rules 1-3 (tracks, boxes, plane filter, gravity history, last view)
+void Core::drop_camera_state(int slot) {
+  reseat_retired += tracker.retire_source(slot);
+  pe_init[slot] = false;
+  ghist[slot].clear();
+  for (int i = 0; i < nlast; i++)
+    if (last[i].cam == slot) {
+      for (int k = i; k + 1 < nlast; k++) last[k] = last[k + 1];
+      nlast--;
+      break;
+    }
 }
 
 void Core::cam_geom(const pt_camera_calib& calib, const double T[12], const double* n, const double* h, CamGeom& g) const {
@@ -98,7 +196,7 @@ int Core::step(double t, const pt_measurements* meas, const pt_ego_sample* ego_s
   done.clear();
   for (int oi = 0; oi < nf; oi++) {
     const pt_camera_frame& f = meas->frames[order[oi]];
-    if (f.cam < 0 || f.cam >= ncam || !ego.ready() || (has_t_prev && f.t < t_prev)) { refused++; continue; }
+    if (f.cam < 0 || f.cam >= MAXC || !active[f.cam] || !ego.ready() || (has_t_prev && f.t < t_prev)) { refused++; continue; }
     const pt_camera_calib& calib = cams[f.cam];
     double T[12];
     for (int i = 0; i < 12; i++) T[i] = f.has_T ? f.T_cam_to_vehicle[i] : calib.T_cam_to_vehicle[i];
@@ -468,6 +566,8 @@ void Core::build_output(double t, double t_start_local, const pt_measurements* m
   H.dropped_dets = dropped_dets;
   H.dropped_tracks = tr.dropped_tracks;
   H.dropped_other = dropped_other;
+  H.calib_seq = calib_seq;
+  H.reseat_retired = reseat_retired;
   (void)KNOWN_VAR;
 }
 

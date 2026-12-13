@@ -323,6 +323,15 @@ BoxRec* Track::box_for(int cam) {
     if (boxes[i].cam == cam) return &boxes[i];
   return nullptr;
 }
+void Track::remove_box(int cam) {
+  for (int i = 0; i < nboxes; i++)
+    if (boxes[i].cam == cam) {
+      for (int k = i; k + 1 < nboxes; k++) boxes[k] = boxes[k + 1];
+      nboxes--;
+      return;
+    }
+}
+
 const BoxRec* Track::box_for(int cam) const {
   for (int i = 0; i < nboxes; i++)
     if (boxes[i].cam == cam) return &boxes[i];
@@ -382,6 +391,19 @@ void RectTracker::reset() {
 void RectTracker::stat_add(Stat s, double v) {
   if (stat_seq[s] < 0) stat_seq[s] = stat_next++;
   stat_val[s] += v;
+}
+
+// Tracker.retire_source: tracks whose last update came from `cam` are deleted, the box entry of `cam` goes on every other track
+int RectTracker::retire_source(int cam) {
+  int n = 0, m = 0;
+  for (int i = 0; i < nt; i++) {
+    if (tracks[i].kf.src == cam) { n++; continue; }
+    tracks[i].remove_box(cam);
+    if (m != i) tracks[m] = tracks[i];
+    m++;
+  }
+  nt = m;
+  return n;
 }
 
 void RectTracker::erase_track(int i) {

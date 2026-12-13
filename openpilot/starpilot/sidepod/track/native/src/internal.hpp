@@ -72,6 +72,7 @@ struct CamPlaneEstimator {
   void set_imu(const double om[2]) { omega_imu[0] = om[0]; omega_imu[1] = om[1]; }
   bool observe(const double c[3]);
   void normal(double n[3]) const;
+  void rebase(const double n0_[3], double h_, const double rt_[3], const double fw_[3]);
   double height() const { return h + w[2]; }
   double pitch_sigma() const { return std::sqrt(std::max(P[0][0], 0.0)); }
 };
@@ -278,6 +279,7 @@ struct Track {
   int cls() const { return votes.argmax(); }
   BoxRec* box_for(int cam);
   const BoxRec* box_for(int cam) const;
+  void remove_box(int cam);
 };
 
 // counters of RectTracker.stats (the order of first increment is kept)
@@ -333,6 +335,7 @@ struct RectTracker {
   void predict(double t_, const EgoMotion& ego);
   void update(Meas* meas, int nm, int cam);
   void end_frame(double dt_frame, double t_frame_start);
+  int retire_source(int cam);
   void published_cov(const Track& tr, double P4[4][4]) const;
   int n_confirm(const Track& tr) const;
   // internals
@@ -463,8 +466,9 @@ struct SideZoneState {
 
 struct Core {
   pt_config cfg;
-  int ncam = 0;
+  bool active[MAXC];       // slot in use; frames of an inactive slot are refused
   pt_camera_calib cams[MAXC];
+  int calib_seq = 0, reseat_retired = 0;  // health: kept by reset()
   RectTracker tracker;
   MapR lm, em;
   bool has_em = false;
@@ -501,6 +505,11 @@ struct Core {
   bool init(const pt_config* c, const pt_camera_calib* calib, int n);
   void reset();
   int step(double t, const pt_measurements* meas, const pt_ego_sample* ego_s, int n_ego);
+  int find_camera(const char* name) const;
+  int check_calib(const pt_camera_calib* c);
+  int set_camera(const pt_camera_calib* c, int mode);
+  int remove_camera(const char* name);
+  void drop_camera_state(int slot);
   void cam_geom(const pt_camera_calib& calib, const double T[12], const double* n, const double* h, CamGeom& g) const;
   void plane_update(const pt_camera_frame& f, int cam, const CamGeom& g0, const std::vector<Meas>* /*unused*/, const double* dets_box,
                     const double* dets_kp, const int* dets_cls, const double* dets_score, int ndet, double n_out[3], double* sig,

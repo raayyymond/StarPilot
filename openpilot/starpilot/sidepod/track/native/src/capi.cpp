@@ -81,11 +81,17 @@ PT_API pt_tracker* pt_create(const pt_config* cfg, const pt_camera_calib* calib,
     set_err(g_create_error, sizeof g_create_error, "pt_create: n_tau_inview must be 1..4");
     return nullptr;
   }
-  for (int i = 0; i < n_calib; i++)
+  for (int i = 0; i < n_calib; i++) {
     if (!calib[i].has_plane) {
       set_err(g_create_error, sizeof g_create_error, "pt_create: call pt_calib_finish() on every calibration first");
       return nullptr;
     }
+    for (int j = 0; j < i; j++)
+      if (std::strncmp(calib[i].name, calib[j].name, PT_NAME_LEN) == 0) {
+        set_err(g_create_error, sizeof g_create_error, "pt_create: duplicate camera name");
+        return nullptr;
+      }
+  }
   try {
     pt_tracker* t = new pt_tracker();
     if (!t->core.init(cfg, calib, n_calib)) {
@@ -113,6 +119,26 @@ PT_API int pt_reset(pt_tracker* t) {
     set_err(t->core.err, sizeof t->core.err, "pt_reset: exception");
     return PT_ERR_INTERNAL;
   }
+}
+
+PT_API int pt_set_camera(pt_tracker* t, const pt_camera_calib* calib, int mode) {
+  if (!t) return PT_ERR_ARG;
+  try {
+    return t->core.set_camera(calib, mode);
+  } catch (...) {
+    set_err(t->core.err, sizeof t->core.err, "pt_set_camera: exception");
+  }
+  return PT_ERR_INTERNAL;
+}
+
+PT_API int pt_remove_camera(pt_tracker* t, const char* name) {
+  if (!t) return PT_ERR_ARG;
+  try {
+    return t->core.remove_camera(name);
+  } catch (...) {
+    set_err(t->core.err, sizeof t->core.err, "pt_remove_camera: exception");
+  }
+  return PT_ERR_INTERNAL;
 }
 
 PT_API int pt_step(pt_tracker* t, double time, const pt_measurements* meas, const pt_ego_sample* ego, int n_ego,
@@ -152,7 +178,7 @@ PT_API int pt_step(pt_tracker* t, double time, const pt_measurements* meas, cons
   return PT_ERR_INTERNAL;
 }
 
-PT_API const char* pt_version(void) { return "podtrack 1.0.0 (port of sidepod/track @2008bf0801)"; }
+PT_API const char* pt_version(void) { return "podtrack 2.0.0 (port of sidepod/track @2008bf0801, live reconfiguration)"; }
 PT_API int pt_abi_version(void) { return PT_ABI_VERSION; }
 PT_API const char* pt_last_error(const pt_tracker* t) { return t ? t->core.err : g_create_error; }
 

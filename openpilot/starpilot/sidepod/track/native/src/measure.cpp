@@ -456,6 +456,24 @@ bool CamPlaneEstimator::observe(const double c[3]) {
   return true;
 }
 
+// plane_state.CamPlaneEstimator.rebase (REFINE): keep the estimated plane, express it against the new nominal plane
+void CamPlaneEstimator::rebase(const double n0_[3], double h_, const double rt_[3], const double fw_[3]) {
+  bool same = h == h_;
+  for (int k = 0; k < 3; k++) same = same && n0[k] == n0_[k] && rt[k] == rt_[k] && fw[k] == fw_[k];
+  if (same) return;                                    // identical nominal plane: nothing to re-express
+  double n[3];
+  normal(n);
+  double h_est = height();
+  double d[3], om[3];
+  for (int k = 0; k < 3; k++) d[k] = n[k] - n0_[k];
+  cross3(n0_, d, om);
+  w[0] = dot(om, rt_, 3) - omega_imu[0];
+  w[1] = dot(om, fw_, 3) - omega_imu[1];
+  w[2] = h_est - h_;
+  for (int k = 0; k < 3; k++) { n0[k] = n0_[k]; rt[k] = rt_[k]; fw[k] = fw_[k]; }
+  h = h_;
+}
+
 void CamPlaneEstimator::normal(double n[3]) const {
   double o0 = omega_imu[0] + w[0], o1 = omega_imu[1] + w[1];
   double om[3], cr[3], nn[3];

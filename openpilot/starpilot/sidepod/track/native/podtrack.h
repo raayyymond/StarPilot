@@ -31,7 +31,7 @@ extern "C" {
 #define PT_API
 #endif
 
-#define PT_ABI_VERSION 1
+#define PT_ABI_VERSION 2   /* 2: pt_set_camera / pt_remove_camera, trusted_range_m, calib_seq / reseat_retired */
 
 /* ---- capacities (bounded containers; the Python reference has no hard caps, these are generous) ------------------- */
 #define PT_MAX_CAMERAS 8        /* calibrated cameras in one tracker */
@@ -47,6 +47,7 @@ extern "C" {
 #define PT_ERR_ARG (-1)         /* null pointer, count out of range, unsupported configuration */
 #define PT_ERR_RANGE (-2)       /* input larger than a capacity above */
 #define PT_ERR_INTERNAL (-3)    /* exception caught at the API boundary */
+#define PT_ERR_FULL (-4)        /* no free camera slot (pt_set_camera) */
 
 typedef struct pt_tracker pt_tracker;
 
@@ -130,7 +131,10 @@ typedef struct {
   double plane_h;
   int has_ego_mask_row;
   double ego_mask_row;
+  double trusted_range_m;      /* <= 0 or +inf: no limit.  Stored with the calibration; no zone rule uses it yet */
 } pt_camera_calib;
+
+enum { PT_CAL_REFINE = 0, PT_CAL_RESEAT = 1 };
 
 PT_API void pt_calib_finish(pt_camera_calib* c);
 
@@ -259,6 +263,9 @@ typedef struct {
   /* native-only diagnostics */
   int ref_raise_cases;         /* published point tracks for which the Python reference would raise AttributeError */
   int dropped_dets, dropped_tracks, dropped_other;
+  /* live reconfiguration (kept by pt_reset) */
+  int calib_seq;               /* successful pt_set_camera / pt_remove_camera calls */
+  int reseat_retired;          /* tracks retired by RESEAT / removal (rule 1) */
 } pt_health_out;
 
 typedef struct {
@@ -280,17 +287,32 @@ typedef struct {
 /* ---- lifecycle -------------------------------------------------------------------------------------------------- */
 PT_API pt_tracker* pt_create(const pt_config* cfg, const pt_camera_calib* calib, int n_calib); /* NULL on error */
 PT_API void pt_destroy(pt_tracker* tr);
-PT_API int pt_reset(pt_tracker* tr);   /* power-on state, as PodTracker.reset() */
+PT_API int pt_reset(pt_tracker* tr);   /* power-on state, as PodTracker.reset(); the cameras and the health counters calib_seq /
+                                          reseat_retired are kept */
 PT_API int pt_step(pt_tracker* tr, double t, const pt_measurements* meas, const pt_ego_sample* ego, int n_ego,
                    const pt_output** out);
+
+/* ---- live reconfiguration: legal after pt_create and between pt_step calls, same thread as pt_step ---------------- */
+/* Add (unknown name; `mode` ignored, treated as RESEAT) or replace the calibration of the camera of this name.  Returns the
+   camera's slot (>= 0), which is the `cam` index for pt_camera_frame and stays the same while the camera exists; < 0 on error:
+     PT_ERR_ARG   null, pt_calib_finish not called, name empty or not NUL-terminated within PT_NAME_LEN, non-finite value
+                  (trusted_range_m may be +inf), rotation part not orthonormal (1e-6), size <= 0, mode not 0 / 1,
+                  REFINE that changes K / width / height
+     PT_ERR_FULL  PT_MAX_CAMERAS cameras in use
+   On any error the tracker is unchanged.  REFINE keeps every track and re-bases the camera's road-plane filter; RESEAT retires the
+   tracks last updated by the camera and deletes its image boxes, plane filter, gravity history and last view. */
+PT_API int pt_set_camera(pt_tracker* tr, const pt_camera_calib* calib, int mode);
+/* Remove the camera: RESEAT rules, then free the slot (a later pt_set_camera may reuse it).  PT_ERR_ARG for an unknown name
+   (tracker unchanged); returns PT_OK. */
+PT_API int pt_remove_camera(pt_tracker* tr, const char* name);
 
 PT_API const char* pt_version(void);
 PT_API int pt_abi_version(void);
 PT_API const char* pt_last_error(const pt_tracker* tr);  /* tr == NULL: error of the last failed pt_create */
 /* sizeof() of the public structs, so a binding can check its layout */
 /* which: 0 pt_config 1 pt_camera_calib 2 pt_detection 3 pt_camera_frame 4 pt_ego_sample 5 pt_output
-   6 pt_lane_line 7 pt_comma_lanes 8 pt_measurements 9 pt_track_out; -1 for an unknown number.  Cases 6..9 were added without an
-   ABI change (additive: older bindings never ask for them), so PT_ABI_VERSION stays 1. */
+   6 pt_lane_line 7 pt_comma_lanes 8 pt_measurements 9 pt_track_out; -1 for an unknown number.  ABI 2: pt_camera_calib (1) and
+   pt_output (5) changed size; no new number. */
 PT_API int pt_sizeof(int which);
 PT_API void pt_lane_station_names(char names[6][4]); /* L2 L1 R1 R2 EL ER */
 
