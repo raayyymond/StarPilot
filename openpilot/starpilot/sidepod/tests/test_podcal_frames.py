@@ -135,15 +135,9 @@ def _segments():
 
 def _read_segment(path):
   """-> dict of arrays {acc (t, 3 numbers), gyro, car (t, vEgo, aEgo, steer deg, standstill)} or skips"""
-  capnp = pytest.importorskip("capnp")
   zstandard = pytest.importorskip("zstandard")
-  cereal = Path(__file__).resolve().parents[3] / "cereal"
-  car = cereal.parents[1] / "opendbc_repo" / "opendbc" / "car"
-  if not (cereal / "log.capnp").is_file() or not car.is_dir():
-    pytest.skip("cereal schema not found")
-  try:
-    capnp.remove_import_hook()
-    log = capnp.load(str(cereal / "log.capnp"), imports=[str(car), str(cereal)])
+  try:                                                     # the fork's own loader (it removes the import hook itself)
+    from openpilot.cereal import log
   except Exception as e:                                   # the schema is shared with other work in progress: skip, do not fail
     pytest.skip(f"cereal schema does not load: {type(e).__name__}")
   with open(path, "rb") as f:

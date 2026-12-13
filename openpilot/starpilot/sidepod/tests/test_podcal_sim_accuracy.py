@@ -43,11 +43,12 @@ def test_side_and_status(name):
 
 @pytest.mark.parametrize("name", RUNS)
 def test_accuracy_against_design(name):
-  """design 3 (A1 roll / pitch 0.7-0.9, heading ~1 deg; B pitch 0.5, yaw 0.6): twice the published floor is the pass bar here"""
+  """design 10.1: accuracy is judged against the PUBLISHED sigma (the old bar of twice the floor is gone): every axis within 3 sigma at
+  the end, and within 2 sigma on at least two of the three"""
   _, s, _ = run(name)
   e = np.abs(s["err"])
   print(f"\n{name}: final error roll/pitch/yaw {np.round(s['err'], 2)} deg, published sigma {np.round(s['sigma'], 2)} deg")
-  assert e[0] < 2.0 and e[1] < 1.5 and e[2] < 1.5
+  assert (e <= 3.0 * s["sigma"]).all() and int((e <= 2.0 * s["sigma"]).sum()) >= 2
 
 
 def test_sigma_covers_actual_error():
@@ -88,13 +89,20 @@ def test_range_never_exceeds_what_the_error_supports():
   assert n > 0 and worst[0] <= 2 * 1.2 and worst[1] <= 2 * 0.5
 
 
-def test_range_rises_slowly():
+def test_range_follows_the_ceiling_and_never_returns_to_zero():
+  """design 2.2: the ceiling starts at 0 and rises at 0.05 m/s from the moment the side is decided; the published range is min(computed,
+  ceiling) once calibrated and confirmed (it may open at the ceiling), rises at most that fast afterwards, and never returns to zero"""
   for name in RUNS:
-    prev = None
-    for t, p, _, _ in run(name)[2]:
+    _, s, rows = run(name)
+    t_side = next(t for t, p, _, _ in rows if p.side != "unknown")
+    prev, above = None, False
+    for t, p, _, _ in rows:
       r = max(c.trustedRangeM for c in p.cameras)
-      if prev is not None:
-        assert r - prev[1] <= 0.5 * (t - prev[0]) / 10.0 + 1e-6
+      assert r <= 0.05 * (t - t_side) + 0.5, (name, t, r)
+      if prev is not None and prev[1] > 0:
+        assert r - prev[1] <= 0.05 * (t - prev[0]) + 1e-6, (name, t, r, prev)
+      above |= r > 0
+      assert not (above and r == 0.0), (name, t)
       prev = (t, r)
 
 
