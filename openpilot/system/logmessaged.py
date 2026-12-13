@@ -6,7 +6,21 @@ from typing import NoReturn
 import openpilot.cereal.messaging as messaging
 from openpilot.common.logging_extra import SwagLogFileFormatter
 from openpilot.common.hardware.hw import Paths
+from openpilot.starpilot.sidepod.podlog.paths import is_pod_text, pod_log_root
 from openpilot.common.swaglog import SWAGLOG_MAX_SIZE, cloudlog, get_file_handler
+
+
+def _pod_swaglog(record: str, limit: int = 4_000_000) -> None:
+  """Lines of the pod stack: appended to <pod log root>/swaglog.txt (rotated once), never to logMessage nor /data/log."""
+  try:
+    path = os.path.join(pod_log_root(), "swaglog.txt")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if os.path.exists(path) and os.path.getsize(path) > limit:
+      os.replace(path, path + ".1")
+    with open(path, "a") as f:
+      f.write(record.rstrip("\n") + "\n")
+  except OSError:
+    pass
 
 
 def main() -> NoReturn:
@@ -39,6 +53,9 @@ def main() -> NoReturn:
         continue
       level = buf[0]
       record = buf[1:n].decode("utf-8")
+      if is_pod_text(record):
+        _pod_swaglog(record)
+        continue
       if level >= log_level:
         log_handler.emit(record)
 

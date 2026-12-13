@@ -13,6 +13,7 @@ from openpilot.starpilot.sentry_mode.preferences import enabled as sentry_enable
 from openpilot.starpilot.galaxy.camera_request import requested as camera_requested
 from openpilot.starpilot.spot_monitor.preferences import enabled as vasm_enabled
 from openpilot.starpilot.sidepod.preferences import enabled as sidepod_prefs_enabled
+from openpilot.starpilot.sidepod.podlog.paths import pod_log_root
 from openpilot.starpilot.spot_monitor.inference import DEFAULT_MODEL_PATH
 
 WEBCAM = os.getenv("USE_WEBCAM") is not None
@@ -226,7 +227,10 @@ procs = [
   PythonProcess("map_snapshot_operations", "openpilot.starpilot.maps.operation_owner", only_offroad, enabled=platform.system() == "Linux"),
   NativeProcess("_pandad", "openpilot/selfdrive/pandad", ["./pandad"], always_run, enabled=False),
   PythonProcess("calibrationd", "openpilot.selfdrive.locationd.calibrationd", only_onroad),
-  NativeProcess("podlinkd", "openpilot/starpilot/sidepod/podlinkd", ["./podlinkd"], sidepod_enabled),
+  # upload isolation: podlinkd records pod video into the pod log tree (it follows the `<route>--<n>` directories podlogd mirrors there),
+  # never into loggerd's segment directories
+  NativeProcess("podlinkd", "openpilot/starpilot/sidepod/podlinkd", ["./podlinkd", "--log-root", pod_log_root()], sidepod_enabled),
+  PythonProcess("podlogd", "openpilot.starpilot.sidepod.podlog.podlogd", sidepod_enabled),
   PythonProcess("podtrackd", "openpilot.starpilot.sidepod.podtrackd", sidepod_tracking, restart_on_exit=True),
   PythonProcess("torqued", "openpilot.selfdrive.locationd.torqued", only_onroad),
   PythonProcess("steerlearnerd", "openpilot.starpilot.flm.offroad_daemon", steering_learning, restart_on_exit=True),

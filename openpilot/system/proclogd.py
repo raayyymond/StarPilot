@@ -212,10 +212,16 @@ def _procs() -> list[ProcStat]:
   return stats
 
 
+def _is_pod(r) -> bool:
+  from openpilot.starpilot.sidepod.podlog.paths import is_pod_process
+  extra = _get_proc_extra(r['pid'], r['name'])
+  return is_pod_process(r['name'], extra['exe'], extra['cmdline'])
+
+
 def build_proc_log_message(msg) -> None:
   pl = msg.procLog
 
-  procs = _procs()
+  procs = [r for r in _procs() if not _is_pod(r)]  # the side-pod stack is not reported (procLog goes to qlog)
   l = pl.init('procs', len(procs))
   for i, r in enumerate(procs):
     proc = l[i]
