@@ -74,8 +74,12 @@ while True:
     grew = False
     for pid, (comm, ppid, start, state) in rows.items():
       if pid not in known and ppid in known and start >= known[ppid]["start"]:
-        known[pid] = {"start": start, "ppid": ppid, "comm": comm, "root": known[ppid]["root"]}
+        known[pid] = {"start": start, "ppid": ppid, "comm": comm, "comms": [comm], "root": known[ppid]["root"]}
         grew = True
+  for pid, (comm, ppid, start, state) in rows.items():
+    rec = known.get(pid)
+    if rec is not None and rec["start"] == start and comm not in rec.setdefault("comms", [rec["comm"]]):
+      rec["comms"].append(comm)                 # a child is first seen between fork and exec under its parent's name: every name it has is kept
   now = time.monotonic()
   if os.path.exists(stop):
     dump()

@@ -519,7 +519,8 @@ def test_w_ancestry_the_sampler_recorded_every_supervisor_instance_and_the_plant
   recorded = {d["pid"]: d for d in anc["descendants"]}
   sup_pids = {s["pid"] for s in anc["supervisors"]}
   assert {plant["i1"], plant["i2"]} <= sup_pids and len(sup_pids) >= 3, (sup_pids, plant)         # the real one and the two planted instances
-  assert any(d["comm"] == "podlinkd" for d in recorded.values()), "the real supervisor's children were not recorded"
+  # a child is first seen between fork and exec under its parent's name: the sampler keeps every name a process has shown
+  assert any("podlinkd" in d.get("comms", [d["comm"]]) for d in recorded.values()), "the real supervisor's children were not recorded"
   for role in ("c1", "g1", "g2", "c2"):
     assert plant[role] in recorded, (role, plant, sorted(recorded))
   assert recorded[plant["g1"]]["root"] == plant["i1"] and recorded[plant["g2"]]["root"] == plant["i1"] and recorded[plant["c2"]]["root"] == plant["i2"]
