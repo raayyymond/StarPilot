@@ -2185,8 +2185,8 @@ struct PodTracks @0xc679046b2570d6f8 {
   struct Health {
     measurementsUsed @0 :UInt32;         # since start
     refusedSyncBound @1 :UInt32;         # syncBoundNs > 5 ms
-    refusedAge @2 :UInt32;               # older than 300 ms
-    reorderDelayMs @3 :Float32;
+    refusedAge @2 :UInt32;               # no longer incremented (the window rule replaced the age test, see refusedLate); kept for compatibility
+    reorderDelayMs @3 :Float32;          # the latency budget in use, ms: a 0.1 s window closes this long after its end
     cycleMs @4 :Float32;
     podsUsed @5 :UInt8;                  # bit per side: 0 left, 1 right
     refusedUnsynced @6 :UInt32;          # sync state not locked / holdover, or times not converted
@@ -2196,7 +2196,7 @@ struct PodTracks @0xc679046b2570d6f8 {
     leftAgeMs @10 :Float32;              # per-side freshness: now - time of the newest processed measurement; -1 never
     rightAgeMs @11 :Float32;
     backlogCycles @12 :UInt8;            # cycles waiting for the core when this message was made
-    refusedLate @13 :UInt32;             # arrived after its reorder slot was released
+    refusedLate @13 :UInt32;             # frame parts (detections or lanes) that arrived after their window had closed, since start
     core @14 :UInt8;                     # tracker core in use: 0 python reference, 1 native
     yawSource @15 :UInt8;                # ego yaw rate: 0 none, 1 gyroscope, 2 carState.yawRate
     yawBiasRadS @16 :Float32;            # gyro yaw bias estimated at standstill
@@ -2211,6 +2211,9 @@ struct PodTracks @0xc679046b2570d6f8 {
     staleCameraMask @25 :UInt8;          # calibrated cameras without a fresh frame: bit side*2+cam
     nonMeasuredMask @26 :UInt8;          # bit per side (0 left, 1 right): calibration provenance is not "measured"
     rejectedCalibrationMask @27 :UInt8;  # bit per side: a calibration file was refused because its geometry belongs to the other side
+    refusedLateByCamera @28 :List(UInt32);   # 4 entries, index side*2+cam: detection parts refused late, since start
+    lateCameraMask @29 :UInt8;           # bit side*2+cam: >= 10 % of that camera's frames of the last 2 s were refused late (a report, not a zone state)
+    droppedFrames @30 :UInt32;           # frames inside the cycles dropped for overload (droppedCycles)
   }
 }
 
