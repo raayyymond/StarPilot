@@ -58,10 +58,15 @@ def manager_stop() -> None:
     pass
 
 
-def blindspot_sample(sm, now_ns):
-  """modeld: (left, right) from podTracks or None (docs Q3). The lane-change hook is the only way pod data reaches a stock message."""
+def blindspot_init():
+  """modeld, once at its initialisation (`pod_isolation.resolve(..., warm=)`): import and build the hook, so no frame pays for it."""
   if _state["blindspot"] is None:
     from openpilot.common.params import Params
     from openpilot.starpilot.sidepod.blindspot import PodBlindspot
     _state["blindspot"] = PodBlindspot(Params())
+
+
+def blindspot_sample(sm, now_ns):
+  """modeld: (left, right) from podTracks or None (docs Q3). The lane-change hook is the only way pod data reaches a stock message."""
+  blindspot_init()
   return _state["blindspot"].sample(sm, now_ns)

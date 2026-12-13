@@ -573,6 +573,7 @@ def main(demo=False):
   initial_mono_ns, initial_boot_ns, initial_skew_ns = paired_clocks_ns()
   lane_clock_guard = ClockEpochGuard(initial_mono_ns, initial_boot_ns, initial_skew_ns)
   DH = DesireHelper(runtime_lane_policy)
+  pod_blindspot_sample = pod_isolation.resolve("blindspot_sample", None, warm="blindspot_init")  # SIDEPOD: looked up once here, never in a frame
   navigation_turn = TurnIntent(params, CP)
   blendful = BlendfulHost(params)
   lane_status_session = uuid.uuid4().hex
@@ -787,7 +788,7 @@ def main(demo=False):
                 auto_evidence=auto_ready, engaged=auto_trigger_engaged(sm, runtime_lane_policy,
                   openpilot_longitudinal=bool(CP.openpilotLongitudinalControl), now_mono_ns=mono_now_ns),
                 navigation_turn=signal_turn, route_turn=matching_turn_signal(sm, mono_now_ns, supported=navigation_turn.automatic_turn_enabled),
-                pod_blindspot=pod_isolation.call("blindspot_sample", None, sm, mono_now_ns))  # SIDEPOD
+                pod_blindspot=pod_blindspot_sample(sm, mono_now_ns))  # SIDEPOD
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
 

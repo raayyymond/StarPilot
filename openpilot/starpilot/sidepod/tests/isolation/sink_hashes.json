@@ -5,7 +5,7 @@
  "common/hardware/usb.py": "395e21d4c15a3f3f4501a227b9744fec9a379cf3d1691dc6c932ff7207486240",
  "common/swaglog.cc": "bc243c768cd84f61b8896fb19f4e2104ba0fdc50159662880662db7cd7eceb70",
  "common/swaglog.py": "3cc26010584c3d8ec65ba9fdc73c42bfb20399056b81af370b8b914615022ee7",
- "selfdrive/modeld/modeld.py": "c0f24c92cf2aea18e2d1c93494c4479160b95af366ac95010e1a032cb5a2f1da",
+ "selfdrive/modeld/modeld.py": "2021b244f25884cb6588e8bce0ed8977f857eaac3743200527709c7a5e843931",
  "system/athena/athenad.py": "bd811fc96a940b7dcbacb98cb743080b51c02319c1c42509ee0084089e1248ca",
  "system/hardware/hardwared.py": "ae80939b03c97a8227d26e601880cb3328b2ac552d87e5c18ee2f206fe7c2388",
  "system/loggerd/bootlog.cc": "a8b15e030daad31a041a719ae8af3789c1ce846110d185fb5eeee908876f6074",

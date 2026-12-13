@@ -279,6 +279,29 @@ def call(name: str, default=None, *args, **kwargs):
     return default
 
 
+def resolve(name: str, default=None, warm: str = ""):
+  """The init-time half of `call`, for a hot loop (modeld): the module is imported, and `warm` (a no-argument function of the API that builds the
+  caller's state) is run, ONCE, here; the returned function runs `stock_api.<name>(*args)` with the contract of `call` (default on ANY failure,
+  reported to the pod log only). An absent or broken package is cached as absent: the returned function then answers `default` with no lookup,
+  no import attempt and no report, so a frame costs one function call. Review 2: the lookup used to happen inside the first frame."""
+  try:
+    module = importlib.import_module(API_MODULE)
+    fn = getattr(module, name)
+    if warm:
+      getattr(module, warm)()
+  except Exception as e:
+    report(f"stock_api.{name} unavailable: {type(e).__name__}: {e}")
+    return lambda *args, **kwargs: default
+
+  def run(*args, **kwargs):
+    try:
+      return fn(*args, **kwargs)
+    except Exception as e:
+      report(f"stock_api.{name} failed: {type(e).__name__}: {e}")
+      return default
+  return run
+
+
 # ---- the C++ tables
 def emit_header() -> str:
   ids = ", ".join(f"{{0x{v:04x}, 0x{p:04x}}}" for v, p in POD_USB_IDS)
