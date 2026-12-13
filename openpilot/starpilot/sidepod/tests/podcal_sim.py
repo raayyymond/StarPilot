@@ -96,11 +96,16 @@ class PodSpec:
 class Removal:
   """pod 0 is taken off the car and put back: kind "unplug" (link down for `dur_s`, new mount `dev_deg` added when re-plugged), "slide"
   (the same with a yaw-only change), "cable_in" (the cable stays in; the pod is handled for 3 s and left with `dev_deg` added).  The
-  car is held at a standstill from 6 s before to 6 s after the whole action."""
+  car is held at a standstill from `Inject.removal_stop_lead_s` before to `stand_after_s` after the whole action (a negative
+  `stand_after_s` lets the car move off before the link returns).  `lift_deg`: the hand lifts a handled pod this far out and back
+  (0 = a gentle re-seat); `reseat_s`: the duration of the handling of a "cable_in" re-seat (20 = slow)."""
   t: float
   kind: str = "unplug"
   dur_s: float = 20.0
   dev_deg: tuple = (0.0, 0.0, 0.0)
+  lift_deg: float = 25.0
+  reseat_s: float = 3.0
+  stand_after_s: float = 6.0
 
 
 @dataclass
@@ -110,7 +115,8 @@ class Inject:
   comma_acc_off_mg: float = 40.0
   pod_acc_off_mg: float = 12.0
   gyro_bias_dps: float = 0.3
-  comma_roll_deg: float = 1.0                # the comma's real roll against the body; its calibration assumes 0
+  comma_roll_deg: float = None               # the comma's real roll against the body; its calibration assumes 0.  None = drawn N(0, 1.0) per seed
+  #                                            (the CI drives pass 1.0, the old fixed value)
   comma_cal_err_deg: float = 0.2             # error of the comma's pitch / yaw calibration
   lens_mismatch: bool = True
   lane_noise_px: float = 1.5
@@ -127,9 +133,14 @@ class Inject:
   comma_vib: float = 0.12                    # m/s^2 per sample, windshield
   pod_vib: float = 0.25                      # panel
   pod_gyro_vib_dps: float = 0.3
-  pos_height_err: float = 0.10               # wrong position priors: the truth differs from the priors by this
-  pos_x_err: float = 0.30
-  pos_y_err: float = 0.03
+  pos_height_err: float = None               # wrong position priors: the truth differs from the priors by this.  None = drawn per seed from the
+  pos_x_err: float = None                    # prior sigmas of design 3.6: N(0, 0.10 m), N(0, 0.30 m), N(0, 0.06 m).  The CI drives pass the old
+  pos_y_err: float = None                    # fixed +1 sigma values 0.10 / 0.30 / 0.03
+  device_motion: bool = True                 # the comma's `deviceMotion` rate (bias-free, valid from 10 s); False: never valid (the `nodm` subset)
+  device_motion_bias_dps: float = 0.02       # constant residual bias per axis, N(0, this)
+  device_motion_noise_dps: float = 0.05      # at 20 Hz
+  device_motion_valid_after_s: float = 10.0
+  removal_stop_lead_s: float = 25.0          # the car stands this long before a removal begins (a speed TARGET of 0 from 6 s only was not a stop)
   clock_glitches_per_min: float = 1.0        # future / backward timestamps on carState, comma lane, object feeds
   # ---- not defaults: scenario features
   knocks: tuple = ()                         # ((t_s, (droll, dpitch, dyaw) deg), ...) of serial 0: the pod is knocked mid-drive
@@ -182,9 +193,15 @@ def _ar(rng, n, fs, tau, sigma):
 
 
 def _removal_window(r):
-  """(t_start, t_end) of the pod's absence / handling and the end of the standstill"""
-  span = 3.0 if r.kind == "cable_in" else r.dur_s
+  """(t_start, t_end) of the pod's absence / handling"""
+  span = r.reseat_s if r.kind == "cable_in" else r.dur_s
   return r.t, r.t + span
+
+
+def _stand_window(r, lead):
+  """(t_start, t_end) of the car's standstill around a removal"""
+  a0, a1 = _removal_window(r)
+  return max(0.0, a0 - lead), a1 + r.stand_after_s
 
 
 class World:
@@ -239,8 +256,8 @@ class World:
     for (ts, dur) in inj.stops:
       target[int(ts * BASE_HZ):int((ts + dur) * BASE_HZ)] = 0.0
     for r in inj.removals:                                   # the car stands still around a removal
-      a0, a1 = _removal_window(r)
-      target[int(max(0.0, a0 - 6.0) * BASE_HZ):int((a1 + 6.0) * BASE_HZ)] = 0.0
+      b0, b1 = _stand_window(r, inj.removal_stop_lead_s)
+      target[int(b0 * BASE_HZ):int(b1 * BASE_HZ)] = 0.0
     for tb in inj.hard_brakes:                               # braking at 0.8 g to a stop, held 5 s
       ib = int(tb * BASE_HZ)
       target[ib:ib + int(14 * BASE_HZ)] = 0.0
@@ -255,6 +272,12 @@ class World:
       t_r = self.t[:nrev]
       v[:nrev] = -2.2 * np.sin(np.pi * t_r / reverse_s) ** 2
     self.v = v
+    for r in inj.removals:                                   # the car really stands around a handling: the world refuses a rolling car
+      a0, a1 = _removal_window(r)
+      end = a1 if r.kind == "cable_in" else a0 + 1.0
+      k0, k1 = int(max(0.0, a0 - 3.0) * BASE_HZ), min(n, int(end * BASE_HZ))
+      if k1 > k0 and float(np.max(np.abs(v[k0:k1]))) > 0.05:
+        raise ValueError(f"the car moves ({float(np.max(np.abs(v[k0:k1]))):.2f} m/s) around the removal at {r.t} s: raise Inject.removal_stop_lead_s")
     self.a = np.gradient(v, dt)
     # ---------------- road yaw rate
     om = np.zeros(n)
@@ -279,8 +302,8 @@ class World:
     for (ts, dur) in inj.stops:
       om[int(ts * BASE_HZ):int((ts + dur) * BASE_HZ)] = 0.0
     for r in inj.removals:
-      a0, a1 = _removal_window(r)
-      om[int(max(0.0, a0 - 6.0) * BASE_HZ):int((a1 + 6.0) * BASE_HZ)] = 0.0
+      b0, b1 = _stand_window(r, inj.removal_stop_lead_s)
+      om[int(b0 * BASE_HZ):int(b1 * BASE_HZ)] = 0.0
     # ---------------- lateral: lane index, lane changes, wander
     wander = _noise(rng, n, BASE_HZ, 0.04, 0.14) * (0.12 if not hw else 0.18)     # heading in lane about 0.15 deg rms at 25 m/s
     lane_change = np.zeros(n)
@@ -324,6 +347,8 @@ class World:
     bump_rate = 1.5
     phi_b = _noise(rng, n, BASE_HZ, 0.5, 3.0) * bump_amp / (2 * np.pi * bump_rate)
     th_b = _noise(rng, n, BASE_HZ, 0.5, 3.0) * bump_amp / (2 * np.pi * bump_rate)
+    moving = np.minimum(1.0, np.abs(v) / 3.0)                 # a standing car does not bounce (the stream above is kept identical)
+    phi_b, th_b = phi_b * moving, th_b * moving
     # kerb strikes / potholes (1 deg pitch + roll over 0.3 s), only while moving
     if inj.kerbs_per_min > 0:
       kr = np.random.default_rng(scn.seed + 9)
@@ -358,9 +383,15 @@ class World:
       self.f0[sl, 2] += 2.0 * ring[:mm]
       self.w[sl, 0] += 0.3 * DEG * 2 * np.pi * 12.0 * ring[:mm] * 0.3
       self.wd[sl, 0] += 0.0
+    # ---------------- drawn per run (a separate stream: the rest of the world is unchanged): position errors and the comma's roll
+    drng = np.random.default_rng(scn.seed + 909)
+    d_h, d_x, d_y, d_roll = drng.normal(0, 0.10), drng.normal(0, 0.30), drng.normal(0, 0.06), drng.normal(0, 1.0)
+    self.pos_err = (d_x if inj.pos_x_err is None else inj.pos_x_err, d_y if inj.pos_y_err is None else inj.pos_y_err,
+                    d_h if inj.pos_height_err is None else inj.pos_height_err)
+    self.comma_roll_true = d_roll if inj.comma_roll_deg is None else inj.comma_roll_deg
     # ---------------- comma
     self.comma_pos = np.array([1.8, 0.05, 1.25])
-    roll_c = inj.comma_roll_deg * DEG
+    roll_c = self.comma_roll_true * DEG
     self.comma_rpy = np.array([roll_c, rng.normal(2.0, 1.0) * DEG, rng.normal(0.0, 1.5) * DEG])
     self.comma_cal = np.array([0.0, self.comma_rpy[1] + rng.normal(0, inj.comma_cal_err_deg) * DEG,
                                self.comma_rpy[2] + rng.normal(0, inj.comma_cal_err_deg) * DEG])
@@ -415,6 +446,21 @@ class World:
     acc, gyro = self._sensor(rng, fs, ws, inj.comma_acc_off_mg, inj.comma_vib, 0.1)
     return self.t[idx], acc, gyro
 
+  def device_motion_stream(self):
+    """-> (t, w_device (n, 3), valid) at 20 Hz: the comma's `deviceMotion.angularVelocityDevice`: the body rate in the device frame, a
+    constant residual bias N(0, 0.02 deg/s) per axis and 0.05 deg/s of noise; valid from 10 s after the start, never when device_motion is off"""
+    inj = self.scn.inject
+    rng = np.random.default_rng(self.scn.seed + 1010)
+    idx = np.arange(0, self.n, BASE_HZ // 20)
+    k = np.diag([1.0, -1.0, -1.0])
+    if inj.shared_sign_error:
+      k = k @ np.diag([-1.0, -1.0, 1.0])
+    d_from_v = _zyx(*self.comma_rpy) @ k
+    bias = rng.normal(0, inj.device_motion_bias_dps * DEG, 3)
+    w = (self.w[idx] @ d_from_v.T) + bias + rng.normal(0, inj.device_motion_noise_dps * DEG, (len(idx), 3))
+    valid = (self.t[idx] >= inj.device_motion_valid_after_s) & bool(inj.device_motion)
+    return self.t[idx], w, valid
+
   # ------------------------------------------------------------------ pods
   def _mount_dev(self, spec, t):
     dev = np.array(spec.dev_deg, float)
@@ -436,7 +482,7 @@ class World:
       elif r.kind == "cable_in" and t >= a0:
         u = (t - a0) / (a1 - a0)
         dev = dev + d * (3 * u * u - 2 * u ** 3)
-        handling = u
+        handling = (u, r.lift_deg)
     return dev, handling
 
   def r_vb(self, spec, t, k_idx=0):
@@ -445,13 +491,13 @@ class World:
     dev, handling = self._mount_dev(spec, t)
     r = _zyx(dev[0] * DEG, dev[1] * DEG, dev[2] * DEG) @ nominal
     if handling is not None:                                 # the pod is lifted and turned by hand: 25 deg out and back
-      r = _rot([0.6, 0.5, 0.6], 25.0 * DEG * math.sin(math.pi * handling) ** 2) @ r
+      r = _rot([0.6, 0.5, 0.6], handling[1] * DEG * math.sin(math.pi * handling[0]) ** 2) @ r
     return r
 
   def pod_position(self, spec):
     inj = self.scn.inject
     s = 1.0 if spec.side == "left" else -1.0
-    return np.array([self.scn.wheelbase + inj.pos_x_err, s * (0.92 + inj.pos_y_err), 0.90 + inj.pos_height_err])
+    return np.array([self.scn.wheelbase + self.pos_err[0], s * (0.92 + self.pos_err[1]), 0.90 + self.pos_err[2]])
 
   def pod_stream(self, spec):
     """-> (t stamped, accel I, gyro I) at 104 Hz with the 5 ms time offset"""
@@ -588,6 +634,9 @@ def _events(world, specs, lanes=True):
     pod_streams[sp.serial] = (pa, pg)
     for i in range(len(pt)):
       ev.append((pt[i], 2, ("pod_imu", sp.serial), i))
+  dt_, dw_, dv_ = world.device_motion_stream()
+  for i in range(len(dt_)):
+    ev.append((float(dt_[i]) + 0.0005, 0, "comma_rate", i))
   fr = np.arange(0, world.n, BASE_HZ // 20)
   for j, k in enumerate(fr):
     ev.append((world.t[k], 0, "car", k))
@@ -639,6 +688,7 @@ def drive(scn, calibrators, step_hook=None, peers=True, limit_s=None, lanes=True
   specs = scn.pods
   inj = scn.inject
   ev, (ct, ca, cg), pods = _events(world, specs, lanes)
+  dm_t, dm_w, dm_valid = world.device_motion_stream()
   rng = np.random.default_rng(scn.seed + 303)
   states = {sp.serial: dict(rng=np.random.default_rng(scn.seed + 404 + i),
                             bias={0: [np.zeros(2) for _ in range(inj.n_lines)], 1: [np.zeros(2) for _ in range(inj.n_lines)]},
@@ -675,6 +725,10 @@ def drive(scn, calibrators, step_hook=None, peers=True, limit_s=None, lanes=True
     if kind == "comma_imu":
       for c in calibrators.values():
         c.feed_comma_imu(t, ca[payload], cg[payload])
+    elif kind == "comma_rate":
+      for c in calibrators.values():
+        if hasattr(c, "feed_comma_rate"):
+          c.feed_comma_rate(t, dm_w[payload], bool(dm_valid[payload]))
     elif kind == "car":
       k = payload
       for c in calibrators.values():
