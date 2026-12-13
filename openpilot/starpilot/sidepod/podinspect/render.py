@@ -156,6 +156,8 @@ def _meta(loc, cam):
     meta.update(sync=frow["sync"], sync_bound_us=round(frow["bound"] / 1e3, 1), exposure_us=frow["exp_us"], width=frow["w"], height=frow["h"],
                 stamp_bound_us=round(frow.get("sbound", 0) / 1e3, 1), time_flags=frow.get("tflags", 0),
                 not_calibrated=uncalibrated_terms(frow.get("tflags", 0)))
+  # the row shown (frame, detections, lanes or video) has its own timeFlags: its stamps are not the frame message's
+  meta.update(row_kind=row["k"], row_time_flags=row.get("tflags", 0), row_not_calibrated=uncalibrated_terms(row.get("tflags", 0)))
   return meta
 
 

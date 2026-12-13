@@ -43,6 +43,7 @@ class Stream:
     self.dt = None   # imu: ticks per sample
     self.last_tick = None
     self.unconverted_prelock = 0   # of `unconverted`: before the pod's first lock (expected, reported as information)
+    self.tflag_counts = defaultdict(int)   # timeFlags bit index -> messages of this stream with the bit set (every stamped kind)
 
   @property
   def name(self):
@@ -63,6 +64,10 @@ class Stream:
       self.jit_t.append(t)
     self.last_sof, self.last_rx, self.t_last = sof_p, rx, t
     self.sync_counts[r["sync"]] += 1
+    tf = r.get("tflags", 0)
+    for i in range(tf.bit_length()):
+      if tf >> i & 1:
+        self.tflag_counts[i] += 1
 
   def stage(self, name, ns, t):
     self.lat[name].append(ns)

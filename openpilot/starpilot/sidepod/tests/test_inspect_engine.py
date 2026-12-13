@@ -265,3 +265,27 @@ def test_help_documents_every_command(capsys):
   text = capsys.readouterr().out.lower()
   for name in ("routes", "summary", "streams", "sync", "frame", "tracks", "ledcheck", "export", "findings", "error", "--json", "--limit"):
     assert name in text
+
+
+def test_time_flags_are_counted_and_exported_for_every_stamped_row_kind():
+  # design 5.7: every stamped message (frame, detections, lanes, video, imu) has its own timeFlags; the inspector shows them all
+  from openpilot.starpilot.sidepod.podinspect.analyze import Stream
+  for kind in ("frame", "det", "lane", "video", "imu"):
+    s = Stream(kind, 0, 0, "left")
+    s.seen({"sync": "locked", "tflags": 0b100000001}, 1, 2, 3, kind)
+    s.seen({"sync": "locked", "tflags": 0b1}, 2, 3, 4, kind)
+    assert dict(s.tflag_counts) == {0: 2, 8: 1}, kind
+  row = {}
+  C._merge(row, {"k": "det", "n": 1, "done_p": 1, "tx_p": 2, "done": 0, "rx": 3, "pub": 4, "conv": False, "mid_ok": False, "tflags": 0x82})
+  C._merge(row, {"k": "lane", "n": 1, "done_p": 1, "tx_p": 2, "done": 0, "rx": 3, "pub": 4, "conv": False, "mid_ok": False, "tflags": 0x1})
+  C._merge(row, {"k": "video", "au": 1, "written": True, "segnum": 0, "offset": 0, "length": 1, "enc_p": 1, "tx_p": 2, "enc": 0, "rx": 3,
+                 "written_ns": 5, "pub": 4, "conv": False, "mid_ok": False, "tflags": 0x110})
+  assert (row["det_time_flags"], row["lane_time_flags"], row["video_time_flags"]) == (0x82, 0x1, 0x110)
+  assert {"det_time_flags", "lane_time_flags", "video_time_flags"} <= set(C.EXPORT_COLUMNS)
+
+
+def test_stream_document_carries_time_flags_for_every_kind(fake):
+  doc = C.cmd_streams(fake.route, fake.root, pod=0, cam="lf")
+  kinds = {s["kind"] for s in doc["streams"]}
+  assert {"frameMeta", "video"} <= kinds
+  assert all(isinstance(s["time_flags"], dict) for s in doc["streams"])   # present on every stream kind (empty: no bit set)

@@ -8,7 +8,7 @@ from collections import OrderedDict, defaultdict
 import numpy as np
 
 from openpilot.starpilot.sidepod.podinspect.analyze import BIN_NS, CONVERTED, STAGES, SYNC_SENTINEL, Analysis, jitter, qstats
-from openpilot.starpilot.sidepod.podinspect.store import (CAMS, KIND_NAMES, SCHEMA_VERSION, InspectError, _log_file, cam_name,
+from openpilot.starpilot.sidepod.podinspect.store import (CAMS, KIND_NAMES, SCHEMA_VERSION, TIME_FLAG_NAMES, InspectError, _log_file, cam_name,
                                                        list_routes, load_segment, log_root, route_t0, select,
                                                        uncalibrated_terms)
 
@@ -141,6 +141,8 @@ def _stream_doc(a, s, limit, full=False):
   if not full:
     return d
   d.update(t_first=a.rel(s.t_first), t_last=a.rel(s.t_last), sync_states=dict(s.sync_counts),
+           # timeFlags of every stamped message kind (frame, detections, lanes, video, imu): how many messages carry each bit
+           time_flags={(TIME_FLAG_NAMES[i] if i < len(TIME_FLAG_NAMES) else f"bit{i}"): n for i, n in sorted(s.tflag_counts.items())},
            latency_ms={k: q for k in STAGES if (q := qstats(s.lat[k])) is not None} if s.lat else {},
            jitter={"sof_period" if s.kind != "imu" else "int_period": jitter(s.sof_d), "rx_period": jitter(s.rx_d)},
            presence=[[a.rel(t0), a.rel(t1)] for t0, t1 in _bounded(s.presence, limit)], presence_segments=len(s.presence))
@@ -398,7 +400,7 @@ def tracks_csv(doc):
 # ---- export -----------------------------------------------------------------------------------------------------
 
 EXPORT_COLUMNS = ["segment", "pod", "side", "cam", "frame_id", "epoch", "frame_flags", "exposure_us", "times_converted", "sync_state",
-                  "sync_bound_ns", "stamp_bound_ns", "time_flags", "not_calibrated", "sof_pod_ns", "isp_pod_ns", "frame_tx_pod_ns", "sof_ns", "isp_ns", "mid_exposure_ns", "frame_rx_ns",
+                  "sync_bound_ns", "stamp_bound_ns", "time_flags", "not_calibrated", "det_time_flags", "lane_time_flags", "video_time_flags", "sof_pod_ns", "isp_pod_ns", "frame_tx_pod_ns", "sof_ns", "isp_ns", "mid_exposure_ns", "frame_rx_ns",
                   "frame_pub_ns", "det_n", "det_done_pod_ns", "det_tx_pod_ns", "det_done_ns", "det_rx_ns", "det_pub_ns", "lane_n",
                   "lane_done_pod_ns", "lane_tx_pod_ns", "lane_done_ns", "lane_rx_ns", "lane_pub_ns", "au_seq", "video_written",
                   "video_segment", "video_offset", "video_length", "enc_pod_ns", "video_tx_pod_ns", "enc_ns", "video_rx_ns",
@@ -421,14 +423,14 @@ def _merge(row, r):
                capture_ms=_ms(r["isp"], r["mid"]) if r["conv"] else "", total_frame_ms=_ms(r["pub"], r["mid"]) if r["conv"] else "")
   elif k in ("det", "lane"):
     row.update({f"{k}_n": r["n"], f"{k}_done_pod_ns": r["done_p"], f"{k}_tx_pod_ns": r["tx_p"], f"{k}_done_ns": r["done"],
-                f"{k}_rx_ns": r["rx"], f"{k}_pub_ns": r["pub"]})
+                f"{k}_rx_ns": r["rx"], f"{k}_pub_ns": r["pub"], f"{k}_time_flags": r.get("tflags", 0)})
     if r["conv"]:
       row[f"ml_{k}_ms"] = _ms(r["done"], row.get("isp_ns", 0)) if row.get("isp_ns") else ""
       row[f"total_{k}_ms"] = _ms(r["pub"], r["mid"]) if r["mid_ok"] else ""
   else:
     row.update(au_seq=r["au"], video_written=int(r["written"]), video_segment=r["segnum"], video_offset=r["offset"],
                video_length=r["length"], enc_pod_ns=r["enc_p"], video_tx_pod_ns=r["tx_p"], enc_ns=r["enc"], video_rx_ns=r["rx"],
-               written_ns=r["written_ns"], video_pub_ns=r["pub"])
+               written_ns=r["written_ns"], video_pub_ns=r["pub"], video_time_flags=r.get("tflags", 0))
     if r["conv"]:
       row["encode_ms"] = _ms(r["enc"], row.get("isp_ns", 0)) if row.get("isp_ns") else ""
       row["total_video_ms"] = _ms(r["pub"], r["mid"]) if r["mid_ok"] else ""
