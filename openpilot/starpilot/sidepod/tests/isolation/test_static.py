@@ -217,6 +217,53 @@ def test_import_pod_package_uses_neither_the_stock_logger_nor_sentry():
   assert not bad, bad
 
 
+# ------------------------------------------------------------------------------------------------------------- T-PROCTITLE (re-check 3, item 3)
+# `setproctitle.getproctitle()` (also called by the stock `Ratekeeper.__init__`) rewrites the process title, which overwrites the memory that
+# /proc/<pid>/environ reads: the marker disappears and the process looks stock (not reaped, listed in procLog). No pod process may call it.
+BANNED_NAMES = {"setproctitle", "getproctitle", "Ratekeeper"}
+
+
+def proctitle_violations(source: str) -> list[str]:
+  """What in `source` (Python text) names or reaches the banned functions: imports of the module, any import / name / attribute / string of the
+  banned names (a `from openpilot.common.realtime import Ratekeeper`, `realtime.Ratekeeper(...)`, `__import__("setproctitle")`)."""
+  out = []
+  for node in ast.walk(ast.parse(source)):
+    if isinstance(node, ast.Import):
+      out += [f"import {a.name}" for a in node.names if a.name.split(".")[0] in BANNED_NAMES]
+    elif isinstance(node, ast.ImportFrom):
+      if (node.module or "").split(".")[0] in BANNED_NAMES:
+        out.append(f"from {node.module} import ...")
+      out += [f"import {a.name}" for a in node.names if a.name in BANNED_NAMES]
+    elif isinstance(node, ast.Name) and node.id in BANNED_NAMES:
+      out.append(f"name {node.id}")
+    elif isinstance(node, ast.Attribute) and node.attr in BANNED_NAMES:
+      out.append(f"attribute {node.attr}")
+    elif isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in BANNED_NAMES:
+      out.append(f"string {node.value!r}")
+  return out
+
+
+@pytest.mark.parametrize("planted", [
+  "import setproctitle\n", "from setproctitle import getproctitle\n", "from openpilot.common.realtime import Ratekeeper\n",
+  "from openpilot.common import realtime\nr = realtime.Ratekeeper(20)\n", "x = __import__('setproctitle')\n",
+  "import importlib\nm = importlib.import_module('setproctitle')\nm.getproctitle()\n"])
+def test_proctitle_checker_finds_each_form(planted):
+  assert proctitle_violations(planted), planted
+
+
+def test_proctitle_no_pod_process_uses_setproctitle_or_ratekeeper():
+  """Every product Python file of the pod package, including the trees of other work packages (tracker, calibration, link): reported, not edited."""
+  bad = {rel(p): proctitle_violations(p.read_text(errors="replace")) for p in pod_files((".py",))}
+  bad = {f: v for f, v in bad.items() if v}
+  assert not bad, f"pod code that can wipe the SIDEPOD_PROC marker from /proc/<pid>/environ (no pod process may call setproctitle / getproctitle / Ratekeeper): {bad}"
+
+
+def test_proctitle_pod_python_processes_use_the_pod_launcher():
+  from openpilot.starpilot.sidepod import supervisor
+  py = [p for p in supervisor.table() if type(p).__name__ == "PythonProcess"]
+  assert py and all(getattr(p, "launcher", None) is supervisor.pod_launcher for p in py), "a pod Python process uses the stock launcher (it calls setproctitle)"
+
+
 # ------------------------------------------------------------------------------------------------------------------ T-FLOW
 # file -> (what it reads or names, where the result goes). A file outside the pod package that names a pod service, a `SidePod` key, the pod
 # package or the registry must be here: an unlisted file fails, so a new reader is reviewed by whoever adds it.

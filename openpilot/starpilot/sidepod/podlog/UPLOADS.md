@@ -43,6 +43,11 @@ every merge of upstream into the stock sink files: `python -m openpilot.starpilo
   executable (`native_names`) or its PARENT chain reaches a pod process; otherwise stock (`env -i` under a stock parent is still listed). A
   remembered pod answer survives the zombie state, so a crashed pod process never appears under its name. Residual: a zombie re-parented to pid 1
   with an unknown name is stock; a pid reused within one clock tick is misread (negligible on a device).
+- **No `setproctitle` in the pod tree** (`test_static.test_proctitle_*`): `setproctitle` / `getproctitle` / the stock `Ratekeeper` (which calls
+  `getproctitle`) rewrite the process title, which overwrites the memory `/proc/<pid>/environ` reads: the marker is gone and the pod process reads as
+  stock (listed in procLog, not reaped). The test walks every product Python file of the pod package (imports, names, attributes, strings) and
+  checks that the pod Python processes use `supervisor.pod_launcher`. Today no pod file uses any of them; pod daemons pace themselves with
+  `time.sleep` and need no rate helper.
 - **Orphan reaping** (`supervisor.reap_orphans`): only a process whose environment is READABLE and holds the marker, with parent 1, is killed.
 - **Native names** (`pod_isolation.native_names`): derived from the pod tree (SConscript / Makefile targets, built libraries and ELF executables), not
   hand-kept; they feed the scrub table (`pod_isolation_gen.h`, regenerate after adding a native target; a test fails otherwise), the tombstone check
