@@ -63,7 +63,8 @@ GATE_REASONS = {"speed", "curvature", "vertical", "blinker", "heading", "spacing
 
 class PodCalibrator:
   def __init__(self, serial, slot=0, car=None, lens=None, imu_only_feeds_zones=False, preference="auto", factory_source="design",
-               factory_crc=0, body_from_imu=None):
+               factory_crc=0, body_from_imu=None, lever_enabled=True):
+    self.lever_enabled = bool(lever_enabled)           # test-only: False switches form 2 of the side check off (the form-1-alone Monte-Carlo set)
     self.serial, self.slot = serial, slot
     self.car = car if car is not None else _generic_car()
     self.lens = lens or Lens()
@@ -345,7 +346,7 @@ class PodCalibrator:
     self.yaw_rate = float(gv[2])
     self.pitch_rates.append(float(gv[1]))
     self._handling(b)
-    if self.v > A1_MIN_SPEED and self.connected:                # DP4: form 2 on 0.1 s bins, from the link-up
+    if self.v > A1_MIN_SPEED and self.connected and self.lever_enabled:   # DP4: form 2 on 0.1 s bins, from the link-up
       self.lever.add_bin(b.t, b.g_w, b.a_b, b.a_w)
       lever_side = self.decider.side
       if lever_side is None and self.fusion.a1.count >= NEED["a1"]:
