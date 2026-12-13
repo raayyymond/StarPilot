@@ -4,6 +4,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <deque>
+#include <vector>
 #include <cstdlib>
 #include <chrono>
 
@@ -25,6 +27,9 @@ constexpr size_t kMaxImuRecs = 2048;
 constexpr int64_t kSnapshotEveryNs = 500 * kMs;
 constexpr int64_t kLadderHoldNs = 700 * kMs;     // a ladder step stays visible for at least one 2 Hz publication
 constexpr int kBuckets = 12;
+constexpr int64_t kMetaWaitNs = 30 * kMs;        // a video unit waits at most this long for the FRAME_META of its frame (see on_video)
+constexpr size_t kMaxPendingAu = 16;             // per camera; beyond this the oldest is released unresolved
+constexpr uint32_t kFaultClockAdj = PL_FAULT_CLOCK_ADJ;
 
 inline int64_t u2i(uint64_t v) { return static_cast<int64_t>(v); }
 uint32_t random_u32() {
@@ -46,7 +51,10 @@ bool same_config(const pl_config& a, const pl_config& b) {
 // ---- session state: everything that belongs to one connection --------------------------------------------------
 struct PodLink::Session {
     struct Bucket { int64_t sec = -1; uint32_t count = 0, lost = 0; };
-    struct Mid { uint32_t frame_id = 0; int64_t mid_pod = 0; bool used = false; };
+    struct Mid { uint32_t frame_id = 0; int64_t mid_pod = 0; bool used = false, exposure_ok = false; };
+    // A video unit whose FRAME_META has not been seen yet (the bulk endpoint overtook the real-time one): the whole message is
+    // held, payload copied (rare path: allocates), until the metadata arrives or kMetaWaitNs after reception.
+    struct PendingAu { pl::RxMsg m; std::vector<uint8_t> payload; int64_t deadline = 0; };
 
     Session() : rt_gap(true), bulk_gap(true), batch_gap(true) {
         for (int i = 0; i < 2; i++) { frame_gap[i] = pl::GapCounter(true); au_gap[i] = pl::GapCounter(true); }
@@ -74,6 +82,12 @@ struct PodLink::Session {
     bool skip_to_key[2] = {false, false};
     Mid mid[2][64];
     unsigned mid_head[2] = {0, 0};
+    uint32_t last_meta_id[2] = {0, 0};
+    int64_t last_meta_rx[2] = {0, 0};
+    std::deque<PendingAu> pend[2];
+    uint64_t au_held = 0, au_released_unresolved = 0;
+    bool fault_clock_seen = false;
+    int64_t fault_clock_noted = 0;
     // configuration
     pl::Caps cfg_caps;
     uint64_t settings_ver = ~0ull;
@@ -328,8 +342,7 @@ void PodLink::maybe_send_config(int64_t now, bool force) {
     s.last_sent = pc.cfg;
     s.have_sent = true;
     s.config_sent_ns = now;
-    // the sync schedule follows the mode: burst on every change into ACTIVE keeps the estimator fed
-    if (pc.cfg.mode == PL_MODE_ACTIVE) s.sync.restart_burst(now);
+    // (the burst on a change into ACTIVE belongs to pl::SyncClient::service: design 5.9, not a call here)
 }
 
 void PodLink::send_standby_best_effort() {
@@ -429,6 +442,12 @@ Times PodLink::make_times(int64_t t_rx) {
     tm.est = s_->sync.estimate(t_rx);
     tm.ok = tm.est.valid;
     tm.t_rx = t_rx;
+    tm.map = &map_;
+    // timeFlags (design 5.7) that hold for every message of this pod: the asymmetry is the per-host preference (0 = never
+    // measured: no calibration record exists on this side), the clock model is unverified until 5.6 step 6 has passed for this
+    // hardware revision (no such record exists yet), and 5.3 check c may have fired.
+    tm.flags = static_cast<uint16_t>((snap_asym_ == 0 ? TF_ASYMMETRY_UNCAL : 0) | TF_CLOCK_MODEL_UNVERIFIED |
+                                     (tm.est.clock_model_violated ? TF_CLOCK_MODEL_VIOLATED : 0));
     return tm;
 }
 
@@ -477,16 +496,20 @@ void PodLink::note(int k, int64_t t_rx, uint32_t lost, bool conv, const Times& t
         Session& s = *s_;
         s.stats[k].add_lost(lost);
     }
-    if (conv && tm.ok) s_->stats[k].record(t_rx, t_rx - tm.to_comma(tx_pod), t_pub - tm.to_comma(ref_pod), tm.to_comma(sof_pod), stream_id, tm.est.epoch);
+    // t_rx and the link-clock stamps are in one domain; t_pub (and the BOOTTIME conversion of the reference stamp) in the other
+    int64_t ref_boot = 0, b = 0, e = 0;
+    const bool mapped = conv && tm.ok && tm.map && tm.map->to_boot(tm.to_link(ref_pod), &ref_boot, &e) && tm.map->to_boot(t_rx, &b, &e);
+    if (mapped) s_->stats[k].record(t_rx, t_rx - tm.to_link(tx_pod), t_pub - ref_boot, tm.to_link(sof_pod), stream_id, tm.est.epoch);
     else s_->stats[k].break_chain();   // an unconverted stretch is not a period
 }
 
-int64_t PodLink::mid_lookup(int cam, uint32_t frame_id, bool* ok) const {
+int64_t PodLink::mid_lookup(int cam, uint32_t frame_id, bool* ok, bool* exposure_ok) const {
     const Session& s = *s_;
     for (const auto& m : s.mid[cam & 1]) {
-        if (m.used && m.frame_id == frame_id) { *ok = true; return m.mid_pod; }
+        if (m.used && m.frame_id == frame_id) { *ok = true; if (exposure_ok) *exposure_ok = m.exposure_ok; return m.mid_pod; }
     }
     *ok = false;
+    if (exposure_ok) *exposure_ok = false;
     return 0;
 }
 
@@ -494,8 +517,10 @@ void PodLink::on_frame_meta(const pl::RxMsg& m) {
     Session& s = *s_;
     pl_frame_meta fm;
     if (!pl::parse_frame_meta(m.payload, m.h.payload_len, &fm) || fm.cam > 1) return;
-    const Times tm = make_times(m.t_rx_ns);
+    Times tm = make_times(m.t_rx_ns);
     const uint32_t lost = s.frame_gap[fm.cam].observe(fm.frame_id);
+    s.last_meta_id[fm.cam] = fm.frame_id;
+    s.last_meta_rx[fm.cam] = m.t_rx_ns;
     // mid-exposure in pod time (5.2): needs the camera's SENSOR constants
     int64_t mid_pod = 0;
     bool have_mid = false;
@@ -506,8 +531,11 @@ void PodLink::on_frame_meta(const pl::RxMsg& m) {
         mid_pod = u2i(fm.t_sof_ns) + sn.sof_to_row0_ns + static_cast<int64_t>(llround(row_ns)) - static_cast<int64_t>(fm.exposure_us) * 500;
         have_mid = true;
         Session::Mid& e = s.mid[fm.cam][s.mid_head[fm.cam]++ % 64];
-        e.frame_id = fm.frame_id; e.mid_pod = mid_pod; e.used = true;
+        e.frame_id = fm.frame_id; e.mid_pod = mid_pod; e.used = true; e.exposure_ok = (fm.flags & PL_META_EXPOSURE_ACCURATE) != 0;
     }
+    // PodFrame: sof, and (centre row) the row timing and exposure terms; none of them is calibrated (no calibration records exist)
+    tm.flags |= TF_SOF_UNCAL;
+    if (have_mid) tm.flags |= TF_ROW_TIMING_UNCAL | ((fm.flags & PL_META_EXPOSURE_ACCURATE) ? 0 : TF_EXPOSURE_UNCERTAIN);
     // ML coverage: which model results this frame should produce
     const bool streams_det = s.have_effective && (s.effective.streams & PL_STREAM_DET) && s.effective.mode == PL_MODE_ACTIVE;
     const bool streams_lane = s.have_effective && (s.effective.streams & PL_STREAM_LANE) && s.effective.mode == PL_MODE_ACTIVE;
@@ -518,6 +546,7 @@ void PodLink::on_frame_meta(const pl::RxMsg& m) {
     s.cov[fm.cam][1].on_meta(fm.frame_id, streams_lane && due);
     const int64_t t_pub = pub_.frame(scratch_, slot_, snap_side(), fm, m.h.seq, m.h.t_tx_ns, m.t_rx_ns, tm, have_mid ? mid_pod : 0);
     note(S_META0 + fm.cam, m.t_rx_ns, lost, true, tm, u2i(m.h.t_tx_ns), t_pub, have_mid ? mid_pod : u2i(fm.t_sof_ns), u2i(fm.t_sof_ns), fm.frame_id);
+    release_pending(fm.cam, m.t_rx_ns);   // a video unit may have been waiting for exactly this metadata
 }
 
 void PodLink::on_list(const pl::RxMsg& m, bool lane) {
@@ -525,13 +554,15 @@ void PodLink::on_list(const pl::RxMsg& m, bool lane) {
     pl::ListView v;
     const bool ok = lane ? pl::parse_list_hdr(m.payload, m.h.payload_len, &v) : pl::parse_det(m.payload, m.h.payload_len, &v);
     if (!ok || v.h.cam > 1) return;
-    const Times tm = make_times(m.t_rx_ns);
+    Times tm = make_times(m.t_rx_ns);
     pl::MlCoverage& cov = s.cov[v.h.cam][lane ? 1 : 0];
     const uint64_t before = cov.missing();
     cov.on_result(v.h.frame_id);
     const uint32_t lost = static_cast<uint32_t>(cov.missing() - before);
-    bool mid_ok = false;
-    const int64_t mid_pod = mid_lookup(v.h.cam, v.h.frame_id, &mid_ok);
+    bool mid_ok = false, exp_ok = false;
+    const int64_t mid_pod = mid_lookup(v.h.cam, v.h.frame_id, &mid_ok, &exp_ok);
+    tm.flags |= TF_SOF_UNCAL;   // the ML stamps are those of the frame: sof, and its mid-exposure when the metadata is known
+    if (mid_ok) tm.flags |= TF_ROW_TIMING_UNCAL | (exp_ok ? 0 : TF_EXPOSURE_UNCERTAIN);
     int64_t t_pub;
     if (lane) t_pub = pub_.lanes(scratch_, slot_, snap_side(), v, m.h.seq, m.h.t_tx_ns, m.t_rx_ns, tm, mid_pod, mid_ok);
     else t_pub = pub_.detections(scratch_, slot_, snap_side(), v, m.h.seq, m.h.t_tx_ns, m.t_rx_ns, tm, mid_pod, mid_ok);
@@ -553,8 +584,9 @@ void PodLink::on_imu(const pl::RxMsg& m) {
     for (unsigned i = 0; i < v.h.count; i++) s.tick_cont.observe(pl::imu_at(v, i).tick);
     const bool times = tm.ok && s.imu_clock.valid() && v.h.count <= kMaxImuRecs;
     if (times) for (unsigned i = 0; i < v.h.count; i++) imu_ns_[i] = s.imu_clock.sample_pod_time(pl::imu_at(v, i).tick, v.h.group_delay_us);
-    // the sample times carry the IMU clock's own error on top of the comma-pod sync bound: INT1 latency floor + envelope slack
-    tm.extra_bound_ns = times ? s.imu_clock.bound_ns() : 0;
+    // (design 5.7: that term is stampBoundNs, not part of syncBoundNs; the INT1 floor is not calibrated, so no correction and a bit)
+    tm.stamp_bound_ns = times ? s.imu_clock.bound_ns() : 0;
+    tm.flags |= TF_IMU_GROUP_DELAY_DATASHEET | (s.imu_clock.int1_calibrated() ? 0 : TF_IMU_INT1_UNCAL);
     const int64_t t_pub = pub_.imu(scratch_, slot_, snap_side(), v, m.h.seq, m.h.t_tx_ns, m.t_rx_ns, tm, times ? imu_ns_.get() : nullptr);
     const int64_t ref = times && v.h.count ? imu_ns_[v.h.count - 1] : u2i(v.h.t_int_ns);
     note(S_IMU, m.t_rx_ns, lost, times, tm, u2i(m.h.t_tx_ns), t_pub, ref, u2i(v.h.t_int_ns), v.h.batch_seq);
@@ -569,6 +601,20 @@ void PodLink::on_health(const pl::RxMsg& m) {
     s.health_rx = m.t_rx_ns;
     if (h.state <= PL_STATE_UPDATE) s.pod_state = static_cast<uint8_t>(h.state + 1);
     s.fault_bits = h.fault_bits;
+    note_pod_clock(m.t_rx_ns);
+}
+
+// Pod fault bit 9 (the pod's own check: CLOCK_MONOTONIC no longer follows CLOCK_MONOTONIC_RAW, design 5.1) is a model violation
+// (5.3 check c). Reported on the rising edge and again every 30 s while the pod keeps reporting it (the flag lasts 60 s).
+void PodLink::note_pod_clock(int64_t now) {
+    Session& s = *s_;
+    const bool bit = (s.fault_bits & kFaultClockAdj) != 0;
+    if (bit && (!s.fault_clock_seen || now - s.fault_clock_noted >= 30 * kSec)) {
+        s.sync.note_pod_clock_fault(now);
+        s.fault_clock_noted = now;
+        after_sync_feed(now);
+    }
+    s.fault_clock_seen = bit;
 }
 
 void PodLink::on_config_state(const pl::RxMsg& m) {
@@ -579,6 +625,7 @@ void PodLink::on_config_state(const pl::RxMsg& m) {
     s.cfg_bad_offset = cs.bad_offset;
     s.applied_seq = cs.applied_seq;
     s.fault_bits = cs.fault_bits;
+    note_pod_clock(m.t_rx_ns);
     if (cs.state <= PL_STATE_UPDATE) s.pod_state = static_cast<uint8_t>(cs.state + 1);
     if (cs.status != PL_ST_OK) {
         // rejected: keep what the pod runs, do not send the same thing again (until the settings or the link change)
@@ -604,16 +651,61 @@ void PodLink::on_config_state(const pl::RxMsg& m) {
     s.stats[S_IMU].set_nominal_period(static_cast<int64_t>(cs.effective.imu_batch_ms) * kMs);
 }
 
+// A video unit is written and indexed in the order of its camera's bulk endpoint, but its FRAME_META travels on the real-time
+// endpoint, and the two have no common order: the unit can be here first, which used to leave midExposureValid false in its
+// index entry. When the metadata of a frame newer than the last one seen is plausibly in flight (metadata of this camera was
+// received within the last 500 ms), the whole message is held until the metadata arrives or kMetaWaitNs after the unit was
+// received, whichever comes first; the units behind it of the same camera wait too (the file order is the bulk order). After
+// the wait the unit is written and published with midExposureValid false and midExposureNs 0, as before; nothing is lost
+// and nothing is delayed by more than kMetaWaitNs (30 ms; a frame is 50 ms at 20 Hz). At most kMaxPendingAu units wait per
+// camera; the oldest goes out unresolved beyond that.
 void PodLink::on_video(const pl::RxMsg& m) {
     Session& s = *s_;
     pl::AuView v;
     if (!pl::parse_video_au(m.payload, m.h.payload_len, &v) || v.h.cam > 1) return;
     const unsigned cam = v.h.cam;
-    s.bulk_gap.observe(m.h.seq);
-    const uint32_t lost = s.au_gap[cam].observe(v.h.au_seq);
-    const Times tm = make_times(m.t_rx_ns);
+    s.bulk_gap.observe(m.h.seq);   // in arrival order, whether or not the unit is held
     bool mid_ok = false;
-    const int64_t mid_pod = mid_lookup(static_cast<int>(cam), v.h.frame_id, &mid_ok);
+    mid_lookup(static_cast<int>(cam), v.h.frame_id, &mid_ok, nullptr);
+    const bool meta_in_flight = s.last_meta_rx[cam] != 0 && m.t_rx_ns - s.last_meta_rx[cam] < 500 * kMs &&
+                                static_cast<int32_t>(v.h.frame_id - s.last_meta_id[cam]) > 0;
+    if (s.pend[cam].empty() && (mid_ok || !meta_in_flight)) { process_video(m); return; }
+    Session::PendingAu p;
+    p.m = m;
+    p.payload.assign(m.payload, m.payload + m.h.payload_len);
+    p.m.payload = p.payload.data();
+    p.deadline = m.t_rx_ns + kMetaWaitNs;
+    s.pend[cam].push_back(std::move(p));
+    s.au_held++;
+    release_pending(static_cast<int>(cam), m.t_rx_ns);
+}
+
+// Release the held units of `cam` in order: the front one goes when its metadata is here, the wait is over, or the queue is full.
+void PodLink::release_pending(int cam, int64_t now) {
+    Session& s = *s_;
+    auto& q = s.pend[cam & 1];
+    while (!q.empty()) {
+        Session::PendingAu& p = q.front();
+        pl::AuView v;
+        bool mid_ok = false;
+        if (pl::parse_video_au(p.m.payload, p.m.h.payload_len, &v)) mid_lookup(cam, v.h.frame_id, &mid_ok, nullptr);
+        const bool expired = now >= p.deadline || q.size() > kMaxPendingAu;
+        if (!mid_ok && !expired) break;
+        if (!mid_ok) s.au_released_unresolved++;
+        process_video(p.m);
+        q.pop_front();
+    }
+}
+
+void PodLink::process_video(const pl::RxMsg& m) {
+    Session& s = *s_;
+    pl::AuView v;
+    if (!pl::parse_video_au(m.payload, m.h.payload_len, &v) || v.h.cam > 1) return;
+    const unsigned cam = v.h.cam;
+    const uint32_t lost = s.au_gap[cam].observe(v.h.au_seq);
+    Times tm = make_times(m.t_rx_ns);
+    bool mid_ok = false, exp_ok = false;
+    const int64_t mid_pod = mid_lookup(static_cast<int>(cam), v.h.frame_id, &mid_ok, &exp_ok);
     AuInfo a;
     a.slot = static_cast<uint8_t>(slot_);
     a.side = snap_side();
@@ -629,17 +721,22 @@ void PodLink::on_video(const pl::RxMsg& m) {
     a.sof_pod = v.h.t_sof_ns;
     a.enc_pod = v.h.t_enc_ns;
     a.tx_pod = m.h.t_tx_ns;
-    a.rx_ns = static_cast<uint64_t>(m.t_rx_ns);
-    a.converted = tm.ok;
+    const int64_t oldest = std::min<int64_t>({u2i(v.h.t_sof_ns), u2i(v.h.t_enc_ns), u2i(m.h.t_tx_ns), mid_ok ? mid_pod : INT64_MAX});
+    a.converted = tm.fits(oldest);
+    a.rx_ns = static_cast<uint64_t>(std::max<int64_t>(0, tm.rx_boot()));
     a.sync_state = tm.state();
-    a.bound = tm.bound(std::min<int64_t>({u2i(v.h.t_sof_ns), u2i(v.h.t_enc_ns), u2i(m.h.t_tx_ns), mid_ok ? mid_pod : INT64_MAX}));
-    a.mid_valid = tm.ok && mid_ok;
-    if (tm.ok) {
+    a.mid_valid = a.converted && mid_ok;
+    if (a.converted) {
         a.sof_ns = static_cast<uint64_t>(std::max<int64_t>(0, tm.to_comma(u2i(v.h.t_sof_ns))));
         a.enc_ns = static_cast<uint64_t>(std::max<int64_t>(0, tm.to_comma(u2i(v.h.t_enc_ns))));
         a.tx_ns = static_cast<uint64_t>(std::max<int64_t>(0, tm.to_comma(u2i(m.h.t_tx_ns))));
         if (mid_ok) a.mid_ns = static_cast<uint64_t>(std::max<int64_t>(0, tm.to_comma(mid_pod)));
     }
+    a.bound = tm.bound();   // after the conversions: the maximum over the stamps converted
+    a.stamp_bound = 0;
+    // sof as the frame; the video unit's frame id is carried by the encoder, which 5.6 step 2 has not verified on this hardware
+    a.time_flags = static_cast<uint16_t>(tm.flags | TF_SOF_UNCAL | TF_VIDEO_FRAME_ID_UNVERIFIED |
+                                         (mid_ok ? (TF_ROW_TIMING_UNCAL | (exp_ok ? 0 : TF_EXPOSURE_UNCERTAIN)) : 0));
     const char side = a.side == 1 ? 'l' : a.side == 2 ? 'r' : 'u';
     const bool rear = cam < s.pod.n_sensors && s.pod.sensors[cam].position == 1;
     a.name[0] = side;
@@ -662,14 +759,15 @@ void PodLink::on_video(const pl::RxMsg& m) {
         dropped = true;
     }
     if (dropped) s.writer_dropped++;
-    int64_t t_pub = clk_.now_ns();
+    int64_t t_pub = boot_.now_ns();
     if (!queued) t_pub = pub_.encode_idx(scratch_, a, false, -1, 0, 0);
-    note(S_VIDEO0 + static_cast<int>(cam), m.t_rx_ns, lost, true, tm, u2i(m.h.t_tx_ns), t_pub, mid_ok ? mid_pod : u2i(v.h.t_sof_ns),
+    note(S_VIDEO0 + static_cast<int>(cam), m.t_rx_ns, lost, a.converted, tm, u2i(m.h.t_tx_ns), t_pub, mid_ok ? mid_pod : u2i(v.h.t_sof_ns),
          u2i(v.h.t_sof_ns), v.h.au_seq);
 }
 
 void PodLink::on_message(const pl::RxMsg& m) {
     Session& s = *s_;
+    sample_map();   // a reading of the link-clock -> BOOTTIME pair at least once per millisecond, also while draining a burst
     const uint16_t type = m.h.msg_type;
     if (m.ep == pl::Ep::RtIn) {
         s.last_rt_in = m.t_rx_ns;
@@ -777,8 +875,15 @@ bool PodLink::stream_expected(int k) const {
     }
 }
 
+void PodLink::sample_map() {
+    const int64_t n = clk_.now_ns();
+    if (n - map_last_ >= kMs) { map_.sample(); map_last_ = n; }   // once per 1 ms tick at the most: RAW, BOOTTIME, RAW
+}
+
 void PodLink::service(int64_t now) {
     Session& s = *s_;
+    sample_map();
+    for (int c = 0; c < 2; c++) if (!s.pend[c].empty()) release_pending(c, now);
     if (!s.have_pod) {
         if (now - s.last_hello_sent >= kSec) send_hello();   // pod HELLO not seen yet
     } else if (!s.incompatible) {
@@ -813,10 +918,19 @@ void PodLink::build_snapshot(int64_t now) {
     p.config_bad_offset = s.cfg_bad_offset;
     p.recovery = s.recovery;
     p.link_up_count = link_ups_;
-    p.last_rx_ns = static_cast<uint64_t>(s.last_rt_in);
+    // CLOCK_BOOTTIME where the map reaches (it covers the last 4 s), the link clock otherwise (a pod silent for longer)
+    auto boot_of = [&](int64_t t) -> uint64_t {
+        int64_t b = 0, e = 0;
+        return static_cast<uint64_t>(std::max<int64_t>(0, map_.to_boot(t, &b, &e) ? b : t));
+    };
+    p.last_rx_ns = boot_of(s.last_rt_in);
+    {
+        int64_t b = 0, e = 0;
+        p.e_map_ns = map_.to_boot(now, &b, &e) ? e : 0;
+    }
     p.health_valid = s.health_valid;
     p.health = s.health;
-    p.health_rx_ns = static_cast<uint64_t>(s.health_rx);
+    p.health_rx_ns = boot_of(s.health_rx);
     p.sync = s.sync.estimate(now);
     pl::SyncEstimator::BinRecord fresh[kMaxBins];   // bins closed since the last snapshot
     int n_fresh = 0;

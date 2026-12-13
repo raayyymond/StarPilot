@@ -9,7 +9,8 @@ import numpy as np
 
 from openpilot.starpilot.sidepod.podinspect.analyze import BIN_NS, CONVERTED, STAGES, SYNC_SENTINEL, Analysis, jitter, qstats
 from openpilot.starpilot.sidepod.podinspect.store import (CAMS, KIND_NAMES, SCHEMA_VERSION, InspectError, _log_file, cam_name,
-                                                       list_routes, load_segment, log_root, route_t0, select)
+                                                       list_routes, load_segment, log_root, route_t0, select,
+                                                       uncalibrated_terms)
 
 DEFAULT_LIMIT = 1000
 FINDING_COMMANDS = ("summary", "streams", "sync")
@@ -397,7 +398,7 @@ def tracks_csv(doc):
 # ---- export -----------------------------------------------------------------------------------------------------
 
 EXPORT_COLUMNS = ["segment", "pod", "side", "cam", "frame_id", "epoch", "frame_flags", "exposure_us", "times_converted", "sync_state",
-                  "sync_bound_ns", "sof_pod_ns", "isp_pod_ns", "frame_tx_pod_ns", "sof_ns", "isp_ns", "mid_exposure_ns", "frame_rx_ns",
+                  "sync_bound_ns", "stamp_bound_ns", "time_flags", "not_calibrated", "sof_pod_ns", "isp_pod_ns", "frame_tx_pod_ns", "sof_ns", "isp_ns", "mid_exposure_ns", "frame_rx_ns",
                   "frame_pub_ns", "det_n", "det_done_pod_ns", "det_tx_pod_ns", "det_done_ns", "det_rx_ns", "det_pub_ns", "lane_n",
                   "lane_done_pod_ns", "lane_tx_pod_ns", "lane_done_ns", "lane_rx_ns", "lane_pub_ns", "au_seq", "video_written",
                   "video_segment", "video_offset", "video_length", "enc_pod_ns", "video_tx_pod_ns", "enc_ns", "video_rx_ns",
@@ -414,7 +415,8 @@ def _merge(row, r):
   if k == "frame":
     row.update(segment=r["seg"], pod=r["pod"], side=r["side"], cam=cam_name(r["side"], r["cam"]), frame_id=r["fid"],
                frame_flags=r["flags"], exposure_us=r["exp_us"], times_converted=int(r["conv"]), sync_state=r["sync"],
-               sync_bound_ns=r["bound"], sof_pod_ns=r["sof_p"], isp_pod_ns=r["isp_p"], frame_tx_pod_ns=r["tx_p"],
+               sync_bound_ns=r["bound"], stamp_bound_ns=r.get("sbound", 0), time_flags=r.get("tflags", 0),
+               not_calibrated=" ".join(uncalibrated_terms(r.get("tflags", 0))), sof_pod_ns=r["sof_p"], isp_pod_ns=r["isp_p"], frame_tx_pod_ns=r["tx_p"],
                sof_ns=r["sof"], isp_ns=r["isp"], mid_exposure_ns=r["mid"], frame_rx_ns=r["rx"], frame_pub_ns=r["pub"],
                capture_ms=_ms(r["isp"], r["mid"]) if r["conv"] else "", total_frame_ms=_ms(r["pub"], r["mid"]) if r["conv"] else "")
   elif k in ("det", "lane"):

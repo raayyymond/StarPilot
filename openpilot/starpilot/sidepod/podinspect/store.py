@@ -111,6 +111,15 @@ def select(spec, root=None):
   return Selection(root, name, dirs, segs)
 
 
+# timeFlags bit names (cereal PodFrame.timeFlags, design 5.7): one bit per term that is NOT calibrated
+TIME_FLAG_NAMES = ("asymmetryUncalibrated", "sofUncalibrated", "rowTimingUncalibrated", "exposureUncertain", "videoFrameIdUnverified",
+                   "imuInt1Uncalibrated", "imuGroupDelayFromDatasheet", "clockModelUnverified", "clockModelViolated")
+
+
+def uncalibrated_terms(flags):
+  return [n for i, n in enumerate(TIME_FLAG_NAMES) if flags >> i & 1]
+
+
 # ---- parsing -------------------------------------------------------------------------------------------------
 
 def _frame(f, t):
@@ -118,7 +127,7 @@ def _frame(f, t):
           "seq": f.seq, "sof_p": f.sofPodNs, "isp_p": f.ispPodNs, "tx_p": f.txPodNs, "conv": f.timesConverted,
           "sof": f.sofNs, "isp": f.ispNs, "tx": f.txNs, "mid": f.midExposureNs, "rx": f.rxNs, "pub": f.pubNs,
           "exp_us": f.exposureUs, "gain": round(f.gain, 3), "w": f.width, "h": f.height, "sync": str(f.syncState),
-          "bound": f.syncBoundNs}
+          "bound": f.syncBoundNs, "sbound": f.stampBoundNs, "tflags": f.timeFlags}
 
 
 def _model(kind, f, t):
@@ -127,7 +136,7 @@ def _model(kind, f, t):
           "flags": f.flags, "seq": f.seq, "sof_p": f.sofPodNs, "done_p": f.donePodNs, "tx_p": f.txPodNs,
           "conv": f.timesConverted, "mid_ok": f.midExposureValid, "sof": f.sofNs, "mid": f.midExposureNs,
           "done": f.doneNs, "tx": f.txNs, "rx": f.rxNs, "pub": f.pubNs, "sync": str(f.syncState),
-          "bound": f.syncBoundNs, "n": n}
+          "bound": f.syncBoundNs, "sbound": f.stampBoundNs, "tflags": f.timeFlags, "n": n}
 
 
 def _imu(f, t):
@@ -135,7 +144,7 @@ def _imu(f, t):
   ns = list(f.sampleNs)
   return {"k": "imu", "t": t, "pod": f.pod, "side": str(f.side), "batch": f.batchSeq, "seq": f.seq, "tick_int": f.tickInt,
           "int_p": f.intPodNs, "tx_p": f.txPodNs, "conv": f.timesConverted, "int": f.intNs, "tx": f.txNs, "rx": f.rxNs,
-          "pub": f.pubNs, "sync": str(f.syncState), "bound": f.syncBoundNs, "n": len(ticks),
+          "pub": f.pubNs, "sync": str(f.syncState), "bound": f.syncBoundNs, "sbound": f.stampBoundNs, "tflags": f.timeFlags, "n": len(ticks),
           "tick0": ticks[0] if ticks else 0, "tick1": ticks[-1] if ticks else 0, "tick_ps": f.tickPeriodPs,
           "overruns": f.fifoOverruns, "ns0": ns[0] if ns else 0, "ns1": ns[-1] if ns else 0}
 
@@ -146,7 +155,7 @@ def _video(f, t):
           "offset": f.fileOffset, "length": f.length, "w": f.width, "h": f.height, "sof_p": f.sofPodNs,
           "enc_p": f.encPodNs, "tx_p": f.txPodNs, "conv": f.timesConverted, "mid_ok": f.midExposureValid, "sof": f.sofNs,
           "mid": f.midExposureNs, "enc": f.encNs, "tx": f.txNs, "rx": f.rxNs, "written_ns": f.writtenNs,
-          "sync": str(f.syncState), "bound": f.syncBoundNs, "pub": f.pubNs}
+          "sync": str(f.syncState), "bound": f.syncBoundNs, "sbound": f.stampBoundNs, "tflags": f.timeFlags, "pub": f.pubNs}
 
 
 def _link(f, t):

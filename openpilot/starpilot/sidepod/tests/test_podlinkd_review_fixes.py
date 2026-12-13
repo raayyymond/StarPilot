@@ -248,3 +248,47 @@ def test_a_short_write_is_cut_back_marked_not_written_and_the_error_log_is_throt
   log = (b.dir / "daemon.log").read_text()
   errors = [ln for ln in log.splitlines() if "failed:" in ln and ("writing a unit" in ln or "opening the recording file" in ln)]
   assert 1 <= len(errors) <= 8, len(errors)                         # 4 cameras-worth at most, once per 30 s each, not once per keyframe
+
+
+# ---------------------------------------------------------------- video unit ahead of its FRAME_META (design 5.7 follow-up)
+def _encode_idx_after_settle(b, record_dir_arg, rt_late_ms, settle=1.0, run=4.0):
+  b.daemon_args = ["--record-dir", str(record_dir_arg)]
+  b.set_prefs(prefs_doc({"PA": "left"}, video="record"))
+  b.start()
+  b.wait_locked("PA")
+  b.wait_active("PA")
+  b.pods[0].cmd(f"rt-late {rt_late_ms}")
+  time.sleep(settle)
+  n0 = b.collector.count("podEncodeIdx")
+  time.sleep(run)
+  return [e.podEncodeIdx for _, e in b.collector.events("podEncodeIdx", n0)], run
+
+
+def test_video_unit_that_overtakes_its_metadata_is_indexed_with_the_mid_exposure(make_bench, tmp_path):
+  # The fake pod holds each frame's FRAME_META / DET / LANE for 10 ms while the video unit goes at once: the bulk endpoint
+  # delivers first. The index entry must still carry the mid-exposure (podlinkd holds the unit up to 30 ms for the metadata).
+  b = make_bench()
+  b.add_pod("PA")
+  idx, run = _encode_idx_after_settle(b, tmp_path / "rec", 10)
+  assert len(idx) >= 30 * run * 0.8, len(idx)                               # 2 cameras x 20 Hz: nothing lost to the hold
+  bad = [x for x in idx if not x.midExposureValid or x.midExposureNs == 0]
+  assert not bad, (len(bad), len(idx))
+  assert all(x.timesConverted and x.written for x in idx)
+  assert all(x.pubNs - x.rxNs < 100_000_000 for x in idx)                    # the hold is bounded (30 ms) and the writer is quick
+
+
+def test_video_unit_whose_metadata_never_arrives_in_time_is_published_unresolved_after_the_wait_bound(make_bench, tmp_path):
+  # Metadata 120 ms late: beyond the 30 ms wait bound the unit goes out anyway, midExposureValid false and midExposureNs 0
+  # (what was always published when the metadata was unknown); every unit is still written and indexed, and none waited
+  # longer than the bound plus scheduling.
+  b = make_bench()
+  b.add_pod("PA")
+  idx, run = _encode_idx_after_settle(b, tmp_path / "rec", 120)
+  assert len(idx) >= 30 * run * 0.8, len(idx)
+  unresolved = [x for x in idx if not x.midExposureValid]
+  assert len(unresolved) >= len(idx) * 0.9, (len(unresolved), len(idx))
+  assert all(x.midExposureNs == 0 for x in unresolved)
+  assert all(x.timesConverted and x.written for x in idx)
+  waits = sorted(x.pubNs - x.rxNs for x in idx)
+  assert waits[-1] < 90_000_000, waits[-5:]                                 # 30 ms bound + writer + scheduling, not 120 ms
+  assert waits[len(waits) // 2] > 25_000_000                                # and they did wait: the bound is real

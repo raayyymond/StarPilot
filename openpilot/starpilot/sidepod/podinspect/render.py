@@ -12,7 +12,7 @@ from collections import OrderedDict
 
 import numpy as np
 
-from openpilot.starpilot.sidepod.podinspect.store import CAMS, InspectError, cam_name, load_segment, route_t0, video_path
+from openpilot.starpilot.sidepod.podinspect.store import CAMS, InspectError, cam_name, load_segment, route_t0, uncalibrated_terms, video_path
 
 LANE_COLORS = {"lane": (0, 220, 255), "roadEdge": (255, 150, 0)}
 DET_COLOR, TRACK_COLOR = (60, 255, 80), (255, 60, 220)
@@ -153,7 +153,9 @@ def _meta(loc, cam):
           "prev_t": round((keys[j - 1] - t0) / 1e9, 6) if j > 0 else None,
           "next_t": round((keys[j + 1] - t0) / 1e9, 6) if j + 1 < len(keys) else None}
   if frow:
-    meta.update(sync=frow["sync"], sync_bound_us=round(frow["bound"] / 1e3, 1), exposure_us=frow["exp_us"], width=frow["w"], height=frow["h"])
+    meta.update(sync=frow["sync"], sync_bound_us=round(frow["bound"] / 1e3, 1), exposure_us=frow["exp_us"], width=frow["w"], height=frow["h"],
+                stamp_bound_us=round(frow.get("sbound", 0) / 1e3, 1), time_flags=frow.get("tflags", 0),
+                not_calibrated=uncalibrated_terms(frow.get("tflags", 0)))
   return meta
 
 

@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from openpilot.starpilot.sidepod.tests.test_podlinkd_util import SEC, SERVICES, make_bench, podlinkd_bin, fakepod_bin, prefs_doc  # noqa: F401
+from openpilot.starpilot.sidepod.tests.test_podlinkd_util import SEC, SERVICES, make_bench, podlinkd_bin, fakepod_bin, prefs_doc, host_boot_minus_raw_ppb  # noqa: F401
 
 CFG = re.compile(r"config seq=(\d+) status=(\d+) mode=(\d+) streams=(\d+) codec=(\d+) kbps=(\d+),(\d+) gop=(\d+) fps=(\d+) side=(\d+)")
 
@@ -160,7 +160,7 @@ def test_six_services_at_design_rates_with_every_field_populated(make_bench, tmp
   assert p.state == "active" and p.usbSpeed == 3 and p.linkUpCount >= 1 and p.lastRxNs > 0 and p.recoveryStep == "none"
   assert p.health.valid and p.health.uptimeS >= 0 and len(p.health.camFps) == 2 and p.health.memAvailableKb > 0
   assert p.sync.state == "locked" and p.sync.exchanges >= 20 and p.sync.acceptedBins > 0 and p.sync.boundNs < 5_000_000
-  assert abs(p.sync.driftPpb - 30_000) < 5_000 and p.sync.lastAcceptedNs > 0
+  assert abs(p.sync.driftPpb - (30_000 + host_boot_minus_raw_ppb())) < 5_000 and p.sync.lastAcceptedNs > 0
   assert len(p.cameras) == 2 and p.cameras[0].width == 1920 and p.cameras[0].lineTimeNs == 14800 and p.cameras[0].running
   assert len(p.streams) == 9
   video = [s for s in p.streams if s.kind == "video"]

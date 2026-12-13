@@ -1,7 +1,7 @@
 """podlinkd time conversion against the simulator's truth: offset and drift, asymmetry, clock step, pod restart, sync.bins."""
 import time
 
-from openpilot.starpilot.sidepod.tests.test_podlinkd_util import make_bench, podlinkd_bin, fakepod_bin, prefs_doc, conversion_errors  # noqa: F401
+from openpilot.starpilot.sidepod.tests.test_podlinkd_util import make_bench, podlinkd_bin, fakepod_bin, prefs_doc, conversion_errors, host_boot_minus_raw_ppb, host_boot_minus_raw_ns  # noqa: F401
 
 HOUR_NS = 3600 * 10**9
 
@@ -31,7 +31,7 @@ def test_two_pods_with_hours_of_offset_and_drift_stay_inside_the_published_bound
     assert worst < 300_000, worst                      # far below the 1 ms design bound on a quiet loopback
     # the estimator found the injected drift
     p = b.pod_state(pod.serial)
-    assert abs(p.sync.driftPpb - (50_000 if slot == 0 else -50_000)) < 8_000
+    assert abs(p.sync.driftPpb - ((50_000 if slot == 0 else -50_000) + host_boot_minus_raw_ppb())) < 8_000
 
 
 def test_detections_and_lanes_use_the_same_conversion(make_bench):
@@ -88,6 +88,7 @@ def test_sync_bins_are_raw_reported_once_and_consistent(make_bench):
   b.wait_locked("PA")
   time.sleep(8.0)
   seen, acc = {}, 0
+  raw_off = host_boot_minus_raw_ns()   # the pod clock is a skewed BOOTTIME, the daemon's link clock is CLOCK_MONOTONIC_RAW
   for _, e in b.collector.events("podLinkState"):
     for p in e.podLinkState.pods:
       if p.serial != "PA":
@@ -99,9 +100,9 @@ def test_sync_bins_are_raw_reported_once_and_consistent(make_bench):
         if bn.hasDown:
           assert bn.downCount >= 1 and bn.downT1Ns >= bn.tBinNs
           # d = t2 - t1 >= theta; raw (not detrended): offset one hour dominates
-          assert bn.downMinNs > HOUR_NS - 10_000_000
+          assert bn.downMinNs > HOUR_NS + raw_off - 10_000_000
         if bn.hasUp:
-          assert bn.upCount >= 1 and bn.upMaxNs < HOUR_NS + 10_000_000
+          assert bn.upCount >= 1 and bn.upMaxNs < HOUR_NS + raw_off + 10_000_000
   assert len(seen) >= 8 and acc >= 6, (len(seen), acc)
   keys = sorted(seen)
   assert all(b2 > a for a, b2 in zip(keys, keys[1:], strict=False))

@@ -1,242 +1,181 @@
-// Unit tests: the offset / drift estimator (5.3) on synthetic delays, SYNC scheduler, IMU lower envelope.
+// Unit tests: the set-membership offset estimator (5.3) on synthetic delays, its three checks, SYNC scheduler, IMU lower
+// envelope. The bound against an independent truth over millions of stamps is test_sync_oracle.cpp; the per-message
+// bound checks and SyncClient tests are in test_sync_bound.cpp.
 #include <math.h>
 
 #include <algorithm>
 #include <vector>
 
 #include "../sync.hpp"
+#include "synclink.hpp"
 #include "test.hpp"
 
 using namespace pl;
-
-namespace {
-
-struct Rng {
-    uint64_t s;
-    explicit Rng(uint64_t seed) : s(seed ? seed : 1) {}
-    uint64_t next() { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s; }
-    double uni() { return static_cast<double>(next() >> 11) / 9007199254740992.0; }
-    double expo(double mean) { return mean <= 0 ? 0 : -mean * log(1.0 - uni()); }
-};
-
-constexpr int64_t kMs = 1000000, kUs = 1000, kSec = 1000000000;
-
-// A synthetic link: pod clock = comma clock + theta(t), theta(t) = offset0 + drift * t (+ steps).
-struct Sim {
-    double drift_ppm = 30;
-    int64_t offset0 = 5000 * kSec;
-    int64_t down_min = 150 * kUs, up_min = 150 * kUs;       // floor of one-way delay
-    double down_noise = 100 * kUs, up_noise = 100 * kUs;    // mean of the exponential excess delay
-    bool random_period = true;
-    int64_t fixed_period = 50 * kMs;
-    double beat_grid_ns = 0;                                 // >0: SYNC down delay includes the wait to the next polling slot
-    int64_t step_at = -1, step_ns = 0;                       // pod clock step
-    int64_t gap_from = -1, gap_to = -1;                      // no samples inside [gap_from, gap_to)
-    double cam_rate_hz = 40;                                 // camera-driven up samples (2 cameras x 20 Hz)
-
-    Rng rng{12345};
-    SyncSchedule sched{777};
-
-    double theta(int64_t t) const {
-        double th = static_cast<double>(offset0) + drift_ppm * 1e-6 * static_cast<double>(t);
-        if (step_at >= 0 && t >= step_at) th += static_cast<double>(step_ns);
-        return th;
-    }
-    int64_t pod_stamp(int64_t t_comma) const { return t_comma + static_cast<int64_t>(llround(theta(t_comma))); }
-    bool in_gap(int64_t t) const { return gap_from >= 0 && t >= gap_from && t < gap_to; }
-
-    // Run to `seconds`, ticking every 100 ms; calls check(now) after every tick.
-    template <class F> void run(SyncEstimator& est, double seconds, F check) {
-        const int64_t end = static_cast<int64_t>(seconds * 1e9);
-        int64_t t_sync = 0, t_cam = 0, t_tick = 0;
-        int burst_left = 200;
-        while (t_tick <= end) {
-            const int64_t next = std::min({t_sync, t_cam, t_tick});
-            if (next == t_sync) {
-                const int64_t t1 = t_sync;
-                if (!in_gap(t1)) {
-                    double dd = static_cast<double>(down_min) + rng.expo(down_noise);
-                    if (beat_grid_ns > 0) dd += beat_grid_ns - fmod(static_cast<double>(t1), beat_grid_ns);
-                    const int64_t tc2 = t1 + static_cast<int64_t>(dd);
-                    const int64_t tc3 = tc2 + 20 * kUs;
-                    const int64_t tc4 = tc3 + up_min + static_cast<int64_t>(rng.expo(up_noise));
-                    est.add_sync(t1, pod_stamp(tc2), pod_stamp(tc3), tc4);
-                }
-                int64_t iv;
-                if (burst_left > 0) { burst_left--; iv = sched.next_interval_ns(SyncSchedule::Burst); }
-                else iv = random_period ? sched.next_interval_ns(SyncSchedule::Normal) : fixed_period;
-                t_sync += iv;
-            } else if (next == t_cam) {
-                const int64_t tc = t_cam;
-                if (!in_gap(tc)) {
-                    const int64_t rx = tc + up_min + static_cast<int64_t>(rng.expo(up_noise));
-                    est.add_up(rx, pod_stamp(tc));
-                }
-                t_cam += static_cast<int64_t>(rng.expo(1e9 / cam_rate_hz)) + 1;
-            } else {
-                est.tick(t_tick);
-                check(t_tick);
-                t_tick += 100 * kMs;
-            }
-        }
-    }
-};
-
-}  // namespace
+using namespace synclink;
 
 TEST(sync_locks_and_bound_holds_symmetric_noise) {
-    Sim sim;
+    Link L;
+    const std::vector<Ev> ev = make_events(L, 70);
     SyncEstimator est;
     double max_err_after_lock = 0;
     bool locked_seen = false;
     int64_t locked_at = 0;
-    sim.run(est, 70, [&](int64_t now) {
+    replay(est, ev, 70, [&](int64_t now) {
         const SyncEstimate e = est.estimate(now);
         if (e.state == SyncState::Locked && !locked_seen) { locked_seen = true; locked_at = now; }
         if (e.valid && now > 10 * kSec) {
-            const double err = e.offset_at(now) - sim.theta(now);
+            const double err = e.offset_at(now) - L.theta(static_cast<double>(now));
             max_err_after_lock = std::max(max_err_after_lock, fabs(err));
             CHECK(fabs(err) <= static_cast<double>(e.bound_ns));  // the bound is rigorous
         }
     });
     CHECK(locked_seen);
-    CHECK(locked_at < 4 * kSec);
+    CHECK(locked_at < 1 * kSec);    // 20 exchanges of the start-up burst
     const SyncEstimate e = est.estimate(70 * kSec);
     CHECK(e.state == SyncState::Locked);
-    CHECK(e.bound_ns < 400 * kUs);
-    CHECK(e.sigma_ns < 60 * kUs);
-    CHECK_NEAR(e.drift, 30e-6, 2e-6);
-    CHECK(max_err_after_lock < 60 * kUs);
-    printf("    symmetric: max error %.1f us, bound %lld us, sigma %lld us, drift %.2f ppm\n", max_err_after_lock / 1e3,
-           static_cast<long long>(e.bound_ns / kUs), static_cast<long long>(e.sigma_ns / kUs), e.drift * 1e6);
+    CHECK(e.bound_ns < 200 * kUs);  // half the 300 us round trip + 5 %
+    CHECK(e.sigma_ns < 10 * kUs);
+    CHECK(max_err_after_lock < 40 * kUs);
+    printf("    symmetric: max error %.1f us, bound %lld us, sigma %lld us\n", max_err_after_lock / 1e3, static_cast<long long>(e.bound_ns / kUs),
+           static_cast<long long>(e.sigma_ns / kUs));
 }
 
 TEST(sync_asymmetric_noise_and_negative_drift) {
-    Sim sim;
-    sim.drift_ppm = -80;
-    sim.down_noise = 600 * kUs;  // busy host: heavy down delays
-    sim.up_noise = 20 * kUs;
+    Link L;
+    L.drift_ppm = -80;
+    L.down_noise = 600 * kUs;  // busy host: heavy down delays
+    L.up_noise = 20 * kUs;
+    const std::vector<Ev> ev = make_events(L, 70);
     SyncEstimator est;
     double max_err = 0;
-    sim.run(est, 70, [&](int64_t now) {
+    replay(est, ev, 70, [&](int64_t now) {
         const SyncEstimate e = est.estimate(now);
         if (e.valid && now > 12 * kSec) {
-            const double err = e.offset_at(now) - sim.theta(now);
+            const double err = e.offset_at(now) - L.theta(static_cast<double>(now));
             max_err = std::max(max_err, fabs(err));
             CHECK(fabs(err) <= static_cast<double>(e.bound_ns));
         }
     });
     const SyncEstimate e = est.estimate(70 * kSec);
     CHECK(e.state == SyncState::Locked);
-    CHECK_NEAR(e.drift, -80e-6, 3e-6);
     CHECK(max_err < 80 * kUs);
     printf("    asymmetric noise: max error %.1f us, bound %lld us\n", max_err / 1e3, static_cast<long long>(e.bound_ns / kUs));
 }
 
 TEST(sync_constant_asymmetry_is_invisible_but_inside_bound_and_correctable) {
-    Sim sim;
-    sim.down_min = 250 * kUs;
-    sim.up_min = 150 * kUs;  // min down - min up = 100 us -> estimate off by 50 us
+    Link L;
+    L.down_min = 250 * kUs;
+    L.up_min = 150 * kUs;  // min down - min up = 100 us -> estimate off by 50 us
+    const std::vector<Ev> ev = make_events(L, 40);
     SyncEstimator est;
-    sim.run(est, 40, [&](int64_t) {});
+    replay(est, ev, 40, [&](int64_t) {});
     SyncEstimate e = est.estimate(40 * kSec);
-    const double err = e.offset_at(40 * kSec) - sim.theta(40 * kSec);
+    const double err = e.offset_at(40 * kSec) - L.theta(40e9);
     CHECK_NEAR(err, 50e3, 15e3);
     CHECK(fabs(err) <= static_cast<double>(e.bound_ns));  // the bound includes whatever asymmetry the data shows
-    // with the calibrated asymmetry the error disappears
+    // with the calibrated asymmetry the error disappears (and the bound grows by it: the proof does not know the calibration)
     SyncEstimator est2;
     est2.set_asymmetry_ns(50000);
-    Sim sim2 = sim;
-    sim2.rng = Rng(12345);
-    sim2.run(est2, 40, [&](int64_t) {});
-    e = est2.estimate(40 * kSec);
-    CHECK_NEAR(e.offset_at(40 * kSec) - sim2.theta(40 * kSec), 0, 15e3);
+    replay(est2, ev, 40, [&](int64_t) {});
+    const SyncEstimate e2 = est2.estimate(40 * kSec);
+    CHECK_NEAR(e2.offset_at(40 * kSec) - L.theta(40e9), 0, 15e3);
+    CHECK(e2.bound_ns >= e.bound_ns + 49000);
+    CHECK(fabs(e2.offset_at(40 * kSec) - L.theta(40e9)) <= static_cast<double>(e2.bound_ns));
 }
 
 TEST(sync_detects_a_clock_step) {
-    Sim sim;
-    sim.step_at = 40 * kSec;
-    sim.step_ns = 3 * kMs;
+    Link L;
+    L.step_at = 40 * kSec;
+    L.step_ns = 3 * kMs;
+    const std::vector<Ev> ev = make_events(L, 80);
     SyncEstimator est;
     int64_t first_init_after = -1;
     SyncState last = SyncState::Init;
-    sim.run(est, 80, [&](int64_t now) {
+    replay(est, ev, 80, [&](int64_t now) {
         const SyncEstimate e = est.estimate(now);
-        if (now > sim.step_at && e.state == SyncState::Init && last != SyncState::Init && first_init_after < 0) first_init_after = now;
+        if (now > L.step_at && e.state == SyncState::Init && last != SyncState::Init && first_init_after < 0) first_init_after = now;
         last = e.state;
-        if (e.valid && now > 70 * kSec) CHECK(fabs(e.offset_at(now) - sim.theta(now)) <= static_cast<double>(e.bound_ns));
+        if (e.valid && now > 70 * kSec) CHECK(fabs(e.offset_at(now) - L.theta(static_cast<double>(now))) <= static_cast<double>(e.bound_ns));
     });
     const SyncEstimate e = est.estimate(80 * kSec);
     CHECK_EQ(e.steps, 1);
-    CHECK(first_init_after > 0 && first_init_after < sim.step_at + 4 * kSec);  // declared within three bins plus latency
+    CHECK_EQ(e.violations, 1);
+    CHECK(first_init_after > 0 && first_init_after < L.step_at + 300 * kMs);   // the first up sample after the step (ticks are 100 ms apart)
     CHECK(e.state == SyncState::Locked);
-    CHECK_NEAR(e.offset_at(80 * kSec) - sim.theta(80 * kSec), 0, 80e3);
+    CHECK_NEAR(e.offset_at(80 * kSec) - L.theta(80e9), 0, 40e3);
 }
 
 TEST(sync_gap_holdover_then_lost_then_relock) {
-    Sim sim;
-    sim.gap_from = 40 * kSec;
-    sim.gap_to = 46 * kSec;  // 6 s without samples: holdover
+    Link L;
+    L.gap_from = 40 * kSec;
+    L.gap_to = 46 * kSec;  // 6 s without samples: holdover
+    const std::vector<Ev> ev = make_events(L, 60);
     SyncEstimator est;
     bool saw_holdover = false;
     int64_t bound_at_start = 0, bound_late = 0;
-    sim.run(est, 60, [&](int64_t now) {
+    replay(est, ev, 60, [&](int64_t now) {
         const SyncEstimate e = est.estimate(now);
         if (now == 40 * kSec + 100 * kMs) bound_at_start = e.bound_ns;
         if (e.state == SyncState::Holdover) {
             saw_holdover = true;
             bound_late = e.bound_ns;
             CHECK(e.valid);
-            CHECK(fabs(e.offset_at(now) - sim.theta(now)) <= static_cast<double>(e.bound_ns));  // extrapolated, still bounded
+            CHECK(fabs(e.offset_at(now) - L.theta(static_cast<double>(now))) <= static_cast<double>(e.bound_ns));  // extrapolated, still bounded
         }
         if (now > 55 * kSec) CHECK(e.state == SyncState::Locked);
     });
     CHECK(saw_holdover);
     CHECK(bound_late > bound_at_start);  // the bound grew during holdover
-    // a 15 s gap -> LOST, not valid; fresh samples bring it back through INIT to LOCKED
-    Sim sim2;
-    sim2.gap_from = 30 * kSec;
-    sim2.gap_to = 45 * kSec;
+    CHECK(bound_late < 600 * kUs);       // design 5.3: about 0.5 ms after 6-7 s without samples on a 300 us corridor
+    // a 15 s gap -> LOST, not valid, epoch advances; fresh samples bring it back through INIT to LOCKED
+    Link L2;
+    L2.gap_from = 30 * kSec;
+    L2.gap_to = 45 * kSec;
+    const std::vector<Ev> ev2 = make_events(L2, 70);
     SyncEstimator est2;
     bool lost = false;
-    sim2.run(est2, 70, [&](int64_t now) {
+    uint32_t epoch0 = 0;
+    replay(est2, ev2, 70, [&](int64_t now) {
         const SyncEstimate e = est2.estimate(now);
+        if (now == 29 * kSec) epoch0 = e.epoch;
         if (e.state == SyncState::Lost) { lost = true; CHECK(!e.valid); CHECK_EQ(e.bound_ns, kBoundInvalid); }
         if (now > 62 * kSec) CHECK(e.state == SyncState::Locked && e.valid);
     });
     CHECK(lost);
+    CHECK(est2.estimate(70 * kSec).epoch > epoch0);
 }
 
 TEST(sync_new_session_resets) {
-    Sim sim;
+    Link L;
     SyncEstimator est;
-    sim.run(est, 20, [&](int64_t) {});
+    replay(est, make_events(L, 20), 20, [&](int64_t) {});
     CHECK(est.estimate(20 * kSec).valid);
+    const uint32_t ep = est.epoch();
     est.reset();
     const SyncEstimate e = est.estimate(20 * kSec);
     CHECK(e.state == SyncState::Init && !e.valid && e.exchanges == 0);
     CHECK_EQ(e.bound_ns, kBoundInvalid);
+    CHECK(e.epoch == ep + 1);
 }
 
 TEST(sync_init_needs_20_exchanges) {
-    Sim sim;
-    sim.cam_rate_hz = 1000;
+    Link L;
     SyncEstimator est;
-    // feed only 10 exchanges worth of time: INIT even though bins exist
+    // 10 exchanges: INIT even though the limits already exist
     for (int i = 0; i < 10; i++) {
         const int64_t t1 = i * 40 * kMs;
-        est.add_sync(t1, sim.pod_stamp(t1 + 200 * kUs), sim.pod_stamp(t1 + 220 * kUs), t1 + 400 * kUs);
+        est.add_sync(t1, L.pod(t1 + 200 * kUs), L.pod(t1 + 220 * kUs), t1 + 400 * kUs);
     }
     est.tick(2 * kSec);
     SyncEstimate e = est.estimate(2 * kSec);
     CHECK(e.state == SyncState::Init && !e.valid);
     for (int i = 10; i < 25; i++) {
         const int64_t t1 = i * 40 * kMs;
-        est.add_sync(t1, sim.pod_stamp(t1 + 200 * kUs), sim.pod_stamp(t1 + 220 * kUs), t1 + 400 * kUs);
+        est.add_sync(t1, L.pod(t1 + 200 * kUs), L.pod(t1 + 220 * kUs), t1 + 400 * kUs);
     }
-    est.tick(2500 * kMs);
-    est.tick(3 * kSec);
-    e = est.estimate(3 * kSec);
+    est.tick(1100 * kMs);
+    est.tick(1200 * kMs);
+    e = est.estimate(1200 * kMs);
     CHECK(e.state == SyncState::Locked && e.valid);
 }
 
@@ -244,20 +183,19 @@ TEST(sync_phase_beat_randomised_period_removes_bias) {
     // The host polls every 125 us: a SYNC request waits until the next slot. With an exactly periodic request the
     // wait drifts slowly (a beat of ~15 s) and the bin minima inherit it; random periods sample every phase.
     auto run = [](bool random_period, double* max_err, double* mean_abs) {
-        Sim sim;
-        sim.random_period = random_period;
-        sim.beat_grid_ns = 125001.0;  // 125.001 us: a few ppm off the 400 microframes of a 50 ms period
-        sim.down_noise = 5 * kUs;
-        sim.up_noise = 5 * kUs;
-        sim.cam_rate_hz = 40;
+        Link L;
+        L.random_period = random_period;
+        L.beat_grid_ns = 125001.0;  // 125.001 us: a few ppm off the 400 microframes of a 50 ms period
+        L.down_noise = 5 * kUs;
+        L.up_noise = 5 * kUs;
         SyncEstimator est;
         double sum = 0;
         int n = 0;
         *max_err = 0;
-        sim.run(est, 120, [&](int64_t now) {
+        replay(est, make_events(L, 120), 120, [&](int64_t now) {
             const SyncEstimate e = est.estimate(now);
             if (e.valid && now > 20 * kSec) {
-                const double err = fabs(e.offset_at(now) - sim.theta(now));
+                const double err = fabs(e.offset_at(now) - L.theta(static_cast<double>(now)));
                 *max_err = std::max(*max_err, err);
                 sum += err;
                 n++;
@@ -271,24 +209,139 @@ TEST(sync_phase_beat_randomised_period_removes_bias) {
     printf("    phase beat: random period max %.1f us (mean %.1f); fixed 50 ms max %.1f us (mean %.1f)\n", max_r / 1e3, mean_r / 1e3,
            max_f / 1e3, mean_f / 1e3);
     // the polling wait is a one-sided delay of up to 125 us on the down path; with random phases the minimum over a
-    // bin removes almost all of it (the true error is then a few us); with a fixed period it does not
-    CHECK(max_r < 20e3);
+    // bin removes almost all of it; with a fixed period it does not
+    // (the estimate is the centre of the feasible interval, not a fit through bin mid-points: a one-sided wait of up to
+    // 125 us leaves the centre off by up to half of what the minima still contain; the old fit averaged it down to 20 us)
+    CHECK(max_r < 40e3);
     CHECK(max_f > 2 * max_r);
 }
 
-TEST(sync_conversion_is_non_circular_and_inverts) {
-    SyncEstimate e;
-    e.offset_ns = 5e12 + 123456.0;
-    e.drift = 2e-3;  // exaggerated drift to expose any circularity
-    e.t_ref_ns = 100 * kSec;
-    for (int64_t tc : {int64_t(0), 50 * kSec, 100 * kSec, 1000 * kSec}) {
-        const int64_t tp = e.comma_to_pod(tc);
-        CHECK_NEAR(e.pod_to_comma(tp), tc, 2);
+TEST(sync_conversion_inverts_and_starts_from_as_of) {
+    Link L;
+    SyncEstimator est;
+    replay(est, make_events(L, 30), 30, [&](int64_t) {});
+    const SyncEstimate e = est.estimate(30 * kSec);
+    CHECK(e.valid);
+    for (int64_t back : {int64_t(0), 50 * kMs, 300 * kMs, 2 * kSec, -5 * kMs}) {
+        const int64_t tc = 30 * kSec - back;
+        CHECK_NEAR(static_cast<double>(e.pod_to_comma(e.comma_to_pod(tc))), static_cast<double>(tc), 2);   // the fixed point inverts the map
     }
-    // closed form: t_c = (t_p - a + b t_ref) / (1 + b) with a taken at t_ref
-    const int64_t tp = 7000 * kSec;
-    const double closed = (static_cast<double>(tp) - e.offset_ns + e.drift * static_cast<double>(e.t_ref_ns)) / (1.0 + e.drift);
-    CHECK_NEAR(static_cast<double>(e.pod_to_comma(tp)), closed, 4);
+    // an estimate that was never fitted does not trap on absurd stamps
+    SyncEstimate none;
+    (void)none.pod_to_comma(INT64_MAX);
+    CHECK_EQ(none.bound_at(0), kBoundInvalid);
+}
+
+TEST(sync_pair_limit_signs_and_numbers) {
+    const double K = 3e-6, eq = 100;
+    SyncSample up{0, -50, false}, dn{1 * kSec, 150, true};   // theta = 50 ns: u = theta - 100, d = theta + 100
+    double v = 0;
+    // forward extrapolation to t = 2 s: w_q = 2, w_p = -1: q (positive weight) down, p (negative weight) up -> an upper limit
+    CHECK_EQ(sync_pair_limit(up, dn, 2 * kSec, K, eq, &v), 1);
+    CHECK_NEAR(v, 350.0 + 3000.0 + 300.0, 1e-6);      // -1 * (-50) + 2 * 150, (K/2) * 2 s * 1 s in ns, e_q * (1 + 2)
+    // the mirror pair (older down, newer up) gives a lower limit there, and no upper limit
+    SyncSample dn0{0, 150, true}, up1{1 * kSec, -50, false};
+    CHECK_EQ(sync_pair_limit(dn0, up1, 2 * kSec, K, eq, &v), -1);
+    CHECK_NEAR(v, -1 * 150 + 2 * (-50) - 3000.0 - 300.0, 1e-6);
+    // interpolation between two down samples: an upper limit; between a down and an up sample: none
+    SyncSample dn2{1 * kSec, 140, true};
+    CHECK_EQ(sync_pair_limit(dn0, dn2, 500 * kMs, K, eq, &v), 1);
+    CHECK_NEAR(v, 0.5 * 150 + 0.5 * 140 + 0.5 * K * 0.5e9 * 0.5e9 / 1e9 + 100.0, 1e-6);
+    CHECK_EQ(sync_pair_limit(dn0, up1, 500 * kMs, K, eq, &v), 0);
+    // a baseline under 1 ms gives nothing
+    SyncSample close{500 * kUs, 140, true};
+    CHECK_EQ(sync_pair_limit(dn0, close, 700 * kUs, K, eq, &v), 0);
+}
+
+TEST(sync_check_a_sample_outside_the_limits_discards_the_estimate) {
+    Link L;
+    const std::vector<Ev> ev = make_events(L, 20);
+    SyncEstimator est;
+    replay(est, ev, 20, [&](int64_t) {});
+    SyncEstimate e = est.estimate(20 * kSec);
+    CHECK(e.valid);
+    CHECK_EQ(e.steps, 0);
+    const uint32_t ep = e.epoch;
+    // an up sample 5 ms above the truth (a forward pod clock step) contradicts the upper limits
+    est.add_up(20 * kSec + 10 * kMs, L.pod(20 * kSec + 9 * kMs) + 5 * kMs);
+    e = est.estimate(20 * kSec + 10 * kMs);
+    CHECK_EQ(e.violations, 1);
+    CHECK_EQ(e.steps, 1);
+    CHECK(e.epoch > ep);
+    CHECK(!e.valid && e.state == SyncState::Init);
+    // a down sample 5 ms below it (a backward step) contradicts the lower limits
+    SyncEstimator est2;
+    replay(est2, ev, 20, [&](int64_t) {});
+    est2.add_down(20 * kSec + 10 * kMs, L.pod(20 * kSec + 10 * kMs + 150 * kUs) - 5 * kMs);
+    CHECK_EQ(est2.estimate(20 * kSec + 11 * kMs).violations, 1);
+    // the limits themselves must not cry wolf on honest samples (all of the above is in the oracle at scale)
+    SyncEstimator est3;
+    replay(est3, ev, 20, [&](int64_t) {});
+    CHECK_EQ(est3.estimate(20 * kSec).violations, 0);
+}
+
+TEST(sync_check_b_t_tx_regression_discards_the_estimate) {
+    Link L;
+    const std::vector<Ev> ev = make_events(L, 15);
+    SyncEstimator est;
+    replay(est, ev, 15, [&](int64_t) {});
+    CHECK_EQ(est.estimate(15 * kSec).tx_regressions, 0);
+    est.add_up(15 * kSec + 2 * kMs, L.pod(15 * kSec) + 1000);          // a stamp after the newest
+    est.add_up(15 * kSec + 4 * kMs, L.pod(15 * kSec) - 2 * kMs);       // 2 ms below the one before: the pod clock stepped back
+    const SyncEstimate e = est.estimate(15 * kSec + 4 * kMs);
+    CHECK_EQ(e.tx_regressions, 1);
+    CHECK_EQ(e.steps, 1);
+    CHECK(!e.valid && e.state == SyncState::Init);
+    // equal stamps (quantised clock) are not a regression
+    SyncEstimator est2;
+    est2.add_up(1 * kSec, 5 * kSec);
+    est2.add_up(1 * kSec + kMs, 5 * kSec);
+    CHECK_EQ(est2.estimate(2 * kSec).tx_regressions, 0);
+}
+
+TEST(sync_check_c_model_violation_flag_and_pair_slopes) {
+    Link L;
+    SyncEstimator est;
+    replay(est, make_events(L, 15), 15, [&](int64_t) {});
+    SyncEstimate e = est.estimate(15 * kSec);
+    CHECK(!e.clock_model_violated && e.valid);
+    est.note_model_violation(15 * kSec);                      // pod fault bit 9
+    e = est.estimate(15 * kSec + kSec);
+    CHECK_EQ(e.model_violations, 1);
+    CHECK_EQ(e.steps, 1);
+    CHECK(e.clock_model_violated && !e.valid);
+    CHECK(est.estimate(15 * kSec + 59 * kSec).clock_model_violated);
+    CHECK(!est.estimate(15 * kSec + 61 * kSec).clock_model_violated);   // 60 s, then clean
+    // a constant 250 ppm offset (beyond F = 200 ppm): the pair slopes prove it within a few seconds
+    Link bad;
+    bad.drift_ppm = 250;
+    SyncEstimator est2;
+    replay(est2, make_events(bad, 30), 30, [&](int64_t) {});
+    CHECK(est2.estimate(30 * kSec).model_violations >= 1);
+    // 190 ppm (inside the algorithm's margin, beyond the specified 150) is not a violation
+    Link ok;
+    ok.drift_ppm = 190;
+    SyncEstimator est3;
+    replay(est3, make_events(ok, 30), 30, [&](int64_t) {});
+    const SyncEstimate e3 = est3.estimate(30 * kSec);
+    CHECK_EQ(e3.model_violations, 0);
+    CHECK_EQ(e3.steps, 0);
+    CHECK(e3.valid);
+}
+
+TEST(sync_memory_and_work_are_bounded) {
+    Link L;
+    L.cam_rate_hz = 300;
+    SyncEstimator est;
+    replay(est, make_events(L, 130), 130, [&](int64_t) {});
+    const SyncEstimate e = est.estimate(130 * kSec);
+    CHECK(e.npairs <= SyncEstimate::kMaxPairs && e.nsingles <= SyncEstimate::kMaxSingles);
+    CHECK(e.npairs > 0 && e.nsingles > 0);
+    CHECK(e.bins_held <= 121);          // 120 bins of 0.5 s, whatever the message rate
+    CHECK(sizeof(SyncEstimate) < 2048);
+    CHECK(sizeof(SyncEstimator) < 24576);
+    printf("    estimator %zu bytes, estimate %zu bytes, %d pairs + %d singles, %u bins\n", sizeof(SyncEstimator), sizeof(SyncEstimate), e.npairs,
+           e.nsingles, e.bins_held);
 }
 
 TEST(sync_schedule_is_random_in_range) {
@@ -350,30 +403,28 @@ TEST(estimator_reports_closed_bins_raw) {
     SyncEstimator est;
     // 10 s of exchanges at 20 ms: d = theta + 150 us (+ spread), u = theta - 150 us; theta = 1e12 ns constant
     const int64_t theta = 1000 * kSec;
-    uint32_t n = 0;
     SyncEstimator::BinRecord got[64];
     size_t ngot = 0;
     for (int64_t t = 0; t < 10 * kSec; t += 20 * kMs) {
         const int64_t j = (t / (20 * kMs)) % 7 * kUs;
         est.add_sync(t, t + theta + 150 * kUs + j, t + theta + 170 * kUs, t + 320 * kUs + j);
         est.tick(t);
-        n++;
         SyncEstimator::BinRecord tmp[16];
         const size_t k = est.drain_bins(tmp, 16);
         for (size_t i = 0; i < k && ngot < 64; i++) got[ngot++] = tmp[i];
     }
     CHECK(ngot >= 15);
-    bool idx_increasing = true, any_acc = false, counts_ok = true;
+    bool idx_increasing = true, all_acc = true, counts_ok = true;
     for (size_t i = 0; i < ngot; i++) {
         if (i && got[i].idx <= got[i - 1].idx) idx_increasing = false;
-        any_acc = any_acc || got[i].accepted;
+        all_acc = all_acc && got[i].accepted && !got[i].violation;   // accepted = the bin holds both a down and an up winner
         if (!got[i].has_d || !got[i].has_u || got[i].nd < 20 || got[i].nu < 20) counts_ok = false;
         CHECK_EQ(got[i].t_start_ns, got[i].idx * 500 * kMs);
         CHECK(got[i].dd - 0 >= theta);   // raw, not detrended: d is above the true offset
+        CHECK(got[i].uu <= theta);       // and u below it
     }
     CHECK(idx_increasing);
-    CHECK(any_acc);
+    CHECK(all_acc);
     CHECK(counts_ok);
-    (void)n;
     CHECK_EQ(est.drain_bins(got, 64), 0u);   // each bin is reported once
 }

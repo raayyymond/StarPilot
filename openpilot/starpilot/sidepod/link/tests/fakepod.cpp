@@ -15,6 +15,8 @@
 //   restart [OFFSET_NS]      pod process restart: new session id, flushed queues, clock origin moved by OFFSET_NS
 //   drop HEXTYPE N           discard the next N RT messages of that type (ffff = any) after their seq is taken
 //   drop-au N                discard the next N VIDEO_AU after their seq is taken
+//   rt-late MS               queue each frame's FRAME_META / DET / LANE for MS ms, the VIDEO_AU of the frame goes at once
+//                            (the video unit overtakes its metadata: bulk and real-time endpoints have no common order)
 //   skip-det N, skip-lane N  do not produce the next N DET / LANE messages (no seq gap: a model that skipped a frame)
 //   reject N [STATUS [OFF]]  answer the next N CONFIG_SET with that error (default BAD_ARG at offset 12)
 //   quit
@@ -73,7 +75,7 @@ struct Pod {
     std::atomic<uint32_t> epoch{0};       // bumped by restart: the generator restarts its counters
     std::atomic<int64_t> down_extra_ns{0}, base_delay_ns{0}, base_jitter_ns{0};
     std::atomic<int> reject_left{0}, reject_status{PL_ST_BAD_ARG}, reject_off{12};
-    std::atomic<int> drop_type{-1}, drop_left{0}, drop_au_left{0}, skip_det{0}, skip_lane{0};
+    std::atomic<int> drop_type{-1}, drop_left{0}, drop_au_left{0}, skip_det{0}, skip_lane{0}, rt_late_ms{0};
     std::atomic<uint32_t> corrupt_ppm{0};
     std::atomic<bool> quit{false};
 
@@ -345,7 +347,16 @@ struct Pod {
         uint32_t my_epoch = epoch.load();
         int64_t active_since = 0;
         std::vector<uint8_t> pl(65536), au(1 << 20), payload;
+        struct Late { int64_t due; uint16_t type; std::vector<uint8_t> data; };
+        std::deque<Late> late;   // the frame messages held back by rt-late
+        auto frame_push = [&](Session& ss_, uint16_t type, const void* p, size_t n) {
+            const int ms = rt_late_ms.load();
+            if (ms <= 0 && late.empty()) { rt_push(ss_, type, p, n); return; }
+            const uint8_t* b = static_cast<const uint8_t*>(p);
+            late.push_back({clk->now_ns() + static_cast<int64_t>(ms) * 1000000, type, std::vector<uint8_t>(b, b + n)});   // behind earlier ones: order kept
+        };
         while (!s.stop && s.tp->connected()) {
+            while (!late.empty() && late.front().due <= clk->now_ns()) { rt_push(s, late.front().type, late.front().data.data(), late.front().data.size()); late.pop_front(); }
             if (epoch.load() != my_epoch) {  // the pod process restarted: counters start again
                 my_epoch = epoch.load();
                 frame_id[0] = frame_id[1] = au_seq[0] = au_seq[1] = batch_seq = 0;
@@ -371,7 +382,7 @@ struct Pod {
                     m.t_sof_ns = static_cast<uint64_t>(t_sof); m.t_isp_ns = static_cast<uint64_t>(t_isp); m.exposure_us = 8000; m.gain_q8 = 512;
                     m.width = 1920; m.height = 1080;
                     uint8_t mb[64];
-                    rt_push(s, PL_MSG_FRAME_META, mb, build_frame_meta(mb, sizeof mb, m));
+                    frame_push(s, PL_MSG_FRAME_META, mb, build_frame_meta(mb, sizeof mb, m));
                     const bool ml = (c.ml_cam_mask & (1u << cam)) && (fid % c.ml_every == 0);
                     if (ml && (c.streams & PL_STREAM_DET)) {
                         if (skip_det.load() > 0) skip_det--;
@@ -384,7 +395,7 @@ struct Pod {
                                 for (int k = 0; k < 5; k++) { d.kp[k][0] = static_cast<float>(100 + 10 * i + k); d.kp[k][1] = static_cast<float>(200 + k); d.kp[k][2] = 1.0f; }
                                 b.add(d);
                             }
-                            rt_push(s, PL_MSG_DET, pl.data(), b.finish());
+                            frame_push(s, PL_MSG_DET, pl.data(), b.finish());
                         }
                     }
                     if (ml && (c.streams & PL_STREAM_LANE)) {
@@ -397,7 +408,7 @@ struct Pod {
                                 for (int k = 0; k < opt.lane_pts; k++) { pts[static_cast<size_t>(k)].x = static_cast<float>(100 * line + k); pts[static_cast<size_t>(k)].y = static_cast<float>(1000 - 10 * k); }
                                 b.add_line(line == 6 ? PL_LANE_ROAD_EDGE : PL_LANE_LANE, 0, 0.8f, pts.data(), static_cast<unsigned>(opt.lane_pts));
                             }
-                            rt_push(s, PL_MSG_LANE, pl.data(), b.finish());
+                            frame_push(s, PL_MSG_LANE, pl.data(), b.finish());
                         }
                     }
                     if (c.streams & (1u << cam)) {
@@ -528,6 +539,7 @@ struct Pod {
         else if (k == "drop" && n >= 3) { drop_left = static_cast<int>(b); drop_type = static_cast<int>(a); }
         else if (k == "drop-au" && n >= 2) drop_au_left = static_cast<int>(a);
         else if (k == "skip-det" && n >= 2) skip_det = static_cast<int>(a);
+        else if (k == "rt-late" && n >= 2) rt_late_ms = static_cast<int>(a);
         else if (k == "skip-lane" && n >= 2) skip_lane = static_cast<int>(a);
         else if (k == "reject" && n >= 2) { reject_status = n >= 3 ? static_cast<int>(b) : PL_ST_BAD_ARG; reject_off = n >= 4 ? static_cast<int>(c) : 12; reject_left = static_cast<int>(a); }
         else if (k == "quit") { quit = true; if (s) s->tp->close(); }

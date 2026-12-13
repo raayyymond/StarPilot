@@ -40,6 +40,25 @@ def _build_lock():
   return f
 
 
+def host_boot_minus_raw_ppb(seconds=1.5):
+  """Rate of CLOCK_BOOTTIME against CLOCK_MONOTONIC_RAW on this host, ppb. The simulated pod's clock is a skewed BOOTTIME, while
+  podlinkd's link clock is CLOCK_MONOTONIC_RAW (design 5.1), so the drift the daemon displays is the injected drift plus this."""
+  import time as _t
+  b0, r0 = _t.clock_gettime_ns(_t.CLOCK_BOOTTIME), _t.clock_gettime_ns(_t.CLOCK_MONOTONIC_RAW)
+  _t.sleep(seconds)
+  b1, r1 = _t.clock_gettime_ns(_t.CLOCK_BOOTTIME), _t.clock_gettime_ns(_t.CLOCK_MONOTONIC_RAW)
+  return ((b1 - b0) / (r1 - r0) - 1.0) * 1e9
+
+
+def host_boot_minus_raw_ns():
+  """CLOCK_BOOTTIME - CLOCK_MONOTONIC_RAW now, ns: the constant (plus drift) between the simulated pod's base clock and podlinkd's link clock."""
+  import time as _t
+  r0 = _t.clock_gettime_ns(_t.CLOCK_MONOTONIC_RAW)
+  b = _t.clock_gettime_ns(_t.CLOCK_BOOTTIME)
+  r1 = _t.clock_gettime_ns(_t.CLOCK_MONOTONIC_RAW)
+  return b - (r0 + r1) // 2
+
+
 @pytest.fixture(scope="session")
 def podlinkd_bin():
   env = os.environ.get("PODLINKD_BIN")

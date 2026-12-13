@@ -53,7 +53,11 @@ class PodLink {
     void on_imu(const pl::RxMsg& m);
     void on_health(const pl::RxMsg& m);
     void on_config_state(const pl::RxMsg& m);
-    void on_video(const pl::RxMsg& m);
+    void on_video(const pl::RxMsg& m);              // holds the unit briefly if its FRAME_META is still in flight
+    void process_video(const pl::RxMsg& m);
+    void release_pending(int cam, int64_t now);
+    void sample_map();
+    void note_pod_clock(int64_t now);
 
     bool send_rt(uint16_t type, const void* payload, size_t n, int64_t* t_tx = nullptr);
     void send_hello();
@@ -69,7 +73,7 @@ class PodLink {
     void new_pod_session(const pl::HelloInfo& h, int64_t now);
 
     Times make_times(int64_t t_rx);
-    int64_t mid_lookup(int cam, uint32_t frame_id, bool* ok) const;
+    int64_t mid_lookup(int cam, uint32_t frame_id, bool* ok, bool* exposure_ok) const;
     void note(int stream, int64_t t_rx, uint32_t lost, bool conv, const Times& tm, int64_t tx_pod, int64_t t_pub, int64_t ref_pod,
               int64_t sof_pod, uint32_t stream_id);
     void count_only(int stream, int64_t t_rx, uint32_t lost);
@@ -84,7 +88,10 @@ class PodLink {
     SettingsHub& hub_;
     Publisher& pub_;
     Recorder& rec_;
-    pl::BootClock clk_;
+    pl::RawClock clk_;                              // the link clock (CLOCK_MONOTONIC_RAW): transport stamps, the estimator, every timer
+    pl::BootClock boot_;                            // CLOCK_BOOTTIME: what is published
+    pl::BootMap map_;                               // link clock -> CLOCK_BOOTTIME with its error bound (5.1); link thread only
+    int64_t map_last_ = 0;
     std::string unix_prefix_;
     mutable std::mutex tmu_;                        // serial_, snapshot_
     std::string serial_, new_serial_;

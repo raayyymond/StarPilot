@@ -141,6 +141,7 @@ struct PodSnapshot {
     pl::SyncEstimate sync;
     int64_t asymmetry_ns = 0;
     uint32_t sync_violations = 0;    // estimates withdrawn because a sample contradicted them (counted as steps)
+    int64_t e_map_ns = 0;            // bound of the link clock -> CLOCK_BOOTTIME map in force at the snapshot (0: no map yet)
     unsigned n_cams = 0;
     pl_tlv_sensor sensors[2] = {};
     bool cam_running[2] = {};

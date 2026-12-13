@@ -56,7 +56,9 @@ int64_t Publisher::emit(Scratch& s, const char* name, bool valid, Build&& build,
 
 int64_t Publisher::frame(Scratch& s, int slot, uint8_t side, const pl_frame_meta& fm, uint32_t seq, uint64_t tx_pod, int64_t rx,
                          const Times& tm, int64_t mid_pod) {
-    return emit(s, "podFrame", tm.ok,
+    const bool conv = tm.fits(std::min<int64_t>({static_cast<int64_t>(fm.t_sof_ns), static_cast<int64_t>(fm.t_isp_ns), static_cast<int64_t>(tx_pod),
+                                                 mid_pod ? mid_pod : INT64_MAX}));
+    return emit(s, "podFrame", conv,
         [&](cereal::Event::Builder& e) {
             auto m = e.initPodFrame();
             m.setVersion(1);
@@ -69,29 +71,32 @@ int64_t Publisher::frame(Scratch& s, int slot, uint8_t side, const pl_frame_meta
             m.setSofPodNs(fm.t_sof_ns);
             m.setIspPodNs(fm.t_isp_ns);
             m.setTxPodNs(tx_pod);
-            m.setTimesConverted(tm.ok);
-            if (tm.ok) {
+            m.setTimesConverted(conv);
+            if (conv) {
                 m.setSofNs(u64(tm.to_comma(static_cast<int64_t>(fm.t_sof_ns))));
                 m.setIspNs(u64(tm.to_comma(static_cast<int64_t>(fm.t_isp_ns))));
                 m.setTxNs(u64(tm.to_comma(static_cast<int64_t>(tx_pod))));
                 if (mid_pod) m.setMidExposureNs(u64(tm.to_comma(mid_pod)));
             }
-            m.setMidExposureValid(tm.ok && mid_pod != 0);
-            m.setRxNs(u64(rx));
+            m.setMidExposureValid(conv && mid_pod != 0);
+            m.setRxNs(u64(tm.rx_boot()));
             m.setExposureUs(fm.exposure_us);
             m.setGain(static_cast<float>(fm.gain_q8) / 256.0f);
             m.setWidth(fm.width);
             m.setHeight(fm.height);
             m.setSyncState(sync_enum(tm.state()));
-            m.setSyncBoundNs(tm.bound(std::min<int64_t>({static_cast<int64_t>(fm.t_sof_ns), static_cast<int64_t>(fm.t_isp_ns),
-                                                         static_cast<int64_t>(tx_pod), mid_pod ? mid_pod : INT64_MAX})));
+            m.setSyncBoundNs(conv ? tm.bound() : UINT64_MAX);
+            m.setStampBoundNs(static_cast<uint64_t>(std::max<int64_t>(0, tm.stamp_bound_ns)));
+            m.setTimeFlags(tm.flags);
         },
         [&](cereal::Event::Builder& e, uint64_t t) { e.getPodFrame().setPubNs(t); });
 }
 
 int64_t Publisher::detections(Scratch& s, int slot, uint8_t side, const pl::ListView& v, uint32_t seq, uint64_t tx_pod, int64_t rx,
                               const Times& tm, int64_t mid_pod, bool mid_valid) {
-    return emit(s, "podDetections", tm.ok,
+    const bool conv = tm.fits(std::min<int64_t>({static_cast<int64_t>(v.h.t_sof_ns), static_cast<int64_t>(v.h.t_done_ns), static_cast<int64_t>(tx_pod),
+                                                 mid_valid ? mid_pod : INT64_MAX}));
+    return emit(s, "podDetections", conv,
         [&](cereal::Event::Builder& e) {
             auto m = e.initPodDetections();
             m.setVersion(1);
@@ -105,18 +110,19 @@ int64_t Publisher::detections(Scratch& s, int slot, uint8_t side, const pl::List
             m.setSofPodNs(v.h.t_sof_ns);
             m.setDonePodNs(v.h.t_done_ns);
             m.setTxPodNs(tx_pod);
-            m.setTimesConverted(tm.ok);
-            m.setMidExposureValid(tm.ok && mid_valid);
-            if (tm.ok) {
+            m.setTimesConverted(conv);
+            m.setMidExposureValid(conv && mid_valid);
+            if (conv) {
                 m.setSofNs(u64(tm.to_comma(static_cast<int64_t>(v.h.t_sof_ns))));
                 if (mid_valid) m.setMidExposureNs(u64(tm.to_comma(mid_pod)));
                 m.setDoneNs(u64(tm.to_comma(static_cast<int64_t>(v.h.t_done_ns))));
                 m.setTxNs(u64(tm.to_comma(static_cast<int64_t>(tx_pod))));
             }
-            m.setRxNs(u64(rx));
+            m.setRxNs(u64(tm.rx_boot()));
             m.setSyncState(sync_enum(tm.state()));
-            m.setSyncBoundNs(tm.bound(std::min<int64_t>({static_cast<int64_t>(v.h.t_sof_ns), static_cast<int64_t>(v.h.t_done_ns),
-                                                         static_cast<int64_t>(tx_pod), mid_valid ? mid_pod : INT64_MAX})));
+            m.setSyncBoundNs(conv ? tm.bound() : UINT64_MAX);
+            m.setStampBoundNs(static_cast<uint64_t>(std::max<int64_t>(0, tm.stamp_bound_ns)));
+            m.setTimeFlags(tm.flags);
             auto list = m.initDetections(v.h.count);
             for (unsigned i = 0; i < v.h.count; i++) {
                 const pl_det d = pl::det_at(v, i);
@@ -136,7 +142,9 @@ int64_t Publisher::detections(Scratch& s, int slot, uint8_t side, const pl::List
 
 int64_t Publisher::lanes(Scratch& s, int slot, uint8_t side, const pl::ListView& v, uint32_t seq, uint64_t tx_pod, int64_t rx,
                          const Times& tm, int64_t mid_pod, bool mid_valid) {
-    return emit(s, "podLanes", tm.ok,
+    const bool conv = tm.fits(std::min<int64_t>({static_cast<int64_t>(v.h.t_sof_ns), static_cast<int64_t>(v.h.t_done_ns), static_cast<int64_t>(tx_pod),
+                                                 mid_valid ? mid_pod : INT64_MAX}));
+    return emit(s, "podLanes", conv,
         [&](cereal::Event::Builder& e) {
             auto m = e.initPodLanes();
             m.setVersion(1);
@@ -150,18 +158,19 @@ int64_t Publisher::lanes(Scratch& s, int slot, uint8_t side, const pl::ListView&
             m.setSofPodNs(v.h.t_sof_ns);
             m.setDonePodNs(v.h.t_done_ns);
             m.setTxPodNs(tx_pod);
-            m.setTimesConverted(tm.ok);
-            m.setMidExposureValid(tm.ok && mid_valid);
-            if (tm.ok) {
+            m.setTimesConverted(conv);
+            m.setMidExposureValid(conv && mid_valid);
+            if (conv) {
                 m.setSofNs(u64(tm.to_comma(static_cast<int64_t>(v.h.t_sof_ns))));
                 if (mid_valid) m.setMidExposureNs(u64(tm.to_comma(mid_pod)));
                 m.setDoneNs(u64(tm.to_comma(static_cast<int64_t>(v.h.t_done_ns))));
                 m.setTxNs(u64(tm.to_comma(static_cast<int64_t>(tx_pod))));
             }
-            m.setRxNs(u64(rx));
+            m.setRxNs(u64(tm.rx_boot()));
             m.setSyncState(sync_enum(tm.state()));
-            m.setSyncBoundNs(tm.bound(std::min<int64_t>({static_cast<int64_t>(v.h.t_sof_ns), static_cast<int64_t>(v.h.t_done_ns),
-                                                         static_cast<int64_t>(tx_pod), mid_valid ? mid_pod : INT64_MAX})));
+            m.setSyncBoundNs(conv ? tm.bound() : UINT64_MAX);
+            m.setStampBoundNs(static_cast<uint64_t>(std::max<int64_t>(0, tm.stamp_bound_ns)));
+            m.setTimeFlags(tm.flags);
             auto list = m.initLines(v.h.count);
             pl::LaneIter it(v);
             pl_lane_line l;
@@ -186,7 +195,9 @@ int64_t Publisher::lanes(Scratch& s, int slot, uint8_t side, const pl::ListView&
 
 int64_t Publisher::imu(Scratch& s, int slot, uint8_t side, const pl::ImuView& v, uint32_t seq, uint64_t tx_pod, int64_t rx,
                        const Times& tm, const int64_t* sample_pod_ns) {
-    const bool conv = tm.ok && sample_pod_ns != nullptr;
+    int64_t oldest = std::min<int64_t>(static_cast<int64_t>(v.h.t_int_ns), static_cast<int64_t>(tx_pod));
+    if (sample_pod_ns && v.h.count) oldest = std::min(oldest, sample_pod_ns[0]);
+    const bool conv = sample_pod_ns != nullptr && tm.fits(oldest);
     return emit(s, "podImu", conv,
         [&](cereal::Event::Builder& e) {
             auto m = e.initPodImu();
@@ -205,16 +216,15 @@ int64_t Publisher::imu(Scratch& s, int slot, uint8_t side, const pl::ImuView& v,
             m.setGroupDelayUs(v.h.group_delay_us);
             m.setTxPodNs(tx_pod);
             m.setTimesConverted(conv);
-            if (tm.ok) {
+            if (conv) {
                 m.setIntNs(u64(tm.to_comma(static_cast<int64_t>(v.h.t_int_ns))));
                 m.setTxNs(u64(tm.to_comma(static_cast<int64_t>(tx_pod))));
             }
-            m.setRxNs(u64(rx));
+            m.setRxNs(u64(tm.rx_boot()));
             m.setSyncState(sync_enum(tm.state()));
-            // IMU sample times: the oldest sample, the INT1 stamp and the transmit stamp; tm.extra_bound_ns carries the IMU clock's own term
-            int64_t oldest = std::min<int64_t>(static_cast<int64_t>(v.h.t_int_ns), static_cast<int64_t>(tx_pod));
-            if (conv && v.h.count) oldest = std::min(oldest, sample_pod_ns[0]);
-            m.setSyncBoundNs(conv ? tm.bound(oldest) : UINT64_MAX);   // unconverted (no sample times): the convention of custom.capnp
+            // the IMU clock's own term (envelope slack + tick [+ INT1 half-range]) is stampBoundNs, not part of the sync bound (5.7)
+            m.setStampBoundNs(static_cast<uint64_t>(std::max<int64_t>(0, tm.stamp_bound_ns)));
+            m.setTimeFlags(tm.flags);
             const unsigned n = v.h.count;
             const double gscale = (v.h.gyro_fs <= 4 ? kGyroDpsPerLsb[v.h.gyro_fs] : 0.0) * kDeg2Rad;
             const double ascale = (v.h.accel_fs <= 3 ? kAccelMgPerLsb[v.h.accel_fs] : 0.0) * 9.80665e-3;
@@ -231,6 +241,7 @@ int64_t Publisher::imu(Scratch& s, int slot, uint8_t side, const pl::ImuView& v,
                     accel.set(3 * i + a, static_cast<float>(static_cast<double>(r.accel[a]) * ascale));
                 }
             }
+            m.setSyncBoundNs(conv ? tm.bound() : UINT64_MAX);   // after every conversion: the maximum over the stamps converted
         },
         [&](cereal::Event::Builder& e, uint64_t t) { e.getPodImu().setPubNs(t); });
 }
@@ -267,6 +278,8 @@ int64_t Publisher::encode_idx(Scratch& s, const AuInfo& a, bool written, int32_t
             m.setWrittenNs(written ? u64(written_ns) : 0);
             m.setSyncState(sync_enum(a.sync_state));
             m.setSyncBoundNs(a.converted ? a.bound : UINT64_MAX);
+            m.setStampBoundNs(a.stamp_bound);
+            m.setTimeFlags(a.time_flags);
         },
         [&](cereal::Event::Builder& e, uint64_t t) { e.getPodEncodeIdx().setPubNs(t); });
 }
@@ -360,15 +373,18 @@ int64_t Publisher::link_state(Scratch& s, const PodSnapshot* snaps, int n, int64
                 sy.setState(sync_enum(static_cast<uint8_t>(se.state)));
                 sy.setOffsetNs(static_cast<int64_t>(llround(se.offset_ns)));
                 sy.setDriftPpb(se.drift * 1e9);
-                sy.setTRefNs(u64(se.t_ref_ns));
+                sy.setTRefNs(u64(se.t_ref_ns));            // the display line: link clock (CLOCK_MONOTONIC_RAW)
                 sy.setBoundNs(se.valid && se.bound_ns != pl::kBoundInvalid ? static_cast<uint64_t>(se.bound_ns) : UINT64_MAX);
                 sy.setSigmaNs(static_cast<float>(se.sigma_ns));
                 sy.setAsymmetryNs(p.asymmetry_ns);
                 sy.setExchanges(se.exchanges);
-                sy.setAcceptedBins(static_cast<uint16_t>(se.bins_accepted));
-                sy.setRejectedBins(static_cast<uint16_t>(se.bins_rejected));
-                sy.setStepCount(se.steps + p.sync_violations);
-                sy.setLastAcceptedNs(u64(se.last_accept_ns));
+                sy.setAcceptedBins(static_cast<uint16_t>(se.bins_held));   // kept for readers of the old layout: bins in the window
+                sy.setRejectedBins(0);
+                sy.setStepCount(se.steps);   // the estimator counts its own discards (a violation is a step); not added again
+                sy.setLastAcceptedNs(u64(se.last_sample_ns));
+                sy.setModelViolations(se.model_violations);
+                sy.setTxRegressions(se.tx_regressions);
+                sy.setEMapNs(static_cast<uint32_t>(std::min<int64_t>(std::max<int64_t>(0, p.e_map_ns), UINT32_MAX)));
                 auto bl = sy.initBins(static_cast<unsigned>(p.n_bins));
                 for (int b = 0; b < p.n_bins; b++) {
                     const auto& r = p.bins[b];
