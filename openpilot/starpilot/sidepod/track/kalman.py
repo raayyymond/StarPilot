@@ -32,14 +32,21 @@ NX = 5
 
 SIG_YAW_RATE_DEFAULT = math.radians(0.3)
 
+# Process noise is a RATE (variance per second of elapsed time), exactly discretised, so that the noise added over an interval does not depend on
+# how many predict steps the interval is cut into (docs/POD_TRACKER_NOISE.md 3).  Every tuned noise constant of the research (acceleration limits,
+# ego speed / yaw-rate sigmas, rectangle `sw`, `SIG_A`) was tuned with 5 cameras at ~50 predict steps per second, each adding `(s dt)^2`; the variance
+# per second of that arrangement is s^2 x K0, K0 = sum(dt^2) / sum(dt) = 0.02007 s (measured on the research fixture).  Rate = s^2 x NOISE_REF_S.
+NOISE_REF_S = 0.02007
+REF_CYCLE_S = 0.1      # the research cycle (one PandaSet frame): rates tied to a cycle are scaled by dt_cycle / REF_CYCLE_S
+
 
 class EgoMotion:
   def __init__(self, dt, dx, dy, dpsi, speed=None, yaw_rate=None, sig_speed=0.1, sig_yaw_rate=SIG_YAW_RATE_DEFAULT):
     self.dt, self.dx, self.dy, self.dpsi = float(dt), float(dx), float(dy), float(dpsi)
     self.speed = math.hypot(dx, dy) / dt if speed is None and dt > 0 else (speed or 0.0)
     self.yaw_rate = dpsi / dt if yaw_rate is None and dt > 0 else (yaw_rate or 0.0)
-    self.sig_d = max(sig_speed, 0.01 * self.speed) * dt   # CAN speed: ~1 %
-    self.sig_psi = sig_yaw_rate * dt
+    self.q_d = max(sig_speed, 0.01 * self.speed) ** 2 * NOISE_REF_S   # CAN speed ~1 %: translation variance rate, m^2/s
+    self.q_e = sig_yaw_rate ** 2 * NOISE_REF_S                         # yaw variance rate, rad^2/s
 
   @staticmethod
   def from_can_imu(speed, yaw_rate, dt, **kw):
@@ -124,18 +131,14 @@ class KF:
       lat = min(lat, LAT_HIGHWAY)
     return lon / 2, lat / 2, sp
 
-  def Q(self, dt):
-    slon, slat, sp = self.acc_sigma()
-    if sp > 2.0 and self.P[2, 2] + self.P[3, 3] < 4.0:   # heading known: anisotropic
+  def Sa(self):
+    """acceleration variance matrix (m^2/s^4, before the NOISE_REF_S factor) in the current vehicle axes."""
+    slon, slat, _sp = self.acc_sigma()
+    if _sp > 2.0 and self.P[2, 2] + self.P[3, 3] < 4.0:   # heading known: anisotropic
       h = math.atan2(self.x[3], self.x[2])
       Rh = rot(h)
-      Sa = Rh @ np.diag([slon ** 2, slat ** 2]) @ Rh.T
-    else:
-      Sa = np.eye(2) * max(slon, slat) ** 2
-    G = np.zeros((4, 2))
-    G[0, 0] = G[1, 1] = 0.5 * dt * dt
-    G[2, 0] = G[3, 1] = dt
-    return G @ Sa @ G.T
+      return Rh @ np.diag([slon ** 2, slat ** 2]) @ Rh.T
+    return np.eye(2) * max(slon, slat) ** 2
 
   def predict(self, ego):
     dt = ego.dt
@@ -149,17 +152,21 @@ class KF:
     a = math.exp(-dt / B_TAU)
     F[4, 4] = a
     q = self.x[:2] + self.x[2:4] * dt - np.array([ego.dx, ego.dy])
-    Qm = np.zeros((NX, NX))
-    Qm[:4, :4] = self.Q(dt) * self.q_scale
+    Sq = self.Sa() * (NOISE_REF_S * self.q_scale)       # white-acceleration spectral density, old axes
+    Sq = Rt @ Sq @ Rt.T                                   # ... in the new axes (the ego rotation only)
     self.x = np.r_[Rt @ q, Rt @ self.x[2:4], a * self.x[4]]
     self.P = F @ self.P @ F.T
-    self.P[:4, :4] += F[:4, :4] @ Qm[:4, :4] @ F[:4, :4].T
+    # exact discretisation of white acceleration over dt: Q(a + b) = F(b) Q(a) F(b)^T + Q(b)
+    self.P[:2, :2] += Sq * (dt ** 3 / 3.0)
+    self.P[:2, 2:4] += Sq * (dt ** 2 / 2.0)
+    self.P[2:4, :2] += Sq * (dt ** 2 / 2.0)
+    self.P[2:4, 2:4] += Sq * dt
     self.P[4, 4] += B_SIGMA ** 2 * (1 - a * a)
-    # ego-motion uncertainty: translation (sig_d) and rotation (sig_psi, grows with range)
+    # ego-motion uncertainty as random walks: translation (q_d, m^2/s) and rotation (q_e, rad^2/s, grows with range)
     J = np.array([self.x[1], -self.x[0], self.x[3], -self.x[2]])
-    self.P[:4, :4] += ego.sig_psi ** 2 * np.outer(J, J)
-    self.P[0, 0] += ego.sig_d ** 2
-    self.P[1, 1] += ego.sig_d ** 2
+    self.P[:4, :4] += (ego.q_e * dt) * np.outer(J, J)
+    self.P[0, 0] += ego.q_d * dt
+    self.P[1, 1] += ego.q_d * dt
     self.clamp_speed()
 
   def clamp_speed(self):

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from . import rect_fit as RF
+from .kalman import NOISE_REF_S
 
 SIG_A = 2.0          # m/s^2 white acceleration along the heading
 SIG_V0 = 10.0        # m/s prior on the speed at track start
@@ -70,13 +71,27 @@ class RectKF:
     r = float(np.hypot(*y0[:2]))
     P[0, 0] += Q_POS ** 2 * dt
     P[1, 1] += Q_POS ** 2 * dt
-    P[2, 2] += (sw * dt) ** 2
+    # heading and speed random walks, exactly discretised with their coupling into the position (the heading error turns the velocity
+    # across the track, the speed error moves along it): Q(a + b) = F(b) Q(a) F(b)^T + Q(b)   (docs/POD_TRACKER_NOISE.md 3, S4 / S5)
+    psi = y0[2]
+    u = np.array([math.cos(psi), math.sin(psi)])
+    n = np.array([-math.sin(psi), math.cos(psi)])
+    vs = x0[6]
+    q_psi = sw * sw * NOISE_REF_S
+    P[2, 2] += q_psi * dt
+    P[:2, 2] += n * (vs * q_psi * dt ** 2 / 2.0)
+    P[2, :2] += n * (vs * q_psi * dt ** 2 / 2.0)
+    P[:2, :2] += np.outer(n, n) * (vs * vs * q_psi * dt ** 3 / 3.0)
     if not self.cfg.fixed_size:
       P[3, 3] += Q_SIZE ** 2 * dt
       P[4, 4] += Q_SIZE ** 2 * dt
     if not self.cfg.no_dh:
       P[5, 5] += RF.sig_dh(r) ** 2 * (1 - a * a)
-    P[6, 6] += (SIG_A * dt) ** 2
+    q_v = SIG_A * SIG_A * NOISE_REF_S
+    P[6, 6] += q_v * dt
+    P[:2, 6] += u * (q_v * dt ** 2 / 2.0)
+    P[6, :2] += u * (q_v * dt ** 2 / 2.0)
+    P[:2, :2] += np.outer(u, u) * (q_v * dt ** 3 / 3.0)
     self.x, self.P = y0, P
     self.x[2] = wrap(self.x[2])
 

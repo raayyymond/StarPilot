@@ -21,6 +21,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .geometry import overlap_axis_rect, rect_poly, rect_state
+from .kalman import REF_CYCLE_S
 
 KEYS = ('L2', 'L1', 'R1', 'R2')
 SIDE = {'L1': (1, 1), 'L2': (1, 2), 'R1': (-1, 1), 'R2': (-1, 2)}      # key -> (side, order)
@@ -245,9 +246,11 @@ class MapR:
     self.upd = {k: np.zeros(n, bool) for k in self.keys}
     self.stats = dict(updates=0, rejects=0, resets=0, shifts=0, expired=0, dropped_tentative=0)
 
-  def predict(self, dx, dy, dpsi):
+  def predict(self, dx, dy, dpsi, dt=None):
+    """dt: elapsed time of the step (s).  The process noise per step is Q0 per research cycle (REF_CYCLE_S), i.e. a rate: Q0 x dt / 0.1 s
+    (dt None = one research cycle), plus Q_M per metre travelled."""
     c, s = math.cos(dpsi), math.sin(dpsi)
-    q = self.Q0 + self.Q_M * math.hypot(dx, dy)
+    q = self.Q0 * (1.0 if dt is None else dt / REF_CYCLE_S) + self.Q_M * math.hypot(dx, dy)
     n = len(self.XS)
     for k in self.keys:
       px, py = self.XS - dx, self.y[k] - dy
@@ -343,10 +346,11 @@ class MapR:
     self.stats['updates'] += 1
     return 1
 
-  def end_frame(self, vis_fn=None):
+  def end_frame(self, vis_fn=None, dt=None):
     """after all inputs of the frame: confirmation countdown and miss ageing of the stations that nothing measured
     although the pod could have: inside its measuring range and (vis_fn given) the station's ground point is in
-    the image band of at least one camera within the ground range limit."""
+    the image band of at least one camera within the ground range limit.  The ageing is q_miss per research cycle: a rate,
+    q_miss x dt / 0.1 s for a cycle of dt seconds (dt None = one research cycle)."""
     if self.confirm <= 0 and self.q_miss <= 0:
       return
     rng = (self.XS >= self.x_meas[0]) & (self.XS <= self.x_meas[1])
@@ -362,7 +366,7 @@ class MapR:
       self.var[k][drop] = self.VAR0
       self.y[k][drop] = self.nominal[k]
       con = m & ~unc
-      self.var[k][con] = np.minimum(self.var[k][con] + self.q_miss, self.VAR0)
+      self.var[k][con] = np.minimum(self.var[k][con] + self.q_miss * (1.0 if dt is None else dt / REF_CYCLE_S), self.VAR0)
       exp = con & (self.var[k] > self.FORGET)
       self.stats['expired'] += int(exp.sum())
       self.nhit[k][exp] = 0.0
@@ -556,11 +560,13 @@ def comma_consume(msg, cfg):
 
 
 # ======================================================================== D. couplings
-def lane_heading_update(tr, lm, stats, sig_deg=4.0, gate_deg=10.0, max_r=25.0):
+def lane_heading_update(tr, lm, stats, sig_deg=4.0, gate_deg=10.0, max_r=25.0, dt=None):
   """coupling 1: for every vehicle track with a rectangle state within max_r, the slope of the nearest known boundary
   (both neighbouring stations var < 0.3^2, within 6 m laterally) at the track's x is an (undirected) heading
   pseudo-measurement, gated at gate_deg.  lm: an object with XS, y, var on the 4 m stations (MapR.coarse())."""
-  Rm = math.radians(sig_deg) ** 2
+  if dt is not None and dt <= 0:      # no time passed: no new information
+    return
+  Rm = math.radians(sig_deg) ** 2 * (1.0 if dt is None else REF_CYCLE_S / dt)     # information proportional to elapsed time
   XS = lm.XS
   for t_ in tr.tracks:
     r = getattr(t_, 'rect', None)

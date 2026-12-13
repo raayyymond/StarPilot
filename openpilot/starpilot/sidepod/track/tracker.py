@@ -25,6 +25,7 @@ from .kalman import ACC_LIMITS, KF, solve2
 
 TENTATIVE, CONFIRMED, COASTING = 'tentative', 'confirmed', 'coasting'
 CLASS_GROUP = {0: 'veh', 1: 'veh', 2: 'two', 4: 'two', 3: 'ped'}
+BOX_TAU_S = 0.1 / math.log(2.0)    # image-box velocity smoothing: weight of the new value 1 - exp(-dt / tau) = 0.5 at the research 0.1 s
 
 
 class Params:
@@ -59,8 +60,10 @@ class Params:
   SIG_DELETE_ABS = 4.0   # m: position sigma (major axis) that deletes a coasting track ...
   SIG_DELETE_REL = 0.25  # ... or this fraction of the range, whichever is larger
   DUP_D2 = 6.0           # unmatched detection inside this gate of a track = duplicate view, no new track
-  MERGE_D2 = 3.0         # two tracks this close (position + velocity) for MERGE_N batches are merged
-  MERGE_N = 3
+  MERGE_D2 = 3.0         # two tracks this close (position + velocity) for MERGE_HOLD_S seconds are merged
+  MERGE_N = 3            # research: ... for this many consecutive batches.  Kept for the C ABI; no longer used (a batch count depends on how
+                         # many camera frames arrive, docs/POD_TRACKER_NOISE.md S6): the research 3 batches span >= 37.3 ms, 2 span <= 21.6 ms
+  MERGE_HOLD_S = 0.030   # agreement without a break that merges two tracks (s)
   POS_FLOOR = 0.0        # filter-internal position sigma floor
   # published covariance (the filter's own covariance stays tight for association, which keeps identities; the
   # published one adds what the white-noise model misses):
@@ -93,7 +96,8 @@ class Track:
     self.score = m['score']
     self.max_score = m['score']
     self.yaw = None
-    self.merge_cnt = {}
+    self.merge_t = {}        # other track id -> time since which the pair agrees without a break
+    self.tent_age = 0        # cycles in which the track's age counted (see end_frame)
     self.n_meas = 1
     self.last_kind = m['kind']
     self.flags = dict(in_view=True, occluded=False)
@@ -120,6 +124,7 @@ class Tracker:
     self.tracks = []
     self.t = None
     self.fov_fn = fov_fn
+    self.fov_cycle_fn = None   # fov of the cameras that delivered a frame in this cycle (None: every camera did)
     self.ego_v, self.yaw_rate = np.zeros(2), 0.0
     self.frame = 0
     self.deleted = []       # (track id, time, reason, state, x, y, p_exist, n_meas): diagnostics
@@ -217,8 +222,9 @@ class Tracker:
       bv = None
       if ob is not None and 0.0 < self.t - ob[0] < 0.35:
         bv = [(m['box'][k] - ob[1][k]) / (self.t - ob[0]) for k in range(4)]
-        if ob[2] is not None:
-          bv = [0.5 * bv[k] + 0.5 * ob[2][k] for k in range(4)]
+        if ob[2] is not None:      # the weight of the new velocity follows the elapsed time: 0.5 at the research 0.1 s
+          w = 1.0 - math.exp(-(self.t - ob[0]) / BOX_TAU_S)
+          bv = [w * bv[k] + (1.0 - w) * ob[2][k] for k in range(4)]
       tr.boxes[cam] = (self.t, list(m['box']), bv)
       tr.score = m['score']
       tr.n_meas += 1
@@ -258,16 +264,23 @@ class Tracker:
     confirmed = [tr for tr in self.tracks if tr.state == CONFIRMED and tr.t_update >= t_frame_start - 1e-6]
     for tr in self.tracks:
       tr.age += 1
+      # a tentative track is charged a miss / an age cycle only when the cycle could have shown it: not when it lies in the view of a camera
+      # that delivered no frame in this cycle (and of no camera that did).  Every camera delivering (research): always.
+      evid = self._evidence(tr.kf.x[:2])
+      if evid:
+        tr.tent_age += 1
       if tr.t_update < t_frame_start - 1e-6:
-        tr.miss += 1
         if tr.state == TENTATIVE:
-          if tr.miss >= P.TENT_MAX_MISS:
-            self._log_del(tr, 'tentative_miss')
-            continue
+          if evid:
+            tr.miss += 1
+            if tr.miss >= P.TENT_MAX_MISS:
+              self._log_del(tr, 'tentative_miss')
+              continue
         else:
+          tr.miss += 1
           tr.state = COASTING
           tr.p *= math.exp(-dt_frame / self._tau(tr, confirmed))
-      if tr.state == TENTATIVE and tr.age > self._n_confirm(tr) + 3:
+      if tr.state == TENTATIVE and tr.tent_age > self._n_confirm(tr) + 3:
         self._log_del(tr, 'tentative_age')
         continue
       p = tr.kf.x[:2]
@@ -317,13 +330,21 @@ class Tracker:
     if len(self.deleted) > 4096:       # diagnostics only: bounded for a daemon that runs for hours
       del self.deleted[:2048]
 
+  def _evidence(self, p):
+    """could the cameras that delivered a frame in this cycle have shown a track at p?  False only when p is in the view of a camera that
+    delivered nothing in this cycle (frame lost, link hold) and in the view of none that did."""
+    if self.fov_cycle_fn is None or self.fov_fn is None:
+      return True
+    return bool(self.fov_cycle_fn(p)) or not self.fov_fn(p)
+
   def _tau(self, tr, confirmed):
     P = self.P
     p = tr.kf.x[:2]
     r = math.hypot(*p)
     in_view = self.fov_fn(p) if self.fov_fn else True
-    occl = False
-    if in_view:
+    unseen = in_view and not self._evidence(p)      # in the view of a camera that delivered nothing in this cycle: could not be observed
+    occl = unseen
+    if in_view and not unseen:
       b = math.atan2(p[1], p[0])
       for o in confirmed:
         q = o.kf.x[:2]
@@ -347,8 +368,8 @@ class Tracker:
     return P.TAU_INVIEW[-1][1]
 
   def _merge(self):
-    """Two tracks that were never updated from the same image and agree in position and velocity for MERGE_N
-    consecutive batches are one object seen twice (e.g. started from two cameras): keep the confirmed / older."""
+    """Two tracks that were never updated from the same image and agree in position and velocity for MERGE_HOLD_S seconds without a break
+    are one object seen twice (e.g. started from two cameras): keep the confirmed / older.  (Research: 3 consecutive batches.)"""
     ts = self.tracks
     drop = set()
     for i in range(len(ts)):
@@ -358,13 +379,13 @@ class Tracker:
           continue
         y = a.kf.x[:4] - b.kf.x[:4]
         if y[0] * y[0] + y[1] * y[1] > 9.0 * (a.kf.P[0, 0] + a.kf.P[1, 1] + b.kf.P[0, 0] + b.kf.P[1, 1]):
-          a.merge_cnt.pop(b.id, None)
+          a.merge_t.pop(b.id, None)
           continue
         S = a.kf.P[:4, :4] + b.kf.P[:4, :4]
         d2 = float(y @ np.linalg.solve(S, y))
         if d2 < self.P.MERGE_D2 * 2:  # 4 dof
-          a.merge_cnt[b.id] = a.merge_cnt.get(b.id, 0) + 1
-          if a.merge_cnt[b.id] >= self.P.MERGE_N:
+          t0 = a.merge_t.setdefault(b.id, self.t)
+          if self.t - t0 >= self.P.MERGE_HOLD_S:
             ka = (a.state != TENTATIVE, -a.t_first)
             kb = (b.state != TENTATIVE, -b.t_first)
             keep, gone = (a, b) if ka >= kb else (b, a)
@@ -373,7 +394,7 @@ class Tracker:
             drop.add(id(gone))
             self._log_del(gone, f'merged_into_{keep.id}')
         else:
-          a.merge_cnt.pop(b.id, None)
+          a.merge_t.pop(b.id, None)
     if drop:
       self.tracks = [t for t in self.tracks if id(t) not in drop]
 

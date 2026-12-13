@@ -262,15 +262,25 @@ class PodTracker:
     if not self.ego.ready():
       t_start = t
     # ---------------- end of the cycle
+    # the cycle ends at t: predict every track to t first (the process noise is additive in elapsed time, so this changes nothing when the
+    # last frame is at t, as in the research, and makes a cycle without frames, or one ending after its last frame, age its tracks)
+    if self.ego.ready() and self.t_prev is not None and t > self.t_prev:
+      self.tracker.predict(t, self.ego.motion(self.t_prev, t))
+      self.t_prev = t
     dt_frame = cfg.frame_dt if cfg.frame_dt is not None else (t - self.t_cycle if self.t_cycle is not None else 0.1)
     Tend = self.ego.T(t) if self.ego.ready() else np.eye(3)
     Tei = np.linalg.inv(Tend)
-    views_all = []
+    delivered = {f.cam for f, *_ in done}
+    views_all, views_cyc = [], []
     for cam, (tf, T) in self.last_frame.items():
       if t - tf <= cfg.view_max_age_s:
         c = self.cams[cam]
-        views_all.append(CamView.at_cycle_end(c.K, T, Tei @ self.ego.T(tf), c.plane_h, c.width, c.height, c.ego_mask_row))
+        v = CamView.at_cycle_end(c.K, T, Tei @ self.ego.T(tf), c.plane_h, c.width, c.height, c.ego_mask_row)
+        views_all.append(v)
+        if cam in delivered:
+          views_cyc.append(v)
     self.tracker.fov_fn = make_fov_fn(views_all)
+    self.tracker.fov_cycle_fn = make_fov_fn(views_cyc)
     self.tracker.end_frame(dt_frame, t_start)
     # ---------------- lane + edge state
     L = cfg.lane
@@ -278,9 +288,9 @@ class PodTracker:
       if self.t_lane is not None:
         D = np.linalg.inv(self.ego.T(self.t_lane)) @ Tend
         mv = (float(D[0, 2]), float(D[1, 2]), math.atan2(D[1, 0], D[0, 0]))
-        self.lm.predict(*mv)
+        self.lm.predict(*mv, dt=dt_frame)
         if self.em is not None:
-          self.em.predict(*mv)
+          self.em.predict(*mv, dt=dt_frame)
       self.t_lane = t
     if meas.comma_lanes is not None:
       msg = dict(laneLines=meas.comma_lanes.lane_lines, laneLineProbs=meas.comma_lanes.probs, laneLineStds=meas.comma_lanes.stds)
@@ -301,12 +311,12 @@ class PodTracker:
     if self.em is not None:
       for key, (xs, ys, sg) in edge_meas(DF, self.em, self.lm, st, L).items():
         st['edge_station_updates'] += self.em.update(key, xs, ys, sg)
-    vis = make_vis_fn(views_all, L.r_max, L.band_top)
-    self.lm.end_frame(vis)
+    vis = make_vis_fn(views_cyc, L.r_max, L.band_top)       # the cameras that delivered a frame in this cycle: no ageing from a camera that said nothing
+    self.lm.end_frame(vis, dt_frame)
     if self.em is not None:
-      self.em.end_frame(vis)
+      self.em.end_frame(vis, dt_frame)
     if L.c1:
-      lane_heading_update(self.tracker, self.lm.coarse(), st, L.c1_sig_deg, L.c1_gate_deg, L.c1_max_r)
+      lane_heading_update(self.tracker, self.lm.coarse(), st, L.c1_sig_deg, L.c1_gate_deg, L.c1_max_r, dt_frame)
     # ---------------- outputs
     self.cycle += 1
     self.t_cycle = t
