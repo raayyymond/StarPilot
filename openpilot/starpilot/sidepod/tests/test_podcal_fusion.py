@@ -30,7 +30,8 @@ def test_F1_block_disagreement_of_any_size_is_never_an_event():
   assert set(res) <= {"outlier", "disagree"} and res[0] == "outlier" and res[1] == "disagree"
   assert f.mount_events == before
   est = f.estimate(R_VW)
-  assert est.sources_disagree and est.sigma[2] / D > 20.0                  # sigma = hypot(sigma, |step|): honest, never zero range by itself
+  # R4c L5 (design 7.3, 4.2): each axis carries ITS part of the last step (here a 20 deg pitch step), not the whole angle
+  assert est.sources_disagree and est.sigma[1] / D > 20.0 and est.sigma[2] / D < 5.0 and est.sigma[0] / D < 5.0
   assert est.r_vb is not None
 
 

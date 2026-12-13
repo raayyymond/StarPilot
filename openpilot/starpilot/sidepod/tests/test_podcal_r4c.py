@@ -1,4 +1,6 @@
 """podcal revision 4.2, package R4c: unit tests of the new rules on a synthetic rig (no simulator).  Named after the design's T-xx rows."""
+import math
+
 import numpy as np
 import pytest
 
@@ -194,3 +196,80 @@ def test_TS1d_a_slow_drift_below_the_window_threshold_opens_nothing():
   r.run(8.0)
   r.run(10.0, pod_w=lambda t: np.array([0.0, 0.0, 0.3 * DEG]))
   assert r.cal.disturbance_log == [] and not r.cal.s1_open
+
+
+# ---------------------------------------------------------------------------------------------------- L5: knocks
+from openpilot.starpilot.sidepod.podcal import fusion as fu
+
+R_VW = np.eye(3)
+
+
+def fusion_with_pairs(n_a1=8, n_pairs=6, scatter_deg=0.3, seed=0):
+  f = fu.Fusion()
+  rng = np.random.default_rng(seed)
+  for _ in range(n_a1):
+    f.add_a1(rot.from_euler(*(rng.normal(0, 0.3 * DEG, 3))), R_VW)
+  for _ in range(n_pairs):
+    az, el = rng.normal(0, scatter_deg * DEG, 2)
+    f.add_pair(np.array([np.cos(el) * np.cos(az), np.cos(el) * np.sin(az), np.sin(el)]), 0.0, R_VW)
+  return f
+
+
+def pair_dir(az_deg, el_deg):
+  az, el = az_deg * DEG, el_deg * DEG
+  return np.array([np.cos(el) * np.cos(az), np.cos(el) * np.sin(az), np.sin(el)])
+
+
+def test_TD1_a_pure_yaw_step_of_B_does_not_inflate_the_pitch():
+  f = fusion_with_pairs()
+  s0 = f.estimate(R_VW).sigma / DEG
+  assert f.bp.count >= 3
+  for _ in range(2):                                                       # two pairs 2 deg away in yaw: a ring disagreement
+    f.add_pair(pair_dir(2.0, 0.0), 0.0, R_VW)
+  est = f.estimate(R_VW)
+  assert est.sources_disagree
+  assert est.sigma[1] / DEG < s0[1] + 0.3, (s0, est.sigma / DEG)           # red before: the whole 2 deg went onto the pitch
+  assert est.sigma[2] / DEG > 1.5
+
+
+def test_TD2_a_knock_with_pairs_in_the_ring_keeps_B_pitch_while_the_yaw_is_inflated():
+  f = fusion_with_pairs()
+  s0 = f.estimate(R_VW).sigma / DEG
+  f.apply_tilt(rot.from_euler(0, 0, 1.5 * DEG))                           # a knock of 1.5 deg
+  est = f.estimate(R_VW)
+  assert f.kn_big["a1"] and f.kn_big["b"]
+  assert est.sigma[2] / DEG > 1.4                                          # the yaw is inflated
+  assert est.sigma[1] / DEG < s0[1] + 0.2, (s0, est.sigma / DEG)           # the pitch stays on B's floor (red: A1's pitch)
+  # A1's ring is replaced by two fresh mini-blocks; B's is not yet
+  for _ in range(2):
+    f.add_a1(rot.from_euler(0, 0, 1.5 * DEG), R_VW)
+  assert not f.kn_big["a1"] and f.kn_big["b"]
+  est = f.estimate(R_VW)
+  assert not est.b_active and est.b_pitch                                  # A1 serves the yaw, B the pitch
+
+
+def test_TD3_a_small_applied_tilt_does_not_hand_the_yaw_back_to_a_stale_B():
+  f = fusion_with_pairs()
+  f.apply_tilt(rot.from_euler(0, 0, 1.5 * DEG))
+  for _ in range(2):
+    f.add_a1(rot.from_euler(0, 0, 1.5 * DEG), R_VW)
+  assert not f.kn_big["a1"] and f.kn_big["b"]
+  f.apply_tilt(rot.from_euler(0.3 * DEG, 0, 0))                           # A3 noise: 0.3 deg
+  est = f.estimate(R_VW)
+  assert f.kn_big["b"] and not est.b_active, "the yaw went back to B's stale ring"
+  assert f.knock_effective > 0
+
+
+def test_TD5_a_2_deg_step_in_the_newest_bin_only_is_carried_at_once(calibrated_pod):
+  import copy
+  cal = copy.deepcopy(calibrated_pod)
+  _, g, c, _ = cal.tilt.ref
+  a_mag, c_mag = 9.80665, 9.80665
+  c2 = rot.rot_x(2.0 * DEG) @ c
+  cal.tilt.win = [(g * a_mag, c * c_mag)] * 3 + [(g * a_mag, c2 * c_mag)]
+  cal.apply_tilt_now = False
+  cal.tilt_since = None
+  cal._tilt_step(cal.clock + 1.0)
+  mean_deg = math.degrees(rot.angle(cal.tilt.change()))
+  assert mean_deg < 1.2                                                    # the window mean holds three old bins
+  assert cal.fusion.pending_tilt / DEG > 1.8, cal.fusion.pending_tilt / DEG  # red before: p = the window mean

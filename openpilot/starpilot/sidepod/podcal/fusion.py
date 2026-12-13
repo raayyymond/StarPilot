@@ -140,6 +140,7 @@ class Estimate:
   sigma: np.ndarray = None           # roll, pitch, yaw (rad)
   source: str = "none"               # none | prelim | a1
   b_active: bool = False
+  b_pitch: bool = False              # DPR4B: pitch from B (also while B's yaw is stale after a knock)
   vision_disagrees: bool = False
   yaw_tier: str = ""
   g_active: bool = False             # the gravity roll G is fused in
@@ -166,7 +167,8 @@ class Fusion:
     self.kn_count = {"a1": 0, "b": 0}
     self.knock_fresh = {"a1": [], "b": []}
     self.pending_tilt = 0.0                         # DP4 F4: rad, a tilt change seen by A3 and not applied yet
-    self.s1_phi = 0.0                               # rad: S1 (design 7.3): the pod turned at rest by this much; every sigma carries it while it is set
+    self.a1_step_w, self.bp_step = np.zeros(3), np.zeros(2)     # DPR4B: the last ring step per axis (A1: W rotation vector; B: azimuth, elevation)
+    self.s1_phi = 0.0                              # rad: S1 (design 7.3): the pod turned at rest by this much; every sigma carries it while it is set
 
   # ------------------------------------------------------------------ block input
   @property
@@ -177,7 +179,7 @@ class Fusion:
   @property
   def knock_effective(self):
     """the yaw inflation the published sigma carries: B's while B drives the yaw, else A1's (rad)"""
-    b_stale = self.kn_big["b"] and self.kn["b"] > 0 and self.kn["a1"] == 0 and self.a1.count >= NEED["a1"]
+    b_stale = self.kn_big["b"] and not self.kn_big["a1"] and self.a1.count >= NEED["a1"]
     return self.kn["b"] if (self.bp.count >= NEED["b"] and not b_stale) else self.kn["a1"]
 
   @knock.setter
@@ -218,7 +220,10 @@ class Fusion:
   def add_a1(self, r_wb, r_vw=None):
     """a gyro mini-block (a W-frame rotation).  -> 'ok' | 'outlier' | 'disagree' | 'recentre'.  A fresh A1 heading always stands: it is
     never compared with a stored one (design 7.3)"""
+    c0 = _rot_cen(self.a1.items) if self.a1.count >= self.a1.need else None
     res = self.a1.offer(r_wb, _rot_cen, _rot_dist)
+    if self.a1.disagree > 0 and c0 is not None:             # DPR4B: the step per axis (W rotation vector), turned into V when used
+      self.a1_step_w = rot.to_rotvec(r_wb @ c0.T)
     self._knock_block("a1", res, r_wb, self.a1, _rot_cen, _rot_dist)
     return res
 
@@ -240,7 +245,10 @@ class Fusion:
     ang = lambda v: _angles(r_vb, v[0], 1.0, v[1])
     cen = lambda items: irls_mean([ang(i) for i in items])
     dist = lambda c, v: float(np.linalg.norm(ang(v) - c))
+    c0 = cen(self.bp.items) if self.bp.count >= self.bp.need else None
     res = self.bp.offer((m_b, chi), cen, dist)
+    if self.bp.disagree > 0 and c0 is not None:             # DPR4B: (azimuth, elevation) step, rad
+      self.bp_step = np.abs(ang((m_b, chi)) - c0)
     self._knock_block("b", res, (m_b, chi), self.bp, cen, dist)
     return res
 
@@ -260,11 +268,21 @@ class Fusion:
     for ring in (self.a1, self.a2, self.bp):
       ring.pending, ring.cand, ring.disagree = [], [], 0.0
     ang = rot.angle(q_w)
+    big = ang >= KNOCK_RECENTRE_DEG * D
     for kind in ("a1", "b"):
       if kind == "b" and not self.bp.count:
         continue                                           # no lane pair yet: there is nothing in B's ring that the knock made wrong
+      if self.kn_big[kind] and not big:
+        # DPR4B: a small applied tilt (A3 noise / a bump: 30-40 per 10 min in the simulator) while a knock's ring replacement is open turns
+        # the fresh blocks like the ring; it neither resets their collection nor adds to the open inflation (as built every such tilt
+        # cleared the fresh blocks, so 3 fresh pairs rarely survived, and grew the inflation by hypot)
+        if kind == "a1":
+          self.knock_fresh["a1"] = [q_w @ r for r in self.knock_fresh["a1"]]
+        elif r0 is not None:
+          self.knock_fresh["b"] = [(m @ d, chi) for d, chi in self.knock_fresh["b"]]
+        continue
       self.kn[kind] = math.hypot(self.kn[kind], ang)
-      self.kn_big[kind] = self.kn_big[kind] or ang >= KNOCK_RECENTRE_DEG * D
+      self.kn_big[kind] = self.kn_big[kind] or big
       self.kn_count[kind] = 0
       self.knock_fresh[kind] = []
 
@@ -322,8 +340,10 @@ class Fusion:
     n_b = self.bp.count
     # a knock turned the pod: B's ring still holds the old direction.  Once A1 has re-centred on fresh blocks and B has not, A1 serves the yaw
     # (its ring is the fresher one) until B's own fresh pair blocks agree and replace its ring
-    b_stale = self.kn_big["b"] and self.kn["b"] > 0 and self.kn["a1"] == 0 and self.a1.count >= NEED["a1"]
-    full = n_b >= NEED["b"] and not b_stale
+    # [4.2] A1 keeps the yaw through later SMALL tilts: B is stale while its own replacement is open and A1's is not (was: while kn["a1"] == 0,
+    # which the next small tilt ended)
+    b_stale = self.kn_big["b"] and not self.kn_big["a1"] and self.a1.count >= NEED["a1"]
+    full = n_b >= NEED["b"]
     if full:
       a = np.array([_angles(r_vb, d, 1.0, chi) for d, chi in self.bp.items])
       az, el = irls_mean(a)
@@ -332,12 +352,17 @@ class Fusion:
       if far > VISION_DISAGREE_DEG:
         est.vision_disagrees = True
       else:
-        r_vb = rot.rot_y(el) @ rot.rot_z(-az) @ r_vb
         s = max(SCATTER_MIN["b"], math.degrees(1.48 * float(np.median(scat))))   # deg: scatter of the pair blocks, never below 0.3 deg
         est.b_scatter_deg = s
         k = s / math.sqrt(n_b)
-        pitch, yaw = math.hypot(FLOOR["pitch_b"], k), math.hypot(FLOOR["yaw_b"], k)
-        est.b_active, est.yaw_tier = True, "b"
+        if b_stale:                                       # DPR4B: the applied tilt turned B's ring correctly; only its YAW is stale
+          r_vb = rot.rot_y(el) @ r_vb                       # pitch from B, yaw stays A1's (the fresher ring)
+          pitch = math.hypot(FLOOR["pitch_b"], k)
+        else:
+          r_vb = rot.rot_y(el) @ rot.rot_z(-az) @ r_vb
+          pitch, yaw = math.hypot(FLOOR["pitch_b"], k), math.hypot(FLOOR["yaw_b"], k)
+          est.b_active, est.yaw_tier = True, "b"
+        est.b_pitch = True
     if g_b is not None and src == "a1":
       gv = r_vb @ np.asarray(g_b, float)
       beta = math.atan2(gv[1], gv[2])                       # roll still to be applied for the pod's gravity to read straight up in V
@@ -351,15 +376,21 @@ class Fusion:
         roll = math.hypot(FLOOR["roll_fused"], scatter)                          # 1.0 deg floor once G is in
       est.g_active = True
     # ---- ring disagreement of the sources used here, and the applied-tilt inflation
+    # DPR4B: the step of a disagreeing ring inflates each axis by ITS part of the step (design 7.3: "the axes that source observes"), not
+    # every axis by the whole angle: a knock's yaw step must not inflate pitch, which dominates the fore-aft budget
     if a1_ok and self.a1.disagree > 0:
-      st = self.a1.disagree / D
-      roll = math.hypot(roll, st)
+      sv = np.abs(r_vw @ self.a1_step_w) / D                # roll, pitch, yaw parts in V, deg
+      roll = math.hypot(roll, sv[0])
       est.sources_disagree = True
+      if not est.b_pitch:
+        pitch = math.hypot(pitch, sv[1])
       if not est.b_active:
-        pitch, yaw = math.hypot(pitch, st), math.hypot(yaw, st)
-    if est.b_active and self.bp.disagree > 0:
-      st = self.bp.disagree / D
-      pitch, yaw = math.hypot(pitch, st), math.hypot(yaw, st)
+        yaw = math.hypot(yaw, sv[2])
+    if (est.b_active or est.b_pitch) and self.bp.disagree > 0:
+      st_az, st_el = self.bp_step / D
+      pitch = math.hypot(pitch, st_el)
+      if est.b_active:
+        yaw = math.hypot(yaw, st_az)
       est.sources_disagree = True
     if src == "prelim" and self.a2.disagree > 0:
       yaw = math.hypot(yaw, self.a2.disagree / D)

@@ -655,9 +655,12 @@ class PodCalibrator:
     if self.tilt_since is None:
       self.tilt_since, self.tilt_max = t, 0.0
     self.tilt_max = max(self.tilt_max, ang)
-    if not self.apply_tilt_now and self.fusion.pending_tilt != ang * D:      # DP4 F4: seen, not yet applied: sigma carries it now
-      self.fusion.pending_tilt = ang * D
-      self.est_dirty = True
+    if not self.apply_tilt_now:                          # DP4 F4: seen, not yet applied: sigma carries it now
+      qn = self.tilt.change_newest()                      # [4.2] p = max(2 s window mean, the change of the NEWEST 0.5 s bin)
+      p = max(ang, math.degrees(rot.angle(qn)) if qn is not None else 0.0) * D
+      if self.fusion.pending_tilt != p:
+        self.fusion.pending_tilt = p
+        self.est_dirty = True
     if t - self.tilt_since < (0.0 if self.apply_tilt_now else TILT_HOLD_S):
       return
     if ang > TILT_MOVED_DEG and t - self.tilt_big_since < TILT_HOLD_S:

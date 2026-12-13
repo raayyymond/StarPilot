@@ -432,6 +432,15 @@ class TiltTracker:
     g, c = self.means()
     return rot.min_rotation(r_ref @ g, rot.unit(c - e_ref))
 
+  def change_newest(self):
+    """[4.2] the change read from the NEWEST 0.5 s bin alone (noise 0.2 deg): while a fresh change is seen the 2 s mean still holds old bins,
+    the newest bin shows nearly the whole step.  -> Q (3x3 in W) or None"""
+    if self.ref is None or not self.have_window:
+      return None
+    r_ref, _, _, e_ref = self.ref
+    g, c = rot.unit(self.win[-1][0]), rot.unit(self.win[-1][1])
+    return rot.min_rotation(r_ref @ g, rot.unit(c - e_ref))
+
   def rebase(self, r_wb):
     """after a change was applied or the estimate was reset: the new state is the reference"""
     self.ref = None
