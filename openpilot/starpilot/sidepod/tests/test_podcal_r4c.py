@@ -273,3 +273,22 @@ def test_TD5_a_2_deg_step_in_the_newest_bin_only_is_carried_at_once(calibrated_p
   mean_deg = math.degrees(rot.angle(cal.tilt.change()))
   assert mean_deg < 1.2                                                    # the window mean holds three old bins
   assert cal.fusion.pending_tilt / DEG > 1.8, cal.fusion.pending_tilt / DEG  # red before: p = the window mean
+
+
+# ---------------------------------------------------------------------------------------------------- the table of 7.3 (what the range IS after a knock)
+from openpilot.starpilot.sidepod.podcal import budget
+
+KNOCK_TABLE = (                                 # (roll, pitch, yaw before in deg; expected ranges for k = 0.7 / 1.5 / 2.0 / 2.5 / 3.0)
+  ("B and G", (1.0, 0.5, 0.6), (8.0, 8.0, 8.0, 8.0, 8.0)),
+  ("B, no G yet", (1.5, 0.5, 0.6), (8.0, 8.0, 8.0, 8.0, 8.0)),
+  ("A1 mature, no pairs", (1.5, 0.9, 1.0), (7.0, 7.0, 7.0, 7.0, 6.5)),
+  ("A1 with 2-5 blocks", (1.5, 1.15, 1.22), (6.5, 6.5, 6.5, 6.5, 6.0)),
+)
+
+
+@pytest.mark.parametrize("name,before,expected", KNOCK_TABLE, ids=[r[0] for r in KNOCK_TABLE])
+def test_the_range_after_a_knock_is_the_table_of_7_3(name, before, expected):
+  roll, pitch, yaw = before
+  for k, want in zip((0.7, 1.5, 2.0, 2.5, 3.0), expected):
+    sig = dict(roll=roll * DEG, pitch=pitch * DEG, yaw=math.hypot(yaw, k) * DEG, height=0.10, x=0.30, y=0.06)
+    assert budget.trusted_range(sig) == want, (name, k, budget.trusted_range(sig))
