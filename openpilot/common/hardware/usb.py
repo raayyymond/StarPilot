@@ -1,6 +1,8 @@
 import os
 from pathlib import Path
 
+from openpilot.common import pod_isolation  # SIDEPOD
+
 CHESTNUT_FW_VERSION = "8516b768"
 CHESTNUT_USB_IDS = ((0xADD1, 0x0001), (0x3801, 0x0001))
 CHESTNUT_ROM_USB_IDS = ((0x174C, 0x2464), (0x174C, 0x2463))
@@ -71,6 +73,8 @@ def get_usb_state() -> list[dict]:
   for device in usb_devices():
     vendor_id = read_int(device / "idVendor", 16)
     product_id = read_int(device / "idProduct", 16)
+    if pod_isolation.is_pod_usb(vendor_id, product_id, read(device / "manufacturer") or "", read(device / "product") or ""):
+      continue  # SIDEPOD: a pod is not reported (deviceState goes to rlog / qlog)
     ctrl = controller(device)
     devices.append({
       "busnum": read_int(device / "busnum"),
