@@ -337,3 +337,24 @@ def test_level_info_and_above_by_default_debug_when_asked(tmp_path, monkeypatch)
     sw.close()
   text = (tmp_path / "log" / "podlog.txt").read_text()
   assert "dbg1" not in text and "inf1" in text and "wrn1" in text and "err1" in text and "dbg2" in text
+
+
+def test_dir_names_a_segment_directory_only_once_it_exists(tmp_path, monkeypatch):
+  """The pod log's `dir` is read by another thread (test_upload_isolation writes pod_lf.hevc into it): it must never name a directory that is
+  not created yet. It used to be assigned before os.makedirs, and a writer that read it in that window got FileNotFoundError."""
+  stock, pod = tmp_path / "realdata", tmp_path / "podlog"
+  (stock / "r--0").mkdir(parents=True)
+  podlog = PodLog(str(pod), str(stock), STOCK_SERVICES, lambda: "r")
+  named_missing = []
+  real_makedirs = os.makedirs
+
+  def spy(path, *a, **k):
+    if podlog.dir and not os.path.isdir(podlog.dir):
+      named_missing.append(podlog.dir)
+    return real_makedirs(path, *a, **k)
+  monkeypatch.setattr(podlogd.os, "makedirs", spy)
+  podlog.follow()
+  monkeypatch.undo()
+  assert podlog.dir == str(pod / "r--0") and os.path.isdir(podlog.dir) and log_files(podlog.dir)
+  assert not named_missing, f"dir named {named_missing} before it existed"
+  podlog.close()

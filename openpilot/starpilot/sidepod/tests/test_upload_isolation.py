@@ -157,8 +157,9 @@ class TestUploadIsolation(OpenpilotTestCase):
         for name in POD_SERVICES:
           pm.send(name, pod_message(name, n))
           sent += 1
-        if podlog.dir:                                              # the part podlinkd plays: video bytes into the pod tree
-          with open(os.path.join(podlog.dir, "pod_lf.hevc"), "ab") as f:
+        seg_dir = podlog.dir                                        # read once: the pump thread changes it (a second read can be "")
+        if seg_dir:                                                 # the part podlinkd plays: video bytes into the pod tree
+          with open(os.path.join(seg_dir, "pod_lf.hevc"), "ab") as f:
             f.write(b"\x00\x00\x00\x01" + SERIAL + TOKEN * 20)
         for _, state in streams:
           assert pm.wait_for_readers_to_update(state, timeout=5, dt=0.001)

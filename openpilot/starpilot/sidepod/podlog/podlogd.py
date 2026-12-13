@@ -176,14 +176,15 @@ class PodLog:
     self.file, self.dir = None, ""
 
   def _open_dir(self, name: str, route: str, segment: int):
-    self.dir = os.path.join(self.root, name)
-    os.makedirs(self.dir, exist_ok=True)
+    path = os.path.join(self.root, name)       # self.dir names the directory only once it exists with its files (another thread reads it)
+    os.makedirs(path, exist_ok=True)
     meta = {"route": route, "segment": segment, "monoNs": time.monotonic_ns(), "wallNs": time.time_ns(), "version": 1}
-    with open(os.path.join(self.dir, META_NAME), "w") as f:
+    with open(os.path.join(path, META_NAME), "w") as f:
       json.dump(meta, f)
     import zstandard as zstd
     self.cctx = zstd.ZstdCompressor(level=3)
-    self.file = open(os.path.join(self.dir, next_log_name(self.dir)), "xb")    # a new file per start: a damaged tail is never appended to
+    self.file = open(os.path.join(path, next_log_name(path)), "xb")    # a new file per start: a damaged tail is never appended to
+    self.dir = path
 
   def _open_segment(self, route: str, segment: int):
     self._close_segment()
