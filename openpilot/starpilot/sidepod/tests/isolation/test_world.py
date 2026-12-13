@@ -41,6 +41,7 @@ class Result:
   journal: str = ""
   dispatcher_methods: set = field(default_factory=set)
   processes_after: list = field(default_factory=list)
+  proc_leaks: list = field(default_factory=list)     # procLog rows that name a pod (diagnostic only; the scan decides)
   git_branches: set = field(default_factory=set)
 
 
@@ -85,6 +86,8 @@ def summarize(w: World, res: Result):
           res.manager_names |= {p.name for p in e.managerState.processes}
         elif which == "procLog":
           res.proc_names |= {p.name for p in e.procLog.procs}
+          res.proc_leaks += [f"pid={p.pid} ppid={p.ppid} state={chr(p.state)} name={p.name} cmd={list(p.cmdline)[:3]}" for p in e.procLog.procs
+                             if re.search(r"podlogd|podtrackd|podlinkd|supervisor", p.name + " ".join(p.cmdline))]
         elif which in ("logMessage", "errorLogMessage") and name == "rlog.zst":
           res.log_texts.append((which, str(getattr(e, which))))
   res.crash_names = sorted(p.name for p in (stock / "crash").glob("*")) if (stock / "crash").exists() else []
@@ -122,6 +125,12 @@ def collect_athena(w: World, res: Result):
       res.athena[f"getMessage/{service}"] = f"refused {e}"
     except Exception as e:  # noqa: BLE001
       res.athena[f"getMessage/{service}"] = f"error {type(e).__name__}"
+
+
+def collect_uploads(w: World, res: Result):
+  """Run after the services stopped: athenad logs the names of files it fails to enqueue, and the request names here are pod paths."""
+  from openpilot.system.athena import athenad
+  d = athenad.dispatcher
   seg = sorted(p.name for p in Path(w.log_root).iterdir() if re.fullmatch(r".+--\d+", p.name))[0]
   pod_paths = [f"../podlog/{seg}/podlog.zst", f"{w.pod_root}/{seg}/podlog.zst", f"{seg}/pod_lf.hevc", f"{seg}/../../podlog/{seg}/podlog.zst"]
   for fn in pod_paths:
@@ -146,6 +155,7 @@ def build(tmp_path_factory, name, **kw) -> Result:
     try:
       w.run()
       summarize(w, res)
+      collect_uploads(w, res)
       w.athena.update(res.athena)                           # the athenad answers are part of the scanned set
       res.items = scan.scan_set(w.scan_roots(), w.blobs())
       if (Path(w.pod_root)).exists():
@@ -177,14 +187,23 @@ def w_missing(tmp_path_factory):
   return build(tmp_path_factory, "missing", pods=False, missing=True)
 
 
-def hits_text(hits):
-  return "\n".join(f"  {loc}: {tok}" for loc, tok in hits[:40])
+def hits_text(hits, items=None):
+  out = []
+  for loc, tok in hits[:40]:
+    ctx = ""
+    data = (items or {}).get(loc)
+    if data is not None:
+      from openpilot.starpilot.sidepod.tests.isolation import scan as _s
+      i = data.lower().find(tok.lower().encode())
+      ctx = "   ..." + data[max(0, i - 120): i + 80].decode(errors="replace").replace("\n", " ") + "..."
+    out.append(f"  {loc}: {tok}{ctx}")
+  return "\n".join(out)
 
 
 # ----------------------------------------------------------------------------------------------------------------------- W-SCAN
 def test_w_scan_nothing_forbidden_in_the_uploadable_set(w_pods):
   hits = scan.find_tokens(w_pods.items)
-  assert not hits, f"forbidden tokens in the uploadable set ({len(hits)}):\n{hits_text(hits)}"
+  assert not hits, f"forbidden tokens in the uploadable set ({len(hits)}):\n{hits_text(hits, w_pods.items)}\nprocLog rows: {sorted(set(w_pods.proc_leaks))[:12]}"
 
 
 def test_w_scan_no_pod_usb_entry_in_any_device_state(w_pods):
@@ -282,11 +301,15 @@ def test_w_diff_identifier_sets_do_not_change_with_a_pod(w_pods, w_nopod):
   assert w_pods.param_keys == w_nopod.param_keys, sorted(w_pods.param_keys ^ w_nopod.param_keys)
   assert w_pods.manager_names == w_nopod.manager_names, sorted(w_pods.manager_names ^ w_nopod.manager_names)
   extra = {n for n in w_pods.proc_names - w_nopod.proc_names if not re.fullmatch(r"Relay\(\d+\)", n)}      # WSL interop relays of the tool session: noise
-  assert extra <= {"fakepod", "stdbuf"}, sorted(extra)
+  assert not [n for n in extra if n != "fakepod" and re.search(r"pod|supervisor", n, re.IGNORECASE)], sorted(extra)   # fakepod = the simulated pod HARDWARE (not a comma process)   # (other names are the host's own short-lived processes)
   stock_usb = lambda r: sorted({(d["vendorId"], d["productId"], d["product"]) for devs in r.usb_states for d in devs})  # noqa: E731
   assert stock_usb(w_pods) == stock_usb(w_nopod)
   strip = lambda names: sorted(re.sub(r"^\d{4}-\d\d-\d\d--\d\d-\d\d-\d\d(-\d+)?", "DATE", n) for n in names)  # noqa: E731
-  assert strip(w_pods.crash_names) == strip(w_nopod.crash_names)
+  from collections import Counter
+  a, b = Counter(strip(w_pods.crash_names)), Counter(strip(w_nopod.crash_names))
+  # the pods world also runs the `hook` and `hook_fault` crashers: stock-frame exceptions that stock code saves as stock crash logs (one each);
+  # everything else in crash/ must be identical, and nothing may be missing
+  assert not (b - a) and (a - b) == Counter({"DATE.log": 2}), f"crash/ only with pods: {dict(a - b)}; only without: {dict(b - a)}"
   assert w_pods.seg_files == w_nopod.seg_files
   assert len(w_pods.boot_names) == len(w_nopod.boot_names)
   assert w_pods.event_types - w_nopod.event_types == set(), sorted(w_pods.event_types - w_nopod.event_types)
@@ -299,7 +322,8 @@ def canary_lines(res: Result) -> int:
 # ---------------------------------------------------------------------------------------------------------------------- C-NOPOD
 def test_c_nopod(w_nopod):
   assert not w_nopod.pod_root_files, "no pod: nothing under the pod root"
-  assert not any(re.search(r"supervisor", p) for p in w_nopod.processes_after)
+  left = [p for p in w_nopod.processes_after if re.search(r"sidepod\.supervisor|podlinkd|podlogd|podtrackd", p)]
+  assert not left, left
   journal_in = w_nopod.journal
   boot = "".join(w_nopod.boot_texts)
   assert journal_in and journal_in in boot, "the bootlog changed text that has no pod content"

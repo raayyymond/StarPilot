@@ -59,7 +59,12 @@ def pid_is_pod(pid: int, name: str = "") -> bool:
   error: True (privacy first; the process is gone anyway, one row is lost)."""
   try:
     with open(f"/proc/{int(pid)}/environ", "rb") as f:
-      return f"{POD_ENV}=1".encode() in f.read().split(b"\0")
+      env = f.read()
+    if not env:   # empty: a zombie (its row was read while it lived), a process inside exec, or a kernel thread. Only kernel threads are stock.
+      with open(f"/proc/{int(pid)}/stat", "rb") as f:
+        rest = f.read().rpartition(b")")[2].split()
+      return not (int(pid) == 2 or rest[1] == b"2")      # ppid 2 = kthreadd
+    return f"{POD_ENV}=1".encode() in env.split(b"\0")
   except PermissionError:
     return False
   except Exception:

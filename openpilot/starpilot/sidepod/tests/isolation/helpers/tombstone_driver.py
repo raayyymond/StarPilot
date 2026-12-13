@@ -1,6 +1,6 @@
 """World helper: the REAL `tombstoned.main` with reporting enabled and the apport directory in the sandbox.
 
-usage: tombstone_driver.py <apport dir> <ticks> <sdk record file>. The loop sleeps 0.2 s per tick instead of 5 s and leaves after <ticks> ticks.
+usage: tombstone_driver.py <apport dir> <ticks> <sdk record file> <ready file> (touched after the first scan: reports written later are seen as new). The loop sleeps 0.2 s per tick instead of 5 s and leaves after <ticks> ticks.
 """
 import sys
 import time
@@ -17,6 +17,8 @@ def main():
   left = [ticks]
 
   def tick(_):
+    if len(sys.argv) > 4:
+      open(sys.argv[4], "a").close()
     left[0] -= 1
     if left[0] <= 0:
       raise SystemExit(0)

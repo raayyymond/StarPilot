@@ -182,7 +182,12 @@ class TestUploadIsolation(OpenpilotTestCase):
     pod_root = Path(pod_log_root())
     assert pod_root.parent == Path(stock.rstrip("/")).parent and not str(pod_root).startswith(stock.rstrip("/") + "/")
     stock_names = {d.name for d in Path(stock).iterdir() if SEGMENT_RE.fullmatch(d.name)}
-    pod_dirs = {d.name: d for d in pod_root.iterdir() if SEGMENT_RE.fullmatch(d.name)}
+    all_dirs = {d.name: d for d in pod_root.iterdir() if SEGMENT_RE.fullmatch(d.name)}
+    pod_dirs = {n: d for n, d in all_dirs.items() if not n.startswith("offroad_")}
+    for name, d in all_dirs.items():                              # P5: link / calibration state while offroad lives in offroad_<UTC>--<n>, nothing else does
+      if name.startswith("offroad_"):
+        off_events, off_damaged = read_podlog_dir(str(d))
+        assert off_damaged == 0 and {e.which() for e in off_events} <= {"podLinkState", "podCalibration"}, name
     assert len(pod_dirs) >= 3 and set(pod_dirs) <= stock_names
     seen, total = set(), 0
     for name, d in pod_dirs.items():

@@ -33,11 +33,28 @@ def table(root: str | None = None):
   link = ["./podlinkd", "--log-root", root]
   if os.environ.get(LINK_TRANSPORT_ENV):
     link += ["--transport", os.environ[LINK_TRANSPORT_ENV]]
-  return [
-    NativeProcess("podlinkd", "openpilot/starpilot/sidepod/podlinkd", link, sidepod_enabled),
-    PythonProcess("podlogd", "openpilot.starpilot.sidepod.podlog.podlogd", sidepod_enabled),
-    PythonProcess("podtrackd", "openpilot.starpilot.sidepod.entry_podtrackd", sidepod_tracking, restart_on_exit=True),
-  ]
+  python = [PythonProcess("podlogd", "openpilot.starpilot.sidepod.podlog.podlogd", sidepod_enabled),
+            PythonProcess("podtrackd", "openpilot.starpilot.sidepod.entry_podtrackd", sidepod_tracking, restart_on_exit=True)]
+  for p in python:
+    p.launcher = pod_launcher
+  return [NativeProcess("podlinkd", "openpilot/starpilot/sidepod/podlinkd", link, sidepod_enabled), *python]
+
+
+def pod_launcher(proc: str, name: str) -> None:
+  """The stock launcher without `setproctitle` (a longer title overwrites the memory /proc/<pid>/environ reads, and the marker with it), logging
+  to the pod socket and storing a crash in the pod crash store instead of the SDK."""
+  import importlib
+
+  from openpilot.starpilot.sidepod.podlog.log import podlog
+  try:
+    mod = importlib.import_module(proc)
+    mod.main()
+  except KeyboardInterrupt:
+    podlog.warning(f"child {proc} got SIGINT")
+  except Exception as e:
+    podlog.exception("crash")
+    pod_isolation.take_exception(e)
+    raise
 
 
 def reap_orphans() -> int:

@@ -10,6 +10,7 @@ pod service no daemon publishes. Stock side: STOCKCANARY_* in every stock channe
 import json
 import os
 import signal
+import shutil
 import subprocess
 import sys
 import time
@@ -104,15 +105,24 @@ class World:
     return False
 
   def popen(self, argv, *, env=None, out=None, **kw) -> subprocess.Popen:
-    e = {k: v for k, v in {**os.environ, **(env or {})}.items() if k != "PYTEST_CURRENT_TEST"}      # the manager logs its environment: no test path in it
+    e = {k: v for k, v in {**os.environ, **(env or {})}.items() if k not in ("PYTEST_CURRENT_TEST", "FAST_CWD")}      # the manager logs its environment: no test path in it
     f = open(out, "wb") if out else subprocess.DEVNULL
     kw.setdefault("cwd", BASEDIR)
+    e["PWD"] = str(kw["cwd"])                 # the shell that started pytest may stand inside the tests folder (the pod package): children get the stock folder
+    e.pop("OLDPWD", None)
     p = subprocess.Popen(argv, env=e, stdout=f, stderr=subprocess.STDOUT, **kw)
     self.procs.append(p)
     return p
 
   def helper(self, name, *args, env=None, out=None):
-    return self.popen([sys.executable, str(HELPERS / name), *args], env=env, out=out or (self.tmp / f"{name}.out"))
+    return self.popen([sys.executable, str(self.helpers_dir() / name), *args], env=env, out=out or (self.tmp / f"{name}.out"))
+
+  def helpers_dir(self) -> Path:
+    """Helpers run from a stock-looking path: their log lines carry their file name, and the tests dir is inside the pod package."""
+    hd = self.tmp / "helpers"
+    if not hd.exists():
+      shutil.copytree(HELPERS, hd, ignore=shutil.ignore_patterns("__pycache__"))
+    return hd
 
   def stop_all(self):
     for p in reversed(self.procs):
@@ -182,13 +192,13 @@ class World:
     started, stop = self.tmp / "started", self.tmp / "stop"
     started.write_text("1")
     self.helper("devicestate_pub.py", str(self.tmp / "sysfs"), str(started), str(stop))
-    manager = self.popen([sys.executable, str(HELPERS / "manager_driver.py")], env=env, out=self.tmp / "terminal.out")
+    manager = self.popen([sys.executable, str(self.helpers_dir() / "manager_driver.py")], env=env, out=self.tmp / "terminal.out")
     (self.tmp / "loggerd_cwd").mkdir(exist_ok=True)
     self.popen([str(self.bins["loggerd"])], env={"MANAGER_DAEMON": "loggerd"}, out=self.tmp / "loggerd.out", cwd=self.tmp / "loggerd_cwd")  # cached host copy
     self.wait("loggerd route", lambda: Params().get("CurrentRoute"), 120)
     self.wait("swaglog socket", lambda: os.path.exists(Paths.swaglog_ipc()), 30)
-    self.helper("tombstone_driver.py", str(self.tmp / "apport"), '100000', str(self.tmp / "sdk_tombstone.jsonl"))
-    time.sleep(2.0)                                       # tombstoned clears the apport folder at start and ignores what was there before
+    self.helper("tombstone_driver.py", str(self.tmp / "apport"), '100000', str(self.tmp / "sdk_tombstone.jsonl"), str(self.tmp / "tombstone_ready"))
+    self.wait("tombstoned started", lambda: (self.tmp / "tombstone_ready").exists(), 120)    # it clears the apport folder at start and ignores what was there
     self.write_apport()
     stim = ["--stock"] + (["--pods"] if self.pods else []) + (["--words"] if self.words else [])
     self.helper("stimulus.py", str(self.duration), *stim)
@@ -230,8 +240,8 @@ class World:
     if self.pods:
       jobs += [("pod", {"SIDEPOD_PROC": "1"}), ("hook", {}), ("hook_fault", {})]
     for kind, extra in jobs:
-      r = subprocess.run([sys.executable, str(HELPERS / "crashers.py"), kind, str(self.tmp / f"sdk_{kind}.jsonl")], env={**os.environ, **extra},
-                         cwd=BASEDIR, capture_output=True, text=True, timeout=120)
+      r = subprocess.run([sys.executable, str(self.helpers_dir() / "crashers.py"), kind, str(self.tmp / f"sdk_{kind}.jsonl")], env={**os.environ, **extra, "PWD": str(BASEDIR)}, cwd=BASEDIR,
+                         capture_output=True, text=True, timeout=120)
       self.sdk_records[f"crasher_{kind}_exit"] = f"{r.returncode}\n{r.stdout}\n{r.stderr}"
 
   def _bootlog(self):
@@ -274,8 +284,8 @@ class World:
 
   def blobs(self) -> dict[str, bytes]:
     from openpilot.starpilot.sidepod.tests.isolation.scan import to_blob
-    out = {"terminal": self.terminal, "launch_log": Path("/tmp/launch_log").read_bytes() if Path("/tmp/launch_log").exists() else b"",
-           "sdk": to_blob(self.sdk_records)}
+    # /tmp/launch_log is the INPUT of bootlog (the manager's terminal plus corpus text); what is uploaded is its scrubbed copy in log_root/boot/
+    out = {"terminal": self.terminal, "sdk": to_blob(self.sdk_records)}
     # an answer that echoes the path the request itself named (athenad's "failed": [fn]) tells the requester nothing new
     out.update({f"athena/{k}": to_blob(v).replace(k[len("upload/"):].encode(), b"<requested path>") if k.startswith("upload/") else to_blob(v)
                 for k, v in self.athena.items()})
