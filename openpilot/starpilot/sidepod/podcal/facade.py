@@ -53,6 +53,8 @@ LANE_WHY_S = 5.0
 CLOCK_AHEAD_S, CLOCK_BACK_S = 2.0, 5.0
 MAX_SPEED, MAX_STEER_DEG = 100.0, 2000.0         # m/s, deg: beyond this a carState value is garbage
 MAX_ACCEL, MAX_GYRO = 200.0, 35.0                # m/s^2, rad/s
+RATE_MAX_AGE_S = 0.2                             # a `deviceMotion` rate older than this is not used (design 3.0)
+BIAS_AFTER_REST_S, BIAS_MIN_BINS, BIAS_BINS = 1.0, 20, 200   # gyro bias: per-axis MEDIAN of the rest bins of the last 20 s, from 1 s after the rest began, valid from 2 s
 ROLE_MISMATCH_FRAMES, ROLE_OK_FRAMES, APPLIED_WAIT_S = 100, 40, 10.0
 G_MIN_SPEED = 6.7                                # m/s: the gravity roll only above this (design 3.4)
 
@@ -113,6 +115,10 @@ class PodCalibrator:
     self.v_hist = deque(maxlen=80)
     self.blinker_t = -1e9
     self.yaw_rate, self.pitch_rates = 0.0, deque(maxlen=20)
+    self.pitch_rate_2s = 0.0                        # the 2 s mean pitch rate the lane gate uses (bias-free)
+    self.dm = deque(maxlen=40)                      # (t, w_device) of `deviceMotion.angularVelocityDevice` while valid, 20 Hz
+    self.rest_since = None
+    self.bias_c, self.bias_p = deque(maxlen=BIAS_BINS), deque(maxlen=BIAS_BINS)      # rest bins of the comma gyro (device frame) and of the pod gyro (B)
     self.comma_lane = None                        # (t, y_left, p_left, y_right, p_right, chi)
     self.last_pod_imu_t = None
     self.fresh_blocks, self.lines_seen_since_link = 0, False
@@ -124,6 +130,7 @@ class PodCalibrator:
     self.tilt_since, self.tilt_max, self.tilt_big_since = None, 0.0, None
     self.range_side = None
     self.handling = deque(maxlen=40)                # (t, excess rotation of the pod over the comma, rad) per 0.1 s bin at standstill
+    self.rest_bins = 0                              # consecutive 0.5 s heading bins with the car at rest (M1 reads its window only from rest)
     self.link_pending, self.prev_side, self.prev_side_event = False, None, False
     self.apply_tilt_now = False
     self.comma_moved = False
@@ -316,6 +323,31 @@ class PodCalibrator:
     self.al.feed_comma(t, accel_sensord, gyro_sensord)
     self._drain(t)
 
+  def feed_comma_rate(self, t, w_device, valid):
+    """`deviceMotion.angularVelocityDevice` (rad/s, device frame) at 20 Hz, bias-free: the lane frame gates use it while it is valid and younger
+    than 0.2 s; otherwise the comma gyro minus the bias learned at rest (design 3.0, 3.3)"""
+    try:
+      w = np.asarray(w_device, float)
+    except (TypeError, ValueError):
+      w = np.full(1, np.nan)
+    if w.shape != (3,) or not _finite(t) or not np.isfinite(w).all():
+      self._count("garbage")
+      return
+    if float(np.linalg.norm(w)) > MAX_GYRO:
+      self._count("absurd")
+      return
+    if not self._accept(t):
+      return
+    if not valid:
+      self.dm.clear()
+      return
+    if self.dm and t < self.dm[-1][0]:
+      self.dm.clear()
+    self.dm.append((t, w))
+
+  def _rest_bias(self, store):
+    return np.median(np.array(store), axis=0) if len(store) >= BIAS_MIN_BINS else np.zeros(3)
+
   def feed_pod_imu(self, t, accel, gyro):
     if not self._imu_ok(t, accel, gyro):
       return
@@ -346,9 +378,26 @@ class PodCalibrator:
       self._on_bin(b)
 
   def _on_bin(self, b):
-    gv = self.r_vw @ b.g_w
-    self.yaw_rate = float(gv[2])
-    self.pitch_rates.append(float(gv[1]))
+    at_rest = self.standstill and self.v < MOVING_SPEED
+    if not at_rest:
+      self.rest_since = None
+    else:
+      if self.rest_since is None:
+        self.rest_since = b.t
+      if b.t - self.rest_since >= BIAS_AFTER_REST_S and float(np.linalg.norm(b.g_w)) < QUIET_RATE:      # the stop jerk of the first second is left out
+        self.bias_c.append(np.array(b.g_w, float))
+        if self.connected:
+          self.bias_p.append(np.array(b.g_b, float))
+    if self.dm and b.t - self.dm[-1][0] <= RATE_MAX_AGE_S:        # lane gates: the bias-free rate of the comma (design 3.0)
+      gv = self.r_vw @ self.dm[-1][1]
+      self.yaw_rate = float(gv[2])
+      recent = [(self.r_vw @ w)[1] for tt, w in self.dm if b.t - 2.0 <= tt <= b.t + 0.05]
+      self.pitch_rate_2s = float(np.mean(recent)) if recent else float((self.r_vw @ self.dm[-1][1])[1])
+    else:                                                          # fallback: the raw gyro minus the bias learned at rest
+      gv = self.r_vw @ (b.g_w - self._rest_bias(self.bias_c))
+      self.yaw_rate = float(gv[2])
+      self.pitch_rates.append(float(gv[1]))
+      self.pitch_rate_2s = float(np.mean(self.pitch_rates))
     self._handling(b)
     if self.v > A1_MIN_SPEED and self.connected and self.lever_enabled:   # DP4: form 2 on 0.1 s bins, from the link-up
       self.lever.add_bin(b.t, b.g_w, b.a_b, b.a_w)
@@ -429,6 +478,7 @@ class PodCalibrator:
     if self.connected and self.v > G_MIN_SPEED and steady:
       self.gravity_roll.add_bin(hb.a_b, self.v * 0.5)      # steady straight driving only, never at a standstill
     at_rest = self.connected and (self.standstill or self.v < MOVING_SPEED)
+    self.rest_bins = self.rest_bins + 1 if at_rest else 0
     if at_rest and float(np.linalg.norm(hb.w_w)) < QUIET_RATE and float(np.linalg.norm(hb.dw_w)) < 0.3:
       self.rest.append((hb.a_b, hb.a_w))
       self.rest_t = t
@@ -514,13 +564,18 @@ class PodCalibrator:
     if q is None:
       return
     ang = math.degrees(rot.angle(q))
-    if self.link_pending:                              # the first gravity reading after a counted link-up: M1 above 1.5 deg, else nothing is carried over
-      self.link_pending = False
-      if ang > LINK_TILT_MOVED_DEG:
-        self.tilt_log_max = max(self.tilt_log_max, ang)
-        self._moved(t, "M1tilt")
-      else:
+    if self.link_pending:                              # M1 (design 7.3, 4.2): the gravity change at REST after a counted link-up, above 1.5 deg
+      if self.rest_bins >= TiltTracker.WINDOW:         # the window was taken with the car at rest (noise 0.1 deg; driving reads up to 1.78 deg with no change)
+        self.link_pending = False
+        if ang > LINK_TILT_MOVED_DEG:
+          self.tilt_log_max = max(self.tilt_log_max, ang)
+          self._moved(t, "M1tilt")
+        else:
+          self.tilt.ref = None
+      elif self.fusion.a1.count >= NEED["a1"]:         # the car did not stand before A1 was fresh: M1 is skipped for this link-up, no event
+        self.link_pending = False
         self.tilt.ref = None
+        self._count("m1Skipped")
       return
     self.tilt_log_max = max(self.tilt_log_max, ang)         # published as tiltMaxDeg: must stay under 1.8 deg on every real drive
     if ang > TILT_MOVED_DEG:                            # M2 needs it held 2 s
@@ -599,7 +654,7 @@ class PodCalibrator:
     have_comma = cl is not None and 0.0 <= t - cl[0] <= COMMA_LANE_MAX_AGE_S
     chi = cl[5] if have_comma else 0.0
     blinker_clear = 0.0 if t - self.blinker_t < 0 else t - self.blinker_t
-    why = ld.gate_reason(self.v, self.yaw_rate, np.mean(self.pitch_rates) if self.pitch_rates else 0.0, blinker_clear, chi)
+    why = ld.gate_reason(self.v, self.yaw_rate, self.pitch_rate_2s, blinker_clear, chi)
     if why == "heading" and not have_comma:
       why = None
     if why is None and not self.gear_forward:
