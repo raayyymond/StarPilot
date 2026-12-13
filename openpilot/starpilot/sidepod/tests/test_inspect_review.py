@@ -10,19 +10,19 @@ import pytest
 from openpilot.starpilot.galaxy import sidepod_http as H
 from openpilot.starpilot.sidepod.podinspect import analyze, cli, store
 from openpilot.starpilot.sidepod.podinspect import commands as C
-from openpilot.starpilot.sidepod.tests.make_fake_route import make_fake_route
+from openpilot.starpilot.sidepod.tests.make_fake_route import make_fake_route, pod_root_env  # noqa: F401
 from openpilot.starpilot.sidepod.tests.test_inspect_http import Handler
 
 
 @pytest.fixture(scope="module")
-def prelock(tmp_path_factory):
+def prelock(tmp_path_factory, pod_root_env):
   # both pods start without a clock model: state init, bound UINT64_MAX, unconverted stamps, for the first second
-  return make_fake_route(tmp_path_factory.mktemp("prelock") / "root", n_segments=1, segment_s=6.0, defects=False, video=False, prelock_s=1.0)
+  return make_fake_route(tmp_path_factory.mktemp("prelock") / "root", route="0000002a--prelock", n_segments=1, segment_s=6.0, defects=False, video=False, prelock_s=1.0)
 
 
 @pytest.fixture(scope="module")
-def neverlock(tmp_path_factory):
-  return make_fake_route(tmp_path_factory.mktemp("never") / "root", n_segments=1, segment_s=3.0, defects=False, video=False, prelock_s=100.0)
+def neverlock(tmp_path_factory, pod_root_env):
+  return make_fake_route(tmp_path_factory.mktemp("never") / "root", route="0000002a--never", n_segments=1, segment_s=3.0, defects=False, video=False, prelock_s=100.0)
 
 
 def run_cli(*argv):
@@ -104,7 +104,7 @@ def test_http_request_does_not_accept_filesystem_paths(prelock, tmp_path, monkey
   # before: a spec that names a directory relative to the server's working directory was read as a route
   seg = tmp_path / "cwd" / "elsewhere--0"
   seg.mkdir(parents=True)
-  shutil.copy(next(d for d in prelock.dirs).rstrip("/") + "/rlog.zst", seg / "rlog.zst")
+  shutil.copy(next(d for d in prelock.dirs).rstrip("/") + "/podlog.zst", seg / "podlog.zst")
   monkeypatch.chdir(tmp_path / "cwd")
   monkeypatch.setattr(store.Paths, "log_root", lambda: prelock.root)
   assert C.cmd_summary("elsewhere--0", prelock.root)["route"] == "elsewhere"      # the CLI keeps the convenience
@@ -120,9 +120,11 @@ def test_http_request_does_not_accept_filesystem_paths(prelock, tmp_path, monkey
 
 def test_routes_health_request_does_bounded_work_and_fills_in_over_requests(tmp_path_factory, monkeypatch):
   root = tmp_path_factory.mktemp("many") / "root"
+  pod = tmp_path_factory.mktemp("manypod")                                      # its own pod root: only these five routes
+  monkeypatch.setenv("POD_LOG_ROOT", str(pod))
   names = [f"0000000{i}a--0123456789" for i in range(5)]
   for n in names:
-    make_fake_route(root, route=n, n_segments=1, segment_s=2.0, defects=False, video=False)
+    make_fake_route(root, route=n, n_segments=1, segment_s=2.0, defects=False, video=False, pod_root=pod)
   monkeypatch.setattr(store.Paths, "log_root", lambda: str(root))
   built = []
 

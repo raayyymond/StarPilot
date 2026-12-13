@@ -1,6 +1,9 @@
 """Deterministic fake side-pod route for the inspector's tests and for trying the Galaxy page.
 
-`make_fake_route(root, ...)` writes `<root>/<route>--<n>/rlog.zst` (+ `pod_lf|lr|rf|rr.hevc`, or `.h264`) for two pods x
+`make_fake_route(root, ...)` writes the pod log tree `<pod root>/<route>--<n>/podlog.zst` + `segment.json` (+ `pod_lf|lr|rf|rr.hevc`, or
+`.h264`; the layout of podlog/UPLOADS.md) and a stock `<root>/<route>--<n>/rlog.zst` with stock messages only (carState); `layout="legacy"`
+writes an OLD recording instead: the pod messages and the video inside the stock segment directory, the rlog holding them. The pod
+root is `pod_root`, else POD_LOG_ROOT, else `<root>/../podlog`. It holds the messages of two pods x
 two cameras at 20 Hz plus IMU at 100 Hz, tracks at 20 Hz and the 2 Hz link state, from a scripted scene (cars passing in
 the adjacent lanes, lane lines) seen by pinhole cameras. Timestamps have the structure of design section 5: pod stamps
 on a pod clock that is offset / drifting against the comma clock (known truth), converted once with an online sync model
@@ -20,6 +23,7 @@ import os
 from dataclasses import dataclass, field
 
 import numpy as np
+import pytest
 import zstandard as zstd
 
 from openpilot.cereal import messaging
@@ -57,6 +61,9 @@ class FakeRoute:
   truth: dict
   latency: dict = field(default_factory=dict)  # (pod, cam, stream) -> stage -> ns array (true values, converted frames only)
   calib: str = ""
+  pod_root: str = ""
+  stock_dirs: list = field(default_factory=list)
+  layout: str = "podlog"
   codec: str = "h265"
   led: dict = field(default_factory=dict)
 
@@ -173,7 +180,7 @@ def encode_group(frames, codec, w, h):
 # ---- the route ------------------------------------------------------------------------------------------------------
 
 def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=10.0, seed=7, video=True, codec="h265",
-                    defects=True, led_frames=None, width=320, height=208, hz=20, prelock_s=0.0):
+                    defects=True, led_frames=None, width=320, height=208, hz=20, prelock_s=0.0, layout="podlog", pod_root=None):
   rng = np.random.default_rng(seed)
   os.makedirs(root, exist_ok=True)
   D, per = n_segments * segment_s, int(round(1e9 / hz))
@@ -404,8 +411,11 @@ def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=
       for cam in (0, 1):
         truth[k_].setdefault((pod, cam), 0)
   # ---- video files ----
-  out_dirs = [os.path.join(root, f"{route}--{s}") for s in range(n_segments)]
-  for d in out_dirs:
+  assert layout in ("podlog", "legacy")
+  pod_root = str(pod_root or os.environ.get("POD_LOG_ROOT") or os.path.join(os.path.dirname(str(root)), "podlog"))
+  stock_dirs = [os.path.join(root, f"{route}--{s}") for s in range(n_segments)]
+  out_dirs = [os.path.join(pod_root, f"{route}--{s}") for s in range(n_segments)] if layout == "podlog" else stock_dirs
+  for d in stock_dirs + out_dirs:
     os.makedirs(d, exist_ok=True)
   if video:
     ext = "hevc" if codec == "h265" else "h264"
@@ -603,7 +613,16 @@ def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=
   per_seg = [[] for _ in range(n_segments)]
   for pub, _, msg in events:
     per_seg[min(n_segments - 1, int((pub - T0) // seg_ns))].append(msg.to_bytes())
-  for d, blobs in zip(out_dirs, per_seg):
+  for i, (d, blobs) in enumerate(zip(out_dirs, per_seg)):
+    if layout == "podlog":
+      with open(os.path.join(d, "podlog.zst"), "wb") as fh:
+        fh.write(zstd.ZstdCompressor(level=3).compress(b"".join(blobs)))
+      with open(os.path.join(d, "segment.json"), "w") as fh:
+        json.dump({"route": route, "segment": i, "version": 1}, fh)
+      stock = messaging.new_message("carState")          # the stock log: stock messages only, no pod message
+      stock.logMonoTime = T0 + i * seg_ns
+      blobs = [stock.to_bytes()]
+      d = stock_dirs[i]
     with open(os.path.join(d, "rlog.zst"), "wb") as fh:
       fh.write(zstd.ZstdCompressor(level=3).compress(b"".join(blobs)))
   # ---- calibration for the projected-track overlay ----
@@ -616,7 +635,7 @@ def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=
   with open(calib, "w") as fh:
     json.dump(cal, fh)
   # ---- truth in route-relative seconds, latency arrays ----
-  fr = FakeRoute(root=str(root), route=route, t0_ns=t0, segment_s=segment_s, n_segments=n_segments, dirs=out_dirs, truth=truth,
+  fr = FakeRoute(root=str(root), route=route, t0_ns=t0, segment_s=segment_s, n_segments=n_segments, dirs=out_dirs, pod_root=pod_root, stock_dirs=stock_dirs, layout=layout, truth=truth,
                  latency={k: {n: np.array(v, float) for n, v in d.items()} for k, d in lat.items()}, calib=calib, codec=codec)
   off = (T0 - t0) / 1e9
   for lst in ("holdover", "disconnects", "stale"):
@@ -624,3 +643,13 @@ def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=
       e["t0"], e["t1"] = e["t0"] + off, e["t1"] + off
   fr.led = {"rows": dict(led_frames), "edges_pod_ns": led_edges}
   return fr
+
+
+@pytest.fixture(scope="module")
+def pod_root_env(tmp_path_factory):
+  """One pod log root for a test module (POD_LOG_ROOT): fake routes of the module's fixtures must have different route names."""
+  mp = pytest.MonkeyPatch()
+  root = tmp_path_factory.mktemp("podlog")
+  mp.setenv("POD_LOG_ROOT", str(root))
+  yield root
+  mp.undo()

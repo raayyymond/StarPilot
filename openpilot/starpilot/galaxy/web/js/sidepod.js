@@ -236,13 +236,14 @@ export const SidePodPage = {
       <GxState v-if="!routes && !error" loading>Looking for recordings…</GxState>
       <p v-else-if="routes && !routes.length" class="gx-note">No recording with side-pod data was found.</p>
       <div v-for="r in routes" :key="r.route" class="sp-route" :class="{on: r.route === route}" @click="open(r.route)">
-        <div class="sp-row"><strong>{{ r.route }}</strong><span class="gx-note">{{ r.segment_count }} segments · {{ r.cameras.join(' ') || 'no video' }}<span v-if="r.duration_s"> · {{ rounded(r.duration_s, 0) }} s</span></span></div>
+        <div class="sp-row"><strong>{{ r.route }}</strong><span class="gx-note">{{ r.segment_count }} segments · {{ r.cameras.join(' ') || 'no video' }}<span v-if="r.duration_s"> · {{ rounded(r.duration_s, 0) }} s</span><span v-if="r.layout === 'legacy'" :title="r.notes && r.notes[0]"> · legacy recording</span><span v-if="r.error"> · {{ r.error.message }}</span></span></div>
         <div><span v-for="s in r.segments" :key="s.segment" class="sp-seg" :style="{background: badge(s.health)}" :title="'segment ' + s.segment + ': ' + (s.health || 'not analysed') + (s.counts ? ' ' + JSON.stringify(s.counts) : '')"></span></div>
       </div>
     </section>
     <GxState v-if="busy" loading>Reading {{ route }}…</GxState>
     <template v-if="summary">
       <section class="gx-card"><h3 class="gx-section__title">Health</h3>
+        <p v-for="n in summary.notes || []" :key="n" class="gx-note">{{ n }}</p>
         <p v-if="!findings.length" class="gx-note">No findings in {{ rounded(duration, 1) }} s.</p>
         <div v-for="(f, i) in findings" :key="i" class="sp-find" :class="f.severity === 'error' ? 'sp-bad' : 'sp-warn'">
           {{ f.code }} · pod {{ f.pod }}<span v-if="f.camera"> {{ f.camera }}</span> · {{ f.count }} (first at {{ rounded(f.first_t, 1) }} s)</div>

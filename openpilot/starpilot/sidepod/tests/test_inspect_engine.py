@@ -8,29 +8,29 @@ import pytest
 
 from openpilot.starpilot.sidepod.podinspect import commands as C
 from openpilot.starpilot.sidepod.podinspect import cli, store
-from openpilot.starpilot.sidepod.tests.make_fake_route import CLOCK, T0, make_fake_route, read_barcode
+from openpilot.starpilot.sidepod.tests.make_fake_route import CLOCK, T0, make_fake_route, pod_root_env, read_barcode  # noqa: F401
 
 CAM = {(0, 0): "lf", (0, 1): "lr", (1, 0): "rf", (1, 1): "rr"}
 
 
 @pytest.fixture(scope="module")
-def fake(tmp_path_factory):
-  return make_fake_route(tmp_path_factory.mktemp("fake") / "root", n_segments=3, segment_s=10.0)
+def fake(tmp_path_factory, pod_root_env):
+  return make_fake_route(tmp_path_factory.mktemp("fake") / "root", route="0000002a--fake", n_segments=3, segment_s=10.0)
 
 
 @pytest.fixture(scope="module")
-def clean(tmp_path_factory):
-  return make_fake_route(tmp_path_factory.mktemp("clean") / "root", n_segments=1, segment_s=6.0, defects=False, video=False)
+def clean(tmp_path_factory, pod_root_env):
+  return make_fake_route(tmp_path_factory.mktemp("clean") / "root", route="0000002a--clean", n_segments=1, segment_s=6.0, defects=False, video=False)
 
 
 @pytest.fixture(scope="module")
-def led(tmp_path_factory):
-  return make_fake_route(tmp_path_factory.mktemp("led") / "root", n_segments=1, segment_s=4.0, defects=False, led_frames={5: 80, 12: 120})
+def led(tmp_path_factory, pod_root_env):
+  return make_fake_route(tmp_path_factory.mktemp("led") / "root", route="0000002a--led", n_segments=1, segment_s=4.0, defects=False, led_frames={5: 80, 12: 120})
 
 
 @pytest.fixture(scope="module")
-def h264(tmp_path_factory):
-  return make_fake_route(tmp_path_factory.mktemp("h264") / "root", n_segments=1, segment_s=4.0, defects=False, codec="h264")
+def h264(tmp_path_factory, pod_root_env):
+  return make_fake_route(tmp_path_factory.mktemp("h264") / "root", route="0000002a--h264", n_segments=1, segment_s=4.0, defects=False, codec="h264")
 
 
 def run_cli(*argv):
@@ -250,9 +250,10 @@ def test_tracks_export_and_bounded_output(fake, tmp_path):
 
 
 def test_routes_listing(fake, clean):
-  doc = C.cmd_routes(fake.root)
-  assert [r["route"] for r in doc["routes"]] == [fake.route]
-  assert doc["routes"][0]["segment_count"] == 3 and doc["routes"][0]["cameras"] == ["lf", "lr", "rf", "rr"]
+  doc = C.cmd_routes(fake.root, limit=0)       # the module's pod log root holds the routes of all its fixtures
+  assert {r["route"] for r in doc["routes"]} == {fake.route, clean.route, "0000002a--led", "0000002a--h264"}
+  entry = next(r for r in doc["routes"] if r["route"] == fake.route)
+  assert entry["segment_count"] == 3 and entry["cameras"] == ["lf", "lr", "rf", "rr"] and entry["layout"] == "podlog"
   doc = C.cmd_routes(fake.root, fake.route, health=True)
   assert [s["health"] for s in doc["routes"][0]["segments"]] == ["bad"] * 3
   assert [s["health"] for s in C.cmd_routes(clean.root, clean.route, health=True)["routes"][0]["segments"]] == ["ok"]

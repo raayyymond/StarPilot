@@ -3,7 +3,7 @@ import json
 import sys
 
 from openpilot.starpilot.sidepod.podinspect import commands as C
-from openpilot.starpilot.sidepod.podinspect.store import SCHEMA_VERSION, InspectError
+from openpilot.starpilot.sidepod.podinspect.store import POD_ROOT, SCHEMA_VERSION, InspectError
 
 CAM_HELP = "camera: lf (left forward), lr, rf, rr"
 
@@ -20,6 +20,7 @@ def _parser():
     if route:
       s.add_argument("route", help="route name, route/SEG, route/A:B (B excluded), or a segment directory")
     s.add_argument("--root", help="log root (default: LOG_ROOT or the device log root)")
+    s.add_argument("--pod-root", help="pod log tree (default: POD_LOG_ROOT or the device's /data/media/0/podlog); a tree of other routes is refused")
     s.add_argument("--json", action="store_true", help="JSON on stdout; errors as JSON on stderr")
     s.add_argument("--limit", type=int, default=limit, help="bound on list lengths / rows (0 = unbounded)")
     return s
@@ -56,8 +57,11 @@ def _text(doc):
   if c == "routes":
     for r in doc["routes"]:
       worst = "".join(sorted({s.get("health", "?")[0] for s in r["segments"]}))
-      out.append(f"{r['route']}  segments={r['segment_count']}  cams={','.join(r['cameras']) or '-'}  pod_data={r['pod_data']}  health={worst}")
+      tag = "  [legacy recording: pod messages in the stock log]" if r.get("layout") == "legacy" else ""
+      err = f"  ERROR {r['error']['code']}: {r['error']['message']}" if r.get("error") else ""
+      out.append(f"{r['route']}  segments={r['segment_count']}  cams={','.join(r['cameras']) or '-'}  pod_data={r['pod_data']}  health={worst}{tag}{err}")
   elif c == "summary":
+    out += [f"NOTE {n}" for n in doc.get("notes", [])]
     out.append(f"route {doc['route']} segments {doc['segments'][0]}..{doc['segments'][-1]} duration {doc['duration_s']} s")
     for p in doc["pods"]:
       out.append(f"pod {p['pod']} {p['side']} serial={p['serial']} sw={p['sw_version']} sessions={p['sessions']} share={p['state_share']}")
@@ -121,12 +125,16 @@ def run(args):
 
 def main(argv=None):
   args = _parser().parse_args(argv)
+  token = POD_ROOT.set(args.pod_root) if args.pod_root else None
   try:
     doc, csv_text = run(args)
   except InspectError as e:
     return _fail(args, e.code, e.message)
   except Exception as e:   # noqa: BLE001 - the contract is exit 2 with a message, never a traceback
     return _fail(args, "internal", f"{type(e).__name__}: {e}")
+  finally:
+    if token is not None:
+      POD_ROOT.reset(token)
   if csv_text is not None:
     sys.stdout.write(csv_text)
   elif args.json:

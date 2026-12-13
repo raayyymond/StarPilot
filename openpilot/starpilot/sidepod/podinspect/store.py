@@ -4,12 +4,22 @@ import os
 import re
 from collections import OrderedDict
 
+import json
+
 from openpilot.common.hardware.hw import Paths
+from openpilot.starpilot.sidepod.podlog.paths import pod_log_root
+from openpilot.starpilot.sidepod.podlog.podlogd import LOG_NAME as POD_LOG, META_NAME, read_podlog
 from openpilot.tools.lib.logreader import LogReader
 
 SCHEMA_VERSION = 1
 SEG_DIR = re.compile(r"^(?P<route>.+)--(?P<seg>\d+)$")
-LOG_NAMES = ("rlog.zst", "rlog.bz2", "rlog", "qlog.zst", "qlog.bz2", "qlog")
+# Layouts: "podlog" = pod messages in `<pod root>/<route>--<seg>/podlog.zst` next to pod_*.hevc (upload isolation, podlog/UPLOADS.md);
+# "legacy" = an old recording whose rlog / qlog holds the pod messages and whose pod_*.hevc sit in the stock segment directory.
+LOG_NAMES = (POD_LOG, "rlog.zst", "rlog.bz2", "rlog", "qlog.zst", "qlog.bz2", "qlog")
+LEGACY_NOTE = "legacy recording: pod messages were read from the stock rlog / qlog (no pod log tree for this route)"
+
+# --pod-root of the CLI: when set (explicit) the default pod_log_root() is not used and a tree of other routes is an error
+POD_ROOT = contextvars.ContextVar("podinspect_pod_root", default=None)
 CAMS = {"lf": ("left", 0), "lr": ("left", 1), "rf": ("right", 0), "rr": ("right", 1)}
 KIND_NAMES = {"frame": "frameMeta", "det": "detections", "lane": "lanes", "video": "video", "imu": "imu"}
 EVENT_KIND = {"podLinkState": "link", "podFrame": "frame", "podDetections": "det", "podLanes": "lane", "podImu": "imu",
@@ -31,6 +41,29 @@ def log_root(root=None):
   return str(root) if root else Paths.log_root()
 
 
+def pod_root():
+  return POD_ROOT.get() or pod_log_root()
+
+
+def read_events(path):
+  """Events of a log file: the pod log tree's podlog.zst, or a stock rlog / qlog."""
+  if os.path.basename(path) == POD_LOG:
+    return read_podlog(path)
+  return LogReader(path, only_union_types=True)
+
+
+_PROBE = {}
+
+
+def has_pod_data(path):
+  """Does this stock log hold pod messages? (an old recording)"""
+  st = os.stat(path)
+  key = (path, st.st_mtime_ns, st.st_size)
+  if key not in _PROBE:
+    _PROBE[key] = any(ev.which() in EVENT_KIND for ev in read_events(path))
+  return _PROBE[key]
+
+
 def _log_file(seg_dir):
   for name in LOG_NAMES:
     p = os.path.join(seg_dir, name)
@@ -39,8 +72,7 @@ def _log_file(seg_dir):
   return None
 
 
-def list_routes(root):
-  """{route: {segment number: directory}} of everything that looks like `<route>--<n>`."""
+def _scan(root):
   routes = {}
   try:
     entries = list(os.scandir(root))
@@ -53,11 +85,51 @@ def list_routes(root):
   return routes
 
 
+class Route(dict):
+  """{segment number: directory}; `layout` is "podlog" (the directories are pod log tree segments) or "stock" (stock segments)."""
+  layout = "stock"
+
+
+def list_routes(root, pod_root_=None):
+  """{route: Route} of everything that looks like `<route>--<n>` under the stock root; a route that has a pod log tree under
+  `pod_root_` is listed with the tree's segment directories (the pod tree is independent of the stock root's retention)."""
+  out = {n: Route(s) for n, s in _scan(root).items()}
+  if pod_root_ and os.path.isdir(pod_root_):
+    for name, segs in _scan(pod_root_).items():
+      have = Route({s: d for s, d in segs.items() if os.path.isfile(os.path.join(d, POD_LOG))})
+      if have:
+        have.layout = "podlog"
+        out[name] = have
+  return out
+
+
+def _check_pod_tree(name, dirs, stock_segs, pod_root_):
+  """The pod tree of a route must be the tree of THIS route: segment.json (when present) names the directory's route and segment,
+  and the segments overlap the stock route's (podlogd names its directories after the stock segment of the same moment)."""
+  for seg, d in sorted(dirs.items()):
+    try:
+      with open(os.path.join(d, META_NAME)) as f:
+        meta = json.load(f)
+    except (OSError, ValueError):
+      continue
+    if not isinstance(meta, dict) or meta.get("route") != name or meta.get("segment") != seg:
+      raise InspectError("pod_tree_mismatch", f"pod log tree {d} does not belong to {name}--{seg}: its {META_NAME} says route "
+                         f"{meta.get('route') if isinstance(meta, dict) else None!r} segment {meta.get('segment') if isinstance(meta, dict) else None!r}")
+  if stock_segs and not set(stock_segs) & set(dirs):
+    raise InspectError("pod_tree_mismatch", f"pod log tree {pod_root_} holds segments {sorted(dirs)} of {name}, the stock route has "
+                       f"{sorted(stock_segs)}: no segment in common, refusing to pair them")
+
+
 class Selection:
   """A route and the subset of its segments that a command works on."""
 
-  def __init__(self, root, route, dirs, segs):
+  def __init__(self, root, route, dirs, segs, layout="podlog"):
     self.root, self.route, self.dirs, self.segs = root, route, dirs, segs  # dirs: all segments of the route
+    self.layout = layout                                                  # "podlog" or "legacy"
+
+  @property
+  def notes(self):
+    return [LEGACY_NOTE] if self.layout == "legacy" else []
 
   def log_path(self, seg):
     return _log_file(self.dirs[seg])
@@ -84,9 +156,11 @@ def select(spec, root=None):
     path = os.path.abspath(spec)
     m = SEG_DIR.match(os.path.basename(path))
     if m and _log_file(path) is not None:
-      routes = list_routes(os.path.dirname(path))
-      return Selection(os.path.dirname(path), m["route"], routes[m["route"]], [int(m["seg"])])
-  routes = list_routes(root)
+      routes = _scan(os.path.dirname(path))
+      layout = "podlog" if os.path.isfile(os.path.join(path, POD_LOG)) else "legacy"
+      return Selection(os.path.dirname(path), m["route"], routes[m["route"]], [int(m["seg"])], layout)
+  podr = pod_root()
+  routes = list_routes(root, podr)
   name, _, sel = spec.partition("/")
   if name not in routes:  # also accept a segment directory name
     m = SEG_DIR.match(name)
@@ -95,6 +169,14 @@ def select(spec, root=None):
     else:
       raise InspectError("route_not_found", f"route {name!r} not found under {root}")
   dirs = routes[name]
+  layout = dirs.layout
+  if layout == "podlog":
+    _check_pod_tree(name, dirs, sorted(_scan(root).get(name, {})), podr)
+  elif POD_ROOT.get():                      # an explicit pod tree that holds other routes only is not this route's tree
+    other = sorted({n for n, r in list_routes(root, podr).items() if r.layout == "podlog"})
+    if other:
+      raise InspectError("pod_tree_mismatch", f"pod log tree {podr} holds routes {other[:5]} but not {name!r}: "
+                         f"its segment names do not match this stock route, refusing to read it")
   have = sorted(s for s, d in dirs.items() if _log_file(d))
   try:
     if not sel:
@@ -108,7 +190,12 @@ def select(spec, root=None):
     raise InspectError("bad_spec", f"bad segment selector {sel!r}") from e
   if not segs:
     raise InspectError("no_logs", f"no log files for {spec!r} under {root}")
-  return Selection(root, name, dirs, segs)
+  if layout == "stock":                     # no pod log tree: only an old recording has pod messages, in its stock rlog / qlog
+    if not any(has_pod_data(sp) for sp in (_log_file(dirs[s]) for s in segs)):
+      raise InspectError("no_pod_data", f"route {name!r} has no pod data: no pod log tree for it under {podr} and no pod messages "
+                         f"in its stock log under {root}")
+    layout = "legacy"
+  return Selection(root, name, dirs, segs, layout)
 
 
 # timeFlags bit names (cereal PodFrame.timeFlags, design 5.7): one bit per term that is NOT calibrated
@@ -183,7 +270,7 @@ class SegmentData:
     self.t_log_first = None
     self._payloads = None
     kept = [] if keep_events else None
-    for ev in LogReader(path, only_union_types=True):
+    for ev in read_events(path):
       self.n_events += 1
       t = ev.logMonoTime
       if self.t_log_first is None:
@@ -257,7 +344,7 @@ def route_t0(sel):
   st = os.stat(p)
   key = (p, st.st_mtime_ns, st.st_size)
   if key not in _T0:
-    for ev in LogReader(p, only_union_types=True):
+    for ev in read_events(p):
       _T0[key] = ev.logMonoTime
       break
     else:

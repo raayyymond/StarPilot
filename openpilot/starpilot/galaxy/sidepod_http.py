@@ -19,7 +19,7 @@ NAME = re.compile(r'[A-Za-z]{1,16}\Z')
 OVERLAYS = {'dets', 'lanes', 'tracks'}
 _LOCK = threading.Lock()
 HEALTH_BUDGET = 3     # routes analysed per `routes?health=1` request; the rest report health_pending and fill in on later requests
-STATUS = {'route_not_found': 404, 'no_logs': 404, 'no_frames': 404, 'no_video': 404, 'no_root': 404}
+STATUS = {'route_not_found': 404, 'no_logs': 404, 'no_frames': 404, 'no_video': 404, 'no_root': 404, 'no_pod_data': 404, 'pod_tree_mismatch': 409}
 
 
 class BadRequest(Exception):

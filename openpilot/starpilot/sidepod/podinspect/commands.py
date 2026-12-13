@@ -9,8 +9,8 @@ import numpy as np
 
 from openpilot.starpilot.sidepod.podinspect.analyze import BIN_NS, CONVERTED, STAGES, SYNC_SENTINEL, Analysis, jitter, qstats
 from openpilot.starpilot.sidepod.podinspect.store import (CAMS, KIND_NAMES, SCHEMA_VERSION, TIME_FLAG_NAMES, InspectError, _log_file, cam_name,
-                                                       list_routes, load_segment, log_root, route_t0, select,
-                                                       uncalibrated_terms)
+                                                       LEGACY_NOTE, has_pod_data, list_routes, load_segment, log_root, pod_root, route_t0,
+                                                       select, uncalibrated_terms)
 
 DEFAULT_LIMIT = 1000
 FINDING_COMMANDS = ("summary", "streams", "sync")
@@ -57,19 +57,6 @@ def _pod_label(a, slot):
 
 # ---- routes -----------------------------------------------------------------------------------------------------
 
-_PROBE = {}
-
-
-def _has_pod_data(path):
-  st = os.stat(path)
-  key = (path, st.st_mtime_ns, st.st_size)
-  if key not in _PROBE:
-    from openpilot.starpilot.sidepod.podinspect.store import EVENT_KIND
-    from openpilot.tools.lib.logreader import LogReader
-    _PROBE[key] = any(ev.which() in EVENT_KIND for ev in LogReader(path, only_union_types=True))
-  return _PROBE[key]
-
-
 _HEALTH = OrderedDict()    # route signature -> (per-segment health, finding count, duration): a route is analysed once
 HEALTH_CACHE = 256
 
@@ -92,7 +79,7 @@ def cmd_routes(root=None, route=None, health=False, limit=20, all_routes=False, 
   """health_budget: at most this many routes that are not in the health cache are analysed in this call (None: all, the CLI).
   The others are listed with `health_pending: true` and fill in on a later call, so one request never analyses a whole disk."""
   root = log_root(root)
-  routes = list_routes(root)
+  routes = list_routes(root, pod_root())
 
   def newest(name):
     return max(os.stat(d).st_mtime for d in routes[name].values())
@@ -109,12 +96,21 @@ def cmd_routes(root=None, route=None, health=False, limit=20, all_routes=False, 
       cams.update(video)
       segs.append({"segment": s, "log": os.path.basename(log) if log else None, "video": video})
     first_log = next((_log_file(routes[name][s["segment"]]) for s in segs if s["log"]), None)
-    pod_data = bool(cams) or bool(first_log and _has_pod_data(first_log))
+    podlog = routes[name].layout == "podlog"
+    pod_data = podlog or bool(first_log and has_pod_data(first_log))
     if not pod_data and not (all_routes or route):
       continue
-    entry = {"route": name, "segment_count": len(segs), "pod_data": pod_data, "cameras": sorted(cams), "segments": segs}
+    entry = {"route": name, "segment_count": len(segs), "pod_data": pod_data, "cameras": sorted(cams), "segments": segs,
+             "layout": "podlog" if podlog else "legacy" if pod_data else None}
+    if entry["layout"] == "legacy":
+      entry["notes"] = [LEGACY_NOTE]
     if health and pod_data:
-      cached = select(name, root).signature() in _HEALTH
+      try:
+        cached = select(name, root).signature() in _HEALTH
+      except InspectError as e:    # e.g. a pod tree that is not this route's: listed with its reason, never a crash of the listing
+        entry["error"] = {"code": e.code, "message": e.message}
+        out.append(entry)
+        continue
       if cached or health_budget is None or health_budget > 0:
         if not cached and health_budget is not None:
           health_budget -= 1
@@ -176,7 +172,7 @@ def cmd_summary(spec, root=None, limit=DEFAULT_LIMIT):
                  "first_lock_s": None if p.first_lock is None else a.rel(p.first_lock),
                  "unconverted_before_first_lock": sum(x.unconverted_prelock for x in a.streams.values() if x.pod == slot), "loss_online": dict(p.loss_total), "streams": streams})
   findings = [_finding_view(a, f) for f in a.findings()]
-  return _doc("summary", route=sel.route, segments=sel.segs, t0_ns=a.t0, duration_s=round((a.t_end - t_first) / 1e9, 3),
+  return _doc("summary", route=sel.route, layout=sel.layout, notes=sel.notes, segments=sel.segs, t0_ns=a.t0, duration_s=round((a.t_end - t_first) / 1e9, 3),
               segment_health=a.segment_health(), pods=pods, findings=_bounded(findings, limit), n_findings=len(findings),
               truncated=len(findings) > limit > 0)
 

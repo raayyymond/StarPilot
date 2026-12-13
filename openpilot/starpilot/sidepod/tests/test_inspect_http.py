@@ -6,11 +6,11 @@ import pytest
 from openpilot.starpilot.galaxy import sidepod_http as H
 from openpilot.starpilot.sidepod.podinspect import commands as C
 from openpilot.starpilot.sidepod.podinspect import store
-from openpilot.starpilot.sidepod.tests.make_fake_route import make_fake_route
+from openpilot.starpilot.sidepod.tests.make_fake_route import make_fake_route, pod_root_env  # noqa: F401
 
 
 @pytest.fixture(scope="module")
-def fake(tmp_path_factory):
+def fake(tmp_path_factory, pod_root_env):
   return make_fake_route(tmp_path_factory.mktemp("http") / "root", n_segments=2, segment_s=6.0)
 
 
