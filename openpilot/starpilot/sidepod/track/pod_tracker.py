@@ -35,7 +35,8 @@ from .lanes import (EKEYS, E_NOM, KEYS, NOMINAL, DetFrame, LaneMapState, MapR, c
 from .measurement import CamGeom, plane_basis
 from .rect_tracker import RectTracker
 from .tracker import CONFIRMED, TENTATIVE
-from .types import (CameraCalib, CameraFrame, Health, LaneBoundaryOut, SideZoneOut, TrackerConfig, TrackerOutput, TrackOut)
+from .types import (CYCLE_REF_S, GAP_RESET_S, CameraCalib, CameraFrame, Health, LaneBoundaryOut, Measurements, SideZoneOut, TrackerConfig,
+                    TrackerOutput, TrackOut)
 from .views import CamView, make_fov_fn, make_vis_fn
 from .zone import SideZone
 
@@ -78,11 +79,7 @@ class PodTracker:
     L = cfg.lane
     self.tracker = RectTracker(cfg.params, cfg.rect, consistency=cfg.rect_consistency)
     self._sync_groups()
-    self.lm = MapR(KEYS, NOMINAL, L.confirm, L.q_miss, lane_change=True, spacing=L.spacing, carry=L.carry,
-                   max_gap=L.lane_max_gap, max_extrap=L.lane_max_extrap)
-    self.em = MapR(EKEYS, E_NOM, L.confirm, L.q_miss, spacing=L.spacing, carry=L.carry,
-                   max_gap=L.edge_max_gap, max_extrap=L.edge_max_extrap) if L.edges else None
-    self.zones = {sd: SideZone(sd, cfg.zone) for sd in SIDES}
+    self._new_maps()
     self.ego = EgoTrack()
     self.pe, self.ghist = {}, {}
     self.last_frame = {}             # camera -> (time, T_cam_to_vehicle) of its newest image
@@ -92,6 +89,29 @@ class PodTracker:
     self.t_start = None
     self.cycle = 0
     self.st = defaultdict(float)
+
+  def _new_maps(self):
+    """lane and edge maps (unknown) and zone states (hold timers cleared)."""
+    cfg = self.cfg
+    L = cfg.lane
+    self.lm = MapR(KEYS, NOMINAL, L.confirm, L.q_miss, lane_change=True, spacing=L.spacing, carry=L.carry,
+                   max_gap=L.lane_max_gap, max_extrap=L.lane_max_extrap)
+    self.em = MapR(EKEYS, E_NOM, L.confirm, L.q_miss, spacing=L.spacing, carry=L.carry,
+                   max_gap=L.edge_max_gap, max_extrap=L.edge_max_extrap) if L.edges else None
+    self.zones = {sd: SideZone(sd, cfg.zone, either=cfg.rect_consistency) for sd in SIDES}
+
+  def _restart(self, t):
+    """docs/POD_TRACKER_TIMING.md E.3: a step more than GAP_RESET_S after the previous cycle.  Every track is retired (reason 'gap', ids are
+    never reused), the lane and edge maps are unknown, the zone hold timers are cleared, the camera views are dropped and t_start = t (the
+    warm-up runs again); cameras, calibrations, plane filters and the ego history stay."""
+    self.tracker.restart('gap')
+    self._new_maps()
+    self.last_frame = {}
+    self.t_prev = None
+    self.t_lane = None
+    self.t_cycle = None
+    self.t_start = t
+    self.tracker.stats['gap_restarts'] += 1
 
   def _sync_groups(self):
     self.tracker.groups = {n: int(c.group) for n, c in self.cams.items()}
@@ -241,20 +261,46 @@ class PodTracker:
   # ---------------------------------------------------------------- one cycle
   def step(self, t, meas, ego):
     """One tracker cycle ending at time t.  meas: `Measurements` (the camera frames not yet consumed; every frame time
-    <= t); ego: new `EgoSample`s since the last call (must cover the frame times and t).  -> `TrackerOutput`."""
+    <= t); ego: new `EgoSample`s since the last call (must cover the frame times and t).  -> `TrackerOutput`.
+    ValueError (nothing changed) when t is not finite or not after the previous cycle (docs/POD_TRACKER_TIMING.md F.2).
+    A step that follows the previous cycle by more than one cycle (product: `frame_dt` None) is run as the cycles it spans, without
+    measurements, up to its own (E.3); beyond GAP_RESET_S the tracker restarts."""
+    if not math.isfinite(t) or (self.t_cycle is not None and t <= self.t_cycle):
+      raise ValueError('step: time not after the previous cycle')
+    self.ego.add(ego)
+    if self.cfg.frame_dt is None and self.t_cycle is not None:
+      gap = t - self.t_cycle
+      if gap > GAP_RESET_S:
+        self._restart(t)
+      else:
+        k = math.floor(gap / CYCLE_REF_S + 0.5)         # 1 in normal operation
+        first = min((f.t for f in meas.frames), default=t)
+        t0 = self.t_cycle
+        for i in range(1, k):
+          e = t0 + i * gap / k
+          if e >= first:
+            break                                       # never step past a frame
+          self._cycle(e, Measurements([], None, meas.unknown))
+          self.tracker.stats['gap_cycles'] += 1
+    return self._cycle(t, meas)
+
+  def _cycle(self, t, meas):
+    """the body of one cycle ending at t (the ego samples are already added)."""
     cfg = self.cfg
     st = self.st
-    self.ego.add(ego)
     if self.t_start is None:
       self.t_start = t
     frames = sorted(meas.frames, key=lambda f: f.t)
     t_start = frames[0].t if frames else t
+    t_c0 = self.t_cycle
     done = []                                           # (frame, geometry, calibration, extrinsics) of this cycle
     for f in frames:
       calib = self.cams.get(f.cam)
-      if calib is None or not self.ego.ready() or (self.t_prev is not None and f.t < self.t_prev):
-        st['frames_refused'] += 1                       # unknown camera, no ego motion yet, or older than the tracker's time
-        continue
+      last = self.last_frame.get(f.cam)
+      if (calib is None or not self.ego.ready() or (self.t_prev is not None and f.t < self.t_prev)
+              or (t_c0 is not None and f.t <= t_c0) or f.t > t + 1e-6 or (last is not None and f.t <= last[0])):
+        st['frames_refused'] += 1       # unknown camera, no ego motion yet, older than (or at) the previous cycle end, after this cycle's end,
+        continue                        # or not after this camera's previous frame (F.2)
       T = calib.T_cam_to_vehicle if f.T_cam_to_vehicle is None else np.asarray(f.T_cam_to_vehicle, float).reshape(3, 4)
       g, ml = self._measurements(f, calib, T)
       ego_m = self.ego.motion(self.t_prev, f.t) if self.t_prev is not None else EgoMotion(0, 0, 0, 0)
@@ -370,6 +416,8 @@ class PodTracker:
     stats = {k: float(v) for k, v in tr.stats.items()}
     for k, v in self.lm.stats.items():
       stats['lane_' + k] = float(v)
+    if self.st.get('frames_refused'):
+      stats['frames_refused'] = float(self.st['frames_refused'])      # since the last reset; absent while zero
     health = Health(t=t, cycle=self.cycle, n_tracks_alive=len(tr.tracks), n_tracks_published=len(outs), n_frames=n_frames,
                     camera_age_s={c: t - tf for c, (tf, _) in self.last_frame.items()}, ego_age_s=self.ego.age(t),
                     warmup=t - self.t_start < cfg.zone.warmup_s, stats=stats, calib_seq=self.calib_seq,

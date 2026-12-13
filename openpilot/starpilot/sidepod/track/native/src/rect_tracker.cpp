@@ -301,6 +301,10 @@ void RectTracker::init_track(Track& trk, int tid, const Meas& m) {
 
 // ---------------------------------------------------------------------------------------------- merging
 // Camera groups (docs/POD_TRACKER_TIMING.md D): a pair is examined only by an image of a group that last updated one of the two tracks.
+bool RectTracker::start_ok(const double s[], const double zv[2]) const {
+  return std::hypot(s[0] - zv[0], s[1] - zv[1]) <= std::max(C->pre_m, C->pre_rel * std::hypot(zv[0], zv[1]));
+}
+
 void RectTracker::merge_tracks(int cam) {
   bool drop[MAXT] = {false};
   bool any = false;
@@ -596,8 +600,12 @@ void RectTracker::update(Meas* meas, int nm, int cam) {
             for (int c = 0; c < 6; c++) info.a[a][c] = f.info[a][c];
           if (!inv<6>(info, P6)) continue;
           if (all_finite(&P6.a[0][0], 36) && rf_cov_ok(P6.a, f.s)) {  // else keep the point state, retry next detection
-            new_rect(trk, f.s, P6.a, 0.0);
-            stat_add(S_line_init);
+            if (consistency && !start_ok(f.s, m.zv)) {
+              stat_add(S_rect_start_refused);  // a rectangle that could not be associated with its own detection is no start
+            } else {
+              new_rect(trk, f.s, P6.a, 0.0);
+              stat_add(S_line_init);
+            }
           }
         }
         continue;
@@ -706,8 +714,12 @@ void RectTracker::update(Meas* meas, int nm, int cam) {
           for (int c = 0; c < 6; c++) info.a[a][c] = f.info[a][c];
         if (!inv<6>(info, P6)) continue;
         if (all_finite(&P6.a[0][0], 36) && rf_cov_ok(P6.a, f.s)) {  // else keep the point state, retry next detection
-          new_rect(trk, f.s, P6.a, v0(f.s[2]));
-          stat_add(S_rect_init);
+          if (consistency && !start_ok(f.s, m.zv)) {
+            stat_add(S_rect_start_refused);
+          } else {
+            new_rect(trk, f.s, P6.a, v0(f.s[2]));
+            stat_add(S_rect_init);
+          }
         }
       }
     }

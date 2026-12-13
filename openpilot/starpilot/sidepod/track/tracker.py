@@ -132,6 +132,17 @@ class Tracker:
     self.groups = {}        # camera name -> camera group (pod); a camera without an entry is in group 0 (docs/POD_TRACKER_TIMING.md D)
     self._next_id = 1
 
+  def restart(self, reason):
+    """every track retired (logged with `reason`; ids are never reused), the filter clock and the per-cycle state cleared; statistics, the
+    id counter, groups and the diagnostics log stay."""
+    for tr in self.tracks:
+      self._log_del(tr, reason)
+    self.tracks = []
+    self.t = None
+    self.ego_v, self.yaw_rate = np.zeros(2), 0.0
+    self.frame = 0
+    self.distinct = set()
+
   # ---------------------------------------------------------------- prediction
   def predict(self, t, ego):
     """ego: kalman.EgoMotion from self.t to t (dt may be 0)."""

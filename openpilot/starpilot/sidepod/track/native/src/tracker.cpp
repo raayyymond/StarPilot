@@ -339,7 +339,7 @@ const char* const STAT_NAMES[S_COUNT] = {
   "line_init", "matched_kd_lt1", "matched_kd_1_3", "matched_kd_3_9", "matched_kd_ge9", "rect_reinit_kd", "long_by_votes",
   "long_by_extent", "rect_reinit", "rect_reinit_lt15m", "rect_reinit_15_30m", "rect_reinit_ge30m", "rect_update_lt15m",
   "rect_update_15_30m", "rect_update_ge30m", "slaved", "rect_init", "dup_new_merged", "pregate_reject", "kp_reject",
-  "kp_fallback", "acc_reject", "kp_cost_used", "merged"};
+  "kp_fallback", "acc_reject", "kp_cost_used", "merged", "rect_start_refused", "gap_cycles", "gap_restarts"};
 
 double box_iou(const double a[4], const double b[4]) {
   double x1 = std::max(a[0], b[0]), y1 = std::max(a[1], b[1]);
@@ -383,6 +383,19 @@ void RectTracker::reset() {
   has_geom = false;
   has_fov = false;
   dropped_tracks = 0;
+}
+
+void RectTracker::restart() {
+  nt = 0;
+  has_t = false;
+  t = 0.0;
+  ego_v[0] = ego_v[1] = 0.0;
+  yaw_rate = 0.0;
+  frame = 0;
+  distinct.clear();
+  has_geom = false;
+  has_fov = false;
+  has_fov_cyc = false;
 }
 
 void RectTracker::stat_add(Stat s, double v) {

@@ -1,0 +1,16 @@
+old-fixture measurement after package P3 (Python core, rect_consistency OFF)
+python core against track_parity.npz: 210 cycles
+discrete differences: 0
+p_exist                                    n=7279  median 3.34e-09  p90 2.29e-08  p99 2.91e-08  max 2.96e-08
+x,y point (m)                              n=14558  median 1.09e-05  p90 0.000189  p99 0.000828  max 0.00235
+v point (m/s)                              n=14558  median 1.65e-05  p90 0.000157  p99 0.000483  max 0.0013
+P2 variance diag                           n=14558  median 2.73e-06  p90 7.31e-05  p99 0.00113  max 0.00271
+rect x,y (m)                               n=13768  median 5.78e-06  p90 0.000411  p99 0.00938  max 0.0711
+rect heading (deg)                         n=6884  median 6.78e-05  p90 0.00572  p99 0.0332  max 0.0971
+rect speed (m/s)                           n=6884  median 1.85e-05  p90 0.000422  p99 0.00941  max 0.0503
+rect L,W (m)                               n=13768  median 1.05e-06  p90 0.00011  p99 0.0033  max 0.0403
+rect_P variance diag                       n=20652  median 2.37e-05  p90 0.00112  p99 0.013  max 0.021
+rect_P all entries (rel to sqrt(dii djj))  n=61956  median 1.89e-05  p90 0.000885  p99 0.00692  max 0.021
+lane/edge station |dy| (m), known          n=8800  median 0  p90 0  p99 0  max 0
+lane/edge station variance (rel), known    n=8800  median 0  p90 0  p99 0  max 0
+zone probability |dp| (48 samples: 0.0208) n=420  median 0  p90 0  p99 0  max 0.00128

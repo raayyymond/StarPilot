@@ -52,6 +52,7 @@ bool Core::init(const pt_config* c, const pt_camera_calib* calib, int n) {
   for (int i = 0; i < MAXC; i++) active[i] = i < n;
   for (int i = 0; i < n; i++) cams[i] = calib[i];
   tracker.init(&cfg.params, &cfg.rect);
+  tracker.consistency = cfg.rect_consistency;
   sync_groups();
   reset();
   return true;
@@ -192,18 +193,66 @@ struct DetIn {
 };
 
 int Core::step(double t, const pt_measurements* meas, const pt_ego_sample* ego_s, int n_ego) {
-  const pt_config& C = cfg;
+  if (!std::isfinite(t) || (has_t_cycle && t <= t_cycle)) {  // F.2: refused, nothing changed
+    std::snprintf(err, sizeof err, "step: time not after the previous cycle");
+    return PT_ERR_ARG;
+  }
   ego.add(ego_s, n_ego);
+  if (!cfg.has_frame_dt && has_t_cycle) {  // E.3: the core slices a long step into the cycles it spans
+    const double gap = t - t_cycle;
+    if (gap > GAP_RESET_S) {
+      restart(t);
+    } else {
+      const int k = static_cast<int>(std::floor(gap / CYCLE_REF_S + 0.5));
+      double first = t;
+      for (int i = 0; i < meas->n_frames; i++) first = std::min(first, meas->frames[i].t);
+      const double t0 = t_cycle;
+      pt_measurements empty = *meas;
+      empty.n_frames = 0;
+      empty.has_comma = 0;
+      for (int i = 1; i < k; i++) {
+        const double e = t0 + i * gap / k;
+        if (e >= first) break;  // never step past a frame
+        cycle_run(e, &empty);
+        tracker.stat_add(S_gap_cycles);
+      }
+    }
+  }
+  cycle_run(t, meas);
+  return PT_OK;
+}
+
+void Core::restart(double t) {
+  const pt_lane_config& L = cfg.lane;
+  tracker.restart();
+  lm.init(4, NOMINAL, L.confirm, L.q_miss, true, L.spacing, L.carry_info != 0, L.lane_max_gap, L.lane_max_extrap);
+  if (has_em) em.init(2, E_NOM, L.confirm, L.q_miss, false, L.spacing, L.carry_info != 0, L.edge_max_gap, L.edge_max_extrap);
+  zones[0] = SideZoneState();
+  zones[1] = SideZoneState();
+  nlast = 0;
+  has_t_prev = has_t_lane = has_t_cycle = false;
+  t_start = t;
+  has_t_start = true;
+  tracker.stat_add(S_gap_restarts);
+}
+
+void Core::cycle_run(double t, const pt_measurements* meas) {
+  const pt_config& C = cfg;
   if (!has_t_start) { t_start = t; has_t_start = true; }
   const int nf = meas->n_frames;
   order.clear();
   for (int i = 0; i < nf; i++) order.push_back(i);
   std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return meas->frames[a].t < meas->frames[b].t; });
   double t_start_local = nf > 0 ? meas->frames[order[0]].t : t;
+  const bool t_c0_has = has_t_cycle;  // the previous cycle end: frames at or before it are refused
+  const double t_c0 = t_cycle;
   done.clear();
   for (int oi = 0; oi < nf; oi++) {
     const pt_camera_frame& f = meas->frames[order[oi]];
-    if (f.cam < 0 || f.cam >= MAXC || !active[f.cam] || !ego.ready() || (has_t_prev && f.t < t_prev)) { refused++; continue; }
+    bool stale_cam = false;  // F.2: not after this camera's previous frame
+    for (int i = 0; i < nlast; i++) if (f.cam >= 0 && last[i].cam == f.cam && f.t <= last[i].t) stale_cam = true;
+    if (f.cam < 0 || f.cam >= MAXC || !active[f.cam] || !ego.ready() || (has_t_prev && f.t < t_prev) || (t_c0_has && f.t <= t_c0) ||
+        f.t > t + 1e-6 || stale_cam) { refused++; continue; }
     const pt_camera_calib& calib = cams[f.cam];
     double T[12];
     for (int i = 0; i < 12; i++) T[i] = f.has_T ? f.T_cam_to_vehicle[i] : calib.T_cam_to_vehicle[i];
@@ -401,7 +450,6 @@ int Core::step(double t, const pt_measurements* meas, const pt_ego_sample* ego_s
   t_cycle = t;
   has_t_cycle = true;
   build_output(t, t_start_local, meas, static_cast<int>(done.size()));
-  return PT_OK;
 }
 
 // ---------------------------------------------------------------- output assembly (PodTracker._output)
@@ -517,9 +565,12 @@ void Core::build_output(double t, double t_start_local, const pt_measurements* m
     pt_zone_out& Z = O.zones[zi];
     std::memset(&Z, 0, sizeof Z);
     for (int i = 0; i < nouts; i++) {
-      double po = p_overlap(outs[static_cast<size_t>(i)], x0, x1, y0, y1, zc.scale);
+      double po = p_overlap(outs[static_cast<size_t>(i)], x0, x1, y0, y1, zc.scale, C.rect_consistency != 0);
       if (po > 0) {
-        q *= 1.0 - std::min(1.0, outs[static_cast<size_t>(i)].p_exist) * po;
+        {
+        const double pe = outs[static_cast<size_t>(i)].p_exist;  // F.1: a non-finite existence counts as certain
+        q *= 1.0 - (std::isfinite(pe) ? std::min(1.0, pe) : 1.0) * po;
+      }
         Z.ids[Z.n_ids++] = outs[static_cast<size_t>(i)].id;
       }
     }
@@ -579,6 +630,11 @@ void Core::build_output(double t, double t_start_local, const pt_measurements* m
   for (int k = 0; k < 6 && ns < PT_MAX_STATS; k++) {
     std::snprintf(H.stat_name[ns], PT_NAME_LEN, "lane_%s", LN[k]);
     H.stat_value[ns] = lm.stats[k];
+    ns++;
+  }
+  if (refused > 0 && ns < PT_MAX_STATS) {
+    std::snprintf(H.stat_name[ns], PT_NAME_LEN, "frames_refused");
+    H.stat_value[ns] = refused;
     ns++;
   }
   H.n_stats = ns;

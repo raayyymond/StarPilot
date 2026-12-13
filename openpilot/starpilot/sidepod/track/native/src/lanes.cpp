@@ -696,6 +696,9 @@ void lane_zone(const MapR& lm, const OutRec* outs, int nouts, int sd, const pt_z
     double s[5];
     bool has;
     rect_state(outs[i], s, has);
+    bool finite = true;  // F.1: a track whose position is not a number is no evidence that the lane is free
+    for (int k = 0; k < 5; k++) finite = finite && std::isfinite(s[k]);
+    if (!finite) { occ = true; break; }
     double poly[4][2];
     rect_corners(s, s[2], s[4], s[3], poly);
     bool hit = known ? in_strip(poly, sd, st) : overlap_axis_rect(poly, x0, x1, y0, y1);

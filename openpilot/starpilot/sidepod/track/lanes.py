@@ -640,10 +640,12 @@ def lane_zone(snap, outs, sd, zone_cfg):
   strip from the lane state; where the lane state is unknown, the fixed zone rectangle (flagged mode 'rect')."""
   st = lane_strip(snap, sd)
   polys = []
+  unknown_place = False                  # F.1: a track whose position is not a number is no evidence that the lane is free
   for o in outs:
     s, _ = rect_state(o)
+    unknown_place = unknown_place or not np.isfinite(np.asarray(s, float)[:5]).all()
     polys.append(rect_poly(s[:2], s[2], s[4], s[3]))
   if st is None:
     x0, x1, (y0, y1) = zone_cfg.bsz(sd)
-    return dict(mode='rect', occ=any(overlap_axis_rect(p, x0, x1, y0, y1) for p in polys), strip=None)
-  return dict(mode='lane', occ=any(in_strip(p, sd, st) for p in polys), strip=st)
+    return dict(mode='rect', occ=unknown_place or any(overlap_axis_rect(p, x0, x1, y0, y1) for p in polys), strip=None)
+  return dict(mode='lane', occ=unknown_place or any(in_strip(p, sd, st) for p in polys), strip=st)

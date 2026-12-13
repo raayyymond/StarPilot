@@ -29,6 +29,10 @@ KIND_LANE, KIND_EDGE = 0, 1
 #   lane            lane_sys.REAL + MapR(confirm 3, q_miss 0.01, spacing 1 m, carry 'info') + comma + coupling 1 = run `i_b640_comma` (E44-E46)
 #   zone            zone_prob.py rule `h3p1>=0.3` (E34), unknown first 0.5 s (E29 / D6); geometry = zone.ZoneConfig (placeholder)
 #   frame_dt        lane_sys_run: end_frame(0.1, ...): the research cycle is one PandaSet frame = 10 Hz
+CYCLE_REF_S = 0.1     # the cycle of the product (10 Hz): per-cycle counters, the existence decay and the lane ageing are defined on this grid
+GAP_RESET_S = 2.0     # a step this long after the previous cycle restarts the tracker (docs/POD_TRACKER_TIMING.md E.3)
+
+
 @dataclass
 class TrackerConfig:
   """Defaults = the configuration of record (RESEARCH_LOG: tracker `lv` of milestone 4, joint estimator of E39 / E44,
