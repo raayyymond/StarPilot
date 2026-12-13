@@ -1,5 +1,6 @@
 """End to end: a simulated two-pod run through podlinkd, written as a route (what loggerd does), read by podinspect."""
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -7,7 +8,7 @@ import time
 
 import zstandard as zstd
 
-from openpilot.starpilot.sidepod.tests.test_podlinkd_util import make_bench, podlinkd_bin, fakepod_bin, prefs_doc, seg_dir  # noqa: F401
+from openpilot.starpilot.sidepod.tests.test_podlinkd_util import make_bench, podlinkd_bin, fakepod_bin, prefs_doc, seg_dir, POD_MARKER  # noqa: F401
 
 ROUTE = "2026-12-12--14-00-00"
 HOUR_NS = 3600 * 10**9
@@ -16,7 +17,7 @@ HOUR_NS = 3600 * 10**9
 # exit code 1 means the route has warnings (messages published before the first lock are unconverted by design)
 def _inspect(cmd, root):
   r = subprocess.run([sys.executable, "-m", "openpilot.starpilot.sidepod.podinspect", cmd, ROUTE, "--root", str(root), "--json"],
-                     capture_output=True, text=True, timeout=120)
+                     capture_output=True, text=True, timeout=120, env=dict(os.environ, **POD_MARKER))   # the inspector is a pod entry point too
   return r.returncode, json.loads(r.stdout) if r.stdout.strip() else None, r.stderr
 
 
