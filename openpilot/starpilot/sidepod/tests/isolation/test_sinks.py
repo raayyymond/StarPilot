@@ -145,7 +145,8 @@ SINK_CALLS = {
   "common/hardware/usb.py": ("pod_isolation.is_pod_usb(",),
   "system/athena/athenad.py": ("s not in POD_SERVICES",),
   "system/loggerd/logger.cc": ("pod_isolation::is_pod_param(",),
-  "system/loggerd/bootlog.cc": ("pod_isolation::scrub(kv.second)", "pod_isolation::scrub(util::check_output(", 'pod_isolation::scrub(util::read_file("/tmp/launch_log"))'),
+  "system/loggerd/bootlog.cc": ("pod_isolation::scrub(kv.second, pod_serials)", "pod_isolation::scrub(util::check_output(", ", pod_serials)", 'pod_isolation::scrub(util::read_file("/tmp/launch_log"), pod_serials)',
+                              "pod_isolation::read_known_serials("),   # check 3: the scrub gets the serials the pod side has seen (stronger than the call alone)
   "system/manager/manager.py": ('pod_isolation.call("manager_tick"', 'pod_isolation.call("manager_stop"'),
   "selfdrive/modeld/modeld.py": ('pod_isolation.resolve("blindspot_sample"', "pod_blindspot=pod_blindspot_sample("),   # review 2: resolved at init, not called by name per frame
   "starpilot/analytics/settings.py": ("pod_isolation.is_pod_param(",),
