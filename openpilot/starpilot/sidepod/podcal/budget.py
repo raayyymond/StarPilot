@@ -55,6 +55,10 @@ class RangeLimiter:
   def reset(self, value=0.0):
     self.value, self.t = value, None
 
+  def reanchor(self, t):
+    """the clock was re-anchored: the value stays, the time base moves, nothing rises"""
+    self.t = t
+
   def update(self, t, wanted):
     """first call, or time going backwards: nothing may rise"""
     rise = RISE_M_PER_S * (t - self.t) if self.t is not None and t >= self.t else 0.0

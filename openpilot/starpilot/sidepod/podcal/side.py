@@ -2,10 +2,11 @@
 
 `SideDecider`   heading of B's x axis in V over 360 deg: within 35 deg of 0 = left, of 180 deg = right; hysteresis by the 35 / 145 deg
                 dead zone, two consecutive qualifying evaluations, a flip only when A1 and A2 both say so over a full heading block.
-`SideCheck`     the sign of the correlation between 0.5 s changes of the pod's near-line lateral offset and of the comma's same-side lane
-                line (needs no height, only the sign); second form without lines: tracked objects expand in the forward-role camera and
-                contract in the rear-role one.  A wrong side (a sign error shared by gyro and accelerometer turns the car round for A) gives a
-                NEGATIVE correlation, which no check modulo 180 deg can see.
+`SideCheck`     form 1: the sign of the correlation between 0.5 s CHANGES of the pod's near-line lateral offset and of the comma's
+                same-side lane line (lane wander and lane changes are the signal; needs no height, only the sign).  A change of more
+                than 1 m in 0.5 s is a lane-change relabel (the line labels jump) and is dropped; the excursion condition is on the
+                differences, not on the levels.  Tracked objects neither confirm nor contradict (design 6.4).
+`confirmation`  the rule (a) + (b) + (c) of design 6.4 as one pure function.
 """
 from collections import deque
 import math
@@ -22,12 +23,9 @@ TILT_NOT_MOUNTED_DEG, TILT_UPSIDE_DOWN_DEG = 25.0, 90.0
 DEAD_BLOCKS_NOT_MOUNTED = 3
 CHECK_BIN_S = 0.5
 CHECK_NEED = 40                       # samples of 0.5 s differences = 20 s
-CHECK_MIN_EXCURSION_M = 0.10
+CHECK_MIN_DIFF_RMS_M = 0.03           # rms of the comma's 0.5 s changes (a 0.15 m rms wander at 0.1 Hz gives 0.047 m; comma noise 0.009 m)
+CHECK_RELABEL_JUMP_M = 1.0            # a 0.5 s change above this in either series is a lane-change relabel: dropped
 CHECK_MIN_CORR = 0.6
-OBJECTS_NEED = 10
-OBJECTS_AGREE = 0.8
-OBJECTS_KEEP = 40
-OBJECT_MIN_SPEED = 5.0                # m/s, forward gear (gate applied by the caller)
 
 
 def sector(psi):
@@ -91,6 +89,18 @@ def conflict_reason(side, peer_side, preference):
   return None
 
 
+def confirmation(detected, a_agree, form1, form2, fresh_blocks, lines_seen, vision_disagrees, contradicted, bad):
+  """`sideConfirmed` (design 6.4): ALL of (a) A1 and A2 agree on the heading; (b) B's travel direction agrees with the role's expected
+  pixel on at least one lane block made SINCE THIS LINK-UP (waived only when (c) is met by form 2 and no lane line has been seen:
+  a later block that disagrees still gives `visionDisagrees`); (c) a check that is not modulo 180 deg: form 1 (lane correlation) or
+  form 2 (lever-arm sign).  Never with a contradiction, a vision disagreement or a mount problem."""
+  if detected is None or not a_agree or contradicted or vision_disagrees or bad is not None:
+    return False
+  if not (form1 or form2):
+    return False
+  return fresh_blocks >= 1 or (form2 and not lines_seen)
+
+
 class SideCheck:
   """see the module docstring.  `feed(t, pod_offset, comma_offset)`: the pod's near-line offset and the comma's same-side line offset
   (m, V frame, left positive) at time t, or None when either is not available / not qualifying (probability < 0.5, speed, gear...)."""
@@ -101,16 +111,14 @@ class SideCheck:
   def reset(self):
     self.bin = None                  # (index, sum_p, sum_c, n_p, n_c)
     self.prev = None                 # (p, c) of the previous complete bin or None
-    self.samples = deque(maxlen=CHECK_NEED)       # (dp, dc, c)
-    self.objects = deque(maxlen=OBJECTS_KEEP)     # +1 agrees with the side, -1 does not
+    self.samples = deque(maxlen=CHECK_NEED)       # (dp, dc): changes over 0.5 s
     self.corr = None
-    self.excursion = 0.0
+    self.excursion = 0.0             # rms of the comma's 0.5 s changes
+    self.relabels = 0
     self.passed = self.contradicted = False
-    self.passed_objects = self.contradicted_objects = False
 
-  # ---- first form
   def feed(self, t, pod_offset, comma_offset):
-    if not math.isfinite(t):
+    if not isinstance(t, (int, float)) or not math.isfinite(t):
       return
     idx = math.floor(t / CHECK_BIN_S)
     if self.bin is not None and idx < self.bin[0]:
@@ -131,53 +139,43 @@ class SideCheck:
     self.bin = None
     cur = (sp / npod, sc / ncom) if npod and ncom else None
     if cur is not None and self.prev is not None and not gap:
-      self.samples.append((cur[0] - self.prev[0], cur[1] - self.prev[1], cur[1]))
-      self._evaluate()
+      dp, dc = cur[0] - self.prev[0], cur[1] - self.prev[1]
+      if abs(dp) > CHECK_RELABEL_JUMP_M or abs(dc) > CHECK_RELABEL_JUMP_M:
+        self.relabels += 1                                       # lane-change relabel: not a wander
+      else:
+        self.samples.append((dp, dc))
+        self._evaluate()
     self.prev = cur
 
   def _evaluate(self):
     if len(self.samples) < CHECK_NEED:
       return
     s = np.array(self.samples)
-    self.excursion = float(np.std(s[:, 2]))
+    self.excursion = float(np.sqrt(np.mean(s[:, 1] ** 2)))
     if np.std(s[:, 0]) < 1e-6 or np.std(s[:, 1]) < 1e-6:
       self.corr = 0.0
       return
     self.corr = float(np.corrcoef(s[:, 0], s[:, 1])[0, 1])
-    if self.excursion >= CHECK_MIN_EXCURSION_M:
+    if self.excursion >= CHECK_MIN_DIFF_RMS_M:
       if self.corr >= CHECK_MIN_CORR:
         self.passed = True
       elif self.corr <= -CHECK_MIN_CORR:
         self.contradicted = True
 
-  # ---- second form
-  def feed_object(self, expanding_in_forward_role, role):
-    """one tracked object (forward gear, > 5 m/s, gated by the caller): True when it expands.  In the forward-role camera expanding
-    agrees with the side, in the rear-role camera contracting does."""
-    agrees = expanding_in_forward_role == (role == frames.ROLE_FORWARD)
-    self.objects.append(1 if agrees else -1)
-    if len(self.objects) >= OBJECTS_NEED:
-      share = sum(1 for o in self.objects if o > 0) / len(self.objects)
-      if share >= OBJECTS_AGREE:
-        self.passed_objects = True
-      elif share <= 1 - OBJECTS_AGREE:
-        self.contradicted_objects = True
-
   # ---- results
   @property
   def confirmed(self):
-    return (self.passed or self.passed_objects) and not self.contradicted_any
+    return self.passed and not self.contradicted
 
   @property
   def contradicted_any(self):
-    return self.contradicted or self.contradicted_objects
+    return self.contradicted
 
   def progress(self):
-    """(have, need) of the form that is further along"""
-    a, b = len(self.samples), len(self.objects)
-    return (a, CHECK_NEED) if a / CHECK_NEED >= b / OBJECTS_NEED else (min(b, OBJECTS_NEED), OBJECTS_NEED)
+    """(have, need)"""
+    return len(self.samples), CHECK_NEED
 
   @property
   def wants_wander(self):
     """enough samples but too little lateral movement of the comma's line"""
-    return len(self.samples) >= CHECK_NEED and self.excursion < CHECK_MIN_EXCURSION_M and not self.confirmed
+    return len(self.samples) >= CHECK_NEED and self.excursion < CHECK_MIN_DIFF_RMS_M and not self.confirmed

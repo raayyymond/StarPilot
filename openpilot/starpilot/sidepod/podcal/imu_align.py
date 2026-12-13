@@ -99,6 +99,13 @@ class Aligner:
     self.s = {k: _Stream(self.counters) for k in ("pa", "pg", "ca", "cg")}
     self.done = -1                       # newest bin index already handed out or discarded
 
+  def reset_clock(self):
+    """the library's clock was re-anchored: forget every partial bin and stream time"""
+    for st in self.s.values():
+      st.sums.clear()
+      st.last_t = None
+    self.done = -1
+
   def reset(self):
     for st in self.s.values():
       st.sums.clear()

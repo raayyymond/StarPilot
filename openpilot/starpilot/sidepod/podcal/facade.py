@@ -7,10 +7,16 @@ in `stats`.  Memory is bounded: fixed-size rings, short deques.
 Typical use per pod:
   feed_comma_calibration(rpy_calib | None, calibrated)  at 4 Hz       feed_car(...)                       at 100 Hz
   feed_comma_imu(t, accel_sensord, gyro_sensord)        at 104 Hz      feed_comma_lanes(...)               at 20 Hz
-  feed_pod_imu(t, accel, gyro)                          at the pod's rate        feed_pod_lanes(...)      per camera frame
-  feed_object(t, role, expanding)                       per tracked object (second form of the side check)
-  connect(t) at every link-up, disconnect(), step(t) at 4 Hz, export() / restore() around Params.
+  feed_pod_imu(t, accel, gyro)                          at the pod's rate
+  feed_pod_lanes(t, physical, lines, declared_role=None) per camera frame; `physical` is the sensor index of the link, never a role
+  feed_object(t, physical, expanding)                   per tracked object (counted only: objects confirm nothing)
+  set_applied_side(t, side | None)                      the side the pod reports as applied (`pl_config_state.effective.side`)
+  connect(t) at every link-up, disconnect(t), step(t) at 4 Hz, export() / restore() around Params.
 Comma IMU numbers are the raw `sensord` message values (see frames.py: they are not the device frame).
+
+Clock (design 8.1 item 5): one monotonic clock in seconds; only `step` advances it.  A feed stamped more than 2 s ahead of it is
+rejected (`clockJump`), one more than 5 s behind it is rejected (`staleFeed`); a step that jumps back by more than 5 s re-anchors every
+timer and the range limiter without letting anything rise.
 """
 from collections import deque
 import math
@@ -37,6 +43,10 @@ STEADY_DV = 0.3                     # m/s: speed spread over 2 s that still coun
 SUSPECT_RANGE_CAP_M = 5.0
 IMU_DEAD_S = 1.0
 LANE_WHY_S = 5.0
+CLOCK_AHEAD_S, CLOCK_BACK_S = 2.0, 5.0
+MAX_SPEED, MAX_STEER_DEG = 100.0, 2000.0         # m/s, deg: beyond this a carState value is garbage
+MAX_ACCEL, MAX_GYRO = 200.0, 35.0                # m/s^2, rad/s
+ROLE_MISMATCH_FRAMES, ROLE_OK_FRAMES, APPLIED_WAIT_S = 100, 40, 10.0
 
 WAITING_REASON = {Req.headingEvents: Reason.needAcceleration, Req.rotation: Reason.needTurns, Req.commaReady: Reason.commaNotCalibrated}
 GATE_REASONS = {"speed", "curvature", "vertical", "blinker", "heading", "spacing", "block_geometry", "block_residual"}
@@ -60,6 +70,8 @@ class PodCalibrator:
     self.connected = True
     self.peer_side, self.peer_tilt = None, None
     self.mount_events_total = 0
+    self.clock = None                              # newest step time: the library's clock
+    self.applied_side, self.applied_known = None, False
     self._full_reset()
 
   # ================================================================== state
@@ -80,7 +92,10 @@ class PodCalibrator:
     self.blinker_t = -1e9
     self.yaw_rate, self.pitch_rates = 0.0, deque(maxlen=20)
     self.comma_lane = None                        # (t, y_left, p_left, y_right, p_right, chi)
-    self.last_t, self.last_pod_imu_t = 0.0, None
+    self.last_pod_imu_t = None
+    self.fresh_blocks, self.lines_seen_since_link = 0, False
+    self.rm_bad, self.rm_good, self.role_mismatch = 0, 0, False
+    self.side_pub_t, self.side_pub = None, None
     self.last_fit, self.tilt_deg = None, 0.0
     self.psi_a1 = None
     self.est, self.est_dirty = None, True
@@ -127,10 +142,12 @@ class PodCalibrator:
     else:
       self.fusion.reset()
     self.apply_tilt_now, self.tilt_since = True, None
+    self.fresh_blocks, self.lines_seen_since_link = 0, False
+    self.rm_bad = self.rm_good = 0
+    self.role_mismatch = False
     self.est_dirty = True
-    self.last_t = max(self.last_t, t)
 
-  def disconnect(self):
+  def disconnect(self, t=None):
     self.connected = False
 
   def set_peer(self, side=None, tilt_change_deg=None):
@@ -161,6 +178,27 @@ class PodCalibrator:
   def _count(self, key):
     self.stats[key] = self.stats.get(key, 0) + 1
 
+  def _accept(self, t):
+    """the clock rules of design 8.1 item 5: finite, not more than 2 s ahead of the newest step, not more than 5 s behind it"""
+    if not _finite(t):
+      self._count("garbage")
+      return False
+    if self.clock is not None:
+      if t > self.clock + CLOCK_AHEAD_S:
+        self._count("clockJump")
+        return False
+      if t < self.clock - CLOCK_BACK_S:
+        self._count("staleFeed")
+        return False
+    return True
+
+  def set_applied_side(self, t, side):
+    """the side the pod reports as applied (`pl_config_state.effective.side`: 'left' / 'right' / None for 0)"""
+    if side not in (frames.LEFT, frames.RIGHT, None):
+      self._count("garbage")
+      return
+    self.applied_side, self.applied_known = side, True
+
   # ================================================================== inputs
   def feed_comma_calibration(self, rpy_calib, calibrated):
     """`extrinsicsCalibration`: rpyCalib (roll, pitch, yaw) and whether it is valid.  Not valid: rpy 0 and commaReady is unmet."""
@@ -176,11 +214,15 @@ class PodCalibrator:
     if not _finite(t, v_ego, steering_angle_deg):
       self._count("garbage")
       return
+    if abs(v_ego) > MAX_SPEED or abs(steering_angle_deg) > MAX_STEER_DEG:
+      self._count("absurd")
+      return
+    if not self._accept(t):
+      return
     self.v, self.standstill, self.gear_forward, self.steer_deg = abs(float(v_ego)), bool(standstill), bool(gear_forward), float(steering_angle_deg)
     self.v_hist.append((t, self.v))
     if blinker:
       self.blinker_t = t
-    self.last_t = max(self.last_t, t)
 
   def _steady(self, t, dv=STEADY_DV):
     """speed constant to `dv` m/s over the last 2 s: no linear acceleration leaks into the gravity direction (A3) or the squat (B)"""
@@ -193,25 +235,54 @@ class PodCalibrator:
     if not _finite(t, y_left, p_left, y_right, p_right, heading_in_lane):
       self._count("garbage")
       return
+    if abs(y_left) > 100.0 or abs(y_right) > 100.0 or abs(heading_in_lane) > 1.5 or not (0.0 <= p_left <= 1.0 and 0.0 <= p_right <= 1.0):
+      self._count("absurd")
+      return
+    if not self._accept(t):
+      return
     self.comma_lane = (t, y_left, p_left, y_right, p_right, heading_in_lane)
 
+  def _imu_ok(self, t, accel, gyro):
+    """False (counted) for a stamp outside the clock rules or an absurd magnitude; shapes and NaN are handled by the aligner"""
+    if not self._accept(t):
+      return False
+    try:
+      a, g = np.asarray(accel, float), np.asarray(gyro, float)
+      if a.shape == (3,) and g.shape == (3,) and np.isfinite(a).all() and np.isfinite(g).all() \
+         and (float(np.linalg.norm(a)) > MAX_ACCEL or float(np.linalg.norm(g)) > MAX_GYRO):
+        self._count("absurd")
+        return False
+    except (TypeError, ValueError):
+      pass
+    return True
+
   def feed_comma_imu(self, t, accel_sensord, gyro_sensord):
+    if not self._imu_ok(t, accel_sensord, gyro_sensord):
+      return
     self.al.feed_comma(t, accel_sensord, gyro_sensord)
     self._drain(t)
 
   def feed_pod_imu(self, t, accel, gyro):
+    if not self._imu_ok(t, accel, gyro):
+      return
     self.al.feed_pod(t, accel, gyro)
-    if _finite(t):
-      self.last_pod_imu_t = t
+    self.last_pod_imu_t = t
     self._drain(t)
 
-  def feed_object(self, t, role, expanding):
-    """one tracked object in the forward / rear role camera: does it expand (True) or contract?  Forward gear above 5 m/s only."""
-    if role not in (frames.ROLE_FORWARD, frames.ROLE_REAR) or not _finite(t):
+  def feed_object(self, t, physical, expanding):
+    """one tracked object seen by PHYSICAL camera `physical`: does it expand (True) or contract?  Counted only (design 6.4: tracked
+    objects neither confirm nor contradict a side); the counts are judged on first-drive data."""
+    if physical not in (0, 1) or not _finite(t):
       self._count("garbage")
       return
-    if self.gear_forward and self.v > CHECK_MIN_SPEED:
-      self.check.feed_object(bool(expanding), role)
+    if not self._accept(t):
+      return
+    self._count("objects")
+    side = self.decider.side
+    if side is None or not (self.gear_forward and self.v > CHECK_MIN_SPEED):
+      return
+    role = frames.role_of_physical(side, physical)
+    self._count(("objFwd" if role == frames.ROLE_FORWARD else "objRear") + ("Expand" if expanding else "Contract"))
 
   # ================================================================== binning -> blocks
   def _drain(self, t):
@@ -346,21 +417,26 @@ class PodCalibrator:
     return None if q is None else tuple(np.degrees((self.r_vw @ rot.to_rotvec(q))[:2]))
 
   # ================================================================== lane frames
-  def feed_pod_lanes(self, t, role, physical, lines):
-    """one frame of the lane model of one camera: `lines` = [LaneLine] (pixels of the sensor).  role / physical as in the message."""
-    if not _finite(t) or role not in self.acc or physical not in (0, 1) or not isinstance(lines, (list, tuple)):
+  def feed_pod_lanes(self, t, physical, lines, declared_role=None):
+    """one frame of the lane model of PHYSICAL camera `physical` (the sensor / stream index of the link): `lines` = [LaneLine] (sensor
+    pixels).  The library's role of the camera is derived from its own side decision; `declared_role` (what the pod wrote into the
+    message) is a claim that is only checked (design 8.1 item 3): `roleMismatch` after 100 frames in a row that disagree."""
+    if not _finite(t) or physical not in (0, 1) or not isinstance(lines, (list, tuple)) \
+       or (declared_role is not None and declared_role not in (frames.ROLE_FORWARD, frames.ROLE_REAR)):
       self._count("garbage")
       return
+    if not self._accept(t):
+      return
     side = self.decider.side
-    acc = self.acc[role]
     if side is None or not self.connected:
-      acc.reject("noSide")
+      self._count("noSide")
       return
-    if frames.role_of_physical(side, physical) != role:
-      acc.reject("roleMismatch")
-      return
+    role = frames.role_of_physical(side, physical)
+    acc = self.acc[role]
+    self._check_declared_role(side, role, declared_role)
     if lines:
       self.lines_seen_t = t
+      self.lines_seen_since_link = True
     cl = self.comma_lane
     have_comma = cl is not None and 0.0 <= t - cl[0] <= COMMA_LANE_MAX_AGE_S
     chi = cl[5] if have_comma else 0.0
@@ -390,10 +466,28 @@ class PodCalibrator:
         if blk is None:
           self.lane_why = (t, "block")
         else:
+          self.fresh_blocks += 1
           self._block_result(self.fusion.add_b(role, r_bc @ blk.d_cam, blk.chi, self.r_vw), "b")
-    # side check, first form: the forward-role camera's near line against the comma's same-side line
+    # side check, form 1: the camera the DECIDED side makes the forward one, every frame, whatever the pod calls it
     if role == frames.ROLE_FORWARD:
       self._side_check_frame(t, side, lines, r_vc, pos, have_comma)
+
+  def _check_declared_role(self, side, role, declared):
+    """design 8.1 item 3: the declared role is a claim.  Counted only while the pod's applied side equals the decided side (during the
+    hand-over only the physical index matters)"""
+    if declared is None or not self.applied_known or self.applied_side != side:
+      self.rm_bad = 0
+      return
+    if declared != role:
+      self.rm_bad += 1
+      self.rm_good = 0
+      if self.rm_bad >= ROLE_MISMATCH_FRAMES:
+        self.role_mismatch = True
+    else:
+      self.rm_bad = 0
+      self.rm_good += 1
+      if self.rm_good >= ROLE_OK_FRAMES:
+        self.role_mismatch = False
 
   def _side_check_frame(self, t, side, lines, r_vc, pos, have_comma):
     cl = self.comma_lane
@@ -434,13 +528,43 @@ class PodCalibrator:
       return self.decider.side, SideSource.detected
     return None, SideSource.none
 
-  def step(self, t):
-    """-> msg.Pod"""
+  def _advance_clock(self, t):
+    """only `step` moves the clock.  A step slightly behind is ignored (the clock stays); one more than 5 s behind re-anchors every
+    timer and the range limiter at the new time without letting anything rise.  -> the time to use"""
     if not _finite(t):
       self._count("garbage")
-      t = self.last_t
-    t = max(t, self.last_t)
-    self.last_t = t
+      return self.clock if self.clock is not None else 0.0
+    if self.clock is None or t >= self.clock:
+      self.clock = t
+    elif self.clock - t <= CLOCK_BACK_S:
+      self._count("timeBackwards")
+      return self.clock
+    else:
+      self._count("clockReanchor")
+      self.clock = t
+      self._reanchor(t)
+    return self.clock
+
+  def _reanchor(self, t):
+    for lim in self.limiter.values():
+      lim.reanchor(t)
+    for s in self.steer.values():
+      s.pending_since = None
+      s.last_sent = None if s.last_sent is None else t
+    self.al.reset_clock()
+    self.v_hist.clear()
+    self.blinker_t = -1e9
+    self.comma_lane = None
+    self.lane_why, self.lines_seen_t = (-1e9, ""), -1e9
+    self.last_pod_imu_t = None
+    self.tilt_since = None
+    self.tilt.win = []
+    self.hbinner = HeadingBinner()
+    self.side_pub_t = None
+
+  def step(self, t):
+    """-> msg.Pod"""
+    t = self._advance_clock(t)
     self._drain(t)
     self.est_dirty = True
     est = self._estimate()
@@ -463,9 +587,15 @@ class PodCalibrator:
       invalid.add(c)
     if est.vision_disagrees:
       invalid.add(Reason.visionDisagrees)
+    if detected != self.side_pub:                                    # the published side changed: when the pod must have it applied
+      self.side_pub, self.side_pub_t = detected, t
+    not_applied = bool(self.applied_known and detected is not None and self.applied_side != detected and self.side_pub_t is not None
+                       and t - self.side_pub_t > APPLIED_WAIT_S)       # told, but not applied 10 s later
+    if self.role_mismatch or not_applied:
+      invalid.add(Reason.roleMismatch)
     a_agree = self.psi_a1 is not None and self.fusion.a2.count >= 1 and abs(wrap(self.psi_a1 - self._a2_yaw())) <= HEADING_AGREE_DEG * D
-    b_agree = self._b_agrees(est)
-    self.side_confirmed = bool(detected is not None and self.check.confirmed and a_agree and b_agree and not invalid and bad is None)
+    self.side_confirmed = sd.confirmation(detected, a_agree, self.check.passed, False, self.fresh_blocks, self.lines_seen_since_link,
+                                          est.vision_disagrees, self.check.contradicted_any, bad) and not invalid
     if self.not_mounted or bad == Reason.notMounted:
       reasons.add(Reason.notMounted)
     reasons |= invalid
@@ -568,15 +698,6 @@ class PodCalibrator:
   def _a2_yaw(self):
     ys = np.array([rot.to_euler(self.r_vw @ r)[2] for r in self.fusion.a2.items])
     return math.atan2(np.sin(ys).mean(), np.cos(ys).mean()) if len(ys) else 0.0
-
-  def _b_agrees(self, est):
-    """(b) of design 6.4: B's travel direction agrees with the role's expected pixel.  First form of the check (lane lines): at least
-    one lane block must exist and none disagree; second form (no lines): nothing to disagree with."""
-    if est.vision_disagrees:
-      return False
-    if self.check.passed:
-      return self.fusion.b[frames.ROLE_FORWARD].count + self.fusion.b[frames.ROLE_REAR].count >= 1 or self.fusion.base is not None
-    return self.check.passed_objects
 
   def _waiting_reasons(self, t, waiting):
     out = set()

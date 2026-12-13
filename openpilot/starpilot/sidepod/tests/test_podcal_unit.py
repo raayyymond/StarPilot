@@ -125,8 +125,8 @@ def test_garbage_is_rejected_and_counted():
   c.feed_car(1.0, -1.0, False, True, nan, False)
   c.feed_comma_lanes(1.0, nan, 0.9, 0.0, 0.9, 0.0)
   c.feed_comma_calibration((nan, 0, 0), True)
-  c.feed_pod_lanes(1.0, 5, 0, [])
-  c.feed_pod_lanes(1.0, 0, 0, "not a list")
+  c.feed_pod_lanes(1.0, 5, [])
+  c.feed_pod_lanes(1.0, 0, "not a list")
   c.feed_object(nan, 0, True)
   assert c.stats.get("garbage", 0) + c.al.counters.get("garbage") >= 8
   _fed(c, 300)

@@ -57,6 +57,8 @@ class Reason(IntEnum):
   imuDead = 21
   unsynced = 22
   redoRequested = 23
+  roleMismatch = 24
+  sourcesDisagree = 25
 
 
 MOUNT_FULL, MOUNT_REDUCED, MOUNT_INVALID = 0, 1, 2
