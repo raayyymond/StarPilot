@@ -1,0 +1,22 @@
+{
+ "cereal/services.py": "866c1dba8c0f58b49675b44acd6cb8ba5bb99fa8573b3f65ce3ee6616c7deaa6",
+ "common/hardware/hw.h": "8c320e493b4cd15a7d9fddc5948dd7672143376f4069259a189b2d11365ecfef",
+ "common/hardware/hw.py": "c64ceaef2387e88a635e40cfb0f8da2df562be96686bfa31a72b440c3649d6c5",
+ "common/hardware/usb.py": "395e21d4c15a3f3f4501a227b9744fec9a379cf3d1691dc6c932ff7207486240",
+ "common/swaglog.cc": "bc243c768cd84f61b8896fb19f4e2104ba0fdc50159662880662db7cd7eceb70",
+ "common/swaglog.py": "3cc26010584c3d8ec65ba9fdc73c42bfb20399056b81af370b8b914615022ee7",
+ "selfdrive/modeld/modeld.py": "c0f24c92cf2aea18e2d1c93494c4479160b95af366ac95010e1a032cb5a2f1da",
+ "system/athena/athenad.py": "bd811fc96a940b7dcbacb98cb743080b51c02319c1c42509ee0084089e1248ca",
+ "system/hardware/hardwared.py": "ae80939b03c97a8227d26e601880cb3328b2ac552d87e5c18ee2f206fe7c2388",
+ "system/loggerd/bootlog.cc": "a8b15e030daad31a041a719ae8af3789c1ce846110d185fb5eeee908876f6074",
+ "system/loggerd/deleter.py": "2cf53c6f99dfe0fcd2093a3569a8a214b876a29c217f4a28db40d6d1f9eb624e",
+ "system/loggerd/logger.cc": "9c632d6fcf355202ac88532980d2a4c905a7e5f0a961aa0f004aa5f9db54818c",
+ "system/loggerd/loggerd.cc": "3564bce08fc9a7b4604a1316741e622b7b49c5e83c08faff71ed7b2f5bc369c0",
+ "system/loggerd/uploader.py": "094e1d250ce786cc9273df59f757dca476d7e7521edef7886630603177d029a3",
+ "system/logmessaged.py": "619442c84252d67d4752b69812f6cd47be12dd0f58651d82f048adea8b6bf74a",
+ "system/manager/manager.py": "0cad0eaf7b892506f46898686848db376858004db4cff78578bb84ca66bdd575",
+ "system/manager/process_config.py": "ba8678a83094c34220e5be7740d4c18c00544c0e33fca9db134e372068f6b0a0",
+ "system/proclogd.py": "1c151090003faceb303ea2f7f7ff8e16cfe2fcad825d95f15320326f1362402f",
+ "system/sentry.py": "a08f4555c2b7b4c82a6980bbecb9a9a78a40755cbf0804d2251c35ed1a1a4fb4",
+ "system/tombstoned.py": "5f45349be59df5b75d1456d791f8adaceb3b8d6d11ccef3131b0ee425f71efd6"
+}

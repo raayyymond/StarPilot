@@ -1,0 +1,197 @@
+"""Mutation gate of the upload-isolation proof (design 8.5): every cut must be defended by at least one named test.
+
+Applies ONE mutation at a time to the tree this module runs in (run it in a scratch copy: `./dev python -m
+openpilot.starpilot.sidepod.tests.isolation.mutations`, i.e. the host work tree, never the owner's checkout), runs only the mapped tests, requires a
+failure (or, for `expect="pass"`, requires that the tests still pass), restores the file, and at the end writes `sink_hashes.json` (read by T-SINKHASH).
+
+  --fast     only mutations whose tests need no world run (seconds each)
+  --world    only the others (a world run each: minutes; the C++ ones rebuild one host binary)
+  --only M1a,M4   run these ids
+  --write-hashes  write sink_hashes.json from the current tree (without running anything)
+
+Exit status 0 when every mutation behaves as expected. Uncaught mutations are listed with the reason; nothing is weakened to get green.
+"""
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from openpilot.common.basedir import BASEDIR
+
+OP = Path(BASEDIR) / "openpilot"
+S = "openpilot/starpilot/sidepod/tests/isolation/"
+ST, SK, RG, SU, BL, WD = (S + n for n in ("test_static.py", "test_sinks.py", "test_registry.py", "test_supervisor.py", "test_bootlog.py", "test_world.py"))
+SC = S + "test_scrub.py"
+
+
+@dataclass
+class M:
+  id: str
+  what: str
+  edits: list                                   # [(file under openpilot/, old text or None (append), new text)]
+  tests: list                                   # pytest arguments
+  expect: str = "fail"                          # "fail": a mapped test must fail; "pass": the tests must still pass
+  world: bool = False                           # needs a world run (minutes)
+  design: str = ""
+  result: str = field(default="", init=False)
+
+
+MUTATIONS = [
+  M("M1a", "swaglog_ipc() ignores the marker (Python)", [("common/hardware/hw.py", "    if pod_isolation.is_pod_process():  # SIDEPOD: pod processes log to the pod socket, never to logmessaged\n      return pod_isolation.pod_log_ipc()\n", "")],
+    [SK + "::test_swaglog_ipc_switches_on_the_marker_python"], design="W-SCAN"),
+  M("M1b", "swaglog_ipc() ignores the marker (C++)", [("common/hardware/hw.h", '    if (pod && std::string(pod) == "1") return std::string(pod_isolation_gen::kLogIpcBase) + Path::openpilot_prefix();\n', "")],
+    [SK + "::test_swaglog_ipc_switches_on_the_marker_cpp"], design="W-SCAN"),
+  M("M2", "a pod process added back to process_config.py", [("system/manager/process_config.py", "procs = [\n", 'procs = [\n  NativeProcess("podlinkd", "openpilot/starpilot/sidepod/podlinkd", ["./podlinkd"], lambda started, params, CP: True),\n')],
+    [ST + "::test_proc_process_config_has_no_pod_process"], design="T-PROC, W-SCAN, W-DIFF"),
+  M("M3", "proclogd row filter removed", [("system/proclogd.py", "if not pod_isolation.pid_is_pod(r['pid'])", "if True")],
+    [SK + "::test_every_sink_keeps_its_pod_calls", WD + "::test_w_scan_nothing_forbidden_in_the_uploadable_set"], world=True, design="W-SCAN"),
+  M("M4", "logger.cc erase removed", [("system/loggerd/logger.cc", "pod_isolation::is_pod_param(it->first) ? params_map.erase(it) : std::next(it)", "std::next(it)")],
+    [SK + "::test_every_sink_keeps_its_pod_calls", WD + "::test_w_scan_nothing_forbidden_in_the_uploadable_set"], world=True, design="W-SCAN, W-DIFF"),
+  M("M5", "DONT_LOG removed from one SidePod key", [("common/params_keys.h", '{"SidePodCalibration", {PERSISTENT | DONT_LOG, BYTES}}', '{"SidePodCalibration", {PERSISTENT, BYTES}}')],
+    [ST + "::test_param_every_pod_key_is_dont_log"], design="T-PARAM"),
+  M("M6a", "get_usb_state filter removed", [("common/hardware/usb.py", '    if pod_isolation.is_pod_usb(vendor_id, product_id, read(device / "manufacturer") or "", read(device / "product") or ""):\n      continue  # SIDEPOD: a pod is not reported (deviceState goes to rlog / qlog)\n', "")],
+    [SK + "::test_usb_state_hides_a_pod_by_ids_or_strings"], design="W-SCAN, W-DIFF"),
+  M("M6b", "ids removed from the registry (strings still match): the cut must still hold", [("common/pod_isolation.py", "POD_USB_IDS = ((0x2207, 0x0020),)", "POD_USB_IDS = ()")],
+    [SK + "::test_usb_state_hides_a_pod_by_ids_or_strings", "-k", "pod1 or pod2"], expect="pass", design="must still pass"),
+  M("M6c", "strings removed from the registry (ids still match): the cut must still hold", [("common/pod_isolation.py", 'POD_USB_STRINGS = ("pppilot side pod",)', "POD_USB_STRINGS = ()")],
+    [SK + "::test_usb_state_hides_a_pod_by_ids_or_strings", "-k", "pod0 or pod2"], expect="pass", design="must still pass"),
+  M("M7a", "take_exception call removed from sentry.py", [("system/sentry.py", "  if pod_isolation.take_exception(exc):  # SIDEPOD: a pod crash is stored in <pod root>/crash/, never in the stock crash dir or the SDK\n    return\n", "")],
+    [SK + "::test_sentry_capture_exception_stores_a_pod_exception_and_sends_nothing"], design="W-CRASH, W-FAULT"),
+  M("M7b", "take_exception frame check removed", [("common/pod_isolation.py", ' or any(any(t in fr.filename.replace("\\\\", "/") for t in POD_PATH_TOKENS[:3]) for fr in frames)', "")],
+    [RG + "::test_take_exception_by_marker_and_by_frame"], design="W-CRASH, W-FAULT"),
+  M("M8", "take_tombstone call removed", [("system/tombstoned.py", "      if pod_isolation.take_tombstone(fn):  # SIDEPOD: a pod crash goes to <pod root>/crash/, before any stock log line, file or SDK call\n        continue\n", "")],
+    [SK + "::test_every_sink_keeps_its_pod_calls", WD + "::test_w_crash_stock_crash_files_only_in_crash_dir"], world=True, design="W-CRASH, W-SCAN"),
+  M("M9a", "modeld imports the pod blindspot directly", [("selfdrive/modeld/modeld.py", "from openpilot.common import pod_isolation  # SIDEPOD\n", "from openpilot.common import pod_isolation  # SIDEPOD\nfrom openpilot.starpilot.sidepod.blindspot import PodBlindspot\n")],
+    [ST + "::test_import_no_file_outside_the_pod_package_imports_it"], design="T-IMPORT"),
+  M("M9b", "call() re-raises", [("common/pod_isolation.py", '    report(f"stock_api.{name} failed: {type(e).__name__}: {e}")\n    return default', '    raise')],
+    [ST + "::test_boundary_call_returns_the_default_on_every_failure", RG + "::test_call_returns_the_default_and_reports_to_the_pod_socket_only"], design="T-IMPORT, W-FAULT"),
+  M("M10a", "bootlog: scrub not applied to the journal", [("system/loggerd/bootlog.cc", "pod_isolation::scrub(util::check_output(bootlog_commands[j]))", "util::check_output(bootlog_commands[j])")],
+    [BL + "::test_bootlog_field_has_no_forbidden_token_and_keeps_the_stock_canary", "-k", "journal"], world=True, design="W-BOOT"),
+  M("M10b", "bootlog: scrub not applied to the launch log", [("system/loggerd/bootlog.cc", 'pod_isolation::scrub(util::read_file("/tmp/launch_log"))', 'util::read_file("/tmp/launch_log")')],
+    [BL + "::test_bootlog_field_has_no_forbidden_token_and_keeps_the_stock_canary", "-k", "launch"], world=True, design="W-BOOT"),
+  M("M10c", "bootlog: scrub not applied to the pstore", [("system/loggerd/bootlog.cc", "    kv.second = pod_isolation::scrub(kv.second);  // SIDEPOD: comma connect gets stock information only\n", "")],
+    [BL + "::test_bootlog_field_has_no_forbidden_token_and_keeps_the_stock_canary", "-k", "pstore"], world=True, design="W-BOOT"),
+  M("M11a", "scrub without the port-session rule", [("common/pod_isolation.h", "      for (size_t k = start; k <= last; k++)\n        if (detail::names_port(low[k], port)) drop[k] = true;\n", "")],
+    [SC], design="T-SCRUB"),
+  M("M11b", "scrub without the token rule", [("common/pod_isolation.h", "    for (size_t i = 0; i < n; i++) drop[i] = detail::token_line(lines[i], low[i]);\n", "")],
+    [SC], design="T-SCRUB"),
+  M("M11c", "scrub without the orphan-identity rule", [("common/pod_isolation.h", "      else if (detail::starts_identity(low[i], port) && std::find(found.begin(), found.end(), port) == found.end()) drop[i] = true;\n", "")],
+    [SC], design="T-SCRUB"),
+  M("M12", "pod log root inside the stock log root", [("common/pod_isolation.py", '"media", "0", "podlog")', '"media", "0", "realdata", "podlog")'),
+                                                      ("starpilot/sidepod/podlog/paths.py", 'str(Path(Paths.comma_home()) / "media" / "0" / "podlog")', 'str(Path(Paths.comma_home()) / "media" / "0" / "realdata" / "podlog")')],
+    [RG + "::test_pod_root_is_never_inside_the_stock_root"], design="podlogd start-up test, W-SCAN"),
+  M("M13", "athenad getMessage filter removed", [("system/athena/athenad.py", "one_of(*[s for s in SERVICE_LIST if s not in POD_SERVICES])", "one_of(*list(SERVICE_LIST))")],
+    [SK + "::test_athena_get_message_refuses_every_pod_service_and_accepts_the_rest"], design="T-ATHENA"),
+  M("M14", "a new athenad method getPodState", [("system/athena/athenad.py", None, "\n\n@dispatcher.add_method\ndef getPodState() -> dict:\n  return {}\n")],
+    [SK + "::test_athena_every_method_is_called_or_exempt"], design="T-ATHENA"),
+  M("M15", "a new service starpilotPodState published by pod code, not registered as a pod service",
+    [("cereal/services.py", '  # debug\n  "uiDebug"', '  "starpilotPodState": (True, 1.),\n  # debug\n  "uiDebug"'),
+     ("starpilot/sidepod/podlog/log.py", None, '\n\ndef _pub():\n  import openpilot.cereal.messaging as messaging\n  return messaging.PubMaster(["starpilotPodState"])\n')],
+    [ST + "::test_svc_pod_code_publishes_only_registered_services"], design="T-SVC"),
+  M("M16", "a new service registered in _pod_services: covered automatically", [("cereal/services.py", '  "podCalibration": (4.,),\n', '  "podCalibration": (4.,),\n  "podNewThing": (1.,),\n')],
+    [ST + "::test_svc_pod_services_are_never_logged", ST + "::test_svc_pod_code_publishes_only_registered_services"], expect="pass", design="passes; the world takes the list from POD_SERVICES"),
+  M("M17", "a new Params key PodFoo used by pod code", [("starpilot/sidepod/podlog/log.py", None, '\n\ndef _key():\n  from openpilot.common.params import Params\n  return Params().get("PodFoo")\n')],
+    [ST + "::test_param_pod_code_uses_only_prefixed_keys"], design="T-PARAM"),
+  M("M18", "pod code logs through cloudlog in a stock process", [("starpilot/sidepod/preferences.py", None, "\nfrom openpilot.common.swaglog import cloudlog  # noqa: E402\n")],
+    [ST + "::test_import_pod_package_uses_neither_the_stock_logger_nor_sentry"], design="T-IMPORT, W-SCAN"),
+  M("M19", "the supervisor sets the marker with os.environ after start instead of at exec",
+    [("starpilot/sidepod/stock_api.py", "env={**os.environ, pod_isolation.POD_ENV: \"1\"}", "env=os.environ"),
+     ("starpilot/sidepod/supervisor.py", '  pod_isolation.require_pod_process("supervisor")\n', '  os.environ[pod_isolation.POD_ENV] = "1"\n')],
+    [SU + "::test_supervisor_carries_the_marker_from_exec_and_follows_the_preference"], design="W-SCAN (procLog)"),
+  M("M20", "supervisor stdout not redirected", [("starpilot/sidepod/stock_api.py", "stdout=out, stderr=out,", "stdout=None, stderr=None,")],
+    [SU + "::test_supervisor_carries_the_marker_from_exec_and_follows_the_preference"], design="W-SCAN (launch log)"),
+  M("M21", "a stock file starts reading podTracks", [("system/hardware/hardwared.py", None, '\n_POD = "podTracks"\n')],
+    [ST + "::test_flow_pod_aware_files_are_reviewed"], design="T-FLOW"),
+  M("M22", "the old marker filter restored in logmessaged.py", [("system/logmessaged.py", "      level = buf[0]\n", '      level = buf[0]\n      if "sidepod" in buf[1:n].decode().lower():\n        continue\n')],
+    [ST + "::test_flow_pod_aware_files_are_reviewed", WD + "::test_c_branch_a_pod_word_in_the_build_identity_changes_no_stock_logging"], design="C-BRANCH"),
+  M("M23", "analytics collector without the SidePod skip", [("starpilot/analytics/settings.py", "if not _eligible(row) or pod_isolation.is_pod_param(row.key):", "if not _eligible(row):")],
+    [SK + "::test_analytics_skips_the_pod_settings_and_keeps_stock_ones"], design="unit test of the collector"),
+]
+
+
+SINK_FILES = ("system/logmessaged.py", "system/manager/manager.py", "system/manager/process_config.py", "system/proclogd.py",
+              "system/athena/athenad.py", "system/loggerd/bootlog.cc", "system/loggerd/logger.cc", "common/hardware/usb.py",
+              "common/hardware/hw.py", "common/hardware/hw.h", "common/swaglog.py", "common/swaglog.cc", "system/tombstoned.py",
+              "system/sentry.py", "cereal/services.py", "selfdrive/modeld/modeld.py", "system/loggerd/uploader.py", "system/loggerd/loggerd.cc",
+              "system/hardware/hardwared.py", "system/loggerd/deleter.py")
+
+
+def write_hashes():
+  (Path(__file__).with_name("sink_hashes.json")).write_text(
+    json.dumps({f: hashlib.sha256((OP / f).read_bytes()).hexdigest() for f in SINK_FILES}, indent=1, sort_keys=True) + "\n")
+
+
+def run_tests(args, timeout):
+  """Tests that run the world go through the PID-namespace rules of run_world.sh (see UPLOADS.md): started inside the tests folder with relative
+  names, otherwise the runner's own command line, which names the pod package, is in the world's procLog and the scan fails for the wrong reason."""
+  here = Path(__file__).parent
+  if any(a.split("::")[0] == WD for a in args):
+    rel = [os.path.relpath(Path(BASEDIR) / a.split("::")[0], here) + ("::" + a.split("::", 1)[1] if "::" in a else "") for a in args]
+    cmd = ["unshare", "--user", "--map-root-user", "--pid", "--fork", "--mount-proc", sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", *rel]
+    cwd = str(here)
+  else:
+    cmd = [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", *args]
+    cwd = BASEDIR
+  r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+  return r.returncode, (r.stdout + r.stderr)[-1500:]
+
+
+def apply(m: M):
+  saved = {}
+  for rel, old, new in m.edits:
+    p = OP / rel
+    saved.setdefault(rel, p.read_bytes())
+    text = p.read_text()
+    if old is None:
+      text += new
+    else:
+      assert text.count(old) == 1, f"{m.id}: the text to mutate is not found exactly once in {rel}: {old[:60]!r}"
+      text = text.replace(old, new)
+    p.write_text(text)
+  return saved
+
+
+def main():
+  ap = argparse.ArgumentParser()
+  ap.add_argument("--fast", action="store_true")
+  ap.add_argument("--world", action="store_true")
+  ap.add_argument("--only", default="")
+  ap.add_argument("--write-hashes", action="store_true")
+  ap.add_argument("--timeout", type=int, default=1500)
+  args = ap.parse_args()
+  if args.write_hashes:
+    write_hashes()
+    return 0
+  chosen = [m for m in MUTATIONS if (not args.only or m.id in args.only.split(",")) and (not args.fast or not m.world) and (not args.world or m.world)]
+  bad = []
+  for m in chosen:
+    t0 = time.monotonic()
+    saved = {}
+    try:
+      saved = apply(m)
+      code, tail = run_tests(m.tests, args.timeout)
+    except Exception as e:  # noqa: BLE001
+      code, tail = -1, f"gate error: {type(e).__name__}: {e}"
+    finally:
+      for rel, data in saved.items():
+        (OP / rel).write_bytes(data)
+    caught = code == 1 if m.expect == "fail" else code == 0
+    broken = m.expect == "fail" and code not in (0, 1)
+    m.result = "CAUGHT" if caught else ("BROKEN-BY-MUTATION (not a proof)" if broken else "SURVIVED" if m.expect == "fail" else "FAILED")
+    print(f"{m.id:5} {m.result:10} {time.monotonic() - t0:6.1f}s  {m.what}  [{m.design}]", flush=True)
+    if not caught:
+      bad.append(m)
+      print(tail, flush=True)
+  print(f"\n{len(chosen) - len(bad)} of {len(chosen)} behave as expected; not caught: {[m.id for m in bad]}")
+  if not args.only and not args.fast and not args.world and not bad:
+    write_hashes()
+  return 1 if bad else 0
+
+
+if __name__ == "__main__":
+  sys.exit(main())
