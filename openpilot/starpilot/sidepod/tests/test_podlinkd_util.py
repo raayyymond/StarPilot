@@ -40,6 +40,31 @@ def _build_lock():
   return f
 
 
+class HostRate(threading.Thread):
+  """Samples CLOCK_BOOTTIME against CLOCK_MONOTONIC_RAW every 0.25 s from creation on. The simulated pod's clock is a skewed
+  BOOTTIME and the daemon's link clock is RAW, so the drift the daemon shows is the injected drift plus this rate, which wanders on
+  a WSL host (0..40 ppm seen, steps of 15 ppm within seconds). range() = the lowest and highest rate over any 2 s span so far, ppb."""
+
+  def __init__(self):
+    super().__init__(daemon=True)
+    self.samples, self.stop_ev = [], threading.Event()
+    self.start()
+
+  def run(self):
+    while not self.stop_ev.is_set():
+      r0 = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+      b = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+      r1 = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+      self.samples.append((b, (r0 + r1) // 2))
+      self.stop_ev.wait(0.25)
+
+  def range(self, span=8):
+    self.stop_ev.set()
+    s = list(self.samples)
+    rates = [((s[i + span][0] - s[i][0]) / (s[i + span][1] - s[i][1]) - 1.0) * 1e9 for i in range(len(s) - span)]
+    return min(rates), max(rates)
+
+
 def host_boot_minus_raw_ppb(seconds=1.5):
   """Rate of CLOCK_BOOTTIME against CLOCK_MONOTONIC_RAW on this host, ppb. The simulated pod's clock is a skewed BOOTTIME, while
   podlinkd's link clock is CLOCK_MONOTONIC_RAW (design 5.1), so the drift the daemon displays is the injected drift plus this."""
@@ -412,6 +437,40 @@ def step_timeline(bench, pod, step_ns, n0, horizon_s=80.0):
       if t_resume is not None:
         break
   return t_detect, t_resume, evs
+
+
+def audit_video_units(bench, truth, serial_slot=0, start_idx=0, start_frame=0):
+  """Per podEncodeIdx entry of one pod: how its times relate to the truth and to its FRAME_META. Returns a list of dicts:
+  cam, frame, converted, mid_valid, flags, bound, sync_state, hold_ms (pubNs - rxNs), meta_late_ms (the unit's FRAME_META receive
+  time minus the unit's own, None if no PodFrame of that frame was seen), err_ns (worst |converted - true| over sof/enc/tx),
+  mid_err_ns (|published mid - true mid|, None unless mid_valid; the true mid is the truth conversion of the PodFrame's pod-time
+  mid-exposure offset from sof). `wrong` = a time outside its published bound while the unit says it is converted / valid."""
+  metas = {}
+  for _, e in bench.collector.events("podFrame", start_frame):
+    m = e.podFrame
+    if m.pod == serial_slot:
+      metas[(m.cam, m.frameId)] = m
+  rows = []
+  for _, e in bench.collector.events("podEncodeIdx", start_idx):
+    x = e.podEncodeIdx
+    if x.pod != serial_slot:
+      continue
+    r = dict(cam=x.cam, frame=x.frameId, converted=x.timesConverted, mid_valid=x.midExposureValid, flags=x.timeFlags,
+             bound=x.syncBoundNs, sync_state=str(x.syncState), hold_ms=(x.pubNs - x.rxNs) / 1e6, meta_late_ms=None,
+             err_ns=None, mid_err_ns=None, wrong=False)
+    fm = metas.get((x.cam, x.frameId))
+    if fm is not None and x.rxNs < 2**63:
+      r["meta_late_ms"] = (fm.rxNs - x.rxNs) / 1e6
+    if x.timesConverted:
+      errs = [abs(getattr(x, f"{f}Ns") - truth.pod_to_comma(getattr(x, f"{f}PodNs"))) for f in ("sof", "enc", "tx")]
+      r["err_ns"] = max(errs)
+      r["wrong"] = r["err_ns"] > x.syncBoundNs
+      if x.midExposureValid and fm is not None and fm.timesConverted and fm.midExposureValid:
+        k = fm.midExposureNs - fm.sofNs                       # the pod-time offset of the mid-exposure from sof (same stamp set, same clock)
+        r["mid_err_ns"] = abs(x.midExposureNs - truth.pod_to_comma(x.sofPodNs + k))
+        r["wrong"] = r["wrong"] or r["mid_err_ns"] > 2 * x.syncBoundNs   # the reference k is itself converted: two bounds
+    rows.append(r)
+  return rows
 
 
 def seg_dir(logroot, route, n):

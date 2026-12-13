@@ -1,7 +1,7 @@
 """podlinkd time conversion against the simulator's truth: offset and drift, asymmetry, clock step, pod restart, sync.bins."""
 import time
 
-from openpilot.starpilot.sidepod.tests.test_podlinkd_util import make_bench, podlinkd_bin, fakepod_bin, prefs_doc, conversion_errors, host_boot_minus_raw_ppb, host_boot_minus_raw_ns, step_timeline, TF_CLOCK_MODEL_VIOLATED  # noqa: F401
+from openpilot.starpilot.sidepod.tests.test_podlinkd_util import make_bench, podlinkd_bin, fakepod_bin, prefs_doc, conversion_errors, host_boot_minus_raw_ppb, host_boot_minus_raw_ns, step_timeline, HostRate, TF_CLOCK_MODEL_VIOLATED  # noqa: F401
 
 HOUR_NS = 3600 * 10**9
 
@@ -14,6 +14,7 @@ def _run_two_pods(make_bench, seconds=8.0, **extra):
   b.start()
   b.wait_locked("PA")
   b.wait_locked("PB")
+  b.host_rate = HostRate()                      # the host slews BOOTTIME against MONOTONIC_RAW: bracket the reference over the run
   t0 = b.collector.count("podFrame")
   time.sleep(seconds)
   return b, t0
@@ -31,7 +32,10 @@ def test_two_pods_with_hours_of_offset_and_drift_stay_inside_the_published_bound
     assert worst < 300_000, worst                      # far below the 1 ms design bound on a quiet loopback
     # the estimator found the injected drift
     p = b.pod_state(pod.serial)
-    assert abs(p.sync.driftPpb - ((50_000 if slot == 0 else -50_000) + host_boot_minus_raw_ppb())) < 8_000
+    inj = 50_000 if slot == 0 else -50_000
+    hp = b.host_rate.range()
+    print(f"drift {p.serial}: displayed {p.sync.driftPpb:.0f} ppb, injected {inj}, host rate seen {min(hp):.0f}..{max(hp):.0f}")
+    assert inj + min(hp) - 8_000 < p.sync.driftPpb < inj + max(hp) + 8_000, (p.sync.driftPpb, inj, hp)
 
 
 def test_detections_and_lanes_use_the_same_conversion(make_bench):
