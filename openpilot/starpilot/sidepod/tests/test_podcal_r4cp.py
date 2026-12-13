@@ -23,3 +23,11 @@ def test_H1_hard_brakes_do_not_make_pitch_steps_of_4_deg_at_every_stop():
   handling integral read 3.81 deg (bar < 2.5); 0.68 with the 0.25 s smoothing"""
   d = case("imu", "imu-047")
   assert d["handling_max_deg"] < 2.5, d["handling_max_deg"]
+
+
+# ---------------------------------------------------------------------------------------------------- H2: the road under a standing car
+def test_H2_a_standing_car_does_not_roll_with_the_road_clock():
+  """gentle-fast-015: the road slope changed with time, the standing car rolled about 1 deg/s during the re-seat and S1's comma-rate gate kept
+  emptying the window: phi 1.07 deg against a true angle of 2.69 (bar 0.3); 2.67 with the road clock frozen at standstill"""
+  d = case("gentle", "gentle-fast-015")
+  assert d["s1_opened"] and abs(d["s1_phi"] - d["angle_true"]) <= 0.3, (d["s1_phi"], d["angle_true"])

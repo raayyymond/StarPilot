@@ -331,9 +331,10 @@ class World:
     self.lc_spans = self._lc
     # ---------------- body attitude: suspension, bumps, grade, cross slope
     a_lat = v * om
-    grade = _smooth(0.5 * (inj.grade_pct / 100) * np.sin(2 * np.pi * self.t / rng.uniform(60, 200) + rng.uniform(0, 6)) +
-                    0.5 * (inj.grade_pct / 100) * np.sin(2 * np.pi * self.t / rng.uniform(300, 900) + rng.uniform(0, 6)), 5)
-    cross = (inj.crown_deg * DEG) * (1.0 + 0.3 * np.sin(2 * np.pi * self.t / rng.uniform(100, 400) + rng.uniform(0, 6)))
+    t_road = np.cumsum(np.minimum(1.0, np.abs(v) / 3.0)) * dt          # R4c-patch H2: the road does not change under a standing car
+    grade = _smooth(0.5 * (inj.grade_pct / 100) * np.sin(2 * np.pi * t_road / rng.uniform(60, 200) + rng.uniform(0, 6)) +
+                    0.5 * (inj.grade_pct / 100) * np.sin(2 * np.pi * t_road / rng.uniform(300, 900) + rng.uniform(0, 6)), 5)
+    cross = (inj.crown_deg * DEG) * (1.0 + 0.3 * np.sin(2 * np.pi * t_road / rng.uniform(100, 400) + rng.uniform(0, 6)))
     sign = np.ones(n)                                                       # the slope is reversed for 20 % of the time, in 20-60 s stretches
     i = 0
     while i < n:
@@ -341,7 +342,7 @@ class World:
       if rng.random() < inj.cross_reverse_share:
         sign[i:i + L] = -1.0
       i += L
-    cross = cross * _smooth(sign, int(2 * BASE_HZ))
+    cross = cross * _smooth(sign, int(2 * BASE_HZ))[np.minimum((t_road * BASE_HZ).astype(int), n - 1)]      # R4c-patch H2
     self.cross = cross
     bump_amp = (1.5 if base in ("town", "stopgo") else 0.8) * DEG * inj.bump_scale      # rate rms, rad/s
     bump_rate = 1.5
