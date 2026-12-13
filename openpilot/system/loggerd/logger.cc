@@ -9,6 +9,7 @@
 #include <random>
 
 #include "common/params.h"
+#include "common/pod_isolation.h"  // SIDEPOD
 #include "common/swaglog.h"
 #include "common/version.h"
 
@@ -43,6 +44,7 @@ kj::Array<capnp::word> logger_build_init_data(bool route_log) {
   // log params
   Params params(util::getenv("PARAMS_COPY_PATH", ""));
   std::map<std::string, std::string> params_map = params.readAll();
+  for (auto it = params_map.begin(); it != params_map.end();) it = pod_isolation::is_pod_param(it->first) ? params_map.erase(it) : std::next(it);  // SIDEPOD: pod key names are not logged
 
   init.setGitCommit(params_map["GitCommit"]);
   init.setGitCommitDate(params_map["GitCommitDate"]);
