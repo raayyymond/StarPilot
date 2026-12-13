@@ -279,7 +279,12 @@ def _encode_idx_after_settle(b, record_dir_arg, rt_late_ms, settle=1.0, run=4.0)
   return [e.podEncodeIdx for _, e in b.collector.events("podEncodeIdx", n0)], run
 
 
-def _check_units(b, rows, share_max, what):
+def _idle_host():
+  """True when the 1-minute load average is under a quarter of the cores: the one thing a test can tell about the machine it runs on."""
+  return os.getloadavg()[0] < 0.25 * (os.cpu_count() or 4)
+
+
+def _check_units(b, rows, share_max, what, never_seen_max=None):
   """The contract of a unit that overtakes its metadata, whatever the load: (1) a time that is published as converted / valid is
   never outside its published bound (a wrong time with a valid flag is the one thing that must never happen); (2) a unit is
   unresolved (midExposureValid false, midExposureNs 0) only for a reason that is its own and visible: its estimate was not valid
@@ -294,6 +299,10 @@ def _check_units(b, rows, share_max, what):
     if r["mid_valid"]:
       assert r["converted"], r
   assert len(unres) <= share_max * len(rows), (what, len(unres), len(rows), unres[:4])
+  never_seen = [r for r in rows if r["meta_late_ms"] is None]
+  print(f"MEAS {what}: unresolved {len(unres)} of {len(rows)} ({100 * len(unres) / len(rows):.2f} %), metadata never seen {len(never_seen)}")
+  if never_seen_max is not None:
+    assert len(never_seen) <= never_seen_max, (what, "units whose metadata was never seen", len(never_seen), never_seen[:4])
   return len(unres)
 
 
@@ -307,7 +316,9 @@ def test_video_unit_that_overtakes_its_metadata_is_indexed_with_the_mid_exposure
   idx, run = _encode_idx_after_settle(b, tmp_path / "rec", 10)
   assert len(idx) >= 30 * run * 0.8, len(idx)                               # 2 cameras x 20 Hz: nothing lost to the hold
   rows = audit_video_units(b, pod.truth, 0, b.idx_n0)
-  _check_units(b, rows, 0.05, "idle")
+  # review rpl4 item 4: the untimed share is 2 % on an idle host (0.42 % overall, worst run 1.56 % measured at load 19), 5 % otherwise; every unit's
+  # metadata is seen (0 never seen); the per-unit rule inside _check_units stays strict.
+  _check_units(b, rows, 0.02 if _idle_host() else 0.05, "10 ms late, idle" if _idle_host() else "10 ms late, loaded host", never_seen_max=0)
   assert all(x.written for x in idx)
 
 
@@ -320,7 +331,7 @@ def test_video_units_under_cpu_load_are_never_published_with_a_wrong_time(make_b
     pod = b.add_pod("PA")
     idx, run = _encode_idx_after_settle(b, tmp_path / "rec", 10, run=8.0)
     rows = audit_video_units(b, pod.truth, 0, b.idx_n0)
-    n_unres = _check_units(b, rows, 0.15, "loaded")
+    n_unres = _check_units(b, rows, 0.05, "loaded")                  # review rpl4 item 4: 5 % (was 15 %, which hid scheduler noise AND defects)
     print(f"loaded: {n_unres} of {len(rows)} units unresolved, max hold {max(r['hold_ms'] for r in rows):.0f} ms")
   finally:
     for p in procs:
@@ -344,8 +355,12 @@ def test_video_unit_whose_metadata_never_arrives_in_time_is_published_unresolved
   # pubNs is taken by the writer thread AFTER the file write, so a wait is hold (30 ms) + writer queue + disk: a disk stall of another
   # process shows as a rare outlier (111 ms seen on the idle host, one unit in ~160), the hold itself as the bulk. A hold that waited
   # for the 120 ms metadata would move the whole distribution: the median and the 90th percentile pin it.
-  assert waits[int(len(waits) * 0.9)] < 70_000_000, waits[-8:]
-  assert waits[-1] < 250_000_000, waits[-5:]
+  # review rpl4 item 4: 90th percentile under 40 ms = 30 ms hold + 3 ms check interval + writer (measured p90 31.6 ms, p99 35.0 ms at load 19);
+  # the maximum is a SANITY CHECK only (a disk stall of another process or a starved thread shows up there: 86.6 ms and 111 ms were seen).
+  p90 = waits[int(len(waits) * 0.9)]
+  print(f"MEAS 120 ms late: wait receive -> publish p50 {waits[len(waits) // 2] / 1e6:.1f} p90 {p90 / 1e6:.1f} p99 {waits[int(len(waits) * 0.99)] / 1e6:.1f} max {waits[-1] / 1e6:.1f} ms")
+  assert p90 < 40_000_000, waits[-8:]
+  assert waits[-1] < 250_000_000, waits[-5:]                               # sanity check only, not a bound of the design
   assert waits[len(waits) // 2] > 25_000_000                                # and they did wait: the bound is real
 
 
