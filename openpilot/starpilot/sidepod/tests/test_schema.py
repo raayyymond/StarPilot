@@ -6,17 +6,59 @@ from openpilot.cereal import custom, log, messaging
 from openpilot.cereal.services import SERVICE_LIST, QueueSize
 
 # service -> (Event ordinal, should_log, frequency, qlog decimation, queue size)
+# should_log is False and decimation None for every pod service: upload isolation (podlog/UPLOADS.md); podlog records them instead
 DESIGN = {
-  "podLinkState": (154, True, 2., 1, QueueSize.SMALL),
-  "podFrame": (155, True, 80., None, QueueSize.SMALL),
-  "podDetections": (156, True, 80., None, QueueSize.MEDIUM),
-  "podLanes": (157, True, 80., None, QueueSize.BIG),
-  "podImu": (158, True, 100., None, QueueSize.MEDIUM),
-  "podEncodeIdx": (159, True, 80., None, QueueSize.SMALL),
-  "podTracks": (160, True, 20., 20, QueueSize.MEDIUM),
+  "podLinkState": (154, False, 2., None, QueueSize.SMALL),
+  "podFrame": (155, False, 80., None, QueueSize.SMALL),
+  "podDetections": (156, False, 80., None, QueueSize.MEDIUM),
+  "podLanes": (157, False, 80., None, QueueSize.BIG),
+  "podImu": (158, False, 100., None, QueueSize.MEDIUM),
+  "podEncodeIdx": (159, False, 80., None, QueueSize.SMALL),
+  "podTracks": (160, False, 20., None, QueueSize.MEDIUM),
+  "podCalibration": (161, False, 4., None, QueueSize.SMALL),
 }
 
 STAMPED = ("podFrame", "podDetections", "podLanes", "podImu", "podEncodeIdx")
+
+
+def _fill(builder, schema):
+  """Set every field of a struct to a non-default value (recursively, lists of two elements)."""
+  for fname, field in schema.fields.items():
+    kind = field.proto.slot.type.which()
+    if kind == "struct":
+      _fill(getattr(builder, fname), field.schema)
+    elif kind == "list":
+      element = field.proto.slot.type.list.elementType.which()
+      lst = builder.init(fname, 2)
+      for i in range(2):
+        if element == "struct":
+          _fill(lst[i], field.schema.elementType)
+        else:
+          lst[i] = _scalar(element, field.schema.elementType if element == "enum" else None, i)
+    else:
+      setattr(builder, fname, _scalar(kind, field.schema if kind == "enum" else None, 0))
+
+
+def _scalar(kind, enum_schema, i):
+  if kind == "text":
+    return f"text{i}"
+  if kind == "bool":
+    return True
+  if kind == "enum":
+    names = list(enum_schema.enumerants)
+    return names[-1 - i]
+  if kind in ("float32", "float64"):
+    return 1.5 + i
+  bits = {"int8": 7, "uint8": 255, "int16": 1000, "uint16": 65535, "int32": 70000, "uint32": 2**32 - 1}
+  return bits.get(kind, 2**40 + i) + (0 if kind.startswith("u") else 0)
+
+
+def _nonzero(value):
+  if isinstance(value, dict):
+    return all(_nonzero(v) for v in value.values())
+  if isinstance(value, list):
+    return len(value) > 0 and all(_nonzero(v) for v in value)
+  return value not in (0, 0.0, "", False)
 
 
 def _populate(name, msg):
@@ -63,6 +105,8 @@ def _populate(name, msg):
     msg.podEncodeIdx.codec = "h265"
     msg.podEncodeIdx.segmentNum = -1
     msg.podEncodeIdx.fileOffset = 2**40
+  elif name == "podCalibration":
+    _fill(msg.podCalibration, custom.PodCalibration.schema)
   elif name == "podTracks":
     msg.podTracks.init("tracks", 3)[2].id = 9
     msg.podTracks.right.state = "occupied"
@@ -93,7 +137,7 @@ def test_new_ordinals_are_contiguous_and_unique():
   ordinals = [field.proto.ordinal.explicit for field in log.Event.schema.fields.values()
               if field.proto.which() == "slot"]
   assert len(ordinals) == len(set(ordinals))
-  assert set(range(154, 161)) <= set(ordinals)
+  assert set(range(154, 162)) <= set(ordinals)
 
 
 def test_custom_struct_ids_are_unique_and_explicit():
@@ -163,3 +207,61 @@ def test_absent_latency_and_unconverted_defaults():
   assert not st.totalValid and not st.linkValid      # a stream with no sample says so; readers must not show 0 ms
   frame = messaging.new_message("podFrame").podFrame
   assert not frame.timesConverted and not frame.midExposureValid          # unconverted until a publisher says otherwise
+
+
+def test_pod_calibration_every_field_survives_a_round_trip_and_none_is_left_default():
+  msg = messaging.new_message("podCalibration")
+  _fill(msg.podCalibration, custom.PodCalibration.schema)
+  sent = msg.podCalibration.to_dict()
+  # the filler really sets every field: an untouched (default) field anywhere would show as a zero / empty value here
+  assert _nonzero(sent), sent
+  with log.Event.from_bytes(msg.to_bytes()) as decoded:
+    assert decoded.which() == "podCalibration"
+    assert decoded.podCalibration.to_dict() == sent
+
+
+def test_pod_calibration_empty_message_is_the_safe_default():
+  body = messaging.new_message("podCalibration").podCalibration
+  assert body.version == 0 and list(body.pods) == [] and not body.commaCalibrated
+  pod = messaging.new_message("podCalibration").podCalibration.init("pods", 1)[0]
+  assert pod.status == "uncalibrated" and pod.side == "unassigned" and pod.sideSource == "none"
+  assert pod.positionSource == "prior" and pod.progress == 0 and not pod.sideConfirmed and list(pod.reasons) == []
+
+
+def test_podcal_python_enums_equal_the_capnp_enums():
+  from openpilot.starpilot.sidepod.podcal import msg as pymsg
+  pairs = ((pymsg.Status, custom.PodCalibration.Status), (pymsg.SideSource, custom.PodCalibration.SideSource),
+           (pymsg.Source, custom.PodCalibration.Source), (pymsg.Req, custom.PodCalibration.Req),
+           (pymsg.Reason, custom.PodCalibration.Reason))
+  for py_enum, capnp_enum in pairs:
+    capnp_values = dict(capnp_enum.schema.enumerants)
+    assert {e.name: int(e) for e in py_enum} == capnp_values, py_enum.__name__
+
+
+def test_podcal_python_dataclass_fields_equal_the_capnp_fields():
+  import dataclasses
+  from openpilot.starpilot.sidepod.podcal import msg as pymsg
+  for py_cls, capnp_struct in ((pymsg.PodCalibration, custom.PodCalibration), (pymsg.Pod, custom.PodCalibration.Pod),
+                               (pymsg.Camera, custom.PodCalibration.Camera), (pymsg.Requirement, custom.PodCalibration.Requirement)):
+    assert {f.name for f in dataclasses.fields(py_cls)} == set(capnp_struct.schema.fields), py_cls.__name__
+  assert pymsg.PodCalibration().version == 2
+
+
+def test_podcal_ids_and_ordinals_are_append_only_as_designed():
+  assert custom.PodCalibration.schema.node.id == 0x94fc195041b90f22
+  pod = custom.PodCalibration.Pod.schema.fields
+  assert pod["refinement"].proto.ordinal.explicit == 21 and pod["tiltMaxDeg"].proto.ordinal.explicit == 22
+  assert custom.PodCalibration.Requirement.schema.fields["group"].proto.ordinal.explicit == 3
+  assert SERVICE_LIST["podCalibration"].frequency == 4.
+
+
+def test_no_pod_service_is_logged_or_in_qlog():
+  """Upload isolation: loggerd must never write a pod message (rlog) nor decimate one into qlog."""
+  pods = [name for name in SERVICE_LIST if name.lower().startswith("pod")]
+  assert set(DESIGN) <= set(pods) and len(pods) >= len(DESIGN)
+  for name in pods:
+    assert not SERVICE_LIST[name].should_log and SERVICE_LIST[name].decimation is None, name
+  # every Event member that is a pod message is a registered service (nothing escapes the check by lacking an entry)
+  for name in log.Event.schema.union_fields:
+    if name.lower().startswith("pod"):
+      assert name in SERVICE_LIST, name

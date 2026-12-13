@@ -112,14 +112,17 @@ _services: dict[str, tuple] = {
   "qNarrowRoadEncodeData": (False, 20., None, QueueSize.BIG),
 
   # side pods (sidepod); rates are totals over 2 pods x 2 cameras x 20 Hz
+  # UPLOAD ISOLATION: should_log is False and there is no qlog decimation for every "pod*" service, so loggerd never writes them
+  # to rlog / qlog (comma connect gets stock data only); starpilot/sidepod/podlog records them in its own tree. A test enforces it.
   # queue sizes cover >= 4 s of a stalled reader at worst-case size: lanes 8 kB x 80 Hz (0.65 MB/s) BIG, detections 6 kB x 80 Hz and imu ~0.4 kB x 100 Hz MEDIUM, tracks 64 x 0.3 kB x 20 Hz MEDIUM, the rest ~0.4 kB or less SMALL
-  "podLinkState": (True, 2., 1),
-  "podFrame": (True, 80.),
-  "podDetections": (True, 80., None, QueueSize.MEDIUM),
-  "podLanes": (True, 80., None, QueueSize.BIG),
-  "podImu": (True, 100., None, QueueSize.MEDIUM),
-  "podEncodeIdx": (True, 80.),
-  "podTracks": (True, 20., 20, QueueSize.MEDIUM),
+  "podLinkState": (False, 2.),
+  "podFrame": (False, 80.),
+  "podDetections": (False, 80., None, QueueSize.MEDIUM),
+  "podLanes": (False, 80., None, QueueSize.BIG),
+  "podImu": (False, 100., None, QueueSize.MEDIUM),
+  "podEncodeIdx": (False, 80.),
+  "podTracks": (False, 20., None, QueueSize.MEDIUM),
+  "podCalibration": (False, 4.),
 
   # debug
   "uiDebug": (True, 0., 1),

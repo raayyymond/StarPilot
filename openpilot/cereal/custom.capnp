@@ -2214,3 +2214,122 @@ struct PodTracks @0xc679046b2570d6f8 {
   }
 }
 
+
+# ---- Side pod calibration (design POD_CALIBRATION_DESIGN.md 4.1, section 8.2; Event @161, 4 Hz) ----
+# Published by podcalibd. NOT logged by loggerd (upload isolation): podlog records it. Unknown-value rules for readers:
+# an enum number this schema does not know (a newer writer) is read as the last-resort value of its enum: Status -> treat as
+# `invalid`, Reason -> show the identifier only, Req -> ignore the row, SideSource / Source -> as `none` / `prior`.
+# Every enum's @0 is the safe default of an empty message (uncalibrated, no reason, no source).
+struct PodCalibration @0x94fc195041b90f22 {
+  version @0 :UInt16;                    # 2
+  resetGeneration @1 :Text;              # echo of the generation in Params SidePodCalibrationReset, "" before any
+  commaCalibrated @2 :Bool;
+  pods @3 :List(Pod);
+
+  struct Pod {
+    serial @0 :Text;
+    slot @1 :UInt8;
+    connected @2 :Bool;
+    status @3 :Status;
+    progress @4 :UInt8;                  # percent over the status rows; 100 if and only if calibrated
+    reasons @5 :List(Reason);
+    side @6 :PodSide;
+    sideSource @7 :SideSource;
+    sideConfirmed @8 :Bool;
+    rpy @9 :List(Float32);               # pod body -> vehicle, rad: roll, pitch, yaw
+    rpyStd @10 :List(Float32);
+    position @11 :List(Float32);         # x, y, z (height) in use, m, vehicle frame
+    positionStd @12 :List(Float32);
+    positionSource @13 :Source;
+    factoryCrc @14 :UInt32;
+    factorySource @15 :Text;             # jigId; "design" = stub record
+    cameras @16 :List(Camera);
+    requirements @17 :List(Requirement);
+    waitingFor @18 :List(Req);
+    mountEvents @19 :UInt16;             # "moved" events (M1-M3) only
+    sinceNs @20 :UInt64;                 # input-clock time at which the current status began
+    refinement @21 :UInt8;               # percent over the refinement rows
+    tiltMaxDeg @22 :Float32;             # largest A3 tilt change this drive
+  }
+
+  struct Camera {
+    role @0 :UInt8;                      # 0 forward, 1 rear
+    physical @1 :UInt8;
+    vehicleFromCamera @2 :List(Float32); # 9, row-major
+    rpyStd @3 :List(Float32);            # rad
+    trustedRangeM @4 :Float32;
+    mountBand @5 :UInt8;                 # 0 full, 1 reduced, 2 invalid
+    laneWindowDx @6 :Int16;              # sensor px, wanted
+    laneWindowDy @7 :Int16;
+    detWindowDy @8 :Int16;
+    framesUsed @9 :UInt32;
+    framesRejected @10 :UInt32;
+  }
+
+  struct Requirement {
+    kind @0 :Req;
+    have @1 :UInt16;
+    need @2 :UInt16;
+    group @3 :UInt8;                     # 0 status row, 1 refinement row
+  }
+
+  enum Req {
+    headingEvents @0;
+    rotation @1;
+    laneFront @2;
+    laneRear @3;
+    sideCheck @4;
+    commaReady @5;
+    lanePairs @6;
+    sideDecision @7;
+    gravityRoll @8;
+  }
+
+  enum Status {
+    uncalibrated @0;
+    calibrating @1;
+    calibrated @2;
+    recalibrating @3;
+    invalid @4;
+  }
+
+  enum SideSource {
+    none @0;
+    detected @1;
+    manual @2;
+  }
+
+  enum Source {
+    prior @0;
+    override @1;
+  }
+
+  enum Reason {
+    none @0;
+    needAcceleration @1;
+    needTurns @2;
+    needStraightRoad @3;
+    needLaneLines @4;
+    needLaneWander @5;
+    commaNotCalibrated @6;
+    noFactoryRecord @7;
+    mountChanged @8;                     # the "moved" event (M1-M3 only)
+    notMounted @9;
+    upsideDown @10;
+    tiltedUp @11;
+    tiltedDown @12;
+    rolled @13;
+    turnedForward @14;
+    turnedRearward @15;
+    sideConflict @16;
+    sideMismatch @17;
+    sideContradicted @18;
+    visionDisagrees @19;
+    heightSuspect @20;
+    imuDead @21;
+    unsynced @22;
+    redoRequested @23;                   # the user asked for "redo calibration" (distinct from mountChanged)
+    roleMismatch @24;
+    sourcesDisagree @25;
+  }
+}

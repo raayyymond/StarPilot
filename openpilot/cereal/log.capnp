@@ -2682,6 +2682,7 @@ struct Event {
     podImu @158 :Custom.PodImu;
     podEncodeIdx @159 :Custom.PodEncodeIdx;
     podTracks @160 :Custom.PodTracks;
+    podCalibration @161 :Custom.PodCalibration;
 
     # *********** legacy + deprecated ***********
     model @9 :Deprecated.ModelData; # TODO: rename modelV2 and mark this as deprecated
