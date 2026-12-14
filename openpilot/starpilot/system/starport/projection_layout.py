@@ -107,7 +107,7 @@ def layout_metadata_for_viewport(viewport):
   timer_w, _ = timer_size('large')
   widgets[STOPPED_TIMER_WIDGET]['default'].update(x=(width - timer_w) / 2, y=520)
   pod_w, _ = pod_widget_size('large')
-  widgets[POD_WIDGET]['default'].update(x=(width - pod_w) / 2, y=940 + height - 1080)
+  widgets[POD_WIDGET]['default'].update(x=(width - pod_w) / 2, y=30)
   card_w, card_h = NAV_CARD_SIZE
   card_x, card_bottom = 1230 + width - 1860, 355 + card_h + 15
   widgets[NAV_CARD]['default'].update(x=card_x)
