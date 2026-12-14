@@ -41,7 +41,6 @@ HANDLING_MAX_SPEED = 2.0             # m/s: M3 runs while the car moves at walki
 S1_OPEN_DEG, S1_QUIET_DPS, S1_QUIET_S, S1_HOLD_S, S1_AFTER_M3_S = 1.0, 0.3, 1.0, 2.5, 10.0   # S1 (design 7.3): never an event, nothing on screen
 S1_REST_SPEED, S1_REST_S, S1_COMMA_DPS, S1_WINDOW_S = 0.3, 1.0, 1.0, 2.0
 COARSE_MIN_SPEED, COARSE_CURV, COARSE_CHI_DEG, COARSE_SUBS, VISION_AGREE_DEG = 2.0, 0.005, 5.0, 5, 12.0   # the coarse lane block of 6.4 (b)
-SIDE_BIN_YAW_DPS = 10.0              # [4.3 D8] while the side is undecided, 0.5 s bins turning faster than this stay out of the decision block (6.2)
 PEER_SAME_DEG = 0.3                  # both pods show the same tilt change: the comma moved
 HEADING_AGREE_DEG = 20.0             # A1 against A2 for sideConfirmed
 COMMA_LANE_MAX_AGE_S = 0.5
@@ -574,8 +573,7 @@ class PodCalibrator:
           self.dec_centre = None
           if len(self.rest) >= 3 and t - self.rest_t < 2.0:
             self.dec_centre = (np.mean([r[0] for r in self.rest], 0), np.mean([r[1] for r in self.rest], 0))
-        if abs(float((self.r_vw @ hb.w_w)[2])) <= SIDE_BIN_YAW_DPS * D:        # [4.3 D8] a bin taken in a sharp turn spoils the fit's sigma (6.2)
-          self.dec_block.add(hb)
+        self.dec_block.add(hb)                               # [4.4 E4] no gate on the yaw rate (6.2)
       fd = self.dec_block.fit(self.r_vw, lever, self.gravity.vectors(), centre=self.dec_centre)
       if fd is not None:
         self.last_fit = fd
