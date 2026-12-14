@@ -400,6 +400,19 @@ def stock_process_names() -> dict[str, str]:
         stem = re.sub(r"\.(so|a)(\.[\d.]+)?$", "", fn).lower()
         out.setdefault(stem, "stock tree binary " + rel(Path(path)))
         out.setdefault(fn.lower(), "stock tree binary " + rel(Path(path)))
+        # (on the source-build branch these products are not committed: the walk above finds only what a build left in the tree)
+  # the products the stock SConscripts build, whether or not a build has run in this tree
+  for base, dirs, files in os.walk(OP):
+    dirs[:] = [d for d in dirs if d not in skip and Path(base, d) != POD]
+    if "SConscript" not in files or Path(base) == POD:
+      continue
+    text = (Path(base) / "SConscript").read_text(errors="replace")
+    for kind, name in re.findall(r"\.(Program|Library|StaticLibrary|SharedLibrary)\(\s*['\"]([\w./+-]+)['\"]", text):
+      leaf = os.path.basename(re.sub(r"\.(cc|c|cpp)$", "", name))
+      fn = {"Program": leaf, "Library": f"lib{leaf}.a", "StaticLibrary": f"lib{leaf}.a", "SharedLibrary": f"lib{leaf}.so"}[kind]
+      where = "stock tree binary " + rel(Path(base) / os.path.dirname(name) / fn)
+      out.setdefault(re.sub(r"\.(so|a)(\.[\d.]+)?$", "", fn).lower(), where)
+      out.setdefault(fn.lower(), where)
   return out
 
 

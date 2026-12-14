@@ -150,28 +150,26 @@ Side effect of the USB cut to remember at D5 and D11: the development ids of the
 device that carries them from `deviceState.usbState` (the stock `get_usb_state` skips it as a pod; the kernel lines of such a device are scrubbed too).
 The production ids and strings of D11 replace them.
 
-## Before any device test (third check, 2026-12-13)
+## Before any device test (updated 2026-12-13: the branch builds on the device)
 
-KNOWN TODAY: the committed aarch64 `system/loggerd/loggerd` and `system/loggerd/bootlog` (built 2026-12-06) contain none of the isolation code
-(no pod log socket routing, no scrub, no initData cut: none of the marker strings of `tests/isolation/release_markers.py`), and the file `prebuilt`
-at the repository root is TRACKED: `launch_chffrplus.sh` runs `build.py` only when `prebuilt` is missing, so a device that checks out this branch
-runs the old binaries and logs pod data into the stock sinks. They cannot be rebuilt on the PC (no aarch64 toolchain). Do this on the device (or a
-host with the aarch64 toolchain), in the checkout of the commit that carries this file:
+HISTORY: the committed aarch64 `system/loggerd/loggerd` and `bootlog` (built 2026-12-06) contain none of the isolation code (none of the marker
+strings of `tests/isolation/release_markers.py`), and the file `prebuilt` was tracked, so `launch_chffrplus.sh` skipped `build.py` and a device
+that checked out the branch ran the old binaries and logged pod data into the stock sinks. NOW (owner decision 2026-12-13, "build it on the comma like
+the comma does its own builds"): the `sidepod` branch is a SOURCE-BUILD branch. It tracks no `prebuilt` and none of the stale products (`loggerd`,
+`bootlog`, `encoderd`, `liblogger.a`, `libcommon.a`, `libparams_c.so`, `libcereal.a`, `libsocketmaster.a`); the device builds them with the stock
+path (`launch_chffrplus.sh` -> `build.py` -> scons). How, why the products had to go (scons calls a restored stale file up to date) and what a failed
+build does: `sidepod/BUILD.md`. A start-up guard (`sidepod/isolation_guard.py`) makes the pod supervisor refuse to start any pod process when
+`loggerd` or `bootlog` lack the marker strings, so a device that somehow runs stale stock binaries produces no pod data.
 
-1. Delete: `rm -f prebuilt` (the flag), the stale products `rm -f openpilot/system/loggerd/loggerd openpilot/system/loggerd/bootlog
-   openpilot/cereal/services.h openpilot/starpilot/sidepod/podlinkd/podlinkd` and the objects under `openpilot/starpilot/sidepod/podlinkd/*.o`.
-   (Do not `git commit` the new binaries or the flag from the device; after any later `git checkout` / update, which restores the committed stale
-   `loggerd`, `bootlog` and `prebuilt`, repeat this step.)
-2. Build: `cd openpilot/system/manager && ./build.py` (scons; regenerates `cereal/services.h` from `services.py`, builds loggerd, bootlog and
-   podlinkd with the isolation code). The manager may also do it at start once `prebuilt` is gone.
-3. Verify, all three must pass:
-   a. `python3 openpilot/cereal/services.py | diff - openpilot/cereal/services.h` prints nothing (also the default test `test_svch_...`);
-   b. `SIDEPOD_DEVICE_RELEASE=1 python3 -m pytest openpilot/starpilot/sidepod/tests/isolation/device_release -q`: every binary carries its markers
-      and the `prebuilt` check passes (on a device without pytest: `strings <binary> | grep -c -e /tmp/podlogmessage -e SIDEPOD_PROC` is non-zero for
-      `loggerd` and `bootlog`, and `strings bootlog | grep -e known_serials -e 'scrub error'` finds both);
-   c. `tests/isolation/` default suite on the device (or the PC) is green, then do the device checks D1 to D16 below.
-Only then connect the device to the real comma connect. The group `device_release/` is not part of the default suite (it fails by design on the
-committed binaries); `SIDEPOD_DEVICE_RELEASE=1` includes it.
+On the device, after the first start of this commit (BUILD.md has the full steps and the exact commands):
+1. `prebuilt` must not exist; the build ran (spinner, no "failed to build" screen).
+2. `loggerd`, `bootlog` and `podlinkd` carry their markers (`strings <binary> | grep -c -e /tmp/podlogmessage -e SIDEPOD_PROC` is non-zero; `strings
+   bootlog | grep -e known_serials -e 'scrub error'` finds both), `libpodtrack.so` exists, `python3 openpilot/cereal/services.py | diff - openpilot/cereal/services.h`
+   prints nothing; the same as one command: `SIDEPOD_DEVICE_RELEASE=1 python3 -m pytest openpilot/starpilot/sidepod/tests/isolation/device_release -q`
+   (the group is not in the default suite; it fails on a stale or missing binary, on an existing `prebuilt`, on a tracked stale product).
+3. With the pod preference on, `/data/media/0/podlog/log/supervisor_refused.log` must not exist (the guard's refusal line).
+4. `tests/isolation/` default suite on the device (or the PC) is green, then the device checks D1 to D16 below. Only then connect the device to the real
+   comma connect. After any later update or `git checkout`, repeat 1 and 2.
 
 ## Space budget and podlinkd's grant overshoot (third check, item 7)
 
@@ -182,8 +180,8 @@ margin above the stock floor (the limit falls to G when `free < stock floor + ma
 (`free >= min free + overshoot`), so video still being written after the grant stops cannot take the disk below the stock floor. The tree's own cap
 Q and share G may be exceeded by at most that overshoot until the next retention pass (2 s) deletes the oldest segments.
 
-Also before shipping: rebuild the tracked device binaries (`loggerd`, `bootlog`, `podlinkd`) from the sources of the commit that carries this file
-(see "Before any device test").
+Also before shipping: the device binaries (`loggerd`, `bootlog`, `podlinkd`) are built on the device from the sources of the commit that carries this
+file and verified (see "Before any device test"); nothing is committed.
 
 ## Open owner questions (the meantime behaviour is implemented, nothing else)
 
