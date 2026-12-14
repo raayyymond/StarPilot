@@ -194,11 +194,11 @@ def valid_covariance(cov):
   return bool(C[0, 0] <= POS_VAR_MAX and C[1, 1] <= POS_VAR_MAX)
 
 
-def valid_output(out):
+def valid_output(out, partial_zones=False):
   """a core output that may be published: every track value and covariance finite, probabilities in [0, 1], zone states known; known
   lane stations finite; every track covariance symmetric positive semi-definite with a position variance within (200 m)^2.  A core
   that produced anything else is faulty (NaN inputs it did not refuse, memory damage, a degenerate filter): the caller publishes this
-  cycle as unknown (fault)."""
+  cycle as unknown (fault).  `partial_zones`: the per-frame path's stored verdicts may lack a side before its first frame (that side reads warmup)."""
   try:
     for t in out.tracks:
       vals = [t.x, t.y, t.heading, t.length, t.width, t.speed, t.p_exist, *t.nearest, *np.ravel(t.cov), *np.ravel(t.point), *np.ravel(t.point_cov)]
@@ -207,6 +207,8 @@ def valid_output(out):
       if not valid_covariance(t.cov) or not valid_covariance(t.point_cov):
         return False
     for s in SIDES:
+      if partial_zones and s not in out.zones:
+        continue
       z = out.zones[s]
       if z.state not in ("occupied", "free", "unknown") or not (0.0 <= z.p_occupied <= 1.0):         # False for NaN
         return False
@@ -1103,7 +1105,13 @@ class PodTrackDaemon:
     if out is None:
       return None
     t_ref = getattr(out, "t_ref", None)
-    if self.compensate and t_ref is not None:
+    comp = self.compensate and t_ref is not None
+    if not comp:
+      out.zones = dict(core.zone_last)      # the stored verdicts, at the core's time (a compensated snapshot carries its own, evaluated on the predicted footprints)
+    if not valid_output(out, partial_zones=True):      # NaN / indefinite covariance / out-of-range from the core: never published, same rule as the cycle path
+      self._fault()
+      return None
+    if comp:
       self.valid_ref_ns = max(self.valid_ref_ns, int(round(t_ref * 1e9)))
       self.last_lead_ns = int(round(float(getattr(out, "lead_s", 0.0)) * 1e9))
       self.rx_proc_ms.append(max(0.0, (self.clock() - self.rx_last_ns) * 1e-6))
@@ -1115,7 +1123,6 @@ class PodTrackDaemon:
       self._clamped_prev = cur
     else:
       self.valid_ref_ns = max(self.valid_ref_ns, self.valid_ns)
-      out.zones = dict(core.zone_last)      # the stored verdicts, at the core's time (a compensated snapshot carries its own, evaluated on the predicted footprints)
     return out
 
   # ---------------------------------------------------------------- per-side state
