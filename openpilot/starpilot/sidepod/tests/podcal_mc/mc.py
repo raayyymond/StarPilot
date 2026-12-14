@@ -700,8 +700,10 @@ def run_side(c):
   res = ps.drive(scn, {"P0": cal}, lanes=False)
   rows = ps.trace(res, "P0", stride=1)                          # the 4 Hz output itself (design 10.1: R4b sampled 1 Hz)
   t2 = pull_away(res.world)
-  yaw_first2 = None if t2 is None else round(float(np.abs(res.world.om[int(t2 * ps.BASE_HZ):int((t2 + 2.0) * ps.BASE_HZ)][:4 * (ps.BASE_HZ // 2)]
-                                                             .reshape(4, -1).mean(1)).max() * DEG), 2)       # deg/s, largest 0.5 s mean in the first 2 s (the gate of 6.2 is 10)
+  yaw_first2 = None
+  if t2 is not None:                                           # deg/s, largest 0.5 s mean in the first 2 s (the gate of 6.2 is 10)
+    seg = res.world.om[int(t2 * ps.BASE_HZ):int((t2 + 2.0) * ps.BASE_HZ)]
+    yaw_first2 = round(float(max((abs(float(np.mean(x))) for x in np.array_split(seg, 4) if len(x)), default=0.0) * DEG), 2)
   t_dec = first(rows, lambda p: p.side != "unknown")
   t_conf = first(rows, lambda p: p.sideConfirmed)
   p_end = rows[-1][1]
