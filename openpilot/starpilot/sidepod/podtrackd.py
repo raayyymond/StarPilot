@@ -1203,6 +1203,15 @@ def _worker(daemon, stop):
       time.sleep(0.002)
 
 
+PER_FRAME_DEFAULT = False      # OFF until the native core has the per-frame path (the Python core is too slow on the comma)
+
+
+def per_frame_enabled(env):
+  """the process's per-frame switch: PODTRACKD_PER_FRAME=1 / 0 overrides PER_FRAME_DEFAULT."""
+  v = env.get("PODTRACKD_PER_FRAME")
+  return PER_FRAME_DEFAULT if v is None else v == "1"
+
+
 def main():  # pragma: no cover - needs sockets
   from openpilot.cereal import messaging
   from openpilot.common.params import Params
@@ -1211,7 +1220,7 @@ def main():  # pragma: no cover - needs sockets
     prefs = preferences_module.effective(params)
   except Exception:
     prefs = preferences_module.Preferences()
-  per_frame = os.environ.get("PODTRACKD_PER_FRAME", "1") != "0"
+  per_frame = per_frame_enabled(os.environ)
   daemon = PodTrackDaemon(prefs, per_frame=per_frame)
   if per_frame:        # no cyclic garbage collection in the frame path: everything built so far is frozen, the idle part collects the young generation
     gc.collect()

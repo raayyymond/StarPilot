@@ -31,6 +31,14 @@ def test_frames_are_processed_on_arrival_without_windows():
   assert lat and lat[len(lat) // 2] < 50.0                # arrival -> verdict, on this PC
 
 
+def test_per_frame_is_off_by_default_in_the_process():
+  assert podtrackd.PER_FRAME_DEFAULT is False
+  assert podtrackd.per_frame_enabled({}) is False
+  assert podtrackd.per_frame_enabled({"PODTRACKD_PER_FRAME": "1"}) is True
+  assert podtrackd.per_frame_enabled({"PODTRACKD_PER_FRAME": "0"}) is False
+  assert podtrackd.PodTrackDaemon.__init__.__defaults__[-1] is False        # the constructor default too
+
+
 def test_arrival_age_rule_counts_late_frames():
   d = make()
   run(d, 2.0, latency_ns=200 * MS)                       # older than FRAME_AGE_MAX on arrival
