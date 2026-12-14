@@ -230,6 +230,8 @@ void RectTracker::tracker_update(Meas* meas, int nm, int cam) {
     if (m.has_yaw_v) { trk.has_yaw = true; trk.yaw = m.yaw_v; }
     trk.p = 1.0 - (1.0 - trk.p) * (1.0 - P->P_HIT);
     trk.hit_frames.add(frame);
+    seq++;
+    trk.seq = seq;
     trk.max_score = std::max(trk.max_score, m.score);
     if (trk.state == ST_TENT && trk.hit_frames.n >= n_confirm(trk)) trk.state = ST_CONF;
     else if (trk.state == ST_COAST) trk.state = ST_CONF;
@@ -258,10 +260,12 @@ void RectTracker::tracker_update(Meas* meas, int nm, int cam) {
     init_track(nw, next_id, m);
     next_id++;
     nw.hit_frames.add(frame);
+    seq++;
+    nw.seq = seq;
     for (int k = 0; k < nmatched; k++) distinct_add(mt[k]->id, nw.id);
     nt++;
   }
-  merge_tracks(cam);
+  if (!skip_merge) merge_tracks(cam);
 }
 
 void RectTracker::init_track(Track& trk, int tid, const Meas& m) {
@@ -464,11 +468,12 @@ double RectTracker::tau(Track& trk, const int* confirmed, int nconf, int self_id
   return P->TAU_INVIEW[P->n_tau_inview - 1][1];
 }
 
-void RectTracker::end_frame(double dt_frame, double t_frame_start) {
-  frame += 1;
+void RectTracker::end_frame(double dt_frame, double t_frame_start, bool has_bin, int bin) {
+  if (!has_bin) frame += 1;
+  auto hit = [&](const Track& k) { return has_bin ? k.hit_frames.has(bin) : k.t_update >= t_frame_start - 1e-6; };
   int confirmed[MAXT], nconf = 0;
   for (int i = 0; i < nt; i++)
-    if (tracks[i].state == ST_CONF && tracks[i].t_update >= t_frame_start - 1e-6) confirmed[nconf++] = i;
+    if (tracks[i].state == ST_CONF && hit(tracks[i])) confirmed[nconf++] = i;
   bool keep[MAXT];
   for (int i = 0; i < nt; i++) {
     Track& trk = tracks[i];
@@ -478,7 +483,7 @@ void RectTracker::end_frame(double dt_frame, double t_frame_start) {
     const double pk[2] = {trk.kf.x[0], trk.kf.x[1]};
     const bool evid = evidence(pk);
     if (evid) trk.tent_age += 1;
-    if (trk.t_update < t_frame_start - 1e-6) {
+    if (!hit(trk)) {
       if (trk.state == ST_TENT) {
         if (evid) {
           trk.miss += 1;

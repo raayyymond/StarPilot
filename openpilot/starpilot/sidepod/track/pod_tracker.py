@@ -440,8 +440,20 @@ class PodTracker:
 
   @staticmethod
   def side_of(calib):
-    """+1 left / -1 right: the side of the car a camera is mounted on (the sign of its lateral position)."""
-    return 1 if calib.T_cam_to_vehicle[1, 3] > 0 else -1
+    """+1 left / -1 right: the side of the camera's pod, from the calibration's camera group (podtrackd: left pod 0, right pod 1; a core
+    built with all groups 0 sees one pod = the left side)."""
+    return -1 if calib.group == 1 else 1
+
+  def attach_lanes(self, cam, t, lanes):
+    """the lane part of a frame that arrived after its detections: attached to the frame while its bin is open (the slow path then uses it), else
+    refused.  Never changes a verdict (lanes are slow path only).  -> True when attached."""
+    for rec in self.pend.get(self.bin_of(t), ()):
+      f = rec[0]
+      if f.cam == cam and f.t == t and f.lanes is None:
+        f.lanes = lanes
+        return True
+    self.refused_by['lanes_late'] = self.refused_by.get('lanes_late', 0) + 1
+    return False
 
   def set_unknown(self, side, reason):
     """the daemon's external reason why `side` ('left' / 'right') is unknown (None: none).  Read at the next evaluation of that side."""

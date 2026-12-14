@@ -20,6 +20,15 @@ from openpilot.starpilot.sidepod.track import Measurements, PodTracker, TrackerC
 N_CYC = 60
 
 
+def make_py(config=None):
+  """the per-frame path takes a camera's side from its calibration group (the pod: 0 left, 1 right), as the daemon's calibration sets it."""
+  from dataclasses import replace
+  from openpilot.starpilot.sidepod.track import PodTracker, TrackerConfig
+  cal = [replace(S.make_calib(n), group=1 if S.SIDE_OF[n] == 'right' else 0) for n in S.CAM_NAMES]
+  return PodTracker(config or TrackerConfig(), cal)
+
+
+
 def all_frames(extra='4', kind='rcar', n_cyc=N_CYC):
   sc = I.Scene(int(extra) if extra else 0, kind, I.Y_THR)
   frames = []
@@ -37,7 +46,7 @@ def feed_ego(tr, n_cyc=N_CYC):
 def run_timing(order, n_cyc=N_CYC, extra='12', kind='rcar', lag=0.02):
   """order: callable(frames) -> list of (arrival, frame); the tracker gets frames in arrival order, a tick after each; -> (tracker, verdicts per
   bin end, results)."""
-  tr = I.make('python')
+  tr = make_py()
   feed_ego(tr, n_cyc)
   fr = all_frames(extra, kind, n_cyc)
   ev = order(fr)
@@ -62,7 +71,7 @@ def final_states(tr):
 # ------------------------------------------------------------------------------------------------ T-L1
 def test_frame_plus_close_cycle_is_step_bit_identical():
   sc = I.Scene(4, 'rcar', I.Y_THR)
-  a, b = I.make('python'), I.make('python')
+  a, b = make_py(), make_py()
   for k in range(40):
     t = round((k + 1) * 0.1, 9)
     fr = sc.frames(t)
@@ -77,13 +86,13 @@ def test_frame_plus_close_cycle_is_step_bit_identical():
 
 
 def test_modes_are_not_mixed():
-  tr = I.make('python')
+  tr = make_py()
   feed_ego(tr, 3)
   fr = all_frames('', 'empty', 3)
   tr.frame(fr[0], fr[0].t + 0.01)
   with pytest.raises(RuntimeError):
     tr.begin_cycle(0.5)
-  tr2 = I.make('python')
+  tr2 = make_py()
   tr2.step(0.1, Measurements([], None, {}), I.ego_for(0))
   with pytest.raises(RuntimeError):
     tr2.tick(1.0)
@@ -91,7 +100,7 @@ def test_modes_are_not_mixed():
 
 # ------------------------------------------------------------------------------------------------ T-L12
 def test_future_stamped_frame_is_refused_and_never_makes_a_side_free():
-  tr = I.make('python')
+  tr = make_py()
   feed_ego(tr, 20)
   fr = all_frames('', 'empty', 20)
   for f in fr[:12]:
@@ -111,7 +120,7 @@ def test_future_stamped_frame_is_refused_and_never_makes_a_side_free():
 
 # ------------------------------------------------------------------------------------------------ T-L14
 def test_closed_bin_guard_and_counter():
-  tr = I.make('python')
+  tr = make_py()
   feed_ego(tr, 30)
   fr = all_frames('', 'empty', 30)
   late = None
@@ -183,7 +192,7 @@ def late_run(lag, n_cyc=40):
   target = next(f for f in fr if f.cam == 'L1' and f.t > 2.0)
   out = []
   for held in (False, True):
-    tr = I.make('python')
+    tr = make_py()
     feed_ego(tr, n_cyc)
     pending = []
     for f in fr:
@@ -222,7 +231,7 @@ def test_a_frame_behind_a_newer_frame_of_its_own_camera_is_refused():
 def test_measure_frame_and_tick_time_and_verdict_differences():
   import time
   rnd = random.Random(11)
-  tr = I.make('python')
+  tr = make_py()
   feed_ego(tr, N_CYC)
   fr = all_frames('12', 'rcar', N_CYC)
   ev = sorted(jitter(11)(fr), key=lambda e: e[0])

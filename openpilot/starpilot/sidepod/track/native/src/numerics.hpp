@@ -271,6 +271,41 @@ inline bool inv(const Mat<N, N>& A, Mat<N, N>& out) {
   return true;
 }
 
+// the Cholesky factorisation of a symmetric n x n matrix (n <= 8) succeeds (np.linalg.cholesky does not raise)
+inline bool chol_ok(const double* A, int n) {
+  double L[8][8];
+  for (int i = 0; i < n; i++)
+    for (int j = 0; j < n; j++) L[i][j] = 0.0;
+  for (int j = 0; j < n; j++) {
+    double d = A[j * n + j];
+    for (int k = 0; k < j; k++) d -= L[j][k] * L[j][k];
+    if (!(d > 0.0)) return false;
+    L[j][j] = std::sqrt(d);
+    for (int i = j + 1; i < n; i++) {
+      double s = A[i * n + j];
+      for (int k = 0; k < j; k++) s -= L[i][k] * L[j][k];
+      L[i][j] = s / L[j][j];
+    }
+  }
+  return true;
+}
+
+// out-of-sequence retrodiction of a covariance: P_m = F^-1 (P - Q) F^-T (symmetrised) with Q what `predict` adds at the retrodicted state; when
+// that is not positive definite the fallback Pf = F^-1 P F^-T, which is too large by Q (the safe side).
+template <int N>
+inline void retro_cov(const Mat<N, N>& Fi, const Mat<N, N>& Pcur, const Mat<N, N>& Pf, const Mat<N, N>& Q, double out[N][N]) {
+  Mat<N, N> Pm = mm(mm(Fi, Pcur - Q), tr(Fi));
+  Mat<N, N> S;
+  double A[N * N];
+  for (int i = 0; i < N; i++)
+    for (int j = 0; j < N; j++) S.a[i][j] = 0.5 * (Pm.a[i][j] + Pm.a[j][i]);
+  for (int i = 0; i < N; i++)
+    for (int j = 0; j < N; j++) A[i * N + j] = S.a[i][j];
+  const bool ok = chol_ok(A, N);
+  for (int i = 0; i < N; i++)
+    for (int j = 0; j < N; j++) out[i][j] = ok ? S.a[i][j] : Pf.a[i][j];
+}
+
 // ---------------------------------------------------------------------------------------------- symmetric eigenproblem
 // np.linalg.eigh for a small symmetric matrix: cyclic Jacobi, eigenvalues ascending, eigenvectors in the columns of V
 // (row-major n x n).  Eigenvectors are only defined up to sign, which no caller depends on.

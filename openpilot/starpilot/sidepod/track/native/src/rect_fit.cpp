@@ -447,6 +447,46 @@ void RectKF::predict(double dt, const double d[2], double dpsi, const RectKFConf
   x[2] = wrap_pi(x[2]);
 }
 
+void RectKF::unpredict(double dt, const double d[2], double dpsi, const RectKFConfigI& cfg) {
+  if (dt <= 0) return;
+  const double c = std::cos(dpsi), s = std::sin(dpsi);
+  const double q[2] = {c * x[0] - s * x[1], s * x[0] + c * x[1]};
+  const double psi = x[2] + dpsi;
+  double xm[7];
+  for (int i = 0; i < 7; i++) xm[i] = x[i];
+  xm[0] = (q[0] + d[0]) - x[6] * dt * std::cos(psi);
+  xm[1] = (q[1] + d[1]) - x[6] * dt * std::sin(psi);
+  xm[2] = wrap_pi(psi);
+  xm[5] = x[5] / std::exp(-dt / RK_TAU_DH);
+  Mat<7, 7> F, Fi, Pc;
+  double y0[7];
+  rk_f(xm, dt, d, dpsi, y0);
+  for (int k = 0; k < 7; k++) {
+    double e[7], yk[7];
+    for (int i = 0; i < 7; i++) e[i] = xm[i] + (i == k ? 1e-5 : 0.0);
+    rk_f(e, dt, d, dpsi, yk);
+    for (int i = 0; i < 7; i++) F.a[i][k] = (yk[i] - y0[i]) / 1e-5;
+  }
+  if (!inv(F, Fi)) return;
+  for (int i = 0; i < 7; i++)
+    for (int j = 0; j < 7; j++) Pc.a[i][j] = P[i][j];
+  Mat<7, 7> Pf = mm(mm(Fi, Pc), tr(Fi));
+  RectKF tmp = *this;
+  for (int i = 0; i < 7; i++) tmp.x[i] = xm[i];
+  for (int i = 0; i < 7; i++)
+    for (int j = 0; j < 7; j++) tmp.P[i][j] = Pf.a[i][j];
+  tmp.predict(dt, d, dpsi, cfg);
+  Mat<7, 7> Pt;
+  for (int i = 0; i < 7; i++)
+    for (int j = 0; j < 7; j++) Pt.a[i][j] = tmp.P[i][j];
+  Mat<7, 7> Q = Pt - mm(mm(F, Pf), tr(F));
+  double out[7][7];
+  retro_cov<7>(Fi, Pc, Pf, Q, out);
+  for (int i = 0; i < 7; i++) x[i] = xm[i];
+  for (int i = 0; i < 7; i++)
+    for (int j = 0; j < 7; j++) P[i][j] = out[i][j];
+}
+
 bool rf_cov_ok(const double P[6][6], const double s[6]) {
   double L[6][6];
   for (int i = 0; i < 6; i++)

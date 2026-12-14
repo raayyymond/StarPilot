@@ -1,9 +1,13 @@
 // Internal declarations shared by the translation units of the tracker core.  Module names follow the Python reference
 // (openpilot/starpilot/sidepod/track/<module>.py); every function names the Python function it ports.
 #pragma once
+#include <cmath>
+#include <deque>
+#include <map>
 #include <vector>
 
 #include "../podtrack.h"
+#include "../podtrack_timing.h"
 #include "numerics.hpp"
 
 namespace pt {
@@ -105,6 +109,7 @@ struct KF {
   void reset_bias();
   void acc_sigma(double& lon, double& lat, double& sp) const;
   void predict(const EgoMotion& ego);
+  void unpredict(const EgoMotion& ego);   // out-of-sequence retrodiction (KF.unpredict)
   void clamp_speed();
   double mahalanobis(const double z[2], const double R[2][2], const double hb[2]) const;
   double implied_accel(const double z[2], const double R[2][2], const double hb[2], double dt_since) const;
@@ -168,6 +173,7 @@ struct RectKF {
   int n;
   void init(const double s6[6], const double P6[6][6], double v0);
   void predict(double dt, const double d[2], double dpsi, const RectKFConfigI& cfg);
+  void unpredict(double dt, const double d[2], double dpsi, const RectKFConfigI& cfg);   // out-of-sequence retrodiction (RectKF.unpredict)
   bool update(const double kpts[5][3], int cls, const CamGeom& cam, const double box[4], const RectKFConfigI& cfg, bool line2);
 };
 
@@ -289,6 +295,7 @@ struct Track {
   bool tied;     // K2: the two filters were tied at the first miss of this coast (cleared when the track is not coasting)
   bool is_long;
   int long_ext_n;
+  int seq = 0;   // number of the track's last update (the per-frame path: "updated since a snapshot" is a sequence test)
   int cls() const { return votes.argmax(); }
   BoxRec* box_for(int cam);
   const BoxRec* box_for(int cam) const;
@@ -337,6 +344,8 @@ struct RectTracker {
   FovFn fov_cyc;         // views of the cameras that delivered a frame in this cycle
   bool has_fov_cyc = false;
   int dropped_tracks = 0;
+  int seq = 0;                // counts the updates (every matched and every new track gets the number of its update)
+  bool skip_merge = false;    // an out-of-sequence step does not examine duplicate pairs
   std::vector<Meas> scratch_meas;
   std::vector<Pair> pairs;
 
@@ -351,7 +360,10 @@ struct RectTracker {
   void erase_track(int i);
   void predict(double t_, const EgoMotion& ego);
   void update(Meas* meas, int nm, int cam);
-  void end_frame(double dt_frame, double t_frame_start);
+  void end_frame(double dt_frame, double t_frame_start, bool has_bin = false, int bin = 0);   // has_bin: the per-frame close of bin `bin`
+  double q_scale_of(const Track& tr) const;
+  void predict_track(Track& tr, const EgoMotion& ego);     // the prediction of one track (what predict does for every track)
+  void unpredict_track(Track& tr, const EgoMotion& ego);   // its state ego.dt earlier
   bool evidence(const double p[2]) const;
   int retire_source(int cam);
   void published_cov(const Track& tr, double P4[4][4]) const;
@@ -541,7 +553,60 @@ struct Core {
   void plane_update(const pt_camera_frame& f, int cam, const CamGeom& g0, const std::vector<Meas>* /*unused*/, const double* dets_box,
                     const double* dets_kp, const int* dets_cls, const double* dets_score, int ndet, double n_out[3], double* sig,
                     double* h_out);
-  void build_output(double t, double t_start_local, const pt_measurements* meas, int n_frames);
+  void build_output(double t, double t_start_local, const char* unk_left, const char* unk_right, int n_frames, int mode);
+
+  // ---------------------------------------------------------------- the per-frame timing path (timing.cpp; PodTracker.frame / tick / ...)
+  static constexpr double BIN_S = 0.1, FRAME_AGE_MAX_S = 0.150, CLOCK_BOUND_S = 0.010, SLOW_LAG_S = 0.150, RING_S = 0.25;
+  enum { REF_NONE = 0, REF_CAMERA, REF_EGO, REF_TIME, REF_FUTURE, REF_AGE, REF_NOT_NEWER, REF_CLOSED_BIN, REF_COUNT };
+  struct OwnedLane { int kind; double score; std::vector<double> pts; };
+  struct PendFrame {
+    int cam;
+    double t;
+    double T[12];
+    CamGeom g;
+    int n_lane;                       // < 0: the frame has no lane part (yet)
+    std::vector<OwnedLane> lines;     // deep copy: the caller's frame memory is not persistent
+  };
+  struct TrackSnap {
+    int id;
+    double x[5], P[5][5], q_scale;
+    bool has_rect;
+    double rx[7], rP[7][7];
+  };
+  struct RingEnt { double t; int seq; std::vector<TrackSnap> snaps; };
+  struct ZoneLast { bool has = false; int state = 0; bool has_reason = false; char reason[PT_REASON_LEN]; pt_zone_out z; };
+  int mode = 0;                       // 0 none yet, 1 cycle (step), 2 timing (frame / tick); the two are not mixed
+  bool has_bin_closed = false;
+  long long bin_closed = 0;
+  std::map<long long, std::vector<PendFrame>> pend;
+  std::map<long long, unsigned> sides_hit;   // bit 0 left, bit 1 right
+  std::deque<RingEnt> ring;
+  ZoneLast zone_last[2];
+  bool lane_last_rect[2] = {true, true}, lane_last_occ[2] = {false, false};
+  bool unk_has[2] = {false, false};
+  char unk_reason[2][PT_REASON_LEN];
+  int refused_by[REF_COUNT];
+  int oos_frames = 0, last_close_frames = 0, lanes_late = 0;
+  static long long bin_of(double t) { return static_cast<long long>(std::floor(t * 10.0 + 1e-9)); }
+  int side_of(int cam) const { return cams[cam].group == 1 ? -1 : 1; }
+  int timing_refusal(const pt_camera_frame& f, double now, bool has_now) const;
+  void timing_reset();
+  void push_ring();
+  void records(bool count);                                   // `outs` from the tracker as it is
+  void zone_eval(int zi, double tz, pt_zone_out& Z, bool& changed);   // the verdict of side zi at tz from `outs`, recorded as the newest
+  void snapshot_zones(double t, const OutRec* o, int n);
+  int frame(const pt_camera_frame& f, double now, bool has_now, pt_frame_result* res);
+  void frame_oos(const pt_camera_frame& f, const pt_camera_calib& calib, const double T[12], double m, long long b, int zi, CamGeom& g, pt_zone_out& Z,
+                 bool& changed, int& nmeas);
+  bool prepare(const pt_camera_frame& f, const double T[12], CamGeom& g);   // _measurements: meas_buf and the geometry of the frame
+  int tick(double now, const pt_comma_lanes* comma, pt_tick_result* res);
+  int close_bin(long long b, const pt_comma_lanes* comma, pt_tick_result* res);
+  void restart_timing(long long b_last);
+  void lane_state(double t, double Tend[3][3], double Tei[3][3], const std::vector<PendFrame>& recs, const pt_comma_lanes* comma, int nvc, double dt_frame);
+  int attach_lanes(int cam, double t, int n_lane, const pt_lane_line* lanes);
+  int snapshot(const pt_output** o);
+  int eval_side(int side, pt_zone_out* z, int* changed);
+  int set_unknown(int side, const char* reason);
 };
 
 }  // namespace pt

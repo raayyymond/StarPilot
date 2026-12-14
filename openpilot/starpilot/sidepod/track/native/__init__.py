@@ -18,7 +18,8 @@ import numpy as np
 
 from ..ego import EgoSample  # noqa: F401
 from ..pod_tracker import CameraSlotsFull, kp_box  # noqa: F401
-from ..types import (CameraCalib, Health, LaneBoundaryOut, SideZoneOut, TrackerConfig, TrackerOutput, TrackOut)
+from ..types import Measurements as PyMeasurements
+from ..types import (CameraCalib, FrameResult, Health, LaneBoundaryOut, SideZoneOut, TrackerConfig, TrackerOutput, TrackOut)
 
 MAX_CAMERAS, MAX_TRACKS, MAX_STATIONS, MAX_CLASSES, MAX_STATS = 8, 128, 256, 8, 48
 NAME_LEN, REASON_LEN = 32, 96
@@ -154,6 +155,24 @@ class OutputC(C.Structure):
               ('edges', BoundaryOutC * 2), ('zones', ZoneOutC * 2), ('health', HealthOutC)]
 
 
+MAX_TICK = 128
+
+
+class FrameResultC(C.Structure):
+  _fields_ = [('accepted', I), ('reason', I), ('side', I), ('oos', I), ('changed', I), ('t', D), ('t_core', D), ('has_t_core', I), ('zone', ZoneOutC)]
+
+
+class TickResultC(C.Structure):
+  _fields_ = [('n', I), ('side', I * MAX_TICK), ('changed', I * MAX_TICK), ('zone', ZoneOutC * MAX_TICK)]
+
+
+class TimingStateC(C.Structure):
+  _fields_ = [('has_t_core', I), ('t_core', D), ('cycle', I), ('oos_frames', I), ('refused_by', I * 8), ('lanes_late', I), ('has_bin_closed', I),
+              ('bin_closed', C.c_longlong)]
+
+
+TIMING_ABI = 1        # PT_TIMING_ABI of podtrack_timing.h: the per-frame entry points are ADDITIVE to ABI_VERSION (probed by symbol, sizes checked)
+REASONS = (None, 'camera', 'ego', 'time', 'future', 'age', 'not_newer', 'closed_bin')
 ABI_VERSION = 4       # PT_ABI_VERSION of podtrack.h this binding was written against (2: pt_set_camera / pt_remove_camera, trusted_range_m;
                       # 3: camera group, rect_consistency; 4: pt_track_out.rect_withheld / gate_d / gate_thr; pt_config.rect_consistency removed)
 # pt_sizeof(which) order, all ten exported by the library.  A library that answers -1 (an older build) for any is rejected as stale;
@@ -285,6 +304,7 @@ class NativePodTracker:
     if not self._h:
       raise RuntimeError('pt_create failed: ' + (L.pt_last_error(None) or b'').decode())
     self._sub = int(round(4.0 / self.cfg.lane.spacing))
+    self._zone_last = {}                             # side name -> SideZoneOut of the newest verdict (per-frame path)
     self.raise_cases = 0                             # published point tracks for which the Python reference would raise (diagnostic)
 
   def __del__(self):
@@ -295,6 +315,7 @@ class NativePodTracker:
   def reset(self):
     if lib().pt_reset(self._h) != 0:
       raise RuntimeError(lib().pt_last_error(self._h).decode())
+    self._zone_last = {}
 
   # ------------------------------------------------------------ live reconfiguration (POD_TRACKER_HANDOVER.md 5)
   def set_camera(self, calib, mode='refine'):
@@ -434,6 +455,162 @@ class NativePodTracker:
       raise RuntimeError(f'pt_step failed ({rc}): ' + (L.pt_last_error(self._h) or b'').decode())
     del keep
     return self._convert(out.contents, float(t))
+
+  # ------------------------------------------------------------ the per-frame path (podtrack_timing.h; same interface as PodTracker.frame / tick / ...)
+  @staticmethod
+  def _tlib():
+    L = lib()
+    if getattr(L, '_timing_ok', None) is None:
+      try:
+        L.pt_timing_abi.restype = I
+        if L.pt_timing_abi() != TIMING_ABI:
+          raise NativeTrackerUnavailable(f'timing ABI mismatch: native {L.pt_timing_abi()} != binding {TIMING_ABI}')
+        for which, cls in enumerate((FrameResultC, TickResultC, TimingStateC)):
+          if L.pt_timing_sizeof(which) != C.sizeof(cls):
+            raise NativeTrackerUnavailable(f'timing ABI mismatch: sizeof #{which} native {L.pt_timing_sizeof(which)} != binding {C.sizeof(cls)}')
+      except AttributeError as e:
+        raise NativeTrackerUnavailable('the library has no per-frame entry points (rebuild it)') from e
+      L.pt_add_ego.argtypes = [C.c_void_p, C.POINTER(EgoSampleC), I]
+      L.pt_frame.argtypes = [C.c_void_p, C.POINTER(CameraFrame), D, I, C.POINTER(FrameResultC)]
+      L.pt_attach_lanes.argtypes = [C.c_void_p, I, D, I, C.POINTER(LaneLine)]
+      L.pt_tick.argtypes = [C.c_void_p, D, C.POINTER(CommaLanes), C.POINTER(TickResultC)]
+      L.pt_set_unknown.argtypes = [C.c_void_p, I, C.c_char_p]
+      L.pt_eval_side.argtypes = [C.c_void_p, I, C.POINTER(ZoneOutC), C.POINTER(I)]
+      L.pt_snapshot.argtypes = [C.c_void_p, C.POINTER(C.POINTER(OutputC))]
+      L.pt_timing_get_state.argtypes = [C.c_void_p, C.POINTER(TimingStateC)]
+      L._timing_ok = True
+    return L
+
+  @staticmethod
+  def has_timing():
+    """True when the loaded library has the per-frame entry points of the expected version."""
+    try:
+      NativePodTracker._tlib()
+      return True
+    except (NativeTrackerUnavailable, OSError):
+      return False
+
+  def _zone(self, z, side):
+    reason = bytes(z.unknown_reason).split(b'\0')[0].decode() if z.has_reason else None
+    name = 'left' if side > 0 else 'right'
+    return SideZoneOut(side=name, state=ZONE_STATES[z.state], p_occupied=z.p_occupied, raw_on=bool(z.raw_on),
+                       occupying_ids=tuple(z.ids[k] for k in range(z.n_ids)), unknown_reason=reason,
+                       lane_mode='rect' if z.lane_mode_rect else 'lane', lane_occupied=bool(z.lane_occupied))
+
+  def _tstate(self):
+    st = TimingStateC()
+    self._tlib().pt_timing_get_state(self._h, C.byref(st))
+    return st
+
+  @property
+  def t_prev(self):
+    st = self._tstate()
+    return float(st.t_core) if st.has_t_core else None
+
+  @property
+  def cycle(self):
+    return self._tstate().cycle
+
+  @property
+  def oos_frames(self):
+    return self._tstate().oos_frames
+
+  @property
+  def bin_closed(self):
+    st = self._tstate()
+    return int(st.bin_closed) if st.has_bin_closed else None
+
+  @property
+  def refused_by(self):
+    st = self._tstate()
+    d = {name: int(st.refused_by[i]) for i, name in enumerate(REASONS) if i}
+    d['lanes_late'] = int(st.lanes_late)
+    return d
+
+  @property
+  def zone_last(self):
+    return dict(self._zone_last)
+
+  def add_ego(self, samples):
+    L = self._tlib()
+    samples = list(samples)
+    _, es, keep = self._marshal(PyMeasurements([], None, {}), samples)
+    rc = L.pt_add_ego(self._h, es, len(samples))
+    if rc != 0:
+      raise RuntimeError('pt_add_ego failed: ' + (L.pt_last_error(self._h) or b'').decode())
+
+  def frame(self, f, now=None):
+    """as `PodTracker.frame` -> `FrameResult`."""
+    L = self._tlib()
+    t_nonfinite = not math.isfinite(f.t)
+    g = f
+    if t_nonfinite:                       # refused as 'time' (the Python core's rule): the marshaller itself refuses a non-finite frame time
+      from dataclasses import replace
+      g = replace(f, t=0.0)
+      now = float('nan')
+    m, _es, keep = self._marshal(PyMeasurements([g], None, {}), [])
+    res = FrameResultC()
+    rc = L.pt_frame(self._h, m.frames, float(now if now is not None else 0.0), int(now is not None), C.byref(res))
+    if rc != 0:
+      raise RuntimeError(f'pt_frame failed ({rc}): ' + (L.pt_last_error(self._h) or b'').decode())
+    del keep
+    side = res.side
+    zo, changed = None, bool(res.changed)
+    if res.accepted:
+      zo = self._zone(res.zone, side)
+      self._zone_last[zo.side] = zo
+    return FrameResult(bool(res.accepted), REASONS[res.reason], ('left' if side > 0 else 'right') if side else None, bool(res.oos), float(res.t),
+                       float(res.t_core) if res.has_t_core else None, zo, changed)
+
+  def attach_lanes(self, cam, t, lanes):
+    L = self._tlib()
+    lines = (LaneLine * max(1, len(lanes)))()
+    keep = []
+    for j, ln in enumerate(lanes):
+      pts = np.ascontiguousarray(ln.pts, dtype=np.float64).reshape(-1, 2)
+      keep.append(pts)
+      lines[j].kind, lines[j].score, lines[j].n_pts = int(ln.kind), float(ln.score), len(pts)
+      lines[j].pts = pts.ctypes.data_as(C.POINTER(D))
+    return bool(L.pt_attach_lanes(self._h, self._index.get(cam, -1), float(t), len(lanes), lines))
+
+  def tick(self, now, comma_lanes=None):
+    """as `PodTracker.tick` -> [(side, SideZoneOut, changed)]."""
+    L = self._tlib()
+    m, _es, keep = self._marshal(PyMeasurements([], comma_lanes, {}), [])
+    res = TickResultC()
+    rc = L.pt_tick(self._h, float(now), C.byref(m.comma) if comma_lanes is not None else None, C.byref(res))
+    if rc != 0:
+      raise RuntimeError(f'pt_tick failed ({rc}): ' + (L.pt_last_error(self._h) or b'').decode())
+    del keep
+    out = []
+    for k in range(res.n):
+      zo = self._zone(res.zone[k], res.side[k])
+      self._zone_last[zo.side] = zo
+      out.append((zo.side, zo, bool(res.changed[k])))
+    return out
+
+  def set_unknown(self, side, reason):
+    rc = self._tlib().pt_set_unknown(self._h, 1 if side == 'left' else -1, None if reason is None else str(reason).encode())
+    if rc != 0:
+      raise ValueError('set_unknown: bad side')
+
+  def eval_side(self, side):
+    sd = 1 if side == 'left' else -1
+    z, ch = ZoneOutC(), I()
+    if not self._tlib().pt_eval_side(self._h, sd, C.byref(z), C.byref(ch)):
+      return None
+    zo = self._zone(z, sd)
+    self._zone_last[zo.side] = zo
+    return zo, bool(ch.value)
+
+  def snapshot(self):
+    out = C.POINTER(OutputC)()
+    if not self._tlib().pt_snapshot(self._h, C.byref(out)):
+      return None
+    o = self._convert(out.contents, self.t_prev)
+    for name, zo in o.zones.items():
+      self._zone_last.setdefault(name, zo)
+    return o
 
   # ------------------------------------------------------------ output conversion
   def _convert(self, O, t):

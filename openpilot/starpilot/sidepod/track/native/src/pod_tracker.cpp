@@ -75,6 +75,7 @@ void Core::reset() {
   has_t_prev = has_t_lane = has_t_cycle = has_t_start = false;
   cycle = 0;
   refused = dropped_dets = dropped_other = 0;
+  timing_reset();
 }
 
 // ---------------------------------------------------------------- live reconfiguration (PodTracker.set_camera / remove_camera)
@@ -192,6 +193,11 @@ struct DetIn {
 };
 
 int Core::step(double t, const pt_measurements* meas, const pt_ego_sample* ego_s, int n_ego) {
+  if (mode == 2) {
+    std::snprintf(err, sizeof err, "step: this tracker runs per frame (pt_frame / pt_tick), not per cycle");
+    return PT_ERR_ARG;
+  }
+  mode = 1;
   if (!std::isfinite(t) || (has_t_cycle && t <= t_cycle)) {  // F.2: refused, nothing changed
     std::snprintf(err, sizeof err, "step: time not after the previous cycle");
     return PT_ERR_ARG;
@@ -448,7 +454,7 @@ void Core::cycle_run(double t, const pt_measurements* meas) {
   cycle += 1;
   t_cycle = t;
   has_t_cycle = true;
-  build_output(t, t_start_local, meas, static_cast<int>(done.size()));
+  build_output(t, t_start_local, meas->unknown_left, meas->unknown_right, static_cast<int>(done.size()), 0);
 }
 
 // ---------------------------------------------------------------- output assembly (PodTracker._output)
@@ -457,7 +463,9 @@ static void copy_boundary(const MapR& m, int k, pt_boundary_out& o) {
   for (int i = 0; i < m.ns; i++) { o.y[i] = m.y[k][i]; o.var[i] = m.var[k][i]; }
 }
 
-void Core::build_output(double t, double t_start_local, const pt_measurements* meas, int n_frames) {
+// mode 0: the cycle (step): zones evaluated, lane coupling computed, the publish-time gate counted.  mode 1: a snapshot of the per-frame path: the
+// newest verdict of each side is copied (zone_last), the lane coupling is the one of the last close, nothing is counted (timing.cpp).
+void Core::build_output(double t, double t_start_local, const char* unk_left, const char* unk_right, int n_frames, int mode) {
   const pt_config& C = cfg;
   const pt_params& P = C.params;
   pt_output& O = *out;
@@ -489,7 +497,7 @@ void Core::build_output(double t, double t_start_local, const pt_measurements* m
       gate_d = std::hypot(trk.rect.x[0] - trk.kf.x[0], trk.rect.x[1] - trk.kf.x[1]);
       gate_thr = std::max(RECT_GATE_M, RECT_GATE_REL * std::hypot(trk.kf.x[0], trk.kf.x[1]));
       withheld = gate_d > gate_thr;
-      if (withheld) tr.stat_add(S_rect_withheld);
+      if (withheld && mode == 0) tr.stat_add(S_rect_withheld);
     }
     const bool pub = trk.has_rect && !withheld;
     rec.has_rect = pub;
@@ -566,9 +574,9 @@ void Core::build_output(double t, double t_start_local, const pt_measurements* m
   }
   const int nouts = static_cast<int>(outs.size());
   LaneZone lz[2];
-  for (int zi = 0; zi < 2; zi++) lane_zone(lm, outs.data(), nouts, zi == 0 ? 1 : -1, C.zone, lz[zi]);
-  const char* unk[2] = {meas->unknown_left, meas->unknown_right};
-  for (int zi = 0; zi < 2; zi++) {
+  for (int zi = 0; zi < (mode == 0 ? 2 : 0); zi++) lane_zone(lm, outs.data(), nouts, zi == 0 ? 1 : -1, C.zone, lz[zi]);
+  const char* unk[2] = {unk_left, unk_right};
+  for (int zi = 0; zi < (mode == 0 ? 2 : 0); zi++) {
     int sd = zi == 0 ? 1 : -1;
     const pt_zone_config& zc = C.zone;
     double x0, x1, y0, y1;
@@ -609,6 +617,7 @@ void Core::build_output(double t, double t_start_local, const pt_measurements* m
     if (lz[zi].has_strip)
       for (int i = 0; i < 4; i++) for (int j = 0; j < 3; j++) Z.strip[i][j] = lz[zi].strip[i][j];
   }
+  if (mode != 0) snapshot_zones(t, outs.data(), nouts);
   O.n_stations = lm.ns;
   for (int i = 0; i < lm.ns; i++) O.stations[i] = lm.XS[i];
   O.n_lanes = 4;

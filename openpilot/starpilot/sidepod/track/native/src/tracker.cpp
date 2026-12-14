@@ -377,6 +377,8 @@ void RectTracker::reset() {
   yaw_rate = 0.0;
   frame = 0;
   next_id = 1;
+  seq = 0;
+  skip_merge = false;
   distinct.clear();
   for (int i = 0; i < S_COUNT; i++) { stat_val[i] = 0.0; stat_seq[i] = -1; }
   stat_next = 0;
@@ -449,6 +451,77 @@ void RectTracker::predict(double t_, const EgoMotion& ego) {
   ego_v[0] = ego.speed;
   ego_v[1] = 0.0;
   yaw_rate = ego.yaw_rate;
+}
+
+// ---------------------------------------------------------------- per-track prediction (out-of-sequence steps)
+double RectTracker::q_scale_of(const Track& tr) const {
+  return (tr.hit_frames.has(frame - 1) || tr.hit_frames.has(frame)) ? P->Q_OBS : 1.0;
+}
+
+void RectTracker::predict_track(Track& tr, const EgoMotion& ego) {
+  if (ego.dt <= 0) return;
+  if (tr.has_rect) {
+    const double d[2] = {ego.dx, ego.dy};
+    RectKFConfigI rc{C->rect.fixed_size != 0, C->rect.no_dh != 0, C->rect.sig_scale, C->rect.size_anchor};
+    tr.rect.predict(ego.dt, d, ego.dpsi, rc);
+  }
+  tr.kf.q_scale = q_scale_of(tr);
+  tr.kf.predict(ego);
+}
+
+void RectTracker::unpredict_track(Track& tr, const EgoMotion& ego) {
+  if (ego.dt <= 0) return;
+  if (tr.has_rect) {
+    const double d[2] = {ego.dx, ego.dy};
+    RectKFConfigI rc{C->rect.fixed_size != 0, C->rect.no_dh != 0, C->rect.sig_scale, C->rect.size_anchor};
+    tr.rect.unpredict(ego.dt, d, ego.dpsi, rc);
+  }
+  tr.kf.q_scale = q_scale_of(tr);
+  tr.kf.unpredict(ego);
+}
+
+void KF::unpredict(const EgoMotion& ego) {
+  const double dt = ego.dt;
+  if (dt <= 0) return;
+  const double c = std::cos(-ego.dpsi), s = std::sin(-ego.dpsi);
+  Mat<2, 2> Rt;
+  Rt.a[0][0] = c; Rt.a[0][1] = -s; Rt.a[1][0] = s; Rt.a[1][1] = c;
+  Mat<2, 2> R = tr(Rt);
+  const double a = std::exp(-dt / B_TAU);
+  double v0_[2] = {x[2], x[3]}, v[2], p0[2] = {x[0], x[1]}, p[2];
+  mv(R, v0_, v);
+  mv(R, p0, p);
+  p[0] = p[0] + ego.dx - v[0] * dt;
+  p[1] = p[1] + ego.dy - v[1] * dt;
+  const double xm[5] = {p[0], p[1], v[0], v[1], x[4] / a};
+  Mat<5, 5> F = zeros<5, 5>();
+  for (int i = 0; i < 2; i++)
+    for (int j = 0; j < 2; j++) {
+      F.a[i][j] = Rt.a[i][j];
+      F.a[i][2 + j] = Rt.a[i][j] * dt;
+      F.a[2 + i][2 + j] = Rt.a[i][j];
+    }
+  F.a[4][4] = a;
+  Mat<5, 5> Fi;
+  if (!inv(F, Fi)) return;
+  Mat<5, 5> Pc;
+  for (int i = 0; i < 5; i++)
+    for (int j = 0; j < 5; j++) Pc.a[i][j] = P[i][j];
+  Mat<5, 5> Pf = mm(mm(Fi, Pc), tr(Fi));
+  KF tmp = *this;
+  for (int i = 0; i < 5; i++) tmp.x[i] = xm[i];
+  for (int i = 0; i < 5; i++)
+    for (int j = 0; j < 5; j++) tmp.P[i][j] = Pf.a[i][j];
+  tmp.predict(ego);
+  Mat<5, 5> Pt, Q;
+  for (int i = 0; i < 5; i++)
+    for (int j = 0; j < 5; j++) Pt.a[i][j] = tmp.P[i][j];
+  Q = Pt - mm(mm(F, Pf), tr(F));
+  double out[5][5];
+  retro_cov<5>(Fi, Pc, Pf, Q, out);
+  for (int i = 0; i < 5; i++) x[i] = xm[i];
+  for (int i = 0; i < 5; i++)
+    for (int j = 0; j < 5; j++) P[i][j] = out[i][j];
 }
 
 double RectTracker::v0(double psi) const {
