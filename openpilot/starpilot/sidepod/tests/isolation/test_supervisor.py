@@ -118,7 +118,8 @@ def test_a_killed_manager_leaves_no_pod_process_within_two_seconds(sandbox):
   t0 = time.monotonic()
   timeline = []
   while time.monotonic() - t0 < 10 and pod_pids():
-    timeline.append((round(time.monotonic() - t0, 1), sorted(c.split()[-1] for c in pod_pids().values())))
+    # a dying process (zombie, mid-exit) has an EMPTY cmdline: it is listed as such, not an IndexError of this timeline
+    timeline.append((round(time.monotonic() - t0, 1), sorted((c.split() or ["<exiting>"])[-1] for c in pod_pids().values())))
     time.sleep(0.25)
   print("TIMELINE", timeline)
   assert not pod_pids(), timeline
