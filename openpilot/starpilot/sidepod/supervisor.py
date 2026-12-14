@@ -35,7 +35,8 @@ def table(root: str | None = None):
   if os.environ.get(LINK_TRANSPORT_ENV):
     link += ["--transport", os.environ[LINK_TRANSPORT_ENV]]
   python = [PythonProcess("podlogd", "openpilot.starpilot.sidepod.podlog.podlogd", sidepod_enabled),
-            PythonProcess("podtrackd", "openpilot.starpilot.sidepod.entry_podtrackd", sidepod_tracking, restart_on_exit=True)]
+            PythonProcess("podtrackd", "openpilot.starpilot.sidepod.entry_podtrackd", sidepod_tracking, restart_on_exit=True),
+            PythonProcess("podcalibd", "openpilot.starpilot.sidepod.entry_podcalibd", sidepod_tracking, restart_on_exit=True)]
   for p in python:
     p.launcher = pod_launcher
   return [NativeProcess("podlinkd", "openpilot/starpilot/sidepod/podlinkd", link, sidepod_enabled), *python]

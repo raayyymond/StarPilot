@@ -101,7 +101,7 @@ world's event-type sets).
 
 ## Pod entry points
 
-`podlogd`, `podtrackd` (through `entry_podtrackd`), the supervisor and the inspector refuse to start without `SIDEPOD_PROC=1`. By hand:
+`podlogd`, `podtrackd` (through `entry_podtrackd`), `podcalibd` (through `entry_podcalibd`), the supervisor and the inspector refuse to start without `SIDEPOD_PROC=1`. By hand:
 `SIDEPOD_PROC=1 python -m openpilot.starpilot.sidepod.podinspect ...`. podlinkd's `main()` needs the same check (a patch in the report; the
 podlinkd tree belongs to another work package).
 
