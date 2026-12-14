@@ -90,8 +90,23 @@ Test hook: `SIDEPOD_STOCK_ROOT` points the check at another `openpilot/` tree (u
 4. Only then connect the comma to the real comma connect and run the device checks D1-D16 of `podlog/UPLOADS.md`.
 5. After any later update or `git checkout` on the device, repeat step 3 (the guard also refuses to run the pod software on stale binaries).
 
-## What the PC cannot show (see the report of the work that wrote this file)
+## What the PC showed, and what it could not
 
-No aarch64 toolchain: the committed `loggerd`/`bootlog` could not be rebuilt here and the on-device build was not run. The closest proxy is a
-host scons build of the pod targets from a clean clone of the commit (`podlinkd`, `libpodtrack.so`, `loggerd`, `bootlog`), done and listed in the
-commit message.
+Done on the PC (2026-12-13, clean `git worktree` of commit `dd37e6aa5c`, host x86_64, `scons -j6 --cache-disable`, about 2 minutes):
+`podlinkd`, `libpodtrack.so`, `loggerd`, `bootlog` (and `libparams_c.so`, the msgq extension modules, `services.h`, `cereal/gen`) build from scratch;
+the three binaries carry their marker strings; `SIDEPOD_DEVICE_RELEASE=1 pytest tests/isolation/device_release` passes (6 tests) in that clone, and
+`test_source_build.py` / `test_binary_guard.py` pass there (git state, scons behaviour, guard, supervisor end to end).
+
+NOT shown, because there is no aarch64 toolchain and no device:
+- The aarch64 build itself. On a comma `SConstruct:188-189` selects `clang`/`clang++` and `-Wshadow` (the PC uses g++ with `-Wshadow=local`, `SConstruct:144`); every
+  stock and pod target is compiled with `-Werror` (`SConstruct:143`; `libpodtrack` removes `-Werror` and `-Wshadow`, `track/native/SConscript`). A clang-only or
+  full-`-Wshadow` warning in `podlinkd/*.cc` or the vendored `link/*.hpp` fails the device build; the PC cannot see it (a g++ `-Wshadow` try stopped in stock `msgq`
+  code first, which proves nothing about podlinkd). Nothing on this branch makes the device skip a failing target silently: see "When the build fails".
+- `podlinkd` links `libusb-1.0` through the vendored `libusb` package (`SConstruct:63`, `_resolve_lib`); present on the device as it is for pandad *(inferred)*.
+- `driving_warp_*_tinygrad.pkl` are tracked, but `modeld/SConscript:98` builds them with `compile_warp.py` (`DEV=QCOM`) unless the file is up to date for scons; on a device without
+  a signature DB scons runs that step (the `dm_warp` / `dmonitoring` files are only verified, `preserve_stock_artifact`). Stock behaviour of a source build; time and success unknown.
+- Pod Python code on the device image: `numpy`, `zstandard` are in `pyproject.toml`. `podinspect/render.py:40` imports `av` lazily; `pyproject.toml:79` excludes `av` on aarch64,
+  so decoding pod video for the inspect view cannot work on the comma (not part of the build; the pod stack itself does not import it).
+- Running the guard on a real `AGNOS` `/proc` and the 11 s / 29 s grant overshoot are device-only (see UPLOADS.md D1-D16).
+- The `world` tests (`tests/isolation/run_world.sh`) are timing sensitive: on a loaded shared machine (load average 12) a few of them (procLog row comparison, ancestry sampler,
+  canaries) fail on one run and pass on the next; the failures seen did not repeat in isolation.
