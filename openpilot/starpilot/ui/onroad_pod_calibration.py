@@ -19,6 +19,7 @@ SHADOW = (2, 2)
 SHADOW_COLOR = (0, 0, 0, 170)
 TEXT_COLOR = (255, 255, 255, 255)
 ICON_GAP = 6                       # between an icon and its number, logical px at the large size (scaled for the small one)
+LINE_LIFT = 52   # logical px the debug lines sit higher than the box top, clear of the torque bar
 LINE_GAP = 6
 
 
@@ -78,7 +79,7 @@ def render_pod_calibration(fonts, state, profile) -> None:
       line = tr(shown.line) if shown.line == display.MOVED_TEXT else shown.line
       line_size = _fit(fonts, line, FontRole.BOLD, pod_icon.LINE_SIZE["large"], width)
       measured = fonts.measure(line, FontRole.BOLD, line_size)
-      y = top - LINE_GAP - measured.height
+      y = top - LINE_LIFT - LINE_GAP - measured.height   # above the torque bar, which reaches into the box's top
       if right:
         y -= measured.height + LINE_GAP        # one row higher than the left side's line
       x = left + width - measured.width if right else left
