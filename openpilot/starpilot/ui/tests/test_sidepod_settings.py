@@ -46,10 +46,11 @@ def test_calibrating_shows_the_percentage_and_the_requirements():
   assert any(r.reason for r in pod_rows)
 
 
-def test_calibrated_shows_the_range_row():
+def test_calibrated_shows_the_range_in_the_detail_not_as_more_rows():
   rows = owner.rows_from_document(doc_of("working", 3.0))
-  ranges = [r for r in rows if r.key.startswith("sidepod:range:")]
-  assert ranges and all("m" in r.value for r in ranges)
+  assert [r.label for r in rows[1:]] == ["Left pod", "Right pod"]
+  assert all(r.reason.startswith("Range ") and " m" in r.reason for r in rows[1:])
+  assert all(r.reason.endswith("Refining 40 %") for r in rows[1:])
 
 
 def test_moved_uses_the_moved_sentence_and_reduced_range_its_hint():

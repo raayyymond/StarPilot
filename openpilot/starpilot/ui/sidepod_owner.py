@@ -11,6 +11,7 @@ HEADING = HEADING_PREFIX + "sidepods"
 HEADING_NOTE = "Redo calibration is on the Galaxy Side pods page."
 NO_POD = "No pod has been connected"
 MOVED_SENTENCE = display.REASON_TEXTS["mountChanged"]
+MAX_PARTS = 2   # the detail is one line on the 3X: the two most useful facts, never a cut-off third
 SIDE_LABELS = {"left": "Left pod", "right": "Right pod"}
 UNKNOWN_SIDE = "Pod (side not known yet)"
 
@@ -39,12 +40,15 @@ def _reason(pod: dict) -> str:
   if identifier and not pod["moved"]:
     parts.append(identifier if parts else f"{identifier}. {display.LINK_WORDING}")
   if pod["status"] == "calibrated" and pod["colour"] != display.RED:
-    parts.append(f"Refining {pod['refinement']} %")
+    if pod["range"] != "-":
+      parts.insert(0, f"Range {pod['range']}")
+    if pod["refinement"] < 100:
+      parts.append(f"Refining {pod['refinement']} %")
   seen: list[str] = []
   for part in parts:
     if part not in seen:
       seen.append(part)
-  return " · ".join(seen)
+  return " · ".join(seen[:MAX_PARTS])
 
 
 def rows_from_document(doc: dict, saved: tuple[tuple[str, str], ...] = ()) -> tuple[FeatureRow, ...]:
@@ -71,10 +75,6 @@ def rows_from_document(doc: dict, saved: tuple[tuple[str, str], ...] = ()) -> tu
     if not doc["live"] and pod["connected"]:
       value += " (saved)"
     rows.append(FeatureRow(f"sidepod:{key}", label, value, reason=_reason(pod) if doc["live"] else "", status=True))
-    if doc["live"] and pod["connected"]:
-      hints = [r["text"] for r in pod["reasons"] if r["severity"] == "hint"]
-      rows.append(FeatureRow(f"sidepod:range:{key}", f"{label.removesuffix(' pod')} range" if side else "Range",
-                             pod["range"] if pod["status"] == "calibrated" else "-", reason=" ".join(hints), status=True))
   return tuple(rows)
 
 

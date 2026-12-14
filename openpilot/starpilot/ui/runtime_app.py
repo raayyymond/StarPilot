@@ -985,7 +985,7 @@ class StarShellSession(TeslaSpeedActions):
       device_power = FeatureRow("device_power", "Device Power", "", available=power_available,
                                 actions=(("Reboot", True), ("Power Off", power_available and ui_state.is_offroad() and self.confirmed_offroad())))
       master = replace(display_rows[0], page="display", reason=display_rows[0].reason or "Brightness and screen timing")
-      state = replace(state, page="system", rows=(drive_row, device_power, master) + power_rows + self.sidepod_rows() + maps.rows)
+      state = replace(state, page="system", rows=(drive_row, device_power, master) + self.sidepod_rows() + power_rows + maps.rows)
     return state
 
   def sidepod_rows(self):
