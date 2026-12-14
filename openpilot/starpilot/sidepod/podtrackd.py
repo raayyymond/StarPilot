@@ -42,6 +42,15 @@ validTimeNs = the time the published tracks, lane boundaries and zone states are
 Freshness (TIMING A.5), two separate rules: a side is `stale` when one of its calibrated cameras has no frame within STALE_GAP_NS of
   MEASUREMENT time before validTimeNs (deterministic, independent of D and of scheduling), or when the daemon itself is behind
   (now - validTimeNs > VALID_AGE_MAX = CYCLE + D + 2 * PUBLISH_PERIOD, wall clock), or before the first output.
+Delay compensation (2.8, constructor option `compensate`, on in main() unless env PODTRACKD_COMP=0): the core is given the reference time of each
+  cycle = the newest arrival stamp of its frames + T_PROC (10 ms; an empty cycle repeats the last lead; never before the previous reference) and
+  publishes tracks and zone verdicts predicted to it.  Then validTimeNs = that reference time, measTimeNs = the end of the stepped window (the
+  freshness rules above stay in MEASUREMENT time: valid_ns), each track's `comp` = what the prediction added, each zone's verdictTimeNs = validTimeNs
+  (0 while unknown).  Off: validTimeNs = valid_ns, measTimeNs 0, no comp, as before.  For the upstream fusion (10a): fuse a pod track as the
+  state at validTimeNs; if the fuser keeps its own motion model, take x - comp (the filter's position at measTimeNs) and let it predict.  A fuser
+  that ignores the new fields reads a state that is correct at validTimeNs, which is what it already assumed validTimeNs to mean.
+  health: photonToRxMsP50 / P99 per camera (mid-exposure -> arrival here) with latencyOverMask above the 100 ms budget, procRxMsP99 (arrival of the
+  newest frame, or the window close if later, -> output ready) against T_PROC with procOver, compClamped.
 """
 # ruff: noqa: C408
 from collections import deque
@@ -58,6 +67,7 @@ from openpilot.common.transformations.orientation import rot_from_euler
 from openpilot.starpilot.sidepod import calibration as calibration_module
 from openpilot.starpilot.sidepod import preferences as preferences_module
 from openpilot.starpilot.sidepod.track import CameraFrame, CommaLanes, EgoSample, Measurements, PodTracker, TrackerConfig
+from openpilot.starpilot.sidepod.track import compensate as comp_module
 
 # ---- constants (provisional ones are marked)
 CYCLE_S = 0.100            # PROVISIONAL: one tracker step per window of this length (see module docstring)
@@ -67,6 +77,10 @@ CYCLE_NS = 100_000_000
 LATENCY_BUDGET_S = 0.100   # D: a window closes this long after its end (TIMING A.2: budget - p99 of the product-like link >= 30 ms)
 LATENCY_BUDGET_ENV = "PODTRACKD_LATENCY_BUDGET_MS"     # development override (4K boards with video: 150), read once at start
 LATENCY_BUDGET_MIN_MS, LATENCY_BUDGET_MAX_MS = 60.0, 250.0
+COMP_ENV = "PODTRACKD_COMP"                            # delay compensation of the output (2.8): on unless this is "0" (main() only; the constructor default is off)
+T_PROC_NS = int(round(comp_module.T_PROC_S * 1e9))     # processing allowance added to the receive stamp to form the reference time
+PHOTON_BUDGET_MS = 100.0                               # owner: photon to the USB packet at the comma
+PHOTON_RING = 200                                      # frames per camera behind photonToRxMs
 PROC_BUDGET_S = 0.020      # core step + loop granularity between a window's close and its first publication (processMsP99 <= 15 ms)
 MAX_BACKLOG = 2            # cycles waiting for the core; more -> the oldest are dropped whole
 PUBLISH_PERIOD_NS = 50_000_000
@@ -232,6 +246,7 @@ class Cycle:
   t_end_ns: int
   frames: list            # Pending
   comma: object = None
+  t_rx_ns: int = 0        # the newest arrival stamp (boot clock) of its frames: the reference time of the output is this + T_PROC; 0 = no frame
 
 
 @dataclass
@@ -255,8 +270,9 @@ class Counters:
 
 class PodTrackDaemon:
   def __init__(self, prefs=None, load_calibration=None, core=None, core_factory=None, config=None, clock=boot_ns, directory=preferences_module.CALIBRATION_DIR,
-               mono_clock=time.monotonic_ns, latency_budget_ms=None):
+               mono_clock=time.monotonic_ns, latency_budget_ms=None, compensate=False):
     self.prefs = prefs or preferences_module.Preferences()
+    self.compensate = bool(compensate)   # delay compensation of the output (docs/POD_TRACKER_LATENCY_ONE_STATE.md 2.8): off = the output is at the measurement time, as before
     # timing (TIMING A.2-A.5): the budget is fixed for the life of the process
     self.budget_ns = latency_budget_ns() if latency_budget_ms is None else \
       latency_budget_ns({LATENCY_BUDGET_ENV: str(latency_budget_ms)})
@@ -290,7 +306,12 @@ class PodTrackDaemon:
     self.ego = []                    # EgoSample not yet given to the core
     self.model = None                # (logMonoTime, CommaLanes)
     self.output = None
-    self.valid_ns = 0
+    self.valid_ns = 0                # the measurement time of the newest output (end of its window)
+    self.valid_ref_ns = 0            # the time the newest output is predicted to (reference time); == valid_ns without compensation
+    self.last_lead_ns = 0            # the lead of the newest compensated output (an empty cycle repeats it)
+    self.photon_ms = [deque(maxlen=PHOTON_RING) for _ in range(4)]   # per camera (side * 2 + cam): mid-exposure -> arrival at this daemon, ms
+    self.rx_proc_ms = deque(maxlen=100)    # newest frame arrival (or window close, if later) -> output ready, ms
+    self.clamped_total, self._clamped_prev = 0, 0
     self.last_proc_ns = dict.fromkeys(SIDES)
     self.last_sync_refusal_ns = dict.fromkeys(SIDES)
     self.last_ok_ns = dict.fromkeys(SIDES)
@@ -659,6 +680,9 @@ class PodTrackDaemon:
       pf = self.pending.get(key)
       if pf is None:
         pf = self.pending[key] = Pending(key, side, int(body.cam), mid, now_ns)
+        cam_i = SIDES.index(side) * 2 + int(body.cam)
+        if 0 <= cam_i < 4:
+          self.photon_ms[cam_i].append((now_ns - mid) * 1e-6)
       setattr(pf, kind, body)
 
   def on_detections(self, msg, now_ns):
@@ -708,7 +732,7 @@ class PodTrackDaemon:
       for w in range(self.last_window + 1, w_last + 1):
         keys = [k for k, pf in self.pending.items() if pf.mid_ns // W == w]
         frames = sorted((self.pending.pop(k) for k in keys), key=lambda p: (p.mid_ns, SIDES.index(p.side), p.cam))
-        self.cycles.append(Cycle(w, (w + 1) * W, frames, comma))       # the cycle ends where its window ends
+        self.cycles.append(Cycle(w, (w + 1) * W, frames, comma, max((p.first_ns for p in frames), default=0)))       # the cycle ends where its window ends
       self.last_window = w_last
     while len(self.cycles) > MAX_BACKLOG:             # overload: the oldest cycle is dropped whole
       self._drop_oldest(self.cycles.popleft().frames)
@@ -804,6 +828,11 @@ class PodTrackDaemon:
       self.ego = []
     t0 = time.perf_counter()
     try:
+      if self.compensate and hasattr(core, "set_out_ref"):
+        try:
+          core.set_out_ref(self._reference_ns(cyc) * 1e-9)
+        except RuntimeError:       # a native library without podtrack_comp.h: no compensation (the output stays at the measurement time), not a fault
+          self.compensate = False
       out = core.step(cyc.t_end_ns * 1e-9, meas, ego)
     except Exception:
       with self.lock:
@@ -822,6 +851,7 @@ class PodTrackDaemon:
       self.counters.used += len(used)
       self.output = out
       self.valid_ns = max(self.valid_ns, cyc.t_end_ns)
+      self._after_output(out, cyc)
       for pf in used:
         self.last_ok_ns[pf.side] = pf.mid_ns
         prev = self.last_proc_ns[pf.side]
@@ -835,6 +865,30 @@ class PodTrackDaemon:
       for k in [k for k in self.last_seen if k not in alive]:
         del self.last_seen[k]
     return True
+
+  def _reference_ns(self, cyc):
+    """the reference time of the cycle's output (2.8): the newest frame's arrival stamp + T_PROC; an empty cycle repeats the last lead.  Never
+    before the previous reference (the valid time is monotone); a lead outside 0..160 ms is clamped and counted by the core."""
+    ref = cyc.t_rx_ns + T_PROC_NS if cyc.t_rx_ns else cyc.t_end_ns + self.last_lead_ns
+    return max(ref, self.valid_ref_ns)
+
+  def _after_output(self, out, cyc):
+    """bookkeeping of a stored output: the reference time it is predicted to, the receive-to-ready time, the clamp counter."""
+    t_ref = getattr(out, "t_ref", None)
+    if self.compensate and t_ref is not None:
+      self.valid_ref_ns = max(self.valid_ref_ns, int(round(t_ref * 1e9)))
+      self.last_lead_ns = int(round(float(getattr(out, "lead_s", 0.0)) * 1e9))
+    else:
+      self.valid_ref_ns = max(self.valid_ref_ns, self.valid_ns)
+    if cyc.t_rx_ns:
+      ready = self.clock()
+      self.rx_proc_ms.append(max(0.0, (ready - max(cyc.t_rx_ns, cyc.t_end_ns + self.budget_ns)) * 1e-6))
+    try:
+      cur = int(out.health.stats.get("comp_clamped", 0))
+    except Exception:
+      cur = self._clamped_prev
+    self.clamped_total += cur - self._clamped_prev if cur >= self._clamped_prev else cur      # the core's counter restarts with a rebuilt core
+    self._clamped_prev = cur
 
   # ---------------------------------------------------------------- per-side state
   def side_reason(self, side, now_ns):
@@ -894,7 +948,9 @@ class PodTrackDaemon:
                        not (self.ingest_error_ns is not None and 0 <= now_ns - self.ingest_error_ns <= INGEST_ERROR_NS))
       p = msg.podTracks
       p.version = 1
-      p.validTimeNs = int(self.valid_ns)
+      comp_on = self.compensate and out is not None and getattr(out, "t_ref", None) is not None
+      p.validTimeNs = int(self.valid_ref_ns if comp_on else self.valid_ns)
+      p.measTimeNs = int(self.valid_ns) if comp_on else 0
       fresh = [s for s in SIDES if reasons[s] is None]
       zone_out = {}
       for s in SIDES:
@@ -917,6 +973,7 @@ class PodTrackDaemon:
         if (prev[0], prev[1]) != (state, reason):
           self.zone_since[s] = (state, reason, now_ns)
         zone.sinceNs = int(self.zone_since[s][2])
+        zone.verdictTimeNs = int(p.validTimeNs) if state != "unknown" else 0     # the time this verdict refers to
         cal = self._pod_of(s)[1]
         zone.calibrationMeasured = bool(cal is not None and cal.measured)     # an unmeasured calibration is for inspection only
       if out is not None and fresh:
@@ -938,6 +995,17 @@ class PodTrackDaemon:
       h.refusedLateByCamera = [int(v) for v in c.refused_late_by_cam]
       h.lateCameraMask = self.late_camera_mask(now_ns)
       h.droppedFrames = c.dropped_frames
+      h.photonToRxMsP50 = [float(np.percentile(r, 50)) if r else -1.0 for r in self.photon_ms]
+      h.photonToRxMsP99 = [float(np.percentile(r, 99)) if r else -1.0 for r in self.photon_ms]
+      h.latencyOverMask = sum(1 << i for i, r in enumerate(self.photon_ms) if r and np.percentile(r, 99) > PHOTON_BUDGET_MS)
+      rp = float(np.percentile(self.rx_proc_ms, 99)) if self.rx_proc_ms else 0.0
+      h.procRxMsP99 = rp
+      h.procOver = bool(rp > comp_module.T_PROC_S * 1e3)
+      h.compClamped = int(self.clamped_total)
+      st = out.health.stats if out is not None else {}
+      nb = [float(st.get(f"xpod_n_{b}", 0.0)) for b in range(5)]
+      h.crossPodN = [int(v) for v in nb]
+      h.crossPodMeanM = [float(st.get(f"xpod_r_{b}", 0.0)) / v if v > 0 else 0.0 for b, v in enumerate(nb)]
       pm = list(self.proc_ms)
       h.cycleMs = float(pm[-1]) if pm else 0.0
       h.processMsP50 = float(np.percentile(pm, 50)) if pm else 0.0
@@ -996,6 +1064,8 @@ class PodTrackDaemon:
         mask |= 1 << ((0 if name[0] == "l" else 1) * 2 + int(name[1]))
       o.seenByMask = mask
       o.lastMeasurementNs = int(self.last_seen.get(t.id, 0))
+      comp = getattr(t, "comp", None)
+      o.comp = [float(v) for v in comp] if comp is not None else []
 
   def _fill_lanes(self, p, out):
     xs = np.arange(-20.0, 40.0 + 1e-6, 1.0)
@@ -1073,7 +1143,7 @@ def main():  # pragma: no cover - needs sockets
     prefs = preferences_module.effective(params)
   except Exception:
     prefs = preferences_module.Preferences()
-  daemon = PodTrackDaemon(prefs)
+  daemon = PodTrackDaemon(prefs, compensate=os.environ.get(COMP_ENV, "1") != "0")
   socks = {n: messaging.sub_sock(n, conflate=False) for n in HANDLERS}
   pm = messaging.PubMaster(["podTracks"])
   stop = threading.Event()

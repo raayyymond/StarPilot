@@ -2123,6 +2123,11 @@ struct PodTracks @0xc679046b2570d6f8 {
   left @5 :Zone;
   right @6 :Zone;
   health @7 :Health;
+  # Delay compensation (POD_TRACKER_LATENCY_ONE_STATE.md 2.8). With it on, validTimeNs is the REFERENCE time the tracks and the zones
+  # are predicted to (link receive stamp + processing allowance, boot clock) and measTimeNs is the time of the measurements the filters
+  # hold (the end of the last stepped window); each track's `comp` is what the prediction added. 0 = this writer does not compensate
+  # (validTimeNs is then the measurement time, as before): an old or non-compensating message reads exactly as it did.
+  measTimeNs @8 :UInt64;
 
   struct Track {
     id @0 :UInt32;
@@ -2140,6 +2145,7 @@ struct PodTracks @0xc679046b2570d6f8 {
     flags @12 :UInt32;                   # bit 0 coasting (no measurement this cycle), 1 parked, 2 newly confirmed, 3 diagnostic: point and rectangle states disagree, or the rectangle was withheld by the publish-time gate (the track is then published from its point state; the zone reads that one estimate)
     seenByMask @13 :UInt8;               # bit = side * 2 + cam, side 0 left, 1 right, cam as on the wire
     lastMeasurementNs @14 :UInt64;
+    comp @15 :List(Float32);             # 3 entries (dx, dy, dpsi): x, y, heading minus what they were at measTimeNs, so x - comp[0] is where the filter holds the car; empty = no compensation
   }
 
   struct LaneBoundary {
@@ -2163,6 +2169,8 @@ struct PodTracks @0xc679046b2570d6f8 {
     sinceNs @4 :UInt64;                  # comma time the current state began
     calibrationMeasured @5 :Bool;        # the side's calibration has provenance "measured"; false (also for an old message) = for
                                          # inspection only: the lane-change hook must not act on this zone
+    verdictTimeNs @6 :UInt64;            # the time this verdict refers to (boot clock): validTimeNs of the output it was computed from; 0 = not stated
+                                         # (an old message, or unknown). A consumer must not read `free` from a verdict older than its own limit.
 
     enum State {
       unknown @0;                        # first value: an unset or old message reads as unknown
@@ -2214,6 +2222,14 @@ struct PodTracks @0xc679046b2570d6f8 {
     refusedLateByCamera @28 :List(UInt32);   # 4 entries, index side*2+cam: detection parts refused late, since start
     lateCameraMask @29 :UInt8;           # bit side*2+cam: >= 10 % of that camera's frames of the last 2 s were refused late (a report, not a zone state)
     droppedFrames @30 :UInt32;           # frames inside the cycles dropped for overload (droppedCycles)
+    photonToRxMsP50 @31 :List(Float32);  # 4 entries, index side*2+cam: mid-exposure to the daemon's receipt of the frame, ms, last 200 frames; -1 none yet
+    photonToRxMsP99 @32 :List(Float32);
+    latencyOverMask @33 :UInt8;          # bit side*2+cam: photonToRxMsP99 above the 100 ms photon-to-USB-packet budget (the pod is slower than the budget allows)
+    procRxMsP99 @34 :Float32;            # daemon receipt of the newest frame of a cycle to the cycle's output, ms, last 100 cycles
+    procOver @35 :Bool;                  # procRxMsP99 above the processing allowance the reference time assumes (T_PROC, 10 ms)
+    crossPodN @37 :List(UInt32);         # 5 entries, range bins [0,5) [5,10) [10,15) [15,25) [25,inf) m: updates of an established track by the pod that did not update it last, since the core started
+    crossPodMeanM @38 :List(Float32);    # 5 entries: their mean innovation along the line of sight, m, + when the pod with the higher number reads farther out; 0 where none. A persistent non-zero mean is the calibration difference of the two pods
+    compClamped @36 :UInt32;             # outputs whose lead (reference time minus measurement time) was outside 0..160 ms and was clamped, since start
   }
 }
 
