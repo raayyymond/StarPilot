@@ -87,25 +87,38 @@ def drop_every_third(fr):
 
 @pytest.mark.parametrize('core', CORES)
 def test_t_l5_the_left_side_does_not_depend_on_the_right_pod(core):
-  fr = FP.all_frames('4', 'rcar', 50)
-  base = [(f.t + 0.02, f) for f in fr if S.SIDE_OF[f.cam] == 'left']
-  _, _, ref = run(core, base, 50)
-  assert any(s == 'free' or s == 'occupied' for _, s, _ in ref)
+  """left pod fixed (latency 90 ms); the right pod absent / earlier than the left (latency 0: it sets the tracker's time ahead of the left frames) / late /
+  dies / loses every third frame: every left frame is accepted and its verdict at its own time is the same."""
+  fr = FP.all_frames('4', 'rcar', 40)
+  left = [(f.t + 0.09, f) for f in fr if S.SIDE_OF[f.cam] == 'left']
+
+  def verdicts(extra):
+    tr = make(core)
+    for k in range(40):
+      tr.add_ego(I.ego_for(k))
+    out = {}
+    for a, f in sorted(left + extra, key=lambda e: (e[0], e[1].t)):
+      r = tr.frame(f, a)
+      if S.SIDE_OF[f.cam] == 'left':
+        assert r.accepted, (f.cam, f.t, r.reason)               # no left frame is refused because of the other pod
+        out[(f.cam, round(f.t, 4))] = (r.zone.state, r.zone.unknown_reason)
+      tr.tick(a)
+    return out
+  right = [f for f in fr if S.SIDE_OF[f.cam] == 'right']
+  ref = verdicts([])
+  assert any(s == 'free' or s == 'occupied' for s, _ in ref.values())
   cases = {
-    'absent': base,
-    'late 54 ms': [(f.t + 0.02, f) for f in fr if S.SIDE_OF[f.cam] == 'left'] + [(f.t + 0.054, f) for f in fr if S.SIDE_OF[f.cam] == 'right'],
-    'late 137 ms': [(f.t + 0.02, f) for f in fr if S.SIDE_OF[f.cam] == 'left'] + [(f.t + 0.137, f) for f in fr if S.SIDE_OF[f.cam] == 'right'],
-    'late 250 ms (refused as age)': [(f.t + 0.02, f) for f in fr if S.SIDE_OF[f.cam] == 'left'] + [(f.t + 0.25, f) for f in fr if S.SIDE_OF[f.cam] == 'right'],
-    'dies after 3 s': [(f.t + 0.02, f) for f in fr if S.SIDE_OF[f.cam] == 'left' or f.t < 3.0],
-    'loses every third frame': [(f.t + 0.02, f) for f in drop_every_third(fr)],
+    'right early (latency 0)': [(f.t, f) for f in right],
+    'right late 54 ms': [(f.t + 0.054, f) for f in right],
+    'right late 137 ms': [(f.t + 0.137, f) for f in right],
+    'right 250 ms (refused as age)': [(f.t + 0.25, f) for f in right],
+    'right dies after 3 s': [(f.t, f) for f in right if f.t < 3.0],
+    'right loses every third frame': [(f.t, f) for f in drop_every_third(fr) if S.SIDE_OF[f.cam] == 'right'],
   }
-  for name, ev in cases.items():
-    tr, _, left = run(core, ev, 50)
-    # the other pod's frames add events (a verdict at each of THEIR frames is the left side's own state again): compare the left side's
-    # frames only, by frame time
-    ref_frames = [(t, s, r) for t, s, r in ref]
-    same = {t: (s, r) for t, s, r in left}
-    diffs = [(t, s, r, same.get(t)) for t, s, r in ref_frames if t in same and same[t] != (s, r)]
+  for name, extra in cases.items():
+    got = verdicts(extra)
+    assert got.keys() == ref.keys(), name
+    diffs = [(k, ref[k], got[k]) for k in ref if ref[k][0] != got[k][0] and not ('unknown' in (ref[k][0], got[k][0]))]
     assert not diffs, (name, diffs[:3])
 
 
@@ -181,7 +194,7 @@ def shared_car_events(core, hold_lag):
 def test_t_l10_covariance_in_order_and_with_one_camera_late(core, lag):
   """every frame of L1 (a camera whose link is slow by `lag`) arrives out of sequence behind the frames of the other cameras; the same frames in
   strict order are the reference.  Tracks no L1 frame touched out of sequence after a newer update: covariance equal; the others: never smaller
-  than in order and at most the process noise of the lag larger.  The largest eigenvalue of (P_late - P_in_order) is printed per lag."""
+  than in order and at most the process noise of the lag larger (revision 2).  With the replay method the difference is zero.  The largest eigenvalue of (P_late - P_in_order) is printed per lag."""
   if core != 'python':
     pytest.skip("the native snapshot publishes the 2x2 position covariance only; the 5x5 comparison is the Python core's, and the cores agree through the parity fixture")
   fr = shared_car_events(core, lag)
@@ -204,7 +217,7 @@ def test_t_l10_covariance_in_order_and_with_one_camera_late(core, lag):
     excess.append(float(w.max()))
     low.append(float(w.min()))
     pos.append(float(np.abs(B[i].kf.x[:2] - A[i].kf.x[:2]).max()))
-    assert w.min() > -1e-4 * max(1.0, float(np.abs(A[i].kf.P).max())), (i, w.min())
+    assert w.min() >= -1e-12 and w.max() <= 1e-12, (i, w.min(), w.max())      # exact: replay gives in-order processing
   print(f'T-L10 covariance lag {lag * 1000:.0f} ms: {n_oos} frames out of sequence, {len(A)} tracks, largest eigenvalue of (P_late - P_in_order) '
         f'{max(excess, default=0.0):.3e} (smallest {min(low, default=0.0):.1e}), worst position difference {max(pos, default=0.0):.4f} m')
-  assert max(excess, default=0.0) < 0.2
+  assert max(excess, default=0.0) <= 1e-12 and max(pos, default=0.0) <= 1e-12

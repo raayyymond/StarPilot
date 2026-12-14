@@ -43,7 +43,7 @@ def verdicts(core, events, n_cyc):
   tr = R.make(core)
   for k in range(n_cyc):
     tr.add_ego(I.ego_for(k))
-  per_frame, tf, tt = {}, [], []
+  per_frame, tf, tt, to = {}, [], [], []
   for a, f in sorted(events, key=lambda e: (e[0], e[1].t)):
     t0 = time.perf_counter()
     r = tr.frame(f, a)
@@ -51,10 +51,12 @@ def verdicts(core, events, n_cyc):
     tr.tick(a)
     t2 = time.perf_counter()
     tf.append((t1 - t0) * 1e3)
+    if r.accepted and r.oos:
+      to.append((t1 - t0) * 1e3)
     tt.append((t2 - t1) * 1e3)
     if r.accepted:
       per_frame[(f.cam, round(f.t, 4))] = (r.zone.state, r.zone.unknown_reason)
-  return tr, per_frame, tf, tt
+  return tr, per_frame, tf, tt, to
 
 
 @pytest.mark.parametrize('core', R.CORES)
@@ -63,16 +65,20 @@ def test_measure_time_and_verdict_history(core):
   fr = long_frames(n_cyc)
   res = {}
   for name, ev in orders(fr, 3).items():
-    tr, pf, tf, tt = verdicts(core, ev, n_cyc)
-    res[name] = (tr, pf, tf, tt)
+    tr, pf, tf, tt, to = verdicts(core, ev, n_cyc)
+    res[name] = (tr, pf, tf, tt, to)
   ref = res['strict'][1]
   q = lambda v, p: float(np.percentile(v, p))
   allf = [x for r in res.values() for x in r[2]]
   allt = [x for r in res.values() for x in r[3]]
   print(f"MEASURE {core} core, {len(allf)} frames over 3 orders: frame mean {np.mean(allf):.3f} ms p99 {q(allf, 99):.3f} ms max {max(allf):.3f} ms; "
         f"tick mean {np.mean(allt):.4f} ms p99 {q(allt, 99):.3f} ms max {max(allt):.3f} ms")
+  alo = [x for r in res.values() for x in r[4]]
+  print(f"MEASURE {core} late frames (replay), {len(alo)}: mean {np.mean(alo):.3f} ms p99 {q(alo, 99):.3f} ms max {max(alo):.3f} ms; "
+        f"in-order frames mean {np.mean([x for r in res.values() for x in r[2]][:200]):.3f} ms")
   for name in ('jitter', 'burst'):
     tr, pf = res[name][0], res[name][1]
+    print(f"MEASURE {core} {name} replay counters {tr.replay}")
     keys = ref.keys() & pf.keys()
     diff = sum(1 for k in keys if ref[k] != pf[k])
     unsafe = sum(1 for k in keys if ref[k][0] == 'occupied' and pf[k][0] == 'free')

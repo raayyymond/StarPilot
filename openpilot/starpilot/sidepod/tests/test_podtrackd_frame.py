@@ -171,26 +171,35 @@ def test_t_l8_overload_keeps_one_frame_per_camera_and_recovers():
     if t_prev is not None:
       mono.append(t_prev)
 
+  real_drop = d._drop_overload
+
+  def checked_drop():
+    real_drop()
+    keys = [(p.side, p.cam) for p in d.frame_q]
+    assert len(keys) == len(set(keys)), keys                         # never two frames of one camera in the queue when one is taken
+
+  d._drop_overload = checked_drop
   used0 = d.counters.used
   end2 = U.feed_stream(d, end, end + 2_000 * MS, stall=(end + 200 * MS, end + 1_200 * MS), on_tick=on_tick)
-  assert d.counters.dropped_frames + d.counters.refused_late > 0
+  assert d.counters.dropped_frames > 0
   assert all(b >= a - 1e-9 for a, b in zip(mono, mono[1:]))        # the core's time stays monotone
   assert d.counters.used > used0 + 20                              # recovery without restart
   assert zone_state(d, end2) in ("free", "occupied")
 
 
 def test_t_l9_a_core_fault_reads_unknown_never_free():
+  shared = {"n": 0}
+
   class Boom:
     def __init__(self, inner):
       self.inner = inner
-      self.n = 0
 
     def __getattr__(self, k):
       return getattr(self.inner, k)
 
     def frame(self, f, now=None):
-      self.n += 1
-      if self.n > 40:
+      shared["n"] += 1
+      if shared["n"] > 40:
         raise RuntimeError("core failure")
       return self.inner.frame(f, now)
 
@@ -202,7 +211,7 @@ def test_t_l9_a_core_fault_reads_unknown_never_free():
   end = run(d, 3.0)
   msg = d.build(end)
   for side in ("left", "right"):
-    assert U.zone(msg, side)[0] == "unknown"
+    assert U.zone(msg, side) == ("unknown", "fault")
 
 
 def test_t_l9_unknown_without_link_and_without_car_state():
