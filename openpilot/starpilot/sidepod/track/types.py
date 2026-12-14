@@ -56,7 +56,9 @@ class TrackerConfig:
   view_max_age_s: float = 0.35
   # docs/POD_TRACKER_TIMING.md G: a rectangle start must pass the association pre-gate against its own detection, and the zone counts a track whose
   # point and rectangle states disagree if EITHER overlaps.  False = the code as before (the "nothing else changed" proofs, the record).
-  rect_consistency: bool = True
+  # DEFAULT OFF (package S0 of docs/POD_TRACKER_LATENCY_ONE_STATE.md, 2026-12-13): with the flag ON the two cores disagree in about 1 of 100 start-gate decisions
+  # and the either-state rule fixes no wrong free in the scored condition; replaced by K1 (package S1), removed by S3.
+  rect_consistency: bool = False
 
 
 # ======================================================================== calibration

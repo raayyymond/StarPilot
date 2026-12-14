@@ -1,5 +1,5 @@
 """Rectangle consistency (docs/POD_TRACKER_TIMING.md G): the start gate and the either-state zone probability behind ONE flag
-(`TrackerConfig.rect_consistency`, default ON; OFF = the code as before).
+(`TrackerConfig.rect_consistency`, default OFF since package S0; OFF = the code as before).
 
   T-G1  start gate: a fit 5 m / 30 m from its own detection's plane point is no start (the track keeps its point state, `rect_start_refused`), a
         fit 3 m away is installed as before; flag OFF: installed in every case
@@ -7,8 +7,8 @@
         a consistent track is bit-identical to the rule without the flag; flag OFF: the rectangle alone
   T-G5  the daemon marks such a track with Track.flags bit 3
   T-G4  flag OFF = the old fixture test (test_track_parity.test_replay_old_fixture runs with it OFF)
-The native core is covered by the replay of the regenerated fixture (flag ON, `rect_start_refused` in the statistics) and by the live
-native-vs-Python comparison."""
+The cross-core comparison with the flag ON is test_track_native_replay.test_native_vs_python_live_flag_on (strict xfail: start gate G is not cross-core
+stable; replaced by K1 in package S1)."""
 from types import SimpleNamespace
 
 import numpy as np
@@ -23,6 +23,23 @@ from openpilot.starpilot.sidepod.track.zone import SideZone, ZoneConfig, inconsi
 _b = ZoneConfig().bsz(1)
 ZONE = (_b[0], _b[1], _b[2][0], _b[2][1])                 # left blind-spot zone (placeholder geometry of the zone config)
 ZX, ZY = 0.5 * (ZONE[0] + ZONE[1]), 0.5 * (ZONE[2] + ZONE[3])
+
+
+# ------------------------------------------------------------------------------------------------ S0: the flag is OFF by default
+def test_flag_default_is_off_in_both_cores_and_the_daemon():
+  """package S0 of docs/POD_TRACKER_LATENCY_ONE_STATE.md: rect_consistency defaults to OFF in the Python core, the native core and the daemon."""
+  import ctypes as C
+  assert TrackerConfig().rect_consistency is False
+  try:
+    from openpilot.starpilot.sidepod.track import native as N
+    N.lib()
+  except ImportError:
+    N = None
+  if N is not None:
+    c = N.Config()
+    N.lib().pt_config_default(C.byref(c))
+    assert int(c.rect_consistency) == 0
+  assert not new_daemon().config.rect_consistency
 
 
 # ------------------------------------------------------------------------------------------------ T-G1: the start gate

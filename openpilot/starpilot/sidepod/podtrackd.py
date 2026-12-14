@@ -262,7 +262,7 @@ class PodTrackDaemon:
       latency_budget_ns({LATENCY_BUDGET_ENV: str(latency_budget_ms)})
     self.valid_age_max_ns = CYCLE_NS + self.budget_ns + 2 * PUBLISH_PERIOD_NS
     self.publish_phase_ns = (self.budget_ns + int(round(PROC_BUDGET_S * 1e9))) % PUBLISH_PERIOD_NS
-    self.config = config or TrackerConfig(frame_dt=None)      # elapsed time from the cycle ends, not a fixed 0.1 s per step (POD_TRACKER_NOISE.md)
+    self.config = config or TrackerConfig(frame_dt=None, rect_consistency=False)      # rect_consistency OFF explicitly (S0: start gate G is not cross-core stable); elapsed time from the cycle ends, not a fixed 0.1 s per step (POD_TRACKER_NOISE.md)
     self.core_choice = core
     self.make_core = core_factory or make_core
     self.clock = clock                # the boot clock (the time base of everything inside, see the module docstring)

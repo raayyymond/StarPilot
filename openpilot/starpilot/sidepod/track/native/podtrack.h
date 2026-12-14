@@ -118,7 +118,7 @@ typedef struct {               /* types.TrackerConfig */
   int has_frame_dt;            /* 0: frame_dt is None (real elapsed time) */
   double frame_dt;
   double view_max_age_s;
-  int rect_consistency;        /* default 1: rectangle start gate + either-state zone probability (docs/POD_TRACKER_TIMING.md G); 0 = the code as before */
+  int rect_consistency;        /* default 0 (package S0, docs/POD_TRACKER_LATENCY_ONE_STATE.md): 1 = rectangle start gate + either-state zone probability (docs/POD_TRACKER_TIMING.md G); not cross-core stable */
 } pt_config;
 
 PT_API void pt_config_default(pt_config* cfg);
