@@ -9,8 +9,8 @@ from __future__ import annotations
 GRID = 24
 # The two icons are ONE glyph, left pod beside right pod, along the top edge (owner, 2026-12-14). The widget box holds the pair
 # with each calibration number beside it and, on the larger views, the two debug lines under it.
-WIDGET_SIZES = {"large": (520, 172), "compact": (210, 40)}     # the widget box, logical px
-ICON_SIZES = {"large": 72, "compact": 36, "starport": 56}      # one half of the pair, a square
+WIDGET_SIZES = {"large": (520, 172), "compact": (220, 54)}     # the widget box, logical px
+ICON_SIZES = {"large": 72, "compact": 50, "starport": 56}      # one half of the pair, a square
 NUMBER_SIZES = {"large": 56, "compact": 20}
 PAIR_GAP = -0.33                                               # the halves' boxes overlap so their bodies sit ~0.08 of a half apart: one glyph
 LINE_SIZE = {"large": 32}

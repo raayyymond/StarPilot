@@ -314,7 +314,7 @@ for _profile, _geometry in {"large": (112, 70, 165, 294), "compact": (45, 28, 22
   PROFILES[_profile]["widgets"]["rear_fog"] = _widget("Rear fog indicator", "rear_fog", *_geometry)
 
 POD_WIDGET = "pod_calibration"
-for _profile, (_x, _y) in {"large": (670, 30), "compact": (130, 2)}.items():
+for _profile, (_x, _y) in {"large": (670, 30), "compact": (125, 0)}.items():
   _pod_widget = _widget("Side pods", POD_WIDGET, *pod_widget_size(_profile), _x, _y)
   _pod_widget["note"] = "The two side pods as one pair of status icons along the top edge, with calibration progress beside it while a pod calibrates. Shown only when side pods are enabled."
   PROFILES[_profile]["widgets"][POD_WIDGET] = _pod_widget
