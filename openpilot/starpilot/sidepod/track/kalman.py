@@ -169,6 +169,41 @@ class KF:
     self.P[1, 1] += ego.q_d * dt
     self.clamp_speed()
 
+  def unpredict(self, ego):
+    """Out-of-sequence retrodiction (docs/POD_TRACKER_LATENCY_ONE_STATE.md 2.3): the state `ego.dt` BEFORE the present one, for the ego motion `ego` of that
+    interval (so that `predict(ego)` of the result gives the present state back).  Mean: the exact inverse of the motion model.  Covariance:
+    P_m = F^-1 (P - Q) F^-T with Q the process noise `predict` adds, evaluated at the retrodicted state; when P - Q is not positive definite
+    (the track was updated in the interval, so less than Q has accumulated) P_m = F^-1 P F^-T, which is too large: the safe side.
+    Not exact where the process noise depends on the state or the speed clamp acted; used only for tracks that cannot be restored from a snapshot."""
+    dt = ego.dt
+    if dt <= 0:
+      return
+    Rt = rot(-ego.dpsi)
+    R = Rt.T
+    a = math.exp(-dt / B_TAU)
+    v = R @ self.x[2:4]
+    p = R @ self.x[:2] + np.array([ego.dx, ego.dy]) - v * dt
+    xm = np.r_[p, v, self.x[4] / a]
+    F = np.zeros((NX, NX))
+    F[:2, :2] = Rt
+    F[:2, 2:4] = Rt * dt
+    F[2:4, 2:4] = Rt
+    F[4, 4] = a
+    Fi = np.linalg.inv(F)
+    Pf = Fi @ self.P @ Fi.T                     # too large by Q: the fallback
+    tmp = KF.__new__(KF)
+    tmp.__dict__.update(self.__dict__)
+    tmp.x, tmp.P = xm.copy(), Pf.copy()
+    tmp.predict(ego)
+    Q = tmp.P - F @ Pf @ F.T                    # what predict adds at the retrodicted state
+    Pm = Fi @ (self.P - Q) @ Fi.T
+    Pm = 0.5 * (Pm + Pm.T)
+    try:
+      np.linalg.cholesky(Pm)
+    except np.linalg.LinAlgError:
+      Pm = Pf
+    self.x, self.P = xm, Pm
+
   def clamp_speed(self):
     vm = VMAX.get(self.cls, 60.0)
     sp = math.hypot(self.x[2], self.x[3])

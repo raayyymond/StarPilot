@@ -20,7 +20,7 @@ than the pinhole `K` the research code uses.
 """
 # ruff: noqa: C408  (dict(...) calls kept as in the research code)
 import math
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import replace
 
 import numpy as np
@@ -35,13 +35,14 @@ from .lanes import (EKEYS, E_NOM, KEYS, NOMINAL, DetFrame, LaneMapState, MapR, c
 from .measurement import CamGeom, plane_basis
 from .rect_tracker import RectTracker
 from .tracker import CONFIRMED, TENTATIVE
-from .types import (CYCLE_REF_S, GAP_RESET_S, CameraCalib, CameraFrame, Health, LaneBoundaryOut, Measurements, SideZoneOut, TrackerConfig,
-                    TrackerOutput, TrackOut)
+from .types import (BIN_S, CLOCK_BOUND_S, CYCLE_REF_S, FRAME_AGE_MAX_S, GAP_RESET_S, SLOW_LAG_S, CameraCalib, CameraFrame, FrameResult, Health,
+                    LaneBoundaryOut, Measurements, SideZoneOut, TrackerConfig, TrackerOutput, TrackOut)
 from .views import CamView, make_fov_fn, make_vis_fn
 from .zone import SideZone
 
 MAX_CAMERAS = 8                    # PT_MAX_CAMERAS of the native core: set_camera refuses a ninth camera
-RECT_GATE_M, RECT_GATE_REL = 4.0, 0.3     # publish-time gate P: the association pre-gate of record (RectTrackerConfig.pre_m / pre_rel), not tuned
+RING_S = 0.25                      # out-of-sequence steps: how far back the saved states reach (FRAME_AGE_MAX_S plus the queue wait, with margin)
+RECT_GATE_M, RECT_GATE_REL = 4.0, 0.3    # publish-time gate P: the association pre-gate of record (RectTrackerConfig.pre_m / pre_rel), not tuned
 
 
 class CameraSlotsFull(ValueError):
@@ -90,6 +91,19 @@ class PodTracker:
     self.t_start = None
     self.cycle = 0
     self.st = defaultdict(float)
+    # ---- per-frame timing state (frame / tick / snapshot; docs/POD_TRACKER_LATENCY_ONE_STATE.md 2)
+    self._mode = None                # None until the first call: 'cycle' (step / begin_cycle) or 'timing' (frame); the two are not mixed
+    self._cy = None                  # the open cycle of the cycle path: dict(t, t_c0, done, first)
+    self.bin_closed = None           # newest bin whose bookkeeping was closed (timing)
+    self.pend = {}                   # bin -> [(frame, geometry, calibration, extrinsics)] not yet closed (their lane outputs wait for the close)
+    self.ring = deque()              # (time, update number, {track id: saved state}) of the state before each advance of t_prev (out-of-sequence steps)
+    self.unknown = {}                # side name -> reason: the daemon's external `unknown` (timing)
+    self.refused_by = defaultdict(int)   # reason -> frames refused by frame()
+    self.oos_frames = 0              # frames applied out of sequence
+    self.zone_last = {}              # side name -> SideZoneOut of the newest verdict (timing)
+    self.lane_last = {sd: dict(mode='rect', occ=False) for sd in SIDES}   # lane_zone of the newest close (the fast path reads it, never computes it)
+    self.sides_hit = {}              # bin -> set of sides that got an accepted frame
+    self.last_close_frames = 0
 
   def _new_maps(self):
     """lane and edge maps (unknown) and zone states (hold timers cleared)."""
@@ -259,13 +273,20 @@ class PodTracker:
                        cam=f.cam, kind=m['kind'], yaw_v=yv, z_cam=m['z'], R_cam=m['R'], kpts=det['kpts']))
     return g, MM.select_meas(meas)
 
-  # ---------------------------------------------------------------- one cycle
+  # ---------------------------------------------------------------- one cycle (the cycle path: replay, tests, and the daemon's windows)
+  def add_ego(self, samples):
+    """new ego samples (the per-frame path gets them as they arrive; `step` adds its own)."""
+    self.ego.add(samples)
+
   def step(self, t, meas, ego):
     """One tracker cycle ending at time t.  meas: `Measurements` (the camera frames not yet consumed; every frame time
     <= t); ego: new `EgoSample`s since the last call (must cover the frame times and t).  -> `TrackerOutput`.
     ValueError (nothing changed) when t is not finite or not after the previous cycle (docs/POD_TRACKER_TIMING.md F.2).
     A step that follows the previous cycle by more than one cycle (product: `frame_dt` None) is run as the cycles it spans, without
-    measurements, up to its own (E.3); beyond GAP_RESET_S the tracker restarts."""
+    measurements, up to its own (E.3); beyond GAP_RESET_S the tracker restarts.
+    = `begin_cycle`, `frame` for every frame in time order, `close_cycle` (T1 of docs/POD_TRACKER_LATENCY_ONE_STATE.md)."""
+    if self._mode == 'timing':
+      raise RuntimeError('step: this tracker runs per frame (frame / tick), not per cycle')
     if not math.isfinite(t) or (self.t_cycle is not None and t <= self.t_cycle):
       raise ValueError('step: time not after the previous cycle')
     self.ego.add(ego)
@@ -287,31 +308,56 @@ class PodTracker:
 
   def _cycle(self, t, meas):
     """the body of one cycle ending at t (the ego samples are already added)."""
-    cfg = self.cfg
-    st = self.st
+    self.begin_cycle(t)
+    for f in sorted(meas.frames, key=lambda f: f.t):
+      self._cyc_frame(f)
+    return self.close_cycle(t, meas.comma_lanes, meas.unknown)
+
+  def begin_cycle(self, t):
+    """open a cycle that will end at t: the frames of the cycle follow through `frame(f)` in time order, then `close_cycle(t)`."""
+    if self._mode == 'timing':
+      raise RuntimeError('begin_cycle: this tracker runs per frame (frame / tick), not per cycle')
+    if self._cy is not None:
+      raise RuntimeError('begin_cycle: the previous cycle is not closed')
+    self._mode = 'cycle'
     if self.t_start is None:
       self.t_start = t
-    frames = sorted(meas.frames, key=lambda f: f.t)
-    t_start = frames[0].t if frames else t
-    t_c0 = self.t_cycle
-    done = []                                           # (frame, geometry, calibration, extrinsics) of this cycle
-    for f in frames:
-      calib = self.cams.get(f.cam)
-      last = self.last_frame.get(f.cam)
-      if (calib is None or not self.ego.ready() or (self.t_prev is not None and f.t < self.t_prev)
-              or (t_c0 is not None and f.t <= t_c0) or f.t > t + 1e-6 or (last is not None and f.t <= last[0])):
-        st['frames_refused'] += 1       # unknown camera, no ego motion yet, older than (or at) the previous cycle end, after this cycle's end,
-        continue                        # or not after this camera's previous frame (F.2)
-      T = calib.T_cam_to_vehicle if f.T_cam_to_vehicle is None else np.asarray(f.T_cam_to_vehicle, float).reshape(3, 4)
-      g, ml = self._measurements(f, calib, T)
-      ego_m = self.ego.motion(self.t_prev, f.t) if self.t_prev is not None else EgoMotion(0, 0, 0, 0)
-      self.tracker.predict(f.t, ego_m)
-      self.tracker.geom = g
-      self.tracker.update(ml, f.cam)
-      self.t_prev = f.t
-      self.last_frame[f.cam] = (f.t, T)
-      st['detections_in'] += len(ml)
-      done.append((f, g, calib, T))
+    self._cy = dict(t=t, t_c0=self.t_cycle, done=[], first=None)
+
+  def _cyc_frame(self, f):
+    """one frame of the open cycle (the body of the research loop: plane, measurements, predict, update); a refused frame is counted."""
+    cy = self._cy
+    if cy is None:
+      raise RuntimeError('frame: no open cycle (begin_cycle first)')
+    st = self.st
+    t, t_c0 = cy['t'], cy['t_c0']
+    cy['first'] = f.t if cy['first'] is None else min(cy['first'], f.t)
+    calib = self.cams.get(f.cam)
+    last = self.last_frame.get(f.cam)
+    if (calib is None or not self.ego.ready() or (self.t_prev is not None and f.t < self.t_prev)
+            or (t_c0 is not None and f.t <= t_c0) or f.t > t + 1e-6 or (last is not None and f.t <= last[0])):
+      st['frames_refused'] += 1       # unknown camera, no ego motion yet, older than (or at) the previous cycle end, after this cycle's end,
+      return                          # or not after this camera's previous frame (F.2)
+    T = calib.T_cam_to_vehicle if f.T_cam_to_vehicle is None else np.asarray(f.T_cam_to_vehicle, float).reshape(3, 4)
+    g, ml = self._measurements(f, calib, T)
+    ego_m = self.ego.motion(self.t_prev, f.t) if self.t_prev is not None else EgoMotion(0, 0, 0, 0)
+    self.tracker.predict(f.t, ego_m)
+    self.tracker.geom = g
+    self.tracker.update(ml, f.cam)
+    self.t_prev = f.t
+    self.last_frame[f.cam] = (f.t, T)
+    st['detections_in'] += len(ml)
+    cy['done'].append((f, g, calib, T))
+
+  def close_cycle(self, t, comma_lanes=None, unknown=None):
+    """end of the open cycle: existence, deletion, lane and edge state, the zones of both sides.  -> `TrackerOutput`."""
+    cy = self._cy
+    if cy is None or cy['t'] != t:
+      raise RuntimeError('close_cycle: not the open cycle')
+    cfg = self.cfg
+    done = cy['done']
+    t_start = cy['first'] if cy['first'] is not None else t
+    self._cy = None
     if not self.ego.ready():
       t_start = t
     # ---------------- end of the cycle
@@ -323,7 +369,17 @@ class PodTracker:
     dt_frame = cfg.frame_dt if cfg.frame_dt is not None else (t - self.t_cycle if self.t_cycle is not None else 0.1)
     Tend = self.ego.T(t) if self.ego.ready() else np.eye(3)
     Tei = np.linalg.inv(Tend)
-    delivered = {f.cam for f, *_ in done}
+    views_cyc = self._set_views(t, Tei, {f.cam for f, *_ in done})
+    self.tracker.end_frame(dt_frame, t_start)
+    self._lane_state(t, Tend, Tei, done, comma_lanes, views_cyc, dt_frame)
+    # ---------------- outputs
+    self.cycle += 1
+    self.t_cycle = t
+    return self._output(t, t_start, {} if unknown is None else unknown, len(done))
+
+  def _set_views(self, t, Tei, delivered):
+    """the camera views of the tracker's existence rules at time t (frame of the tracks): -> the views of the cameras in `delivered`."""
+    cfg = self.cfg
     views_all, views_cyc = [], []
     for cam, (tf, T) in self.last_frame.items():
       if t - tf <= cfg.view_max_age_s:
@@ -334,8 +390,13 @@ class PodTracker:
           views_cyc.append(v)
     self.tracker.fov_fn = make_fov_fn(views_all)
     self.tracker.fov_cycle_fn = make_fov_fn(views_cyc)
-    self.tracker.end_frame(dt_frame, t_start)
-    # ---------------- lane + edge state
+    return views_cyc
+
+  def _lane_state(self, t, Tend, Tei, done, comma_lanes, views_cyc, dt_frame):
+    """lane + edge state of a cycle (or a closed bin) ending at t: motion of the maps, the comma report, the pod lane lines of the frames in
+    `done`, the miss ageing of the stations, coupling 1."""
+    cfg = self.cfg
+    st = self.st
     L = cfg.lane
     if self.ego.ready():
       if self.t_lane is not None:
@@ -345,8 +406,8 @@ class PodTracker:
         if self.em is not None:
           self.em.predict(*mv, dt=dt_frame)
       self.t_lane = t
-    if meas.comma_lanes is not None:
-      msg = dict(laneLines=meas.comma_lanes.lane_lines, laneLineProbs=meas.comma_lanes.probs, laneLineStds=meas.comma_lanes.stds)
+    if comma_lanes is not None:
+      msg = dict(laneLines=comma_lanes.lane_lines, laneLineProbs=comma_lanes.probs, laneLineStds=comma_lanes.stds)
       for key, (xs, ys, sg) in comma_consume(msg, L).items():
         st['comma_station_updates'] += self.lm.update(key, xs, ys, sg)
     DF = DetFrame(L)
@@ -370,17 +431,272 @@ class PodTracker:
       self.em.end_frame(vis, dt_frame)
     if L.c1:
       lane_heading_update(self.tracker, self.lm.coarse(), st, L.c1_sig_deg, L.c1_gate_deg, L.c1_max_r, dt_frame)
-    # ---------------- outputs
-    self.cycle += 1
-    self.t_cycle = t
-    return self._output(t, t_start, meas, len(done))
 
-  # ---------------------------------------------------------------- output assembly
-  def _output(self, t, t_start, meas, n_frames):
+  # ---------------------------------------------------------------- per-frame timing (docs/POD_TRACKER_LATENCY_ONE_STATE.md 2)
+  @staticmethod
+  def bin_of(t):
+    """the 0.1 s bin of a measurement time (the same expression in the native core)."""
+    return int(math.floor(t * 10.0 + 1e-9))
+
+  @staticmethod
+  def side_of(calib):
+    """+1 left / -1 right: the side of the car a camera is mounted on (the sign of its lateral position)."""
+    return 1 if calib.T_cam_to_vehicle[1, 3] > 0 else -1
+
+  def set_unknown(self, side, reason):
+    """the daemon's external reason why `side` ('left' / 'right') is unknown (None: none).  Read at the next evaluation of that side."""
+    if reason is None:
+      self.unknown.pop(side, None)
+    else:
+      self.unknown[side] = str(reason)
+
+  def _refusal(self, f, calib, now):
+    if calib is None:
+      return 'camera'
+    if not self.ego.ready():
+      return 'ego'
+    if not math.isfinite(f.t) or (now is not None and not math.isfinite(now)):
+      return 'time'
+    if now is not None and f.t > now + CLOCK_BOUND_S:
+      return 'future'
+    if now is not None and now - f.t > FRAME_AGE_MAX_S:
+      return 'age'
+    last = self.last_frame.get(f.cam)
+    if last is not None and f.t <= last[0]:
+      return 'not_newer'
+    if self.bin_closed is not None and self.bin_of(f.t) <= self.bin_closed:
+      return 'closed_bin'
+    return None
+
+  def _refuse(self, reason, f):
+    self.refused_by[reason] += 1
+    self.st['frames_refused'] += 1
+    calib = self.cams.get(f.cam)
+    return FrameResult(False, reason, None if calib is None else SIDES[self.side_of(calib)], False, float(f.t) if math.isfinite(f.t) else 0.0, self.t_prev)
+
+  def _zone_eval(self, sd, tz, outs):
+    """the verdict of side `sd` (+1 / -1) at time tz from the published records `outs` -> SideZoneOut; recorded as the side's newest verdict."""
+    name = SIDES[sd]
+    z = self.zones[sd].update(tz, self.t_start, outs, self.unknown.get(name))
+    lz = self.lane_last[sd]
+    zo = SideZoneOut(side=name, state=z['state'], p_occupied=z['p'], raw_on=z['raw_on'], occupying_ids=tuple(z['ids']),
+                     unknown_reason=z['unknown_reason'], lane_mode=lz['mode'], lane_occupied=bool(lz['occ']))
+    return zo
+
+  def _remember(self, zo):
+    prev = self.zone_last.get(zo.side)
+    self.zone_last[zo.side] = zo
+    return prev is None or (prev.state, prev.unknown_reason) != (zo.state, zo.unknown_reason)
+
+  def _push_ring(self):
+    """save the state of every track before the tracker's time advances (what an out-of-sequence frame restores untouched tracks from)."""
+    if self.t_prev is None:
+      return
+    if self.ring and self.ring[-1][0] == self.t_prev and self.ring[-1][1] == self.tracker.seq:
+      return
+    self.ring.append((self.t_prev, self.tracker.seq, {tr.id: self.tracker.save_track(tr) for tr in self.tracker.tracks}))
+    while self.ring and self.ring[0][0] < self.t_prev - RING_S:
+      self.ring.popleft()
+
+  def frame(self, f, now=None):
+    """One camera frame, on arrival.  `now`: the time of arrival on the frame's clock (the age and future tests; None: no such test, replay).
+    Refused (counted per reason, nothing changed) when: unknown camera, no ego motion, time not finite, later than `now` + CLOCK_BOUND_S, older than
+    FRAME_AGE_MAX_S, not newer than this camera's previous frame, or its 0.1 s bin is already closed.  Otherwise: in order (time >= the tracker's) the
+    tracks are predicted to the frame, associated, updated, started; older than the tracker's time: applied out of sequence (2.3), whatever the lag.
+    The zone of the frame's own side is evaluated at the frame's own time.  -> `FrameResult`.
+    Inside a cycle (`begin_cycle`) the frame is a frame of that cycle (the cycle path)."""
+    if self._cy is not None:
+      self._cyc_frame(f)
+      return None
+    if self._mode == 'cycle':
+      raise RuntimeError('frame: no open cycle (begin_cycle first); this tracker runs per cycle')
+    self._mode = 'timing'
+    calib = self.cams.get(f.cam)
+    why = self._refusal(f, calib, now)
+    if why is not None:
+      return self._refuse(why, f)
+    m = float(f.t)
+    b = self.bin_of(m)
+    sd = self.side_of(calib)
+    tr = self.tracker
+    if self.t_start is None:
+      self.t_start = m
+    T = calib.T_cam_to_vehicle if f.T_cam_to_vehicle is None else np.asarray(f.T_cam_to_vehicle, float).reshape(3, 4)
+    oos = self.t_prev is not None and m < self.t_prev
+    if not oos:
+      if self.t_prev is not None and m > self.t_prev:
+        self._push_ring()
+      g, ml = self._measurements(f, calib, T)
+      ego_m = self.ego.motion(self.t_prev, m) if self.t_prev is not None else EgoMotion(0, 0, 0, 0)
+      tr.frame = b
+      tr.predict(m, ego_m)
+      tr.geom = g
+      tr.update(ml, f.cam)
+      self.t_prev = m
+      outs, _ = self._records(False)
+      zo = self._zone_eval(sd, m, outs)
+    else:
+      g, ml, zo = self._frame_oos(f, calib, T, m, b, sd)
+    self.last_frame[f.cam] = (m, T)
+    self.st['detections_in'] += len(ml)
+    self.pend.setdefault(b, []).append((f, g, calib, T))
+    self.sides_hit.setdefault(b, set()).add(sd)
+    if oos:
+      self.oos_frames += 1
+    changed = self._remember(zo)
+    return FrameResult(True, None, SIDES[sd], oos, m, self.t_prev, zo, changed)
+
+  def _frame_oos(self, f, calib, T, m, b, sd):
+    """a frame older than the tracker's time (2.3): every track is taken back to m (from the saved state before the last advance that is not
+    later than m when the track was not updated since, else by the retrodiction of both filters), the ordinary update at m, the zone of this
+    frame's side with the tracks at m, then the tracks the step touched are predicted forward again and every other track is restored bit for bit."""
+    tr = self.tracker
+    t_core = self.t_prev
+    scratch = {id(t_): (t_, tr.save_track(t_), t_.t_update) for t_ in tr.tracks}
+    seq0 = tr.seq
+    saved = (tr.t, tr.ego_v.copy(), tr.yaw_rate, tr.frame)
+    snap = None
+    for ent in self.ring:
+      if ent[0] <= m:
+        snap = ent
+    ego_back = self.ego.motion(m, t_core)
+    tr.frame = b
+    ego_fwd = None
+    if snap is not None and snap[0] < m:
+      ego_fwd = self.ego.motion(snap[0], m)
+    for t_ in tr.tracks:
+      st = None if snap is None else snap[2].get(t_.id)
+      if st is not None and t_.seq <= snap[1]:
+        tr.load_track(t_, st)
+        if ego_fwd is not None:
+          tr.predict_track(t_, ego_fwd)
+      else:
+        tr.unpredict_track(t_, ego_back)
+    ego_u = ego_fwd if ego_fwd is not None else EgoMotion(0, 0, 0, 0)
+    g, ml = self._measurements(f, calib, T)
+    tr.t = m
+    tr.ego_v, tr.yaw_rate = ego_u.velocity()
+    tr.geom = g
+    tr.skip_merge = True
+    try:
+      tr.update(ml, f.cam)
+    finally:
+      tr.skip_merge = False
+    outs, _ = self._records(False)
+    zo = self._zone_eval(sd, m, outs)
+    ego_up = self.ego.motion(m, t_core)
+    for t_ in tr.tracks:
+      s = scratch.get(id(t_))
+      if s is None or t_.seq > seq0:                      # touched: updated or started by this frame -> forward to the tracker's time
+        tr.predict_track(t_, ego_up)
+        if s is not None:
+          t_.t_update = max(s[2], t_.t_update)
+      else:
+        tr.load_track(t_, s[1])
+    tr.t, tr.ego_v, tr.yaw_rate, tr.frame = saved
+    return g, ml, zo
+
+  def eval_side(self, side):
+    """re-evaluate `side` ('left' / 'right') at the tracker's time without a frame (its unknown reason changed, or its pod is silent).
+    -> (SideZoneOut, changed) or None before the first frame."""
+    if self.t_prev is None:
+      return None
+    sd = 1 if side == 'left' else -1
+    outs, _ = self._records(False)
+    zo = self._zone_eval(sd, self.t_prev, outs)
+    return zo, self._remember(zo)
+
+  def tick(self, now, comma_lanes=None):
+    """close every 0.1 s bin whose end lies SLOW_LAG_S in the past: misses, existence decay, tentative age, deletion, K2, the lane and edge state
+    of its frames, the verdict of a side that got no frame in it.  The caller has processed every frame that arrived before `now` first (2.3a).
+    A gap longer than GAP_RESET_S restarts the tracker.  -> list of (side, SideZoneOut, changed) for the sides evaluated here."""
+    if self._mode == 'cycle':
+      raise RuntimeError('tick: this tracker runs per cycle')
+    out = []
+    if self._mode is None or not math.isfinite(now):
+      return out
+    b_last = self.bin_of(now - SLOW_LAG_S) - 1       # newest bin with (b + 1) BIN_S + SLOW_LAG_S <= now
+    if self.bin_closed is None:
+      if not self.pend:
+        return out
+      self.bin_closed = min(self.pend) - 1
+    if b_last <= self.bin_closed:
+      return out
+    if b_last - self.bin_closed > round(GAP_RESET_S / BIN_S):
+      self._restart_timing(b_last)
+      return out
+    for b in range(self.bin_closed + 1, b_last + 1):
+      out += self._close_bin(b, comma_lanes)
+    return out
+
+  def _restart_timing(self, b_last):
+    """docs/POD_TRACKER_TIMING.md E.3 for the per-frame path: nothing was closed for more than GAP_RESET_S: every track is retired, the maps and the
+    zone hold timers are cleared, the warm-up runs again from the next frame."""
+    self.tracker.restart('gap')
+    self._new_maps()
+    self.last_frame = {}
+    self.t_prev = None
+    self.t_lane = None
+    self.t_cycle = None
+    self.t_start = None
+    self.pend = {}
+    self.sides_hit = {}
+    self.ring.clear()
+    self.zone_last = {}
+    self.bin_closed = b_last
+    self.tracker.stats['gap_restarts'] += 1
+
+  def _close_bin(self, b, comma_lanes):
     cfg = self.cfg
     tr = self.tracker
+    E = (b + 1) * BIN_S
+    recs = self.pend.pop(b, [])
+    hit_sides = self.sides_hit.pop(b, set())
+    self.bin_closed = b
+    if self.t_prev is None or not self.ego.ready():
+      return []
+    if E > self.t_prev:                                  # nothing newer than the bin's end arrived: the tracks are brought to it (they age)
+      tr.predict(E, self.ego.motion(self.t_prev, E))
+      self.t_prev = E
+    t = self.t_prev
+    dt_frame = cfg.frame_dt if cfg.frame_dt is not None else BIN_S
+    Tend = self.ego.T(t)
+    Tei = np.linalg.inv(Tend)
+    views_cyc = self._set_views(t, Tei, {f.cam for f, *_ in recs})
+    tr.end_frame(dt_frame, t, bin=b)
+    self._lane_state(t, Tend, Tei, recs, comma_lanes, views_cyc, dt_frame)
+    self.cycle += 1
+    self.t_cycle = t
+    self.last_close_frames = len(recs)
+    outs, _ = self._records(True)
+    snap = self.lm.snapshot()
+    for sd in SIDES:
+      lz = lane_zone(snap, outs, sd, cfg.zone)
+      self.lane_last[sd] = dict(mode=lz['mode'], occ=bool(lz['occ']))
+    res = []
+    for sd, name in SIDES.items():
+      if sd in hit_sides:
+        continue
+      zo = self._zone_eval(sd, t, outs)                  # that pod delivered nothing in this bin: its hold timer and its coasting tracks move on
+      res.append((name, zo, self._remember(zo)))
+    self.ring.clear()
+    self._push_ring()
+    return res
+
+  def snapshot(self):
+    """the full published state at the tracker's time (the time of the newest frame): tracks, lane and edge boundaries, the newest verdict of
+    each side.  Built on demand (publication); nothing is recomputed for the zones.  None before the first frame."""
+    if self.t_prev is None:
+      return None
+    t = self.t_prev
+    return self._output(t, t - BIN_S, self.unknown, self.last_close_frames, zsides=(), lanes_fresh=False)
+
+  # ---------------------------------------------------------------- output assembly
+  def _records(self, count=True):
+    """published-track records of the tracker as it is -> (outs, items); `count`: the publish-time gate's counter runs."""
+    tr = self.tracker
     byid = {t_.id: t_ for t_ in tr.tracks}
-    outs, tracks = [], []
+    outs, items = [], []
     for o in tr.outputs():
       t_ = byid[o['id']]
       r = getattr(t_, 'rect', None)
@@ -392,13 +708,25 @@ class PodTracker:
         pk = t_.kf.x
         gate = (float(math.hypot(r.x[0] - pk[0], r.x[1] - pk[1])), max(RECT_GATE_M, RECT_GATE_REL * float(math.hypot(pk[0], pk[1]))))
         withheld = gate[0] > gate[1]
-        if withheld:
+        if withheld and count:
           tr.stats['rect_withheld'] += 1
       pub = r is not None and not withheld
       rec = dict(id=o['id'], cls=o['cls'], x=o['x'], yaw=o['yaw'], state=o['state'], age=o['age'], p_exist=o['p_exist'],
                  rect=r.x.copy() if pub else None, rect_P=r.P[:3, :3].copy() if pub else None, rect_withheld=withheld, gate=gate,
                  P2=np.asarray(o['P'])[:2, :2].copy(), long=bool(getattr(t_, 'long', False)))
       outs.append(rec)
+      items.append((rec, o, t_, r, withheld))
+    return outs, items
+
+  def _output(self, t, t_start, unknown, n_frames, zsides=(1, -1), tz=None, lanes_fresh=True):
+    """the published state.  zsides: the sides whose verdict is evaluated now at time `tz` (default t); the others keep their newest one (per-frame
+    path); lanes_fresh: the lane-zone coupling is evaluated now (else the newest one is read)."""
+    cfg = self.cfg
+    tr = self.tracker
+    outs, items = self._records(lanes_fresh)          # the publish-time gate's counter runs once per cycle / closed bin, not per publication
+    tz = t if tz is None else tz
+    tracks = []
+    for rec, o, t_, r, withheld in items:
       s, has = rect_state(rec)
       votes = t_.cls_votes
       tot = sum(votes.values()) or 1.0
@@ -416,13 +744,22 @@ class PodTracker:
     alive = [(t_.id, t_.state, round(t_.p, 3), float(t_.kf.x[0]), float(t_.kf.x[1]), t_.cls) for t_ in tr.tracks]
     snap = self.lm.snapshot()
     esnap = self.em.snapshot() if self.em is not None else None
-    lz = {sd: lane_zone(snap, outs, sd, cfg.zone) for sd in SIDES}
+    lz = {sd: lane_zone(snap, outs, sd, cfg.zone) for sd in SIDES} if lanes_fresh else {}
+    if lanes_fresh:
+      for sd in SIDES:
+        self.lane_last[sd] = dict(mode=lz[sd]['mode'], occ=bool(lz[sd]['occ']))
     zones, zraw = {}, {}
     for sd, name in SIDES.items():
-      z = self.zones[sd].update(t, self.t_start, outs, meas.unknown.get(name))
-      zraw[sd] = z
-      zones[name] = SideZoneOut(side=name, state=z['state'], p_occupied=z['p'], raw_on=z['raw_on'], occupying_ids=tuple(z['ids']),
-                                unknown_reason=z['unknown_reason'], lane_mode=lz[sd]['mode'], lane_occupied=bool(lz[sd]['occ']))
+      if sd in zsides or name not in self.zone_last:
+        z = self.zones[sd].update(tz, self.t_start, outs, unknown.get(name))
+        zraw[sd] = z
+        lm_ = lz[sd]['mode'] if lanes_fresh else self.lane_last[sd]['mode']
+        lo_ = bool(lz[sd]['occ']) if lanes_fresh else self.lane_last[sd]['occ']
+        zones[name] = SideZoneOut(side=name, state=z['state'], p_occupied=z['p'], raw_on=z['raw_on'], occupying_ids=tuple(z['ids']),
+                                  unknown_reason=z['unknown_reason'], lane_mode=lm_, lane_occupied=lo_)
+        self.zone_last[name] = zones[name]
+      else:
+        zones[name] = self.zone_last[name]
     lanes = [self._boundary(self.lm, k) for k in KEYS]
     edges = [self._boundary(self.em, k) for k in EKEYS] if self.em is not None else []
     stats = {k: float(v) for k, v in tr.stats.items()}

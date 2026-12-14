@@ -103,8 +103,45 @@ class RectTracker(Tracker):
           r.predict(ego.dt, np.array([ego.dx, ego.dy]), ego.dpsi)
     super().predict(t, ego)
 
-  def end_frame(self, dt_frame, t_frame_start):
-    super().end_frame(dt_frame, t_frame_start)
+  # ---------------------------------------------------------------- per-track prediction (out-of-sequence steps, docs/POD_TRACKER_LATENCY_ONE_STATE.md 2.3)
+  def _q_scale(self, tr):
+    return self.P.Q_OBS if (self.frame - 1 in tr.hit_frames or self.frame in tr.hit_frames) else 1.0
+
+  def predict_track(self, tr, ego):
+    """the prediction of one track over `ego` (what `predict` does for every track), without moving the tracker's clock."""
+    if ego.dt <= 0:
+      return
+    r = getattr(tr, 'rect', None)
+    if r is not None:
+      r.predict(ego.dt, np.array([ego.dx, ego.dy]), ego.dpsi)
+    tr.kf.q_scale = self._q_scale(tr)
+    tr.kf.predict(ego)
+
+  def unpredict_track(self, tr, ego):
+    """the track's state `ego.dt` earlier (retrodiction of both filters)."""
+    if ego.dt <= 0:
+      return
+    r = getattr(tr, 'rect', None)
+    if r is not None:
+      r.unpredict(ego.dt, np.array([ego.dx, ego.dy]), ego.dpsi)
+    tr.kf.q_scale = self._q_scale(tr)
+    tr.kf.unpredict(ego)
+
+  @staticmethod
+  def save_track(tr):
+    r = getattr(tr, 'rect', None)
+    return (tr.kf.x.copy(), tr.kf.P.copy(), tr.kf.q_scale, None if r is None else (r.x.copy(), r.P.copy()))
+
+  @staticmethod
+  def load_track(tr, st):
+    """bit-exact restore of a state saved by `save_track` (the rectangle object stays the track's own)."""
+    tr.kf.x, tr.kf.P, tr.kf.q_scale = st[0].copy(), st[1].copy(), st[2]
+    r = getattr(tr, 'rect', None)
+    if r is not None and st[3] is not None:
+      r.x, r.P = st[3][0].copy(), st[3][1].copy()
+
+  def end_frame(self, dt_frame, t_frame_start, bin=None):
+    super().end_frame(dt_frame, t_frame_start, bin)
     for tr in self.tracks:
       if tr.state != COASTING:
         tr.tied = False

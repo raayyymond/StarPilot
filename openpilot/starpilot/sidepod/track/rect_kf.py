@@ -95,6 +95,40 @@ class RectKF:
     self.x, self.P = y0, P
     self.x[2] = wrap(self.x[2])
 
+  def unpredict(self, dt, d, dpsi):
+    """Out-of-sequence retrodiction: the state `dt` before the present one (ego motion d, dpsi over that interval): see KF.unpredict.  Mean by the
+    exact inverse of `f`; covariance P_m = F^-1 (P - Q) F^-T, falling back to F^-1 P F^-T when P - Q is not positive definite."""
+    if dt <= 0:
+      return
+    y = self.x
+    c, s = math.cos(dpsi), math.sin(dpsi)
+    q = np.array([c * y[0] - s * y[1], s * y[0] + c * y[1]])             # R(dpsi) y
+    psi = y[2] + dpsi
+    xm = y.copy()
+    xm[:2] = q + d - y[6] * dt * np.array([math.cos(psi), math.sin(psi)])
+    xm[2] = wrap(psi)
+    xm[5] = y[5] / math.exp(-dt / TAU_DH)
+    F = np.empty((7, 7))
+    y0 = self.f(xm, dt, d, dpsi)
+    for k in range(7):
+      e = np.zeros(7)
+      e[k] = 1e-5
+      F[:, k] = (self.f(xm + e, dt, d, dpsi) - y0) / 1e-5
+    Fi = np.linalg.inv(F)
+    Pf = Fi @ self.P @ Fi.T
+    tmp = RectKF.__new__(RectKF)
+    tmp.__dict__.update(self.__dict__)
+    tmp.x, tmp.P = xm.copy(), Pf.copy()
+    tmp.predict(dt, d, dpsi)
+    Q = tmp.P - F @ Pf @ F.T
+    Pm = Fi @ (self.P - Q) @ Fi.T
+    Pm = 0.5 * (Pm + Pm.T)
+    try:
+      np.linalg.cholesky(Pm)
+    except np.linalg.LinAlgError:
+      Pm = Pf
+    self.x, self.P = xm, Pm
+
   def update(self, kpts, cls, cam, box):
     Pp = self.P[:6, :6].copy()
     xp = self.x[:6].copy()
