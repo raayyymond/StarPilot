@@ -47,6 +47,7 @@ def in_time_order(events):
 
 def run_events(core, events, n_cyc=N_CYC, use_now=True):
   tr = R.make(core)
+  tr.replay_max_events = 10 ** 6      # these tests are about the EXACTNESS of a replay of any length: the cost cap (replay_max_events, default 4) is off here
   for k in range(n_cyc):
     tr.add_ego(I.ego_for(k))
   res = []

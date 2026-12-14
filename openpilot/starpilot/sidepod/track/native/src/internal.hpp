@@ -598,7 +598,7 @@ struct Core {
 
   // ---------------------------------------------------------------- the per-frame timing path (timing.cpp; PodTracker.frame / tick / ...)
   static constexpr double BIN_S = 0.1, FRAME_AGE_MAX_S = 0.150, CLOCK_BOUND_S = 0.010, SLOW_LAG_S = 0.150, RING_S = 0.25;
-  enum { REF_NONE = 0, REF_CAMERA, REF_EGO, REF_TIME, REF_FUTURE, REF_AGE, REF_NOT_NEWER, REF_CLOSED_BIN, REF_RING, REF_COUNT };
+  enum { REF_NONE = 0, REF_CAMERA, REF_EGO, REF_TIME, REF_FUTURE, REF_AGE, REF_NOT_NEWER, REF_CLOSED_BIN, REF_RING, REF_REPLAY, REF_COUNT };
   struct OwnedLane { int kind; double score; std::vector<double> pts; };
   struct PendFrame {
     int cam;
@@ -664,6 +664,8 @@ struct Core {
   bool lane_last_rect[2] = {true, true}, lane_last_occ[2] = {false, false};
   bool unk_has[2] = {false, false};
   char unk_reason[2][PT_REASON_LEN];
+  int replay_max = 4;   // REPLAY_MAX_EVENTS of pod_tracker.py (NOT APPROVED BY THE OWNER): kept by reset()
+  int replay_cost(double m) const;
   int refused_by[REF_COUNT];
   int oos_frames = 0, last_close_frames = 0, lanes_late = 0;
   static long long bin_of(double t) { return static_cast<long long>(std::floor(t * 10.0 + 1e-9)); }

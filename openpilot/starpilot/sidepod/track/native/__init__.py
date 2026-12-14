@@ -181,13 +181,13 @@ class TickResultC(C.Structure):
 
 
 class TimingStateC(C.Structure):
-  _fields_ = [('has_t_core', I), ('t_core', D), ('cycle', I), ('oos_frames', I), ('refused_by', I * 9), ('lanes_late', I), ('has_bin_closed', I),
+  _fields_ = [('has_t_core', I), ('t_core', D), ('cycle', I), ('oos_frames', I), ('refused_by', I * 10), ('lanes_late', I), ('has_bin_closed', I),
               ('bin_closed', C.c_longlong), ('replay_runs', I), ('replay_frames', I), ('replay_closes', I), ('replay_free_to_occupied', I),
-              ('replay_occupied_to_free', I), ('replay_other', I), ('ring_events', I), ('snap_bytes', I)]
+              ('replay_occupied_to_free', I), ('replay_other', I), ('ring_events', I), ('snap_bytes', I), ('replay_max', I)]
 
 
 TIMING_ABI = 1        # PT_TIMING_ABI of podtrack_timing.h: the per-frame entry points are ADDITIVE to ABI_VERSION (probed by symbol, sizes checked)
-REASONS = (None, 'camera', 'ego', 'time', 'future', 'age', 'not_newer', 'closed_bin', 'ring')
+REASONS = (None, 'camera', 'ego', 'time', 'future', 'age', 'not_newer', 'closed_bin', 'ring', 'replay_cost')
 ABI_VERSION = 4       # PT_ABI_VERSION of podtrack.h this binding was written against (2: pt_set_camera / pt_remove_camera, trusted_range_m;
                       # 3: camera group, rect_consistency; 4: pt_track_out.rect_withheld / gate_d / gate_thr; pt_config.rect_consistency removed)
 # pt_sizeof(which) order, all ten exported by the library.  A library that answers -1 (an older build) for any is rejected as stale;
@@ -509,6 +509,7 @@ class NativePodTracker:
       L.pt_eval_side.argtypes = [C.c_void_p, I, C.POINTER(ZoneOutC), C.POINTER(I)]
       L.pt_snapshot.argtypes = [C.c_void_p, C.POINTER(C.POINTER(OutputC))]
       L.pt_timing_get_state.argtypes = [C.c_void_p, C.POINTER(TimingStateC)]
+      L.pt_set_replay_max.argtypes = [C.c_void_p, I]
       L._timing_ok = True
     return L
 
@@ -563,6 +564,15 @@ class NativePodTracker:
     d = {name: int(st.refused_by[i]) for i, name in enumerate(REASONS) if i}
     d['lanes_late'] = int(st.lanes_late)
     return d
+
+  @property
+  def replay_max_events(self):
+    return self._tstate().replay_max
+
+  @replay_max_events.setter
+  def replay_max_events(self, n):
+    if self._tlib().pt_set_replay_max(self._h, int(n)) != 0:
+      raise ValueError('replay_max_events')
 
   @property
   def zone_last(self):
