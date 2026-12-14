@@ -121,8 +121,10 @@ def test_a_clean_drive_gives_two_adds_when_calibrated_then_refinements_as_the_de
   assert [e[:2] for e in exp[:2]] == [("l0", "add"), ("l1", "add")] and sum(1 for e in exp if e[1] == "refine") >= 10
   assert d.snap.side["left"] is None and sorted(k for k in d.applied if k[0] == "l") == ["l0", "l1"]
   big = [e for e in exp[2:] if e[1] == "reseat"]
-  print(f"clean drive: {len(rec)} messages, {sum(1 for e in exp if e[1] == 'refine')} refinements, {len(big)} re-seat calls without a mount event "
-        f"(FINDING: podcalibd's `calibrated` rotation stepped by a hair over the design 1.0 deg refine limit in one message, once, without a mount event)")
+  unannounced = sum(1 for e in exp if e[2])
+  print(f"clean drive: {len(rec)} messages, {sum(1 for e in exp if e[1] == 'refine')} refinements, {len(big)} re-seat calls without a mount event, "
+        f"{unannounced} unannounced jumps (revision 4.5: the published rotation is slewed at 0.2 deg per message; the R4e library gave one jump here, 2 camera calls: a step over the 1.0 deg refine limit)")
+  assert len(big) == 0 and unannounced == 0                               # [4.5 F1] no RESEAT call after the two ADDs, calibJumpUnannounced = 0
 
 
 def test_a_reseat_of_the_pod_is_a_reseat_of_both_cameras_announced_by_the_mount_event():
