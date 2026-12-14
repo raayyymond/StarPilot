@@ -20,6 +20,7 @@ import time
 
 import pytest
 
+from openpilot.starpilot.sidepod.tests.cxx import cxx_command
 from openpilot.cereal import log, messaging
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params
@@ -109,7 +110,9 @@ def fakepod_bin(tmp_path_factory):
   if env:
     return env
   out = tmp_path_factory.mktemp("fakepod") / "fakepod"
-  r = subprocess.run(["g++", "-std=c++17", "-O2", "-pthread", "-o", str(out), str(LINK_DIR / "tests" / "fakepod.cpp")],
+  cxx = cxx_command()
+  assert cxx, "no C++ compiler (CXX, c++, g++, clang++)"
+  r = subprocess.run([*cxx, "-std=c++17", "-O2", "-pthread", "-o", str(out), str(LINK_DIR / "tests" / "fakepod.cpp")],
                      capture_output=True, text=True)
   assert r.returncode == 0, f"fakepod build failed:\n{r.stderr[-4000:]}"
   return str(out)

@@ -35,9 +35,11 @@ def objcopy(source, target, env, for_signature):
 
 def get_version(builder, build_type):
   try:
+    if not os.path.exists(os.path.join(Dir('#').abspath, ".git")):  # a snapshot (git archive) has no git directory
+      return f"{builder}-unknown-{build_type}"
     git = subprocess.check_output(["git", "rev-parse", "--short=8", "HEAD"], encoding='utf8').strip()
     source_root = Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], encoding='utf8').strip())
-  except subprocess.CalledProcessError:
+  except (subprocess.CalledProcessError, FileNotFoundError):
     return f"{builder}-unknown-{build_type}"
   manifest = source_root / "upstream-sync.json"
   if manifest.is_file():

@@ -7,6 +7,7 @@ map does not reach it.
 import subprocess
 
 from openpilot.common.basedir import BASEDIR
+from openpilot.starpilot.sidepod.tests.cxx import cxx_command
 from pathlib import Path
 
 PODLINKD_DIR = Path(BASEDIR) / "openpilot" / "starpilot" / "sidepod" / "podlinkd"
@@ -86,7 +87,9 @@ def _run(tmp_path):
   src = tmp_path / "times_check.cpp"
   src.write_text(SOURCE.replace("TIMES_H", str(PODLINKD_DIR / "times.h")))
   exe = tmp_path / "times_check"
-  r = subprocess.run(["g++", "-std=c++17", "-O1", "-pthread", "-o", str(exe), str(src)], capture_output=True, text=True)
+  cxx = cxx_command()
+  assert cxx, "no C++ compiler (CXX, c++, g++, clang++)"
+  r = subprocess.run([*cxx, "-std=c++17", "-O1", "-pthread", "-o", str(exe), str(src)], capture_output=True, text=True)
   assert r.returncode == 0, r.stderr[-4000:]
   r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
   assert r.returncode == 0, r.stderr
