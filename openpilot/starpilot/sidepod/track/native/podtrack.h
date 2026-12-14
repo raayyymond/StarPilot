@@ -34,7 +34,9 @@ extern "C" {
 #define PT_ABI_VERSION 4   /* 2: pt_set_camera / pt_remove_camera, trusted_range_m, calib_seq / reseat_retired;
                               3: pt_camera_calib.group (camera group = pod, duplicate-merge examination), pt_config.rect_consistency
                                  (rectangle start gate + either-state zone probability); docs/POD_TRACKER_TIMING.md D, G
-                              4: pt_track_out.rect_withheld / gate_d / gate_thr (publish-time gate P); docs/POD_TRACKER_LATENCY_ONE_STATE.md S1' */
+                              4: pt_track_out.rect_withheld / gate_d / gate_thr (publish-time gate P); pt_config.rect_consistency REMOVED (the start gate and the
+                                 either-state zone rule are gone: one published estimate, one zone footprint per track);
+                                 docs/POD_TRACKER_LATENCY_ONE_STATE.md S1', S3 */
 
 /* ---- capacities (bounded containers; the Python reference has no hard caps, these are generous) ------------------- */
 #define PT_MAX_CAMERAS 8        /* calibrated cameras in one tracker */
@@ -119,7 +121,6 @@ typedef struct {               /* types.TrackerConfig */
   int has_frame_dt;            /* 0: frame_dt is None (real elapsed time) */
   double frame_dt;
   double view_max_age_s;
-  int rect_consistency;        /* default 0 (package S0, docs/POD_TRACKER_LATENCY_ONE_STATE.md): 1 = rectangle start gate + either-state zone probability (docs/POD_TRACKER_TIMING.md G); not cross-core stable */
 } pt_config;
 
 PT_API void pt_config_default(pt_config* cfg);

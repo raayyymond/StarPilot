@@ -99,24 +99,11 @@ class ZoneConfig:
 POS_VAR_MAX = 200.0 ** 2     # m^2: a published position variance above this is not a position estimate (also podtrackd.valid_output)
 
 
-def inconsistent(o):
-  """docs/POD_TRACKER_TIMING.md G.3 (b): the track has a rectangle that lies farther from its own point state than max(2 m, 15 % of the range)
-  (the constants of the rectangle tracker's own `bad` test)."""
-  r = o.get('rect')
-  if r is None:
-    return False
-  x = o['x']
-  return math.hypot(r[0] - x[0], r[1] - x[1]) > max(2.0, 0.15 * math.hypot(x[0], x[1]))
-
-
-def p_overlap(o, zone, scale, Z=Z_TABLE, either=False):
+def p_overlap(o, zone, scale, Z=Z_TABLE):
   """probability that the track `o` (a published-track dict of RectPodTracker: x, rect, rect_P, P2, cls) overlaps the zone (x0, x1, y0, y1).
-  either: when the track's point and rectangle states disagree (`inconsistent`), the larger of the probability from the rectangle state and the one
-  from the point state (its covariance and the class-size box); neither state can be declared the wrong one (G.2), a wrong `free` is the worst error."""
-  p = _p_overlap_state(o, zone, scale, Z)
-  if either and p < 1.0 and inconsistent(o):
-    p = max(p, _p_overlap_state(dict(o, rect=None, rect_P=None), zone, scale, Z))
-  return p
+  One published estimate, one footprint per track (K4 of docs/POD_TRACKER_LATENCY_ONE_STATE.md): the rectangle state when the track publishes one
+  (publish-time gate P withholds a runaway rectangle), else the point state with the class-size box."""
+  return _p_overlap_state(o, zone, scale, Z)
 
 
 def state_finite(o):
@@ -161,12 +148,12 @@ def _p_overlap_state(o, zone, scale, Z):
   return hit / len(Z)
 
 
-def p_occupied(outs, zone, scale, Z=Z_TABLE, either=False):
+def p_occupied(outs, zone, scale, Z=Z_TABLE):
   """P(occupied) of one side and the ids of the tracks that can overlap it: 1 - prod (1 - existence x P(overlap))."""
   q = 1.0
   ids = []
   for o in outs:
-    po = p_overlap(o, zone, scale, Z, either)
+    po = p_overlap(o, zone, scale, Z)
     if po > 0:
       pe = float(o['p_exist'])
       q *= 1.0 - (min(1.0, pe) if math.isfinite(pe) else 1.0) * po      # F.1: a non-finite existence counts as certain
@@ -177,17 +164,16 @@ def p_occupied(outs, zone, scale, Z=Z_TABLE, either=False):
 class SideZone:
   """one side's rule: P >= p_on, held hold_s, `unknown` while the start-up window runs or an external reason says so."""
 
-  def __init__(self, side, cfg=None, either=False):
+  def __init__(self, side, cfg=None):
     self.side = side
     self.cfg = cfg or ZoneConfig()
-    self.either = either       # TrackerConfig.rect_consistency: a track whose point and rectangle states disagree counts if EITHER overlaps
     self.last_on_t = None
 
   def update(self, t, t_start, outs, unknown_reason=None):
     """-> dict(state, p, raw_on, ids, unknown_reason).  t: time of this cycle; t_start: time of the first cycle."""
     c = self.cfg
     x0, x1, (y0, y1) = c.bsz(self.side)
-    p, ids = p_occupied(outs, (x0, x1, y0, y1), c.scale, either=self.either)
+    p, ids = p_occupied(outs, (x0, x1, y0, y1), c.scale)
     raw_on = p >= c.p_on
     if raw_on:
       self.last_on_t = t

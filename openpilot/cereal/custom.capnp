@@ -2137,7 +2137,7 @@ struct PodTracks @0xc679046b2570d6f8 {
     covariance @9 :List(Float32);        # row-major 4 x 4 over (x, y, heading, speed)
     nearestX @10 :Float32;               # point of the rectangle nearest to the ego
     nearestY @11 :Float32;
-    flags @12 :UInt32;                   # bit 0 coasting (no measurement this cycle), 1 parked, 2 newly confirmed, 3 point and rectangle states disagree (the zone counts either)
+    flags @12 :UInt32;                   # bit 0 coasting (no measurement this cycle), 1 parked, 2 newly confirmed, 3 diagnostic: point and rectangle states disagree, or the rectangle was withheld by the publish-time gate (the track is then published from its point state; the zone reads that one estimate)
     seenByMask @13 :UInt8;               # bit = side * 2 + cam, side 0 left, 1 right, cam as on the wire
     lastMeasurementNs @14 :UInt64;
   }

@@ -300,7 +300,7 @@ enum Stat {
   S_line_init, S_matched_kd_lt1, S_matched_kd_1_3, S_matched_kd_3_9, S_matched_kd_ge9, S_rect_reinit_kd, S_long_by_votes,
   S_long_by_extent, S_rect_reinit, S_rect_reinit_lt15m, S_rect_reinit_15_30m, S_rect_reinit_ge30m, S_rect_update_lt15m,
   S_rect_update_15_30m, S_rect_update_ge30m, S_slaved, S_rect_init, S_dup_new_merged, S_pregate_reject, S_kp_reject,
-  S_kp_fallback, S_acc_reject, S_kp_cost_used, S_merged, S_rect_start_refused, S_gap_cycles, S_gap_restarts, S_rect_tie, S_rect_withheld, S_COUNT
+  S_kp_fallback, S_acc_reject, S_kp_cost_used, S_merged, S_gap_cycles, S_gap_restarts, S_rect_tie, S_rect_withheld, S_COUNT
 };
 extern const char* const STAT_NAMES[S_COUNT];
 
@@ -318,8 +318,6 @@ struct Pair {
 struct RectTracker {
   const pt_params* P = nullptr;
   const pt_rect_tracker_config* C = nullptr;
-  int consistency = 0;  // pt_config.rect_consistency: the start gate (docs/POD_TRACKER_TIMING.md G.3 a)
-  bool start_ok(const double s[], const double zv[2]) const;
   Track* tracks = nullptr;  // MAXT slots
   int nt = 0;
   bool has_t = false;
@@ -398,8 +396,7 @@ struct OutRec {  // published-track record ('outs' of the reference) used by the
   bool is_long;
 };
 void zone_bsz(const pt_zone_config& z, int side, double& x0, double& x1, double& y0, double& y1);
-bool inconsistent(const OutRec& o);
-double p_overlap(const OutRec& o, double x0, double x1, double y0, double y1, double scale, bool either = false);
+double p_overlap(const OutRec& o, double x0, double x1, double y0, double y1, double scale);
 void rect_state(const OutRec& o, double s[5], bool& has);
 
 // ================================================================================================ lanes.py

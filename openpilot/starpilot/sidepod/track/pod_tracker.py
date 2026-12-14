@@ -78,7 +78,7 @@ class PodTracker:
     """power-on / restart: forget every track, lane state and the road planes; the zone is `unknown` for warmup_s."""
     cfg = self.cfg
     L = cfg.lane
-    self.tracker = RectTracker(cfg.params, cfg.rect, consistency=cfg.rect_consistency)
+    self.tracker = RectTracker(cfg.params, cfg.rect)
     self._sync_groups()
     self._new_maps()
     self.ego = EgoTrack()
@@ -99,7 +99,7 @@ class PodTracker:
                    max_gap=L.lane_max_gap, max_extrap=L.lane_max_extrap)
     self.em = MapR(EKEYS, E_NOM, L.confirm, L.q_miss, spacing=L.spacing, carry=L.carry,
                    max_gap=L.edge_max_gap, max_extrap=L.edge_max_extrap) if L.edges else None
-    self.zones = {sd: SideZone(sd, cfg.zone, either=cfg.rect_consistency) for sd in SIDES}
+    self.zones = {sd: SideZone(sd, cfg.zone) for sd in SIDES}
 
   def _restart(self, t):
     """docs/POD_TRACKER_TIMING.md E.3: a step more than GAP_RESET_S after the previous cycle.  Every track is retired (reason 'gap', ids are

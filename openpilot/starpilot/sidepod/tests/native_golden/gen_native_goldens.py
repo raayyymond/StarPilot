@@ -105,13 +105,13 @@ def install():
     return ok
   PSE.CamPlaneEstimator.observe = pe_observe
 
-  def p_overlap(o, zone, scale, Z=ZN.Z_TABLE, either=False):
-    p = o_pov(o, zone, scale, Z)                       # the single-state value: what pt_test_p_overlap computes (either = false)
+  def p_overlap(o, zone, scale, Z=ZN.Z_TABLE):
+    p = o_pov(o, zone, scale, Z)                       # one footprint per track: what pt_test_p_overlap computes
     has = o.get('rect') is not None
     inp = f([has], np.zeros(7) if not has else o['rect'], np.zeros(9) if not has else o['rect_P'], np.asarray(o['P2'], float), o['x'][:4], [o['yaw'] is not None],
             [0.0 if o['yaw'] is None else o['yaw']], [o['cls']], zone, [scale])
     REC['p_overlap'].append((inp, f([p])))
-    return o_pov(o, zone, scale, Z, either) if either else p
+    return p
   ZN.p_overlap = p_overlap
 
   def pub_cov(self, tr):

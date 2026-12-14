@@ -142,25 +142,6 @@ def test_native_vs_python_live():
 
 
 @needs
-@pytest.mark.skipif(not os.environ.get('PODTRACK_SLOW'), reason='slow (2 min of Python); set PODTRACK_SLOW=1')
-@pytest.mark.xfail(strict=True, reason='start gate G is not cross-core stable; replaced by K1 in package S1')
-def test_native_vs_python_live_flag_on():
-  """the flag-ON cross-core comparison (rectangle start gate + either-state zone, `rect_consistency=True`): every discrete decision identical.
-  Known to fail (about 1 gate decision in 100 flips: the plane point of a far detection differs between the cores).  Strict: turns loud when fixed."""
-  cfg = TrackerConfig(rect_consistency=True)
-  F = TP.load_fixture()
-  py = dict(TP.replay(F, cfg))
-  for ci, no in native_replay(F, cfg):
-    po = py[ci]
-    assert [o['id'] for o in po.debug['outs']] == [o['id'] for o in no.debug['outs']], ci
-    for a, b in zip(po.debug['outs'], no.debug['outs'], strict=True):
-      for k in ('cls', 'state', 'age', 'long'):
-        assert a[k] == b[k], (ci, a['id'], k)
-      assert (a['rect'] is None) == (b['rect'] is None), (ci, a['id'])
-    assert po.health.stats.get('rect_start_refused', 0) == no.health.stats.get('rect_start_refused', 0), ci
-
-
-@needs
 def test_config_defaults_equal():
   import ctypes as C
   cfg = TrackerConfig()

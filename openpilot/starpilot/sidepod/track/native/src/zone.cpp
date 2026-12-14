@@ -82,24 +82,9 @@ void rect_state(const OutRec& o, double s[5], bool& has) {
   has = false;
 }
 
-bool inconsistent(const OutRec& o) {  // docs/POD_TRACKER_TIMING.md G.3 (b)
-  if (!o.has_rect) return false;
-  return std::hypot(o.rect[0] - o.x[0], o.rect[1] - o.x[1]) > std::max(2.0, 0.15 * std::hypot(o.x[0], o.x[1]));
-}
-
-static double p_overlap_state(const OutRec& o, double x0, double x1, double y0, double y1, double scale);
-
-double p_overlap(const OutRec& o, double x0, double x1, double y0, double y1, double scale, bool either) {
-  double p = p_overlap_state(o, x0, x1, y0, y1, scale);
-  if (either && p < 1.0 && inconsistent(o)) {
-    OutRec q = o;  // the point state alone: its covariance and the class-size box
-    q.has_rect = false;
-    p = std::max(p, p_overlap_state(q, x0, x1, y0, y1, scale));
-  }
-  return p;
-}
-
-static double p_overlap_state(const OutRec& o, double x0, double x1, double y0, double y1, double scale) {
+// one published estimate, one footprint per track (K4 of docs/POD_TRACKER_LATENCY_ONE_STATE.md): the rectangle state when the track publishes one
+// (publish-time gate P withholds a runaway rectangle), else the point state with the class-size box
+double p_overlap(const OutRec& o, double x0, double x1, double y0, double y1, double scale) {
   // F.1: a state whose position is not a number is no evidence that the zone is empty (a NaN comparison reads `no overlap`)
   if (!std::isfinite(o.x[0]) || !std::isfinite(o.x[1])) return 1.0;
   if (o.has_rect)

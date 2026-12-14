@@ -84,7 +84,7 @@ class ZoneConfig(C.Structure):
 class Config(C.Structure):
   _fields_ = [('params', Params), ('rect', RectTrackerConfig), ('lane', LaneConfig), ('zone', ZoneConfig), ('plane_enabled', I),
               ('plane_imu', I), ('plane_scene', I), ('kconf', D), ('use_rect_img', I), ('min_score', D), ('imu_window_s', D),
-              ('has_frame_dt', I), ('frame_dt', D), ('view_max_age_s', D), ('rect_consistency', I)]
+              ('has_frame_dt', I), ('frame_dt', D), ('view_max_age_s', D)]
 
 
 class CamCalib(C.Structure):
@@ -155,7 +155,7 @@ class OutputC(C.Structure):
 
 
 ABI_VERSION = 4       # PT_ABI_VERSION of podtrack.h this binding was written against (2: pt_set_camera / pt_remove_camera, trusted_range_m;
-                      # 3: camera group, rect_consistency; 4: pt_track_out.rect_withheld / gate_d / gate_thr, rect_consistency removed)
+                      # 3: camera group, rect_consistency; 4: pt_track_out.rect_withheld / gate_d / gate_thr; pt_config.rect_consistency removed)
 # pt_sizeof(which) order, all ten exported by the library.  A library that answers -1 (an older build) for any is rejected as stale;
 # tests/test_track_native_abi.py checks header-vs-binding for all ten at compile time.
 PT_ERR_ARG, PT_ERR_FULL = -1, -4
@@ -246,7 +246,6 @@ def make_config(cfg):
   c.kconf, c.use_rect_img, c.min_score, c.imu_window_s = float(cfg.kconf), int(cfg.use_rect_img), float(cfg.min_score), float(cfg.imu_window_s)
   c.has_frame_dt, c.frame_dt = int(cfg.frame_dt is not None), float(cfg.frame_dt or 0.0)
   c.view_max_age_s = float(cfg.view_max_age_s)
-  c.rect_consistency = int(bool(cfg.rect_consistency))
   return c
 
 

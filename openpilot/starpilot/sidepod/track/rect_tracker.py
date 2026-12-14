@@ -88,10 +88,9 @@ class RectTracker(Tracker):
   """track/tracker.py + a RectKF per vehicle track fed by the detection the tracker associated."""
   geom = None
 
-  def __init__(self, params=None, cfg=None, fov_fn=None, consistency=False):
+  def __init__(self, params=None, cfg=None, fov_fn=None):
     super().__init__(params, fov_fn)
     self.cfg = cfg or RectTrackerConfig()
-    self.consistency = consistency       # TrackerConfig.rect_consistency: the start gate of docs/POD_TRACKER_TIMING.md G.3 (a)
     self.prior = RF.prior_table(self.cfg.line2)
     self.stats = defaultdict(float)
     self._camd = None
@@ -103,12 +102,6 @@ class RectTracker(Tracker):
         if r is not None:
           r.predict(ego.dt, np.array([ego.dx, ego.dy]), ego.dpsi)
     super().predict(t, ego)
-
-  def _start_ok(self, f, m):
-    """G.3 (a): the fitted rectangle may start only within the association pre-gate of the detection it was fitted from (the plane point m['zv'])."""
-    C = self.cfg
-    zv = np.asarray(m['zv'], float)
-    return float(np.hypot(*(np.asarray(f['s'][:2], float) - zv))) <= max(C.pre_m, C.pre_rel * float(np.hypot(*zv)))
 
   def end_frame(self, dt_frame, t_frame_start):
     super().end_frame(dt_frame, t_frame_start)
@@ -203,11 +196,8 @@ class RectTracker(Tracker):
             except np.linalg.LinAlgError:
               continue
             if np.all(np.isfinite(P6)) and RF.cov_ok(P6, f['s']):      # else keep the point state, retry next detection
-              if self.consistency and not self._start_ok(f, m):
-                self.stats['rect_start_refused'] += 1                  # a rectangle that could not be associated with its own detection is no start
-              else:
-                tr.rect = self._new_rect(f['s'], P6, 0.0)
-                self.stats['line_init'] += 1
+              tr.rect = self._new_rect(f['s'], P6, 0.0)
+              self.stats['line_init'] += 1
           continue
       if r is not None and C.assoc == 'rect':
         kd = self._kp_d2(tr, m)
@@ -281,11 +271,8 @@ class RectTracker(Tracker):
           except np.linalg.LinAlgError:
             continue
           if np.all(np.isfinite(P6)) and RF.cov_ok(P6, f['s']):      # else keep the point state, retry next detection
-            if self.consistency and not self._start_ok(f, m):
-              self.stats['rect_start_refused'] += 1                  # a rectangle that could not be associated with its own detection is no start
-            else:
-              tr.rect = self._new_rect(f['s'], P6, self._v0(f['s'][2]))
-              self.stats['rect_init'] += 1
+            tr.rect = self._new_rect(f['s'], P6, self._v0(f['s'][2]))
+            self.stats['rect_init'] += 1
 
   # ---------------------------------------------------------------- rectangle-space association
   def _dedup_new(self, meas, cam):

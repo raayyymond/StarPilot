@@ -52,7 +52,6 @@ bool Core::init(const pt_config* c, const pt_camera_calib* calib, int n) {
   for (int i = 0; i < MAXC; i++) active[i] = i < n;
   for (int i = 0; i < n; i++) cams[i] = calib[i];
   tracker.init(&cfg.params, &cfg.rect);
-  tracker.consistency = cfg.rect_consistency;
   sync_groups();
   reset();
   return true;
@@ -578,7 +577,7 @@ void Core::build_output(double t, double t_start_local, const pt_measurements* m
     pt_zone_out& Z = O.zones[zi];
     std::memset(&Z, 0, sizeof Z);
     for (int i = 0; i < nouts; i++) {
-      double po = p_overlap(outs[static_cast<size_t>(i)], x0, x1, y0, y1, zc.scale, C.rect_consistency != 0);
+      double po = p_overlap(outs[static_cast<size_t>(i)], x0, x1, y0, y1, zc.scale);
       if (po > 0) {
         {
         const double pe = outs[static_cast<size_t>(i)].p_exist;  // F.1: a non-finite existence counts as certain
