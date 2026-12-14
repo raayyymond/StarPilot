@@ -535,6 +535,7 @@ struct Core {
   bool active[MAXC];       // slot in use; frames of an inactive slot are refused
   pt_camera_calib cams[MAXC];
   int calib_seq = 0, reseat_retired = 0;  // health: kept by reset()
+  long comp_clamped = 0;   // delay compensation: outputs with a clamped lead (output-only: not in the tracker's stats, so no replay rolls it back); cleared by reset()
   RectTracker tracker;
 #ifdef PODTRACK_TEST_API
   bool test_no_gate = false;   // test hook (pt_test_switch): P off

@@ -94,6 +94,7 @@ class PodTracker:
     self.t_start = None
     self.cycle = 0
     self.st = defaultdict(float)
+    self.comp_clamped = 0            # delay compensation: outputs whose lead was clamped (output-only counter, never captured or restored by a replay)
     # ---- per-frame timing state (frame / tick / snapshot; docs/POD_TRACKER_LATENCY_ONE_STATE.md 2)
     self._mode = None                # None until the first call: 'cycle' (step / begin_cycle) or 'timing' (frame); the two are not mixed
     self._cy = None                  # the open cycle of the cycle path: dict(t, t_c0, done, first)
@@ -805,7 +806,7 @@ class PodTracker:
     ref, self._out_ref = self._out_ref, None
     lead, clamped = CP.lead_of(t, ref)
     if clamped:
-      tr.stats['comp_clamped'] += 1
+      self.comp_clamped += 1       # kept OUTSIDE the tracker's stats: a replay restores those, and a counter that goes back is read as a rebuilt core
     if lead > 0.0:
       outs_c, _ = self._records(False)       # at the core's time: the lane state is there too, and `comp` is the difference
       view = CP.predict_view(tr, lead)
@@ -868,6 +869,8 @@ class PodTracker:
     stats = {k: float(v) for k, v in tr.stats.items()}
     for k, v in self.lm.stats.items():
       stats['lane_' + k] = float(v)
+    if self.comp_clamped:
+      stats['comp_clamped'] = float(self.comp_clamped)
     if self.st.get('frames_refused'):
       stats['frames_refused'] = float(self.st['frames_refused'])      # since the last reset; absent while zero
     health = Health(t=t, cycle=self.cycle, n_tracks_alive=len(tr.tracks), n_tracks_published=len(outs), n_frames=n_frames,
