@@ -83,6 +83,7 @@ T_PROC_NS = int(round(comp_module.T_PROC_S * 1e9))     # processing allowance ad
 PHOTON_BUDGET_MS = 100.0                               # owner: photon to the USB packet at the comma
 PHOTON_RING = 200                                      # frames per camera behind photonToRxMs
 PROC_BUDGET_S = 0.020      # core step + loop granularity between a window's close and its first publication (processMsP99 <= 15 ms)
+SNAP_MAX_GAP_NS = 50_000_000   # per-frame path: with frames always waiting the worker still snapshots at least this often
 MAX_BACKLOG = 2            # cycles waiting for the core; more -> the oldest are dropped whole
 PUBLISH_PERIOD_NS = 50_000_000
 SYNC_BOUND_NS = 5_000_000
@@ -291,6 +292,9 @@ class PodTrackDaemon:
     self.done_frames = {}             # key -> (side, cam, mid_ns) of the frames given to the core (their late lane parts are attached)
     self.late_lanes = []              # (key, podLanes body) that arrived after their detections were processed
     self.rx_last_ns = 0               # per-frame path: the newest arrival stamp of a frame the core accepted (the reference time is this + T_PROC)
+    self.snap_dirty = False           # per-frame path: the core moved since the worker's last snapshot
+    self.changed_pending = False      # per-frame path: a verdict changed since the last snapshot (publish_now is raised when its snapshot is stored)
+    self.snap_mono_ns = 0
     # timing (TIMING A.2-A.5): the budget is fixed for the life of the process
     self.budget_ns = latency_budget_ns() if latency_budget_ms is None else \
       latency_budget_ns({LATENCY_BUDGET_ENV: str(latency_budget_ms)})
@@ -854,7 +858,9 @@ class PodTrackDaemon:
     `unknown` (fault) until a later cycle succeeds and the sides have warmed up again.
     Per-frame path: one waiting frame through `core.frame`; with none waiting, the slow path (`core.tick`) and the idle housekeeping."""
     if self.per_frame:
-      return self._process_frame()
+      taken = self._process_frame()
+      self._snapshot_if_due()
+      return taken
     with self.lock:
       if not self.cycles:
         return False
@@ -1007,7 +1013,7 @@ class PodTrackDaemon:
         self.last_proc_ns[pf.side] = pf.mid_ns if prev is None else max(prev, pf.mid_ns)
         k = (pf.side, pf.cam)
         self.last_cam_ns[k] = max(pf.mid_ns, self.last_cam_ns.get(k, 0))
-        self.publish_now = self.publish_now or bool(r.changed)
+        self.changed_pending = self.changed_pending or bool(r.changed)
         self.rx_last_ns = max(self.rx_last_ns, pf.first_ns)
       self._after_core(core)
     return True
@@ -1042,7 +1048,7 @@ class PodTrackDaemon:
     t = getattr(core, "t_prev", None)
     if t is not None:
       self.valid_ns = max(self.valid_ns, int(round(t * 1e9)))
-    self.output = None                        # rebuilt on demand (publication): the snapshot of the core's current state
+    self.snap_dirty = True                    # the worker takes the snapshot of the core's current state (`_snapshot_if_due`); build() never touches the core
     self.counters.cycles = getattr(core, "cycle", 0)
 
   def _idle(self):
@@ -1055,11 +1061,33 @@ class PodTrackDaemon:
         self._fault()
         return
       for _side, _zo, changed in res:
-        self.publish_now = self.publish_now or bool(changed)
+        self.changed_pending = self.changed_pending or bool(changed)
       self._after_core(core)
     if self.now_ns - self.last_gc_ns >= GC_PERIOD_NS and gc.isenabled() is False:
       self.last_gc_ns = self.now_ns
       gc.collect(0)
+
+  def _snapshot_if_due(self):
+    """per-frame path, WORKER THREAD ONLY (the only thread that calls the core, so the core needs no lock of its own): after its frames the worker takes
+    the (compensated) snapshot itself and stores it as the immutable `output` the publishing thread reads.  A burst of waiting frames is covered by
+    one snapshot (at most SNAP_MAX_GAP_NS without one).  A verdict change seen since the last snapshot raises `publish_now` when this snapshot is stored."""
+    with self.lock:
+      if not self.snap_dirty or self.core is None:
+        return
+      now = time.monotonic_ns()
+      if self.frame_q and now - self.snap_mono_ns < SNAP_MAX_GAP_NS:
+        return
+      self.snap_mono_ns = now
+      self.snap_dirty = False
+      try:
+        out = self.per_frame_output()
+      except Exception:
+        self._fault()
+        return
+      self.output = out
+      if self.changed_pending:
+        self.changed_pending = False
+        self.publish_now = True
 
   def per_frame_output(self):
     """the published state of the per-frame core: its snapshot with the newest verdict of each side (None before the first frame)."""
@@ -1141,8 +1169,7 @@ class PodTrackDaemon:
     msg = msg or messaging.new_message("podTracks")
     with self.lock:
       if self.per_frame:
-        self.output = self.per_frame_output()
-        self.publish_now = False
+        self.publish_now = False        # the output is the worker's newest snapshot (it raises publish_now after storing one)
       out = self.output
       reasons = self._update_sides(now_ns)
       # Event.valid: the message itself is trustworthy as a message = the daemon is healthy (worker alive, last cycle not faulted, no
