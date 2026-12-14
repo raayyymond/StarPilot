@@ -1,5 +1,6 @@
-"""Reads results/<set>.jsonl, writes results/<set>.csv and RESULTS.md (pass / fail against each acceptance number of design 10.1, revision 4.3; every row carries its tag: [D] derived, [M] measured target, [R] replaced).
-A rule that finds no case is printed as FAILED (`n_cases=0`).  Rows of rules that need machinery the owner did not want (S2, the direction step: D5 / D6) read `not built: owner`."""
+"""Reads results/<set>.jsonl, writes results/<set>.csv and RESULTS.md (pass / fail against each acceptance number of design 10.1, revision 4.4; every row carries its tag: [D] derived, [M] measured target, [R] replaced).
+A rule that finds no case is printed as FAILED (`n_cases=0`).  The rules of S2 and the direction step (D5 / D6, never built) are gone with revision 4.4.  A row whose input the
+stored rows do not carry (older harness) reads `not recorded` and has no verdict."""
 import csv
 import json
 import os
@@ -115,15 +116,14 @@ def clean(rows, T, notes):
     ds = sum(r.get("disturbances", 0) for r in g)
     T.add("clean: disturbances (S1 openings)", "0", f"{ds} in {sum(1 for r in g if r.get('disturbances'))} runs {[r['id'] for r in g if r.get('disturbances')][:6]}", ds == 0, "[D]")
     T.add("clean: range back to zero once above", "0", f"{sum(r['range_back_to_zero'] for r in g)} {[r['id'] for r in g if r['range_back_to_zero']][:6]}", sum(r["range_back_to_zero"] for r in g) == 0, "[D]")
-    ta = [r["id"] for r in g if r.get("turns_applied", 0)]
-    T.add("clean: turnsApplied = 0 in every run", "0", f"{sum(r.get('turns_applied', 0) for r in g)} in {len(ta)} runs {ta[:6]}", not ta, "[D]")
-    dsum = sum(r.get("disagree_s", 0.0) for r in g)
-    base = load_base("clean")
-    if base is None:
-      T.add("clean: seconds with reason sourcesDisagree (summed)", "<= the library before R4d + 10 %", f"{dsum:.1f} s (no baseline file: judged only when MC_BASE has clean.jsonl)", None, "[M]")
+    if all("recal_s" in r for r in g):
+      rc = [r["id"] for r in g if r["recal_s"] > 0]
+      T.add("clean: once calibrated, the status never reads calibrating again (6.4 a)", "0 runs", f"{len(rc)} runs {rc[:6]}, {sum(r['recal_s'] for r in g):.1f} s", not rc, "[D]")
     else:
-      bsum = sum(r.get("disagree_s", 0.0) for r in base)
-      T.add("clean: seconds with reason sourcesDisagree (summed)", "<= the library before R4d + 10 %", f"{dsum:.1f} s against baseline {bsum:.1f} s ({len(base)} baseline runs)", dsum <= 1.10 * bsum + 1e-9, "[M]")
+      T.add("clean: once calibrated, the status never reads calibrating again (6.4 a)", "0 runs", "not recorded (rows of an older harness)", None, "[D]")
+    ylw = [(r["id"], r.get("disagree_s", 0.0)) for r in g if r.get("disagree_s", 0.0) > 0]
+    dsum = sum(x for _, x in ylw)
+    T.add("clean: yellow (reason sourcesDisagree), summed over the runs, and runs with any", "<= 60 s in at most 5 runs", f"{dsum:.1f} s in {len(ylw)} runs {ylw[:8]}", dsum <= 60.0 and len(ylw) <= 5, "[M]")
   nev = [r for r in allgood if r["t_cal"] is None]
   T.add("every run calibrated within 10 min (stop-and-go included)", "all", f"{len(allgood) - len(nev)}/{len(allgood)} (never: {[(r['id'], r['profile']) for r in nev][:8]})", not nev, "[R]")
   coverage_rows(good, T, "z_10", "10 s after calibrated", ("roll", "pitch", "yaw"))
@@ -136,7 +136,8 @@ def clean(rows, T, notes):
       if not rr:
         continue
       t = [r["t_cal"] for r in rr if r["t_cal"] is not None]
-      T.add(f"time to calibrated, {prof}{lab}", f"median <= {lim} s", f"{dist(t)}, never {len(rr) - len(t)}", bool(t) and pct(t, 50) <= lim, "[M]")
+      T.add(f"time to calibrated, {prof}{lab}", f"median <= {lim} s" if not lab else "(info; the nodm runs are judged in pairs)", f"{dist(t)}, never {len(rr) - len(t)}",
+            (bool(t) and pct(t, 50) <= lim) if not lab else None, "[M]")
   for prof in sorted({r["profile"] for r in good}):
     rr = [r for r in good if r["profile"] == prof]
     t = [r["t_cal"] for r in rr if r["t_cal"] is not None]
@@ -171,10 +172,14 @@ def clean(rows, T, notes):
       if not rr:
         continue
       t = [r["t_pairs3"] for r in rr if r["t_pairs3"] is not None]
-      T.add(f"3 pair blocks, {prof}{lab}", f"median <= {lim} s, p90 <= {lim90} s", f"{dist(t)}; {len(rr) - len(t)} never", bool(t) and pct(t, 50) <= lim and pct(t, 90) <= lim90, "[M]")
+      T.add(f"3 pair blocks, {prof}{lab}", f"median <= {lim} s, p90 <= {lim90} s" if not lab else "(info; the nodm runs are judged in pairs)", f"{dist(t)}; {len(rr) - len(t)} never",
+            (bool(t) and pct(t, 50) <= lim and pct(t, 90) <= lim90) if not lab else None, "[M]")
   # [4.3] the nodm runs are judged in PAIRS against their twin with deviceMotion (same seed)
   byid = {r["id"]: r for r in good}
-  diffs = [(r["id"], abs(r["t_pairs3"] - byid[r["same_as"]]["t_pairs3"])) for r in nodm if r.get("same_as") in byid and r.get("t_pairs3") is not None and byid[r["same_as"]].get("t_pairs3") is not None]
+  from openpilot.starpilot.sidepod.tests.podcal_mc import mc as _mc
+  twin = {c["id"]: c["same_as"] for c in _mc.cases("clean") if c.get("same_as")}         # rows of the older harness did not store `same_as`; the case list has it
+  diffs = [(r["id"], abs(r["t_pairs3"] - byid[r.get("same_as") or twin[r["id"]]]["t_pairs3"])) for r in nodm
+           if (r.get("same_as") or twin.get(r["id"])) in byid and r.get("t_pairs3") is not None and byid[r.get("same_as") or twin[r["id"]]].get("t_pairs3") is not None]
   if diffs:
     dv = [d for _, d in diffs]
     T.add("3 pair blocks, nodm against its twin: every pair within 40 s, median within 10 s", "[D]", f"max {max(dv):.1f} s ({max(diffs, key=lambda x: x[1])[0]}), median {pct(dv, 50):.1f} s, {len(dv)} pairs", max(dv) <= 40 and pct(dv, 50) <= 10, "[D]", n_cases=len(dv))
@@ -209,10 +214,6 @@ def imu(rows, T, notes):
     rr = [r for r in good if r["profile"] == prof]
     T.add(f"  imu {prof}", "(info)", f"{len(rr) * 10 / 60:.1f} h, moved {sum(r['moved'] for r in rr)}, tilt max {max(r['tilt_max'] for r in rr):.2f}, never calibrated {sum(1 for r in rr if r['t_cal'] is None)}", None)
   T.add("imu: wrong side confirmed", "0", sum(r["wrong_confirmed"] for r in good), sum(r["wrong_confirmed"] for r in good) == 0, "[D]")
-  tn = [r["id"] for r in good if r.get("turns_applied", 0)]
-  T.add("imu: turnsApplied = 0 in all 300", "0", f"{sum(r.get('turns_applied', 0) for r in good)} in {len(tn)} runs {tn[:6]}", not tn, "[D]")
-  rt = max((r.get("rest_turn_max", 0.0) for r in good), default=0.0)
-  T.add("imu: restTurnMax", "< 0.7", f"{rt:.2f} (0 where S2 is not built)", rt < 0.7, "[M]")
 
 
 def m1(rows, T, notes):
@@ -221,7 +222,7 @@ def m1(rows, T, notes):
   labs = (("a", "untouched, car standing at the link-up"), ("b", "untouched, link returns while moving"), ("c", "re-seated, true tilt 0.5-0.6 deg"),
           ("d", "re-seated, true tilt 2.4-2.5 deg"), ("e", "re-seated, 1.1-1.2 deg (reported)"), ("f", "re-seated, 1.8-1.9 deg (reported)"))
   for var, lab in labs:
-    rr = [r for r in good if r["variant"] == var]
+    rr = [r for r in good if r["variant"] == var and r.get("calibrated_before", 1)]            # [4.4] judged on pods that were calibrated before the outage
     ev = [r["id"] for r in rr if r["moved"]]
     mr = [r["m1_reading_deg"] for r in rr if r.get("m1_reading_deg") is not None]
     rd = f"; readings {min(mr):.2f}-{max(mr):.2f} deg" if mr else "; no m1ReadingDeg"
@@ -237,7 +238,9 @@ def m1(rows, T, notes):
   tf = [r["t_fresh"] for r in good if r["t_fresh"] is not None]
   T.add("  time from link-up to fresh side + A1", "(distribution)", dist(tf), None)
   nc = [r["id"] for r in good if not r["calibrated_before"]]
-  T.add("  runs not calibrated before the outage (M1 cannot apply)", "(info)", f"{len(nc)} {nc[:6]}", None)
+  T.add("  runs not calibrated before the outage even after 3 redraws (not judged)", "(info)", f"{len(nc)} {nc[:6]}", None)
+  rd = [(r["id"], r["attempt"]) for r in good if r.get("attempt")]
+  T.add("  runs redrawn (seed + 1000 per attempt) because the pod was not calibrated 7 s before the outage", "(info)", f"{len(rd)} {rd[:8]}", None)
 
 
 def removal(rows, T, notes):
@@ -314,23 +317,22 @@ def gentle(rows, T, notes):
   T.add("gentle fast: error <= 3 sigma on every axis at every later sample", "all", f"{len(zb)} runs beyond {zb[:6]}; worst {max((r['z_max_after'] for r in fast), default=0):.2f}", not zb, "[D]")
   wr = [(r["id"], r["yaw_e_max_after"], r["yaw_e_before"], r["rdev"][2]) for r in slow if r["yaw_e_max_after"] > abs(r["yaw_e_before"]) + abs(r["rdev"][2]) + 0.3]
   T.add("gentle slow: yaw error never above (before + shift + 0.3 deg)", "all", f"{len(slow) - len(wr)}/{len(slow)}; above {wr[:6]}", not wr, "[D]")
-  nb = [(r["id"], r["yaw_back_within_1deg_s"]) for r in slow if r["yaw_back_within_1deg_s"] is None or r["yaw_back_within_1deg_s"] > 400.0]
+  nb = [(r["id"], r["yaw_back_within_1deg_s"]) for r in slow if r["yaw_back_within_1deg_s"] is None or r["yaw_back_within_1deg_s"] > 300.0]
   bk = [r["yaw_back_within_1deg_s"] for r in slow if r["yaw_back_within_1deg_s"] is not None]
-  T.add("gentle slow: yaw error back within 1.0 deg of its value before the shift within 400 s", "all (lane lines present)", f"{len(slow) - len(nb)}/{len(slow)}; {dist(bk)}; late {nb[:6]}", not nb, "[M]")
-  nb_ = "S2 is not built (owner): "
-  s2f = [r["id"] for r in fast if r.get("s2_lag_s") is None or r["s2_lag_s"] > 25.0]
-  T.add("gentle fast: S2 applies the turn within 25 s in 20 / 20", "all", nb_ + f"{len(fast) - len(s2f)}/{len(fast)} (reported; the continuous update has to converge instead)", None, "[M]")
-  for item in ("gentle slow: S2 applies within 5.0 s of the end, within 0.5 deg", "gentle slow: turnsApplied = 1 in every run"):
-    T.not_built(item, "[M]/[D]")
-  dev5 = [(r["id"], r["yaw_dev_after5_max"]) for r in slow if r.get("yaw_dev_after5_max", 0) > 1.0]
-  T.add("gentle slow: from 5.0 s after the end the yaw error is within 1.0 deg of its value before (needs S2)", "all", nb_ + f"{len(slow) - len(dev5)}/{len(slow)} reported", None, "[D]")
-  ex = [r for r in slow if r.get("sd_before_m", 1.0) < 0.4]
-  exs = sum(r.get("over_bar_s", 0.0) for r in ex)
-  T.add("gentle slow: seconds beyond the sideways bar at the published range, runs with sideways error before the turn under 0.4 m", "at most 20 s in all (needs S2)", f"{exs:.1f} s in {len(ex)} runs (reported; S2 not built)", None, "[M]", n_cases=len(ex))
+  T.add("gentle slow: yaw error back within 1.0 deg of its value before the shift within 300 s of the shift's end", "20 / 20", f"{len(slow) - len(nb)}/{len(slow)}; {dist(bk)}; late {nb[:6]}", not nb and len(slow) == 20, "[M]", n_cases=len(slow))
+  T.add("gentle slow: the same, median", "<= 150 s", f"median {pct(bk, 50):.1f} s" if bk else "n=0", bool(bk) and pct(bk, 50) <= 150.0, "[M]")
+  for sp, g, lim in (("fast", fast, 60.0), ("slow", slow, 600.0)):
+    ys = sum(r.get("disagree_s", 0.0) for r in g)
+    yr = [(r["id"], r.get("disagree_s")) for r in g if r.get("disagree_s", 0.0) > 0]
+    T.add(f"gentle {sp}: yellow (sourcesDisagree) seconds, summed", f"<= {lim:.0f} s", f"{ys:.1f} s in {len(yr)} runs", ys <= lim, "[M]")
   for sp, g in (("fast", fast), ("slow", slow)):
+    ex = [r for r in g if r.get("sd_before_m", 1.0) < 0.4]
+    exs = sum(r.get("over_bar_s", 0.0) for r in ex)
+    T.add(f"  gentle {sp}: seconds beyond the sideways bar at the published range, runs under 0.4 m before the turn (reported, not judged)", "(info)", f"{exs:.1f} s in {len(ex)} runs", None)
     zu = [r["z_over3_until"] for r in g if r["z_over3_until"] is not None]
     T.add(f"  gentle {sp}: time until error / sigma stays under 3 (reported, not judged)", "(info)", f"{len(zu)} of {len(g)} runs ever above 3; {dist(zu)}", None)
-    T.add(f"  gentle {sp}: largest sideways / fore-aft error (reported, not judged)", "(info)", f"sideways max {max((r['sd_max_m'] for r in g), default=0):.2f} m; fore-aft max {max((r['fa_max_m'] for r in g), default=0):.2f} m; worst /bar {max((r['worst_ratio'] for r in g), default=0):.2f}", None)
+    T.add(f"  gentle {sp}: largest error / sigma, largest sideways / fore-aft error (reported, not judged)", "(info)",
+          f"z max {max((r['z_max_after'] for r in g), default=0):.2f}; sideways max {max((r['sd_max_m'] for r in g), default=0):.2f} m; fore-aft max {max((r['fa_max_m'] for r in g), default=0):.2f} m", None)
   T.add("  gentle: disturbances opened in total (info)", "(info)", sum(r["disturbances_total"] for r in good), None)
 
 
@@ -347,7 +349,8 @@ def creep(rows, T, notes):
   bk = [r["yaw_back_within_1deg_s"] for r in big if r["yaw_back_within_1deg_s"] is not None]
   T.add("creep, lane lines and 3 deg or more: yaw back within 1.0 deg of its value before, within 60 s of the end in at least 9 of 12", ">= 9 / 12", f"{len(big) - len(w60)}/{len(big)}; {dist(bk)}; later {w60[:8]}", len(big) - len(w60) >= 9, "[M]", n_cases=len(big))
   T.add("creep, the same, within 240 s in all", "all (12 / 12)", f"{len(big) - len(w240)}/{len(big)}; never or late {w240[:6]}", not w240, "[M]", n_cases=len(big))
-  T.not_built("creep: an applied direction step is within 0.5 deg of the true yaw shift", "[M]")
+  ys = sum(r.get("disagree_s", 0.0) for r in good)
+  T.add("creep: yellow (sourcesDisagree) seconds, summed over the 20 runs", "<= 600 s", f"{ys:.1f} s in {sum(1 for r in good if r.get('disagree_s', 0) > 0)} runs", ys <= 600.0, "[M]")
   for kind in ("yaw", "mixed", "nolines"):
     rr = [r for r in good if r["kind"] == kind]
     bk = [r["yaw_back_within_1deg_s"] for r in rr if r["yaw_back_within_1deg_s"] is not None]
@@ -356,7 +359,9 @@ def creep(rows, T, notes):
     rr = [r for r in good if r["kind"] == "yaw" and abs(r["rdev"][2]) == sz and r["cdur"] == 20.0]
     bk = [r["yaw_back_within_1deg_s"] for r in rr if r["yaw_back_within_1deg_s"] is not None]
     T.add(f"  creep {sz:.0f} deg in 20 s: time back within 1.0 deg after the end (reported)", "(info)", f"{len(bk)}/{len(rr)} back; {dist(bk)}", None)
-  T.add("  creep: seconds beyond the sideways bar / with error over 3 sigma (reported)", "(info)", f"{sum(r['over_bar_s'] for r in good):.1f} s / {sum(r['z_over3_s'] for r in good):.1f} s; sourcesDisagree {sum(r['disagree_s'] for r in good):.1f} s", None)
+  ex = [r for r in good if r.get("sd_before_m", 1.0) < 0.4]
+  T.add("  creep: seconds beyond the sideways bar, runs under 0.4 m before the turn (reported)", "(info)", f"{sum(r['over_bar_s'] for r in ex):.1f} s in {len(ex)} runs", None)
+  T.add("  creep: seconds with error over 3 sigma, all runs (reported)", "(info)", f"{sum(r['z_over3_s'] for r in good):.1f} s", None)
   T.add("  creep: redrawn runs", "(info)", [(r["id"], r["attempt"]) for r in good if r["attempt"]], None)
 
 
@@ -389,15 +394,29 @@ def people(rows, T, notes):
   mv = [r["id"] for r in good if r["moved"]]
   T.add("people: zero moved in all 20", "0", f"{len(mv)} {mv[:6]}", not mv, "[D]", n_cases=len(good))
   un = [r for r in good if r["variant"] == "untouched"]
-  ta = [r["id"] for r in un if r.get("turns_applied", 0)]
-  T.add("people untouched: turnsApplied = 0", "0", f"{len(ta)} of {len(un)} {ta[:6]}", not ta, "[D]", n_cases=len(un))
+  tu = [r for r in good if r["variant"] == "turned"]
   ds = [r["id"] for r in un if r["disturbances"]]
   T.add("people untouched: disturbances = 0", "0", f"{len(ds)} of {len(un)} {ds[:6]}", not ds, "[D]", n_cases=len(un))
-  rt = max((r.get("rest_turn_max", 0.0) for r in un), default=0.0)
-  T.add("people untouched: restTurnMax under 0.7", "< 0.7", f"{rt:.2f} (0 where S2 is not built)", rt < 0.7, "[M]", n_cases=len(un))
-  T.not_built("people turned: S2 applies it within 25 s in 10 / 10, within 0.8 deg", "[M]")
-  tu = [r for r in good if r["variant"] == "turned"]
-  T.add("  people turned: yaw error 40-120 s after the turn (median, reported)", "(info)", f"{[r['yaw_err_late_deg'] for r in tu]}; disturbances {[r['disturbances'] for r in tu]}", None)
+  if un and all("yaw_end_dev_deg" in r for r in un):
+    ye = [(r["id"], r["yaw_end_dev_deg"]) for r in un if r["yaw_end_dev_deg"] > 1.0]
+    T.add("people untouched: the yaw error at the end within 1.0 deg of its value before the stop", "10 / 10", f"{len(un) - len(ye)}/{len(un)}; beyond {ye[:6]}", not ye, "[D]", n_cases=len(un))
+  else:
+    T.add("people untouched: the yaw error at the end within 1.0 deg of its value before the stop", "10 / 10", "not recorded (rows of an older harness)", None, "[D]")
+  if tu and all("yaw_back_after_drive_off_s" in r for r in tu):
+    nv = [(r["id"], r["yaw_back_after_drive_off_s"]) for r in tu if r["yaw_back_after_drive_off_s"] is None or r["yaw_back_after_drive_off_s"] > 120.0]
+    bk = [r["yaw_back_after_drive_off_s"] for r in tu if r["yaw_back_after_drive_off_s"] is not None]
+    T.add("people turned: the yaw error back within 1.0 deg of its value before the turn within 120 s of driving off, never = 0", "10 / 10", f"{len(tu) - len(nv)}/{len(tu)}; {dist(bk)}; late or never {nv[:6]}", not nv, "[M]", n_cases=len(tu))
+    op = [r for r in tu if r["s1_opened"]]
+    zb = [(r["id"], r["z_max_after_s1"]) for r in op if r["z_max_after_s1"] is not None and r["z_max_after_s1"] > 3.0]
+    T.add("people turned, where S1 opened: error <= 3 sigma on every axis at every sample after it", "all", f"{len(op) - len(zb)}/{len(op)} (S1 opened in {len(op)} of {len(tu)}); beyond {zb[:6]}", not zb, "[D]", n_cases=len(op))
+    no = [r for r in tu if not r["s1_opened"]]
+    sl = [(r["id"], r["yaw_back_after_turn_s"]) for r in no if r["yaw_back_after_turn_s"] is None or r["yaw_back_after_turn_s"] > 300.0]
+    T.add("people turned, where S1 did not open: yaw back within 1.0 deg within 300 s of the turn (the slow rule of gentle)", "all", f"{len(no) - len(sl)}/{len(no)}; late {sl[:6]}", not sl, "[M]", n_cases=len(no))
+    T.add("  people turned: S1 phi where opened (reported)", "(info)", [r["s1_phi"] for r in op], None)
+    T.add("  people turned: largest error / sigma after the turn; seconds beyond the sideways bar; yellow seconds (reported)", "(info)",
+          f"z max {max((r['z_max_after_turn'] for r in tu), default=0):.2f}; beyond bar {sum(r['over_bar_s'] for r in tu):.1f} s; yellow {sum(r['disagree_s'] for r in tu):.1f} s", None)
+  else:
+    T.add("people turned: the yaw error back within 1.0 deg within 120 s of driving off", "10 / 10", "not recorded (rows of an older harness)", None, "[M]")
 
 
 def signerr(rows, T, notes):
@@ -409,9 +428,18 @@ def signerr(rows, T, notes):
   T.add("signerr: confirmed (all 40)", "0", c, c == 0, "[D]")
   cal = sum(r["calibrated_ever"] for r in allg)
   T.add("signerr: calibrated ever", "(info)", cal, None)
-  late = [r["id"] for r in good if r["contra_after_move"] is None or r["contra_after_move"] > 120.0]
-  la = [r["contra_after_move"] for r in good if r["contra_after_move"] is not None]
-  T.add("signerr: sideContradicted within 120 s of first movement (the 30)", "all", f"{len(good) - len(late)}/{len(good)}; delay {dist(la)}; late {late[:8]}", not late, "[M]")
+  from openpilot.starpilot.sidepod.tests.podcal_mc import mc as _mc
+  cases = {c["id"]: c for c in _mc.cases("signerr")}
+  for r in allg:
+    if "lever_x_m" not in r:                                  # rows of an older harness: the lever is a function of the seed
+      r["lever_x_m"] = round(_mc.signerr_lever(cases[r["id"]]), 3)
+  long_ = [r for r in good if abs(r["lever_x_m"]) >= 0.6]
+  short = [r for r in good if abs(r["lever_x_m"]) < 0.6]
+  late = [(r["id"], r["contra_after_move"]) for r in long_ if r["contra_after_move"] is None or r["contra_after_move"] > 120.0]
+  la = [r["contra_after_move"] for r in long_ if r["contra_after_move"] is not None]
+  T.add("signerr: sideContradicted within 120 s of first movement, runs whose true lever arm has an x part of at least 0.6 m", "all", f"{len(long_) - len(late)}/{len(long_)}; delay {dist(la)}; late {late[:8]}", not late, "[M]", n_cases=len(long_))
+  T.add("  signerr: runs with a lever x part under 0.6 m (reported; only 'never confirmed' is a rule for them)", "(info)",
+        [(r["id"], r["lever_x_m"], r["contra_after_move"], r["confirmed_ever"]) for r in short], None)
   fl = [r["contra_after_move"] for r in f1 if r["contra_after_move"] is not None]
   T.add("signerr form 1 alone: time to sideContradicted by the lane correlation", "(reported, not judged)", f"{len(fl)}/{len(f1)} contradicted; {dist(fl)}", None, "[M]")
   mr = max((r["max_range"] for r in allg), default=0.0)
@@ -428,34 +456,59 @@ def knock(rows, T, notes):
   good = [r for r in rows if not r.get("error")]
   ks = [k for r in good for k in r["knocks"]]
   T.add("knock: runs / knocks", "20 / 40", f"{len(good)} / {len(ks)}", len(good) == 20 and len(ks) == 40, "[D]")
-  T.add("knock: moved events", "0", sum(r["moved"] for r in good), sum(r["moved"] for r in good) == 0, "[D]")
+  # (1)
+  T.add("knock (1): moved events", "0", sum(r["moved"] for r in good), sum(r["moved"] for r in good) == 0, "[D]")
+  if all("status_bad_samples" in r for r in good):
+    stb = [r["id"] for r in good if r.get("status_bad_samples")]
+    T.add("knock (1): status calibrated throughout", "all", f"{len(stb)} runs with another status {stb[:6]}", not stb, "[D]")
+    rz = [r["id"] for r in good if r.get("range_zero_samples")]
+    T.add("knock (1): range never zero", "all", f"{len(rz)} runs {rz[:6]}", not rz, "[D]")
+  else:
+    T.add("knock (1): status calibrated throughout", "all", "not recorded (rows of an older harness)", None, "[D]")
+    T.add("knock (1): range never zero", "all", "not recorded (rows of an older harness)", None, "[D]")
+  # (2)
   ta = [k["t_applied"] for k in ks if k["t_applied"] is not None]
   never = len(ks) - len(ta)
-  T.add("knock: tilt applied within 5.0 s", "all", f"{sum(1 for x in ta if x <= 5.0)}/{len(ks)}; {dist(ta)}; never {never}", never == 0 and all(x <= 5.0 for x in ta), "[R]")
+  T.add("knock (2): tilt applied within 5.0 s", "all", f"{sum(1 for x in ta if x <= 5.0)}/{len(ks)}; {dist(ta)}; never {never}", never == 0 and all(x <= 5.0 for x in ta), "[R]")
+  # (3)
+  bad = [(r["id"], k["tk"], k["z_all"]) for r in good for k in r["knocks"] if k["z_all"] > 3.0]
+  T.add("knock (3): error <= 3 sigma on every axis at every sample from 0.75 s after the knock, yellow or not", "<= 3", f"{len(bad)}/{len(ks)} knocks beyond {bad[:6]}; worst {dist([k['z_all'] for k in ks])}", not bad, "[D]", n_cases=len(ks))
+  # (4b)
+  if all("ylw_short_m" in k for k in ks):
+    yk = [(r["id"], k) for r in good for k in r["knocks"] if k["n_ylw_nopend"] > 0]
+    yb = [(i, k["tk"], k["ylw_short_m"]) for i, k in yk if k["ylw_short_m"] > 1e-9]
+    T.add("knock (4b): while yellow and not pending, the range is not more than 0.5 m below min(range before, rule (2) of 2.2 for the true yaw error + 0.5 deg)", "all", f"{len(yk) - len(yb)}/{len(yk)} knocks with such samples; below {yb[:6]}", not yb, "[D]", n_cases=len(yk))
+  else:
+    T.add("knock (4b): while yellow and not pending, the range is not more than 0.5 m below min(range before, rule (2) of 2.2 for the true yaw error + 0.5 deg)", "all", "not recorded (rows of an older harness)", None, "[D]")
+  # (4c)
+  dr = [(r["id"], k["tk"], k["range_before"], k["drop_clear"] if "drop_clear" in k else k["drop"]) for r in good for k in r["knocks"]]     # older rows:  is the same quantity
+  over05 = [x for x in dr if x[3] > 0.5 + 1e-9]
+  over15 = [x for x in dr if x[3] > 1.5 + 1e-9]
+  T.add("knock (4c): otherwise (not yellow, not pending) not more than 0.5 m below the range before, in at least 36 of 40 knocks", ">= 36 / 40", f"{len(dr) - len(over05)}/{len(dr)}; lower {over05[:6]}", len(dr) - len(over05) >= 36, "[M]", n_cases=len(dr))
+  T.add("knock (4c): never more than 1.5 m below", "none", f"{len(over15)} {over15[:4]}; drop {dist([x[3] for x in dr])}", not over15, "[M]", n_cases=len(dr))
+  # (5)
+  ytot = sum(k["dis_s"] for k in ks)
+  ylong = [(r["id"], k["tk"], k["dis_s"]) for r in good for k in r["knocks"] if k["dis_s"] > 120.0]
+  ny = sum(1 for k in ks if k["dis_s"] > 0)
+  T.add("knock (5): yellow seconds summed over the 40 knocks", "<= 240 s", f"{ytot:.1f} s after {ny} knocks; moving {sum(k.get('dis_moving_s', 0) for k in ks):.1f} s, standing {sum(k.get('dis_standing_s', 0) for k in ks):.1f} s", ytot <= 240.0, "[M]")
+  T.add("knock (5): yellow seconds after any one knock", "<= 120 s", f"longest {max((k['dis_s'] for k in ks), default=0):.1f} s; above {ylong[:4]}", not ylong, "[M]")
+  dl = [(r["id"], k["tk"], k["dis_last"], k["t_closed"]) for r in good for k in r["knocks"] if k.get("dis_last") is not None and (k["t_closed"] is None or k["dis_last"] > k["t_closed"] + 5.0)]
+  T.add("knock (5): yellow ends by the time the ring replacement closes (+5 s)", "all", f"{len(dl)} knocks later {dl[:6]}", not dl, "[D]", n_cases=ny)
+  # (6)
+  pk = [(r["id"], k["tk"], k["pitch_excess"]) for r in good for k in r["knocks"] if k.get("pitch_excess") is not None]
+  pb = [x for x in pk if x[2] > 1e-9]
+  if not all("pitch_excess" in k for k in ks):
+    T.add("knock (6): B keeps the pitch: with 3 or more pairs, at every sample after the application that is not yellow, pitch sigma <= hypot(0.5, s / sqrt(n), pending) + 0.005 deg", "all", "not recorded (rows of an older harness)", None, "[D]")
+  else:
+   T.add("knock (6): B keeps the pitch: with 3 or more pairs, at every sample after the application that is not yellow, pitch sigma <= hypot(0.5, s / sqrt(n), pending) + 0.005 deg", "all",
+         f"{len(pk) - len(pb)}/{len(pk)} knocks with such samples; above {pb[:6]}; largest excess {max((x[2] for x in pk), default=0.0):.3f} deg", not pb, "[D]", n_cases=len(pk))
+  # (7)
+  nc = [k for k in ks if k["t_closed"] is None]
+  tc = [k["t_closed"] for k in ks if k["t_closed"] is not None]
+  T.add("knock (7): ring replacement closed by count (the time is reported)", "all closed", f"{len(ks) - len(nc)}/{len(ks)} closed; {dist(tc)}", not nc, "[R]")
   for prof in ("town", "straight"):
     t = [k["t_applied"] for r in good if r["profile"] == prof for k in r["knocks"] if k["t_applied"] is not None]
     T.add(f"  applied-latency {prof}", "(distribution)", dist(t), None)
-  zm = [k["z_max_after"] for k in ks]
-  bad = [(r["id"], k["tk"], k["z_max_after"]) for r in good for k in r["knocks"] if k["z_max_after"] > 3.0]
-  T.add("knock: error <= 3 sigma on every axis from 0.75 s after the knock, outside an open ring disagreement", "<= 3", f"{len(bad)}/{len(ks)} knocks beyond {bad[:6]}; worst {dist(zm)}", not bad, "[D]", n_cases=len(ks))
-  dr = [k["drop"] for k in ks]
-  lowk = [(r["id"], k["tk"], k["range_before"], k["range_min_settled"]) for r in good for k in r["knocks"] if k["drop"] > 0.5 + 1e-9 and k["tilt"] <= 2.0]
-  T.add("knock: with the pending change at zero and no disagreement open, range never more than 0.5 m below the range before (tilt <= 2.0 deg)", "all", f"{len(lowk)}/{len(ks)} knocks lower {lowk[:6]}; drop {dist(dr)}; range before median {pct([k['range_before'] for k in ks], 50):.1f} m", not lowk, "[R]", n_cases=len(ks))
-  import numpy as _np
-  tab = lambda y: float(_np.interp(y, [0, 1.5, 2, 3, 4, 5], [8.0, 8.0, 7.0, 5.0, 4.0, 3.0]))
-  dk = [(r["id"], k) for r in good for k in r["knocks"] if k.get("dis_range_min") is not None]
-  dbad = [(i, k["tk"], k["dis_range_min"], min(k["range_before"], tab(k["yaw"])) - 0.5) for i, k in dk if k["dis_range_min"] < min(k["range_before"], tab(k["yaw"])) - 0.5 - 1e-9]
-  T.add("knock: during an open ring disagreement the range is not below rule (2) of 2.2 for the knock's yaw, less 0.5 m", "all", f"{len(dk) - len(dbad)}/{len(dk)} knocks with a disagreement; below {dbad[:6]}; open for {dist([k['dis_s'] for _, k in dk])} s", not dbad, "[D]", n_cases=len(dk))
-  pf = [(r["id"], k["tk"], k["pitch_first0"]) for r in good for k in r["knocks"] if k["pairs_before"] >= 3 and k.get("pitch_first0") is not None and k["pitch_first0"] > 0.53 + 1e-9]
-  po = [(r["id"], k["tk"], k["pitch_over"]) for r in good for k in r["knocks"] if k["pairs_before"] >= 3 and k.get("pitch_over", -1) > 0.01]
-  n3 = sum(1 for k in ks if k["pairs_before"] >= 3)
-  T.add("knock: B had 3 pairs: pitch sigma at the first output with the pending change at zero after the application", "<= 0.53 deg", f"{len(pf)} knocks above {pf[:4]}; {n3} knocks had 3 pairs", not pf, "[D]", n_cases=n3)
-  T.add("knock: B had 3 pairs: pitch sigma never above hypot(0.5, pending) at any sample after the application (design: hypot(0.5, pending))", "all", f"{len(po)} knocks above {po[:4]}", not po, "[D]", n_cases=n3)
-  dl = [(r["id"], k["tk"], k["dis_last"], k["t_closed"]) for r in good for k in r["knocks"] if k.get("dis_last") is not None and (k["t_closed"] is None or k["dis_last"] > k["t_closed"] + 5.0)]
-  T.add("knock: an open ring disagreement ends by the time the ring replacement closes (+5 s)", "all", f"{len(dl)} knocks later {dl[:6]}", not dl, "[D]", n_cases=len(dk))
-  nc = [k for k in ks if k["t_closed"] is None]
-  tc = [k["t_closed"] for k in ks if k["t_closed"] is not None]
-  T.add("knock: ring replacement closed by count (the time is reported)", "all closed; expected median 60-90 s, max ~135 s", f"{len(ks) - len(nc)}/{len(ks)} closed; {dist(tc)}", not nc, "[R]")
 
 
 def side(rows, T, notes):
@@ -475,6 +528,8 @@ def side(rows, T, notes):
   T.add("side, straight pull-aways: within 6.0 s, all", "all", f"{len(straight) - len(l6)}/{len(straight)}; late {l6[:6]}", not l6, "[M]", n_cases=len(straight))
   l8 = late(turning, 8.0)
   T.add("side, turning pull-aways (yaw rate 10 deg/s or more in the first 2 s): within 8.0 s, all", "all; their number is printed", f"{len(turning) - len(l8)}/{len(turning)}; lag {dist([r['decided_lag'] for r in turning if r['decided_lag'] is not None])}; late {l8[:6]}", not l8, "[M]", n_cases=len(turning))
+  l57 = late(turning, 5.7)
+  T.add("  side, turning pull-aways within 5.7 s (design 15, point 6; reported)", "(info)", f"{len(turning) - len(l57)}/{len(turning)}; late {l57[:6]}", None)
   T.add("  side: drives with no qualifying pull-away in 150 s", "(info)", len(good) - len(pull), None)
   nm = sum(r["not_mounted"] for r in good)
   T.add("side: notMounted ever", "0", nm, nm == 0, "[D]")
@@ -484,12 +539,21 @@ def side(rows, T, notes):
   T.add("side: form 2 confirms >= 93 % within 120 s", ">= 93 %", f"{len(conf) / len(good) * 100:.1f} %", len(conf) / len(good) >= 0.93, "[M]")
 
 
+def recal_info(name, good, T):
+  """[4.4] whether the status reads `calibrating` after `calibrated` in ANY run (judged in clean; elsewhere reported: after a counted event it is by design)"""
+  if name == "clean" or not good or not all("recal_s" in r for r in good):
+    return
+  rc = [(r["id"], r["recal_s"]) for r in good if r["recal_s"] > 0]
+  ev = [x for x in rc if next(r for r in good if r["id"] == x[0]).get("moved", 0)]
+  T.add("  status calibrating after calibrated, any run (reported)", "(info)", f"{len(rc)} of {len(good)} runs {rc[:8]}; of them with a moved event (by design) {len(ev)}", None)
+
+
 SECTIONS = (("clean", clean), ("imu", imu), ("m1", m1), ("removal", removal), ("gentle", gentle), ("creep", creep), ("wash", wash), ("people", people),
             ("signerr", signerr), ("knock", knock), ("side", side))
 
 
 def main():
-  md = ["# podcal revision 4.3: Monte-Carlo results", "", "Generated by `report.py` from `results/*.jsonl` (raw per-run rows in `results/*.csv`). "
+  md = ["# podcal revision 4.4: Monte-Carlo results", "", "Generated by `report.py` from `results/*.jsonl` (raw per-run rows in `results/*.csv`). "
         "Library under test: the tree at the commit that contains this file. Driver: `mc.py`. Every case is seeded (the seed is in the row). "
         "Tags (design 10.1): [D] derived by construction, [M] measured target, [R] replaced. A rule that finds no case is FAILED.", ""]
   for name, fn in SECTIONS:
@@ -502,6 +566,7 @@ def main():
       continue
     T, notes = Table(), []
     fn(rows, T, notes)
+    recal_info(name, [r for r in rows if not r.get("error")], T)
     md += [T.md(), ""] + [f"- {n}" for n in notes] + [""]
     errs = [r for r in rows if r.get("error")]
     if errs:
