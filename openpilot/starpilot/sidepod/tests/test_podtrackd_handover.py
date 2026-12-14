@@ -205,9 +205,8 @@ def test_after_a_link_drop_free_is_withheld_for_the_confirmation_and_the_warmup_
   free_at = min(r["t"] for r in s.rec if r["t"] > ret and r["left"][0] == "free")
   delay = (free_at - ret) * 1e-9
   print(f"outage {outage} s: free again {delay:.2f} s after the frames returned")
-  assert 0.25 <= delay <= (1.2 if warm else 0.85)
-  if warm:
-    assert delay >= 0.5                                               # beyond LINK_HOLD_S: the data is gone, the 0.5 s warm-up runs
+  # measured 0.52 s (outage up to LINK_HOLD_S: free withheld 0.3 s after the frames returned, no 0.5 s warm-up) and 0.72 s (beyond it: the warm-up runs)
+  assert (0.65 <= delay <= 1.2) if warm else (0.25 <= delay <= 0.6)
   assert d.counters.calib_seq == 4 and d.counters.reseat_count == 0     # in no case a core call
 
 
