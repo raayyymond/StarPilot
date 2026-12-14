@@ -26,13 +26,15 @@ FIXTURE = Path(TP.FIXTURE)
 needs = pytest.mark.skipif(not NATIVE or not FIXTURE.exists(), reason='libpodtrack.so or fixture missing')
 
 
-def native_replay(F, config=None, cycles=None):
+def native_replay(F, config=None, cycles=None, setup=None):
   cams = TP.make_calibs(F)
   tracker, cur, fed = None, None, -np.inf
   for ci in (range(len(F['c_t'])) if cycles is None else cycles):
     si = int(F['c_seq'][ci])
     if si != cur:
       tracker, cur, fed = N.NativePodTracker(config or TrackerConfig(), cams), si, -np.inf
+      if setup is not None:
+        setup(tracker)
     t = float(F['c_t'][ci])
     ego = TP.ego_samples(F, si, fed, t + 0.15)
     fed = max([fed] + [s.t for s in ego])
@@ -62,7 +64,12 @@ def test_native_replay_fixture():
         + f"lanes {worst['lanes']:.3g}, zone probability {worst['zone_p']:.3g}")
   assert worst["n_tracks"] > 100
   ti, tf = F["e_tr_i"], F["e_tr_f"]
-  field_worst = {"P2": 0.0, "other": 0.0}
+  # EXCEPTION x (published point state, slots 2..5), added with K2 (S4): bound 2e-6; measured 1.55e-6 relative to max(|x|, 1) at cycle 27 track 168
+  # (sequence 0), velocity component 2.  MECHANISM (traced, diag2): the track is a far (56 m) coasting track whose rectangle refit is ill-conditioned
+  # (gate distance 36 m vs a 16.8 m threshold, rectangle withheld); the two cores' fits differ by ~3e-8 relative there (same LAPACK-vs-hand-solve
+  # origin as the P2 exception above), K2 copies s = u * v of that rectangle into the point velocity at the first miss, so the difference reaches x.
+  # Until cycle 26 the point states agree to 6e-9.  All discrete decisions identical (also the gate); exception is field specific, 1e-6 stays for the rest.
+  field_worst = {"P2": 0.0, "x": 0.0, "other": 0.0}
   for ci, out in got:
     for o, r in zip(out.debug["outs"], np.nonzero(ti[:, 0] == ci)[0], strict=True):
       mine = np.array([o["p_exist"], np.nan if o["yaw"] is None else o["yaw"], *o["x"], *o["P2"].ravel(),
@@ -73,9 +80,12 @@ def test_native_replay_fixture():
       d[~ok] = 0.0
       field_worst["P2"] = max(field_worst["P2"], float(d[7:11].max()))
       d[7:11] = 0.0
+      field_worst["x"] = max(field_worst["x"], float(d[2:6].max()))
+      d[2:6] = 0.0
       field_worst["other"] = max(field_worst["other"], float(d.max()))
   print("per-field worst relative deviation:", field_worst)
   assert field_worst["P2"] <= 5e-6
+  assert field_worst["x"] <= 2e-6
   assert field_worst["other"] <= 1e-6
 
 
@@ -102,7 +112,7 @@ def test_native_vs_python_live():
   F = TP.load_fixture()
   py = dict(TP.replay(F))
   from openpilot.starpilot.sidepod.tests.test_track_pubgate import Margins
-  worst, worst_p2, n_tracks = 0.0, 0.0, 0
+  worst, worst_p2, worst_x, n_tracks = 0.0, 0.0, 0.0, 0
   margins = Margins()
   for ci, no in native_replay(F):
     po = py[ci]
@@ -119,6 +129,8 @@ def test_native_vs_python_live():
         dev = float((np.abs(x[m] - y[m]) / np.maximum(np.abs(x[m]), 1.0)).max(initial=0.0))
         if k == 'P2':      # the documented P2 exception of test_native_replay_fixture (cycle 26, track 138: 2.3e-6 absolute; bound 5e-6)
           worst_p2 = max(worst_p2, dev)
+        elif k == 'x':     # the documented x exception of test_native_replay_fixture (cycle 27, track 168: 1.55e-6; bound 2e-6)
+          worst_x = max(worst_x, dev)
         else:
           worst = max(worst, dev)
       n_tracks += 1
@@ -135,10 +147,10 @@ def test_native_vs_python_live():
     for k in po.health.stats:
       if k != 'pregate_reject':      # diagnostic counter: see the report, numerically singular rectangle covariances (numpy LinAlgError vs LU)
         assert po.health.stats[k] == no.health.stats[k], (ci, k)
-  print(f'native vs python live: {len(py)} cycles, {n_tracks} published tracks, max relative float deviation {worst:.3g} (published point covariance P2: {worst_p2:.3g})')
+  print(f'native vs python live: {len(py)} cycles, {n_tracks} published tracks, max relative float deviation {worst:.3g} (published point covariance P2: {worst_p2:.3g}, point state x: {worst_x:.3g})')
   print(margins.text())
   margins.check()          # S1' T-P4: the publish-time gate decides identically in both cores, with a margin 100 x the between-core difference
-  assert worst < 1e-6 and worst_p2 < 5e-6
+  assert worst < 1e-6 and worst_p2 < 5e-6 and worst_x < 2e-6
 
 
 @needs

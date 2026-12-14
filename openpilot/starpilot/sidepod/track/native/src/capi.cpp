@@ -204,6 +204,15 @@ PT_API void pt_lane_station_names(char names[6][4]) {
 }
 
 #ifdef PODTRACK_TEST_API
+// test hook (not part of the device build): switch K2 (the tie of a coasting track) and P (the publish-time gate) off, i.e. the behaviour of before
+// those packages; the old-fixture tests use it to prove that nothing else changed.
+PT_API int pt_test_switch(pt_tracker* tr, int no_tie, int no_gate) {
+  if (!tr) return 0;
+  tr->core.tracker.test_no_tie = no_tie != 0;
+  tr->core.test_no_gate = no_gate != 0;
+  return 1;
+}
+
 // test hook (not part of the device build): move the rectangle centre of track `id` by (dx, dy) between two steps, i.e. plant a rectangle that
 // runs away from its own track (what the publish-time gate P exists for).  Returns 1 when the track exists and owns a rectangle, else 0.
 PT_API int pt_test_plant_rect(pt_tracker* tr, int id, double dx, double dy) {

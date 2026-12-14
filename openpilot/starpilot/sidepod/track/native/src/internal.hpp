@@ -318,6 +318,9 @@ struct Pair {
 struct RectTracker {
   const pt_params* P = nullptr;
   const pt_rect_tracker_config* C = nullptr;
+#ifdef PODTRACK_TEST_API
+  bool test_no_tie = false;   // test hook (pt_test_switch): K2 off
+#endif
   Track* tracks = nullptr;  // MAXT slots
   int nt = 0;
   bool has_t = false;
@@ -493,6 +496,9 @@ struct Core {
   pt_camera_calib cams[MAXC];
   int calib_seq = 0, reseat_retired = 0;  // health: kept by reset()
   RectTracker tracker;
+#ifdef PODTRACK_TEST_API
+  bool test_no_gate = false;   // test hook (pt_test_switch): P off
+#endif
   MapR lm, em;
   bool has_em = false;
   SideZoneState zones[2];  // [0] left (+1), [1] right (-1)

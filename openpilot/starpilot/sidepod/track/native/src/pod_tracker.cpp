@@ -489,6 +489,9 @@ void Core::build_output(double t, double t_start_local, const pt_measurements* m
       gate_d = std::hypot(trk.rect.x[0] - trk.kf.x[0], trk.rect.x[1] - trk.kf.x[1]);
       gate_thr = std::max(RECT_GATE_M, RECT_GATE_REL * std::hypot(trk.kf.x[0], trk.kf.x[1]));
       withheld = gate_d > gate_thr;
+#ifdef PODTRACK_TEST_API
+      if (test_no_gate) withheld = false;      // test hook (pt_test_switch): P off
+#endif
       if (withheld) tr.stat_add(S_rect_withheld);
     }
     const bool pub = trk.has_rect && !withheld;

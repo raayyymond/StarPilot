@@ -173,6 +173,49 @@ def test_the_filters_do_not_depend_on_the_gate(monkeypatch):
   assert n_tracks > 100
 
 
+@pytest.mark.skipif(not NATIVE, reason='libpodtrack.so not built')
+def test_native_filters_do_not_depend_on_the_gate():
+  """T-S1e for the native core: with the gate switched off by the test hook (pt_test_switch) every filter-derived output of every track is bit-identical
+  to the run with the gate on; where the gate on publishes a rectangle it is the same rectangle, where it withholds it the gate-off run publishes one that
+  lies beyond the threshold."""
+  import ctypes as C
+  if not hasattr(N.lib(), 'pt_test_switch'):
+    pytest.skip('no test API')
+
+  def run(gate_off):
+    calibs = {n: S.make_calib(n) for n in S.CAM_NAMES}
+    d = S.Drive(lambda cfg, cl: N.NativePodTracker(cfg, cl), calibs, duration=10.0, cars=[Gone(), S.Car(3.0, -3.2, 3.0, -14.0), S.Car(1.0, 3.2, -3.0, 14.0)])
+    f = N.lib().pt_test_switch
+    f.argtypes = [C.c_void_p, C.c_int, C.c_int]
+    f.restype = C.c_int
+    assert f(d.core._h, 0, int(gate_off)) == 1
+    outs = []
+    for k in range(60):
+      if k == PLANT_CYCLE:
+        assert plant('native', d.core, 1, 0.0, 160.0)
+      outs.append(d.run(1)[-1])
+    return outs
+  on, off = run(False), run(True)
+  n_withheld = n_same_rect = 0
+  for a, b in zip(on, off, strict=True):
+    assert [t.id for t in a.tracks] == [t.id for t in b.tracks]
+    for ta, tb in zip(a.tracks, b.tracks, strict=True):
+      assert np.array_equal(ta.point, tb.point) and np.array_equal(ta.point_cov, tb.point_cov) and ta.p_exist == tb.p_exist and ta.state == tb.state
+      assert (ta.age, ta.hits, ta.miss, ta.n_meas, ta.seen_by) == (tb.age, tb.hits, tb.miss, tb.n_meas, tb.seen_by)
+    for ra, rb in zip(a.debug['outs'], b.debug['outs'], strict=True):
+      assert np.array_equal(ra['x'], rb['x']) and np.array_equal(ra['P2'], rb['P2']) and ra['p_exist'] == rb['p_exist']
+      assert not rb['rect_withheld']
+      if ra['rect_withheld']:
+        n_withheld += 1
+        assert rb['rect'] is not None and ra['rect'] is None and rb['gate'][0] > rb['gate'][1]
+      else:
+        assert (ra['rect'] is None) == (rb['rect'] is None)
+        if ra['rect'] is not None:
+          n_same_rect += 1
+          assert np.array_equal(ra['rect'], rb['rect']) and np.array_equal(ra['rect_P'], rb['rect_P'])
+  assert n_withheld >= 5 and n_same_rect > 100
+
+
 # ------------------------------------------------------------------------------------------------ the margin report (used by the cross-core replay test)
 class Margins:
   """collects, for every published track that owns a rectangle, the gate numbers (distance d, threshold thr) of both cores."""

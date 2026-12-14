@@ -27,11 +27,23 @@ def pct(a):
   return 'n=%d  median %.3g  p90 %.3g  p99 %.3g  max %.3g' % (a.size, *np.percentile(a, [50, 90, 99]), a.max())
 
 
-def run(path, which='python', cycles=None):
+def run(path, which='python', cycles=None, k2p_off=False):
+  """k2p_off: the behaviour of before K2 (tie) and P (publish-time gate): test hooks (Python: parity.k2p_off, native: pt_test_switch)."""
   F = TP.load_fixture(Path(path))
   if which == 'native':
+    import ctypes as C
     from openpilot.starpilot.sidepod.tests.test_track_native_replay import native_replay
-    got = list(native_replay(F, TrackerConfig(), cycles=cycles))
+    from openpilot.starpilot.sidepod.track import native as N
+
+    def setup(tr):
+      f = N.lib().pt_test_switch
+      f.argtypes = [C.c_void_p, C.c_int, C.c_int]
+      f.restype = C.c_int
+      assert f(tr._h, 1, 1) == 1
+    got = list(native_replay(F, TrackerConfig(), cycles=cycles, setup=setup if k2p_off else None))
+  elif k2p_off:
+    with TP.k2p_off():
+      got = list(TP.replay(F, TrackerConfig(), cycles=cycles))
   else:
     got = list(TP.replay(F, TrackerConfig(), cycles=cycles))
   ti, tf, ai, af = F['e_tr_i'], F['e_tr_f'], F['e_al_i'], F['e_al_f']
