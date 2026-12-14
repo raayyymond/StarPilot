@@ -95,14 +95,15 @@ def test_a_one_degree_refinement_keeps_every_id_every_verdict_and_stays_inside_t
   d, s = session(core, pf)
   s.pods[0] = H.true_pod("left", "LSER", dw={1: [("yaw", 1.0)]})            # the daemon believes camera l1 is yawed by 1 deg ...
   s.events[at(5.0)] = lambda ss: ss.pods.__setitem__(0, H.true_pod("left", "LSER"))     # ... and at 5 s learns the truth
-  obj = d.core
+  obj = []
+  s.events[at(1.0)] = lambda ss: obj.append(ss.d.core)
   s.run(T0, 9.0)
   before, after = s.between(3.0, 5.0), s.between(5.0, 9.0)
   ids0 = set(before[-1]["tracks"])
   assert len(ids0) == 3 and all(set(r["tracks"]) == ids0 for r in s.between(1.5, 9.0))      # no track id changes, no new id, none lost
   for r in s.between(1.2, 9.0):                                             # no zone verdict flips, never unknown
     assert r["left"] == ("occupied", "none") and r["right"] == ("occupied", "none"), r["t"]
-  assert d.core is obj and d.gen == 0 and d.counters.refine_count == 1 and d.counters.reseat_count == 0 and d.counters.calib_seq == 5
+  assert d.core is obj[0] and d.gen == 0 and d.counters.refine_count == 1 and d.counters.reseat_count == 0 and d.counters.calib_seq == 5
   far = [i for i, (x, y) in before[-1]["tracks"].items() if x < -6.0][0]
   step = steps(s.between(4.9, 6.5), {far})
   r = 8.0
@@ -139,12 +140,12 @@ def test_a_reseat_of_one_side_retires_its_tracks_and_leaves_the_other_side_untou
   assert dpos < 0.005
   # the left side: unknown from the knock until the pod is trusted again + warm-up, never free / occupied in between; retired ids never come back
   left_old = {i for i in old_ids if i in side_ids(ref.between(4.0, 4.9)[-1], "left")}
-  gap = run.between(5.1, 6.0)
+  gap = run.between(5.4, 6.0)          # podcalibd announces the knock with its next message (4 Hz): until then nobody can know
   assert gap and all(r["left"] == ("unknown", "uncalibrated") for r in gap)
-  assert all(r["left"][0] == "unknown" for r in run.between(5.1, 6.4))
+  assert all(r["left"][0] == "unknown" for r in run.between(5.4, 6.4))
   unk_end = min(r["t"] for r in run.between(6.0, 10.0) if r["left"][0] != "unknown")
   print(f"[{core}-{'frame' if pf else 'cycle'}] the re-seated side read unknown for {(unk_end - (T0 + at(5.0))) * 1e-9:.2f} s from the knock (trusted again at 6.0 s)")
-  assert all(not (set(r["tracks"]) & left_old) for r in run.between(5.3, 10.0))
+  assert all(not (set(r["tracks"]) & left_old) for r in run.between(6.3, 10.0))       # retired when the camera is re-seated (6.0 s), not before: until then it coasts
   new = [i for r in run.between(7.0, 10.0) for i in side_ids(r, "left")]
   assert new and min(new) > max(left_old)
   assert run.between(9.0, 10.0)[-1]["left"] == ("occupied", "none")

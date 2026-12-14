@@ -133,4 +133,5 @@ class Session:
     return self.t
 
   def between(self, t0, t1):
-    return [r for r in self.rec if T0 + t0 <= r["t"] < T0 + t1]
+    """the publications in [t0, t1) seconds after T0."""
+    return [r for r in self.rec if T0 + int(t0 * 1e9) <= r["t"] < T0 + int(t1 * 1e9)]
