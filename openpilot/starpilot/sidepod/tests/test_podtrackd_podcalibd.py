@@ -122,7 +122,7 @@ def test_a_clean_drive_gives_two_adds_when_calibrated_then_refinements_as_the_de
   assert d.snap.side["left"] is None and sorted(k for k in d.applied if k[0] == "l") == ["l0", "l1"]
   big = [e for e in exp[2:] if e[1] == "reseat"]
   print(f"clean drive: {len(rec)} messages, {sum(1 for e in exp if e[1] == 'refine')} refinements, {len(big)} re-seat calls without a mount event "
-        f"(FINDING: podcalibd's `calibrated` rotation stepped by 1.0037 deg in one message at 96 s, above the design's 1.0 deg refine limit)")
+        f"(FINDING: podcalibd's `calibrated` rotation stepped by a hair over the design 1.0 deg refine limit in one message, once, without a mount event)")
 
 
 def test_a_reseat_of_the_pod_is_a_reseat_of_both_cameras_announced_by_the_mount_event():
