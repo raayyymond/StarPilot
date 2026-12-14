@@ -118,6 +118,9 @@ class Pod:
   tiltMaxDeg: float = 0.0            # largest A3 tilt change seen this drive (must stay under 2.0 deg)
   handlingMaxDeg: float = 0.0        # [4.2] largest 2 s integral of the pod against the comma (M3 fires at 5.0; no handling: under 2.5)
   disturbances: int = 0              # [4.2] S1 openings: never events
+  m1ReadingDeg: float = float("nan")  # [4.3] gravity change read at the last counted link-up (NaN: none / skipped)
+  turnsApplied: int = 0              # [4.3] turns applied by S2 or the direction step (never events)
+  restTurnMax: float = 0.0           # [4.3] largest S2 reading this drive divided by its threshold (no turn: under 0.7)
 
 
 @dataclass

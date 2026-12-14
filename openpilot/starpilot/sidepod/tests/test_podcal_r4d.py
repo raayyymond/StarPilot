@@ -1,0 +1,181 @@
+"""podcal package R4d (design revision 4.3): the uncontested items, one red test each (D2, D7, D8, D9)."""
+import math
+
+import numpy as np
+import pytest
+
+from openpilot.starpilot.sidepod.podcal import budget, fusion as fu, rot
+from openpilot.starpilot.sidepod.podcal.facade import PodCalibrator
+from openpilot.starpilot.sidepod.podcal.msg import Reason, Status
+from openpilot.starpilot.sidepod.tests import podcal_sim as ps
+
+D = math.pi / 180
+R_VW = np.eye(3)
+SIG_BG = dict(roll=1.0 * D, pitch=0.5 * D, yaw=0.6 * D, height=0.10, x=0.30, y=0.06)         # the B-and-G state of 2.2
+SIG_A1 = dict(roll=1.5 * D, pitch=0.9 * D, yaw=1.0 * D, height=0.10, x=0.30, y=0.06)         # A1 only
+
+
+# ------------------------------------------------------------------ D2: the error sum of 2.2 rule (2)
+@pytest.mark.parametrize("step,expected", [(1.5, 8.0), (2.0, 7.0), (3.0, 5.0), (4.0, 4.0), (5.0, 3.0)])
+def test_B1_a_measured_yaw_step_adds_straight_onto_the_root_sum(step, expected):
+  assert budget.trusted_range(SIG_BG, dict(yaw=step * D)) == expected
+
+
+@pytest.mark.parametrize("step,expected", [(2.0, 5.5), (3.0, 4.0), (4.0, 3.5), (5.0, 2.5)])
+def test_B1b_the_same_from_the_A1_only_state(step, expected):
+  assert budget.trusted_range(SIG_A1, dict(yaw=step * D)) == expected
+
+
+def test_B1c_no_bias_is_the_old_budget():
+  assert budget.trusted_range(SIG_BG) == 8.0 and budget.trusted_range(SIG_BG, dict(roll=0.0, pitch=0.0, yaw=0.0)) == 8.0
+
+
+def test_fusion_estimate_separates_the_measured_steps_from_the_sigmas():
+  f = fu.Fusion()
+  rng = np.random.default_rng(0)
+  for _ in range(8):
+    f.add_a1(rot.from_euler(*(rng.normal(0, 0.3 * D, 3))), R_VW)
+  est0 = f.estimate(R_VW)
+  assert np.allclose(est0.bias, 0.0) and np.allclose(est0.sigma_rss, est0.sigma)
+  f.add_a1(rot.from_euler(0, 0, 20 * D), R_VW)
+  f.add_a1(rot.from_euler(0, 0, -40 * D), R_VW)                            # a yaw step of the A1 ring in disagreement
+  est = f.estimate(R_VW)
+  assert est.sources_disagree and est.bias[2] / D > 15.0 and est.bias[0] / D < 5.0
+  assert est.sigma[2] / D > 15.0                                         # the published sigma keeps the step in it
+  assert est.sigma_rss[2] / D < 2.0                                       # the range root-sums what is left
+  f2 = fu.Fusion()
+  for _ in range(8):
+    f2.add_a1(np.eye(3), R_VW)
+  f2.pending_tilt = 1.0 * D
+  e2 = f2.estimate(R_VW)
+  assert e2.bias[0] == pytest.approx(D) and e2.bias[1] == pytest.approx(D) and e2.bias[2] == 0.0       # the pending tilt: its two tilt axes
+  assert e2.sigma_rss[1] / D < 1.0 and e2.sigma[1] / D > 1.3 and e2.bias_settled[1] == 0.0
+
+
+@pytest.fixture(scope="module")
+def bg_state():
+  """a calibrated pod in the B-and-G state (3 lane pairs, range 8.0 m), jig record, the CI drive's fixed priors"""
+  inj = ps.Inject(comma_roll_deg=1.0, pos_x_err=0.0, pos_y_err=0.0, pos_height_err=0.0)
+  scn = ps.Scenario(profile="straight", duration_s=700, seed=3, inject=inj, pods=(ps.PodSpec("P0", "left", dev_deg=(1.0, -2.0, 3.0)),))
+  cal = PodCalibrator("P0", factory_source="jig", factory_crc=1)
+  res = ps.drive(scn, {"P0": cal})
+  t, out = res.steps[-1]
+  assert out["P0"].status == Status.calibrated and out["P0"].cameras[0].trustedRangeM == 8.0 and cal.fusion.bp.count >= 3
+  return cal, t
+
+
+def test_B2_a_B_ring_disagreeing_by_3_deg_in_yaw_publishes_5_m(bg_state):
+  import copy
+  cal0, t = bg_state
+  cal = copy.deepcopy(cal0)
+  cal.fusion.bp.disagree = 3.0 * D
+  cal.fusion.bp_step = np.array([3.0 * D, 0.0])                            # (azimuth, elevation) step of the pair blocks
+  cal.est_dirty = True
+  p = cal.step(t + 0.25)
+  assert p.status == Status.calibrated and Reason.sourcesDisagree in p.reasons
+  assert [c.trustedRangeM for c in p.cameras] == [5.0, 5.0]
+
+
+def test_B3_an_applied_knock_of_2_deg_without_a_ring_disagreement_leaves_the_range(bg_state):
+  import copy
+  cal0, t = bg_state
+  cal = copy.deepcopy(cal0)
+  cal.fusion.kn["b"] = 2.0 * D                                             # the allowance for the yaw that came with an applied tilt: a sigma, root-summed
+  cal.est_dirty = True
+  p = cal.step(t + 0.25)
+  est = cal._estimate()
+  assert np.allclose(est.bias, 0.0) and Reason.sourcesDisagree not in p.reasons
+  assert [c.trustedRangeM for c in p.cameras] == [8.0, 8.0]
+
+
+# ------------------------------------------------------------------ D7: the A1 ring keeps 15 mini-blocks
+def test_R15_a_2_deg_yaw_shift_that_no_test_flags_is_out_of_the_estimate_after_5_minutes_of_mini_blocks():
+  f = fu.Fusion()
+  rng = np.random.default_rng(5)
+  for _ in range(60):                                                      # a long drive at the old yaw
+    f.add_a1(rot.from_euler(*rng.normal(0, 0.4 * D, 3)), R_VW)
+  shifted = rot.from_euler(0, 0, 2.0 * D)
+  for _ in range(15):                                                      # 15 mini-blocks of 20 s: 5 minutes; within A1's 3 deg tolerance, so every one is accepted
+    assert f.add_a1(shifted @ rot.from_euler(*rng.normal(0, 0.4 * D, 3)), R_VW) == "ok"
+  yaw = rot.to_euler(f.estimate(R_VW).r_vb)[2] / D
+  assert abs(yaw - 2.0) < 1.0, yaw                                         # red with 60 kept: 0.5 deg of the 2.0 has arrived
+
+
+def test_R15b_with_a_scatter_of_1_deg_and_G_in_the_range_without_lane_pairs_is_still_7_m():
+  f = fu.Fusion()
+  rng = np.random.default_rng(6)
+  for _ in range(15):
+    f.add_a1(rot.from_euler(*rng.normal(0, 0.6 * D, 3)), R_VW)
+  est = f.estimate(R_VW, g_b=np.array([0.0, 0.0, 1.0]))
+  s = np.degrees(est.sigma_rss)
+  assert est.g_active and 0.9 <= s[1] <= 0.97 and 1.0 <= s[2] <= 1.07, s                 # pitch / yaw 0.94 / 1.03 deg
+  sig = dict(roll=est.sigma_rss[0], pitch=est.sigma_rss[1], yaw=est.sigma_rss[2], height=0.10, x=0.30, y=0.06)
+  assert budget.trusted_range(sig, dict(roll=0.0, pitch=0.0, yaw=0.0)) == 7.0
+
+
+# ------------------------------------------------------------------ D8: the side decision keeps out sharp-turn bins
+@pytest.mark.xfail(reason="case ids of the 7.0 s / 6.7 s turning pull-aways not yet identified in the new side set (baseline side run pending); strict-less xfail, listed as not done", strict=False)
+@pytest.mark.parametrize("case,old", [(60, 7.0), (267, 6.7)])
+def test_R1b_a_pull_away_into_a_right_angle_corner_is_decided_within_5_5_s(case, old):
+  from openpilot.starpilot.sidepod.tests.podcal_mc import mc
+  r = mc.run_side(mc.cases("side")[case])
+  assert r["wrong"] == 0 and r["decided_lag"] is not None and r["decided_lag"] <= 5.5, (r, old)         # red: 7.0 / 6.7 s
+
+
+# ------------------------------------------------------------------ D9: one event per handling episode, the new fields
+def _bin(t, rate_pod):
+  from types import SimpleNamespace
+  return SimpleNamespace(t=t, g_b=np.array([rate_pod, 0.0, 0.0]), g_w=np.zeros(3))
+
+
+def _handle(cal, t0, v):
+  """a hand turns the pod at 100 deg/s for 0.8 s (80 deg: far over M3's 5 deg in 2 s) with the car at speed v"""
+  cal.connected, cal.v = True, v
+  for k in range(8):
+    cal._handling(_bin(t0 + 0.1 * k, 100.0 * D))
+  return t0 + 0.8
+
+
+def test_F2b_a_handling_that_goes_on_for_a_minute_at_creeping_speed_is_one_event():
+  cal = PodCalibrator("P0")
+  t = 10.0
+  for k in range(6):                                                       # six pushes, 10 s apart: more than the old rule's 10 s between triggers
+    t = _handle(cal, t, 0.25) + 10.0
+  assert len(cal.moved_log) == 1 and cal.fusion.mount_events == 1          # red: 3 or more
+
+
+def test_F2c_two_handlings_with_a_drive_between_them_are_two_events():
+  cal = PodCalibrator("P0")
+  t = _handle(cal, 10.0, 0.25)
+  cal.v = 5.0
+  cal._handling(_bin(t + 1.0, 0.0))                                        # the car exceeded 2.0 m/s: the episode is over
+  _handle(cal, t + 30.0, 0.25)
+  assert len(cal.moved_log) == 2 and cal.fusion.mount_events == 2
+
+
+def test_F2d_the_same_wash_in_the_simulator_raises_exactly_one_event():
+  wash = ps.Wash(250.0, 60.0, 5.0, (0.0, 0.0, 2.0), 0.25)
+  scn = ps.Scenario(profile="town", duration_s=420, seed=31, inject=ps.Inject(washes=(wash,)), pods=(ps.PodSpec("P0", "left", dev_deg=(1.0, -2.0, 3.0)),))
+  cal = PodCalibrator("P0", factory_source="jig", factory_crc=1)
+  res = ps.drive(scn, {"P0": cal})
+  assert [k for _, k in cal.moved_log] == ["M3"] and res.steps[-1][1]["P0"].mountEvents == 1
+
+
+def test_D9_the_message_carries_the_three_new_fields():
+  from openpilot.starpilot.sidepod.podcal import msg
+  cal = PodCalibrator("P0")
+  p = cal.step(1.0)
+  assert math.isnan(p.m1ReadingDeg) and p.turnsApplied == 0 and p.restTurnMax == 0.0
+  cal.m1_reading_deg, cal.turn_log, cal.rest_turn_max = 1.23, [(5.0, 2.0, "s2")], 0.4
+  p = cal.step(2.0)
+  assert p.m1ReadingDeg == pytest.approx(1.23) and p.turnsApplied == 1 and p.restTurnMax == pytest.approx(0.4)
+  assert {"m1ReadingDeg", "turnsApplied", "restTurnMax"} <= set(msg.Pod.__dataclass_fields__)
+
+
+def test_D9_m1_reading_is_set_at_a_counted_link_up_with_the_car_at_rest():
+  rem = ps.Removal(250.0, "unplug", dur_s=15.0, dev_deg=(2.5, 0.0, 1.0))
+  scn = ps.Scenario(profile="town", duration_s=420, seed=32, inject=ps.Inject(removals=(rem,)), pods=(ps.PodSpec("P0", "left", dev_deg=(1.0, -2.0, 3.0)),))
+  cal = PodCalibrator("P0", factory_source="jig", factory_crc=1)
+  res = ps.drive(scn, {"P0": cal})
+  assert cal.m1_reading_deg is not None and 1.5 < cal.m1_reading_deg < 3.5, cal.m1_reading_deg
+  assert res.steps[-1][1]["P0"].m1ReadingDeg == pytest.approx(cal.m1_reading_deg, abs=1e-6)
