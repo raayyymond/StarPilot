@@ -46,7 +46,7 @@ T1_MAX_R_DEG = 0.15
 T2_MIN_REF = 10
 T2_RING = 60
 T2_MIN_DEG = 0.30
-T2_REBUILD = (12, 20)                # 12 of the last 20 rejected: the reference is rebuilt from them
+T2_REBUILD = (6, 10)                 # [4.3 D4] 6 of the last 10 sub-blocks rejected (and 5 rejected directions held): a step candidate, computed
 PAIR_SUBS, SINGLE_SUBS = 5, 15
 PAIR_MAX_EL_DEG, PAIR_MAX_AZ_DEG = 1.0, 2.5       # T3
 
@@ -197,7 +197,6 @@ class CameraLanes:
     self.verdicts = deque(maxlen=T2_REBUILD[1])
     self.rejected_dirs = deque(maxlen=T2_REBUILD[1])
     self.pending = []                         # accepted sub-blocks since the last pair / single block
-    self.step_candidate = False
 
   def reject(self, why):
     self.rejected += 1
@@ -213,13 +212,16 @@ class CameraLanes:
     self.rejected_dirs.clear()
     self.verdicts.clear()
     self.pending = []
-    self.step_candidate = False
+
+  @property
+  def step_candidate(self):
+    """[4.3 D4] computed, never latched: 6 of the last 10 verdicts are rejections and 5 rejected directions are held"""
+    return sum(self.verdicts) >= T2_REBUILD[0] and len(self.rejected_dirs) >= T2_REBUILD[0] - 1
 
   def rotate_reference(self, m):
     """an applied tilt change turns every direction seen by this camera: m (3x3, camera frame)"""
     self.ref = deque((_unit(m @ d) for d in self.ref), maxlen=T2_RING)
-    self.rejected_dirs.clear()
-    self.verdicts.clear()
+    self.rejected_dirs = deque((_unit(m @ d) for d in self.rejected_dirs), maxlen=T2_REBUILD[1])      # [4.3 D4] turned with the reference; the verdicts stay
     for sb in self.pending:                  # DP4 F5: turned with the reference, not discarded (every applied tilt lost them)
       sb.s = m @ sb.s @ m.T
       if sb.d is not None:
@@ -379,9 +381,8 @@ class CameraLanes:
       self.reasons[sb.reason] = self.reasons.get(sb.reason, 0) + 1
       if sb.d is not None:
         self.rejected_dirs.append(sb.d)
-      if sum(self.verdicts) >= T2_REBUILD[0] and len(self.rejected_dirs) >= T2_REBUILD[0] - 2:
-        self.step_candidate = True              # 12 of the last 20 rejected: a step candidate.  A long taper looks the same, so the
-        #                                         reference is only rebuilt by `accept_step` when the fusion has other evidence (design 3.3 T2)
+      # a step candidate is computed from the verdicts (`step_candidate`).  A long taper looks the same, so the reference is only rebuilt by
+      # `accept_step` when the fusion has other evidence (design 3.3 T2)
     else:
       self.sub_accepted += 1
       self.ref.append(sb.d)
