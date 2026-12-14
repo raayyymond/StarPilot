@@ -26,8 +26,8 @@ def widget_size(profile: str) -> tuple[int, int]:
   return WIDGET_SIZES["large" if str(profile) == "large" else "compact"]
 
 
-def color(rl, name: str, alpha: int = 255):
-  return rl.Color(*COLORS[name], alpha)
+def color(rl, name: str, alpha: int = 255, palette: dict | None = None):
+  return rl.Color(*(palette or COLORS).get(name, COLORS[name]), alpha)
 
 
 def _point(rl, x, y, size, side, px, py):
@@ -41,10 +41,10 @@ def _line(rl, a, b, thickness, tint) -> None:
   rl.draw_circle_v(b, thickness / 2, tint)
 
 
-def draw_icon(rl, x: float, y: float, size: float, side: str, colour: str, mark: str) -> None:
+def draw_icon(rl, x: float, y: float, size: float, side: str, colour: str, mark: str, palette: dict | None = None) -> None:
   """Draw the icon with its top left at (x, y), `size` px square. `side` is "left" or "right" (where the wedge points)."""
   k = size / GRID
-  tint = color(rl, colour)
+  tint = color(rl, colour, palette=palette)
   stroke = max(1.5, 1.6 * k)
   bx, by, bw, bh = BODY
   x0 = bx if side == "right" else GRID - bx - bw
