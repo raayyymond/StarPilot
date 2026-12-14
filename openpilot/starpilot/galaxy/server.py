@@ -38,6 +38,7 @@ try:  # SIDEPOD: the pod inspector is optional, Galaxy runs without the pod pack
   from openpilot.starpilot.galaxy import sidepod_http
 except ImportError:
   sidepod_http = None
+sidepod_calibration_redo = '/api/sidepod/calibration/redo'  # SIDEPOD: the only pod request that changes anything
 from openpilot.starpilot.galaxy.replay_http import ReplayHTTP, ReplayHTTPError
 from openpilot.starpilot.galaxy.route_inventory import CatalogError
 from openpilot.starpilot.galaxy.segment_summary import SegmentSummary, SegmentSummaryChanged, SegmentSummaryUnavailable
@@ -1719,6 +1720,9 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
       if path.startswith(('/api/replay/', '/api/recordings/')) and not self.direct_local():
         self.json(403, {'error': 'Routes require a local Galaxy connection', 'code': 'local_only'})
         return
+      if path == sidepod_calibration_redo and sidepod_http is not None and not self.direct_local():
+        self.json(403, {'error': 'Side pods require a local Galaxy connection', 'code': 'local_only'})
+        return
       if path == '/api/starport/upload':
         if not self.require_session():
           return
@@ -1815,7 +1819,7 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
                       '/api/starport/pairing/response', '/api/starport/pairing/cancel', '/api/starport/pairing/select',
                       '/api/spotify/enable', '/api/spotify/key', '/api/spotify/preferences', '/api/spotify/test-alert',
                       '/api/spotify/control', '/api/spotify/maintenance',
-                      '/api/ui/layout', '/api/ui/layout/preview', '/api/favorites/slots',
+                      '/api/ui/layout', '/api/ui/layout/preview', '/api/favorites/slots', '/api/sidepod/calibration/redo',
                       '/api/maps/start', '/api/maps/cancel',
                         '/api/bluetooth/action', '/api/bluetooth/uniden', '/api/controllers/action',
                       '/api/models/active', '/api/models/preferences', '/api/models/download', '/api/models/download_all',
@@ -1832,7 +1836,8 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
                            '/api/bluetooth/', '/api/logs/',
                            '/api/starport/', '/api/spotify/', '/api/controllers/', '/api/vehicle-selection/', '/api/toyota-tools/',
                            '/api/models/', '/api/ui/', '/api/favorites/', '/api/sounds/', '/api/software/',
-                           '/api/drives/', '/api/navigation/', '/api/drive-state/', '/api/sentry/', '/api/crash-reports/')) and
+                           '/api/drives/', '/api/navigation/', '/api/drive-state/', '/api/sentry/', '/api/crash-reports/',
+                           '/api/sidepod/')) and
           not self.require_session()):
         return
       if self.headers.get('Transfer-Encoding') is not None or \
@@ -1860,6 +1865,9 @@ def make_server(*, port=8082, host='127.0.0.1', monitor=None, owner=None, crashe
         payload = json.loads(self.rfile.read(size), object_pairs_hook=unique_object)
       except (ValueError, UnicodeError, RecursionError):
         self.json(400, {'error': 'Invalid request'})
+        return
+      if path == sidepod_calibration_redo and sidepod_http is not None:
+        sidepod_http.post(self, path, payload)
         return
       if path in ('/api/settings/flm-backup/preview', '/api/settings/flm-backup/confirm'):
         identity = self.settings_session()
