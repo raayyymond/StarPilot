@@ -252,6 +252,7 @@ class PodCalibDaemon:
     self.comma_t, self.car_t = None, None  # newest comma IMU pair / carState time (s)
     self.last_comma_ns, self.last_car_ns = self.start_ns, self.start_ns
     self.last_persist_s, self.persisted, self.persist_pending = -1e9, None, False
+    self.write_failed = False
     self.prefs = None
     self.handled_generation = self._read_handled()
     self.poll_slow(self.start_ns)
@@ -426,7 +427,7 @@ class PodCalibDaemon:
       if rec is not None and self.records.get(p.serial) != rec:
         self.records[p.serial] = rec
         changed = True
-    if not changed and not force:
+    if not changed and not force and not self.write_failed:
       return
     try:
       raw = store_mod.dumps(list(self.records.values()), self.fingerprint)
@@ -437,9 +438,10 @@ class PodCalibDaemon:
       return
     try:
       self.params.put(KEY_STORE, raw)
-      self.persisted, self.last_persist_s, self.persist_pending = raw, now_ns / 1e9, False
+      self.persisted, self.last_persist_s, self.persist_pending, self.write_failed = raw, now_ns / 1e9, False, False
     except Exception:
       self.count("storeUnwritable")
+      self.write_failed = True                       # tried again at the next pass of the persist grid
 
   def shutdown(self, now_ns=None):
     """going offroad / exit: the last write (nothing when no pod was ever seen and nothing was redone)"""
@@ -787,6 +789,8 @@ class PodCalibDaemon:
           continue
         if rec is not None and rec.n_a1 + rec.n_a2 - p.blocks_written >= PERSIST_BLOCKS:
           self.persist_pending = True
+    if self.write_failed:
+      self.persist_pending = True
     if self.persist_pending and now_ns / 1e9 - self.last_persist_s >= PERSIST_MIN_S:
       self.persist(now_ns)
       self.persist_pending, self.last_persist_s = False, now_ns / 1e9
