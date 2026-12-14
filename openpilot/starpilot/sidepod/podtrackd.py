@@ -47,6 +47,7 @@ Freshness (TIMING A.5), two separate rules: a side is `stale` when one of its ca
 from collections import deque
 from dataclasses import dataclass, field
 from bisect import bisect_right
+import gc
 import math
 import os
 import threading
@@ -78,6 +79,9 @@ LATE_RING_WINDOWS = 20                                  # lateCameraMask: the la
 LATE_FRACTION = 0.10                                    # ... flag when at least this share of a camera's frames was refused late
 LINK_STALE_NS = 1_500_000_000                           # podLinkState is 2 Hz
 FUTURE_NS = 50_000_000
+CLOCK_BOUND_NS = 10_000_000                             # per-frame path: a frame stamped later than its arrival + this is refused (clockFault)
+FRAME_AGE_MAX_NS = 150_000_000                          # per-frame path: older than this on arrival = refused (the out-of-sequence bound)
+GC_PERIOD_NS = 1_000_000_000                            # per-frame path: one young-generation collection per second, in the idle part
 WARMUP_S = 0.5
 DETECTOR_FAULT_MASK = 0x17                              # fault bits 0 cam0, 1 cam1, 2 ISP, 4 NPU / model
 CLASSES = {"car": 0, "largeVehicle": 1, "rider": 2, "pedestrian": 3, "parkedTwoWheeler": 4}
@@ -255,8 +259,18 @@ class Counters:
 
 class PodTrackDaemon:
   def __init__(self, prefs=None, load_calibration=None, core=None, core_factory=None, config=None, clock=boot_ns, directory=preferences_module.CALIBRATION_DIR,
-               mono_clock=time.monotonic_ns, latency_budget_ms=None):
+               mono_clock=time.monotonic_ns, latency_budget_ms=None, per_frame=False):
     self.prefs = prefs or preferences_module.Preferences()
+    # per-frame path (docs/POD_TRACKER_LATENCY_ONE_STATE.md): every detection part is processed on arrival through core.frame, the slow path
+    # (core.tick) runs when the queue is empty; a side's verdict change sets `publish_now` (the main loop publishes at once), the 20 Hz grid stays
+    # the heartbeat.  Needs a core with frame / tick / snapshot (the Python core).
+    self.per_frame = per_frame
+    self.frame_q = deque()
+    self.publish_now = False
+    self.now_ns = 0                   # newest arrival / tick time seen (the core's `now`)
+    self.latency_ms = deque(maxlen=2000)   # arrival -> verdict of every processed frame (ms)
+    self.refused_core = {}            # reason -> count of the core's own refusals
+    self.last_gc_ns = 0
     # timing (TIMING A.2-A.5): the budget is fixed for the life of the process
     self.budget_ns = latency_budget_ns() if latency_budget_ms is None else \
       latency_budget_ns({LATENCY_BUDGET_ENV: str(latency_budget_ms)})
@@ -616,7 +630,14 @@ class PodTrackDaemon:
     # the window rule: "its window is still open" is the only age test.  A part arriving exactly at close(w) is still used (the main
     # loop drains before it closes windows), so a frame is used iff mid + latency <= end(w) + D (TIMING A.1, T-A2)
     w = mid // CYCLE_NS
-    late = now_ns > (w + 1) * CYCLE_NS + self.budget_ns or (self.last_window is not None and w <= self.last_window)
+    if self.per_frame:      # per-frame path: the only age test is the frame's age on arrival (the core refuses a closed bin itself)
+      if mid - now_ns > CLOCK_BOUND_NS:
+        c.refused_unsynced += 1
+        self.last_sync_refusal_ns[side] = now_ns
+        return None
+      late = now_ns - mid > FRAME_AGE_MAX_NS
+    else:
+      late = now_ns > (w + 1) * CYCLE_NS + self.budget_ns or (self.last_window is not None and w <= self.last_window)
     cam_i = SIDES.index(side) * 2 + int(body.cam)
     if kind == "det" and 0 <= cam_i < 4:
       self._count_late(cam_i, w, now_ns, late)
@@ -660,6 +681,11 @@ class PodTrackDaemon:
       if pf is None:
         pf = self.pending[key] = Pending(key, side, int(body.cam), mid, now_ns)
       setattr(pf, kind, body)
+      if self.per_frame and kind == "det":     # processed on arrival; its lane part, when it came first, goes with it, else the frame has none
+        del self.pending[key]
+        self.frame_q.append(pf)
+        for k in [k for k, p in self.pending.items() if now_ns - p.first_ns > STALE_NS]:
+          del self.pending[k]                    # a lane part whose detections never came
 
   def on_detections(self, msg, now_ns):
     self._on_part(msg.podDetections, "det", now_ns)
@@ -671,7 +697,10 @@ class PodTrackDaemon:
   def tick(self, now_ns):
     """close every window whose end lies D in the past (with or without frames) and form its cycle."""
     with self.lock:
-      self._form_cycles(now_ns)
+      if self.per_frame:
+        self.now_ns = max(self.now_ns, now_ns)
+      else:
+        self._form_cycles(now_ns)
       self._update_sides(now_ns)
 
   def _calibrated_cameras(self):
@@ -726,7 +755,7 @@ class PodTrackDaemon:
     for side, (_, cal) in self.cals.items():
       if cal is not None:
         calibs += list(cal.calibs(side).values())
-    self.core, self.core_name = self.make_core(self.config, calibs, self.core_choice)
+    self.core, self.core_name = self.make_core(self.config, calibs, "python" if self.per_frame else self.core_choice)
     self.core_cams = names
     return True
 
@@ -781,7 +810,10 @@ class PodTrackDaemon:
   def process_one(self):
     """run the oldest waiting cycle through the core (worker thread).  -> True if a cycle was taken.
     Any exception on the way (core factory, measurement building, the step) is counted, drops the core and makes both sides
-    `unknown` (fault) until a later cycle succeeds and the sides have warmed up again."""
+    `unknown` (fault) until a later cycle succeeds and the sides have warmed up again.
+    Per-frame path: one waiting frame through `core.frame`; with none waiting, the slow path (`core.tick`) and the idle housekeeping."""
+    if self.per_frame:
+      return self._process_frame()
     with self.lock:
       if not self.cycles:
         return False
@@ -836,6 +868,109 @@ class PodTrackDaemon:
         del self.last_seen[k]
     return True
 
+  # ---------------------------------------------------------------- the per-frame path
+  def _drop_overload(self):
+    """two frames of one camera waiting: the older one is dropped and counted (the newer one carries the position; the order of the camera's
+    own frames is kept)."""
+    seen = {}
+    for pf in list(self.frame_q):
+      k = (pf.side, pf.cam)
+      old = seen.get(k)
+      if old is not None:
+        self.frame_q.remove(old if old.mid_ns <= pf.mid_ns else pf)
+        self.counters.dropped_frames += 1
+        seen[k] = pf if old.mid_ns <= pf.mid_ns else old
+      else:
+        seen[k] = pf
+
+  def _process_frame(self):
+    with self.lock:
+      if not self.frame_q:
+        self._idle()
+        return False
+      self._drop_overload()
+      pf = self.frame_q.popleft()
+      gen = self.gen
+      try:
+        if not self._ensure_core():
+          self.counters.dropped_frames += 1
+          return True
+        core = self.core
+        meas, used = self._measurements(Cycle(0, 0, [pf], None))
+      except Exception:
+        self._fault()
+        return True
+      ego = self.ego
+      self.ego = []
+      now_s = max(self.now_ns, pf.first_ns) * 1e-9
+    t0 = time.perf_counter()
+    try:
+      core.add_ego(ego)
+      res = [core.frame(f, now_s) for f in meas.frames]
+    except Exception:
+      with self.lock:
+        self._fault()
+      return True
+    ms = (time.perf_counter() - t0) * 1e3
+    with self.lock:
+      if gen != self.gen:
+        return True
+      self.faulted = False
+      self.proc_ms.append(ms)
+      self.latency_ms.append((self.clock() - pf.first_ns) * 1e-6)
+      for r in res:
+        if r is None:
+          continue
+        if not r.accepted:
+          self.refused_core[r.reason] = self.refused_core.get(r.reason, 0) + 1
+          if r.reason == "future":
+            self.last_sync_refusal_ns[pf.side] = pf.first_ns          # clockFault: the side reads unsynced until a good frame follows
+          continue
+        self.counters.used += 1
+        self.last_ok_ns[pf.side] = pf.mid_ns
+        prev = self.last_proc_ns[pf.side]
+        self.last_proc_ns[pf.side] = pf.mid_ns if prev is None else max(prev, pf.mid_ns)
+        k = (pf.side, pf.cam)
+        self.last_cam_ns[k] = max(pf.mid_ns, self.last_cam_ns.get(k, 0))
+        self.publish_now = self.publish_now or bool(r.changed)
+      self._after_core(core)
+    return True
+
+  def _after_core(self, core):
+    """the core's clock moved: the published time and the counters that depend on it."""
+    t = getattr(core, "t_prev", None)
+    if t is not None:
+      self.valid_ns = max(self.valid_ns, int(round(t * 1e9)))
+    self.output = None                        # rebuilt on demand (publication): the snapshot of the core's current state
+    self.counters.cycles = getattr(core, "cycle", 0)
+
+  def _idle(self):
+    """no frame waiting: the slow path up to `now`, the heartbeat housekeeping, the young-generation collection."""
+    core = self.core
+    if core is not None and self.now_ns:
+      try:
+        res = core.tick(self.now_ns * 1e-9)
+      except Exception:
+        self._fault()
+        return
+      for _side, _zo, changed in res:
+        self.publish_now = self.publish_now or bool(changed)
+      self._after_core(core)
+    if self.now_ns - self.last_gc_ns >= GC_PERIOD_NS and gc.isenabled() is False:
+      self.last_gc_ns = self.now_ns
+      gc.collect(0)
+
+  def per_frame_output(self):
+    """the published state of the per-frame core: its snapshot with the newest verdict of each side (None before the first frame)."""
+    core = self.core
+    if core is None:
+      return None
+    out = core.snapshot()
+    if out is None:
+      return None
+    out.zones = dict(core.zone_last)
+    return out
+
   # ---------------------------------------------------------------- per-side state
   def side_reason(self, side, now_ns):
     """why `side` is unknown now, or None."""
@@ -858,7 +993,7 @@ class PodTrackDaemon:
       return "unsynced"
     if self.faulted or (self.ingest_error_ns is not None and 0 <= now_ns - self.ingest_error_ns <= INGEST_ERROR_NS):
       return "fault"
-    if self.last_proc_ns[side] is None or self.output is None:
+    if self.last_proc_ns[side] is None or (self.output is None and not self.per_frame) or (self.per_frame and not self.valid_ns):
       return "stale"
     if self.stale_cameras(side, now_ns):      # every calibrated camera of the pod must be fresh: one dead camera leaves a blind sector
       return "stale"
@@ -886,6 +1021,9 @@ class PodTrackDaemon:
     from openpilot.cereal import messaging
     msg = msg or messaging.new_message("podTracks")
     with self.lock:
+      if self.per_frame:
+        self.output = self.per_frame_output()
+        self.publish_now = False
       out = self.output
       reasons = self._update_sides(now_ns)
       # Event.valid: the message itself is trustworthy as a message = the daemon is healthy (worker alive, last cycle not faulted, no
@@ -901,7 +1039,7 @@ class PodTrackDaemon:
         reason = reasons[s]
         if reason is None and now_ns - self.ready_since[s] < WARMUP_S * 1e9:
           reason = "warmup"
-        zo = out.zones[s] if out is not None else None
+        zo = out.zones.get(s) if out is not None else None
         if reason is None and (zo is None or zo.state == "unknown"):
           reason = "warmup"
         state = "unknown" if reason is not None else zo.state
@@ -1073,7 +1211,12 @@ def main():  # pragma: no cover - needs sockets
     prefs = preferences_module.effective(params)
   except Exception:
     prefs = preferences_module.Preferences()
-  daemon = PodTrackDaemon(prefs)
+  per_frame = os.environ.get("PODTRACKD_PER_FRAME", "1") != "0"
+  daemon = PodTrackDaemon(prefs, per_frame=per_frame)
+  if per_frame:        # no cyclic garbage collection in the frame path: everything built so far is frozen, the idle part collects the young generation
+    gc.collect()
+    gc.freeze()
+    gc.disable()
   socks = {n: messaging.sub_sock(n, conflate=False) for n in HANDLERS}
   pm = messaging.PubMaster(["podTracks"])
   stop = threading.Event()
@@ -1093,13 +1236,13 @@ def main():  # pragma: no cover - needs sockets
       # the manager restart a clean process (state, warm-up); restarting only the thread would hide whatever killed it
       pm.send("podTracks", daemon.build_safe(now))
       raise SystemExit("podtrackd: worker thread died")
-    if now >= next_pub:
+    if now >= next_pub or daemon.publish_now:       # the grid is the heartbeat; a changed verdict is published at once
       next_pub = next_publish_ns(now, daemon.publish_phase_ns)          # an overrun pass skips to the next instant of the grid
       pm.send("podTracks", daemon.build_safe(now))
     if time.monotonic() >= next_pref:
       next_pref = time.monotonic() + PREFERENCES_PERIOD_S
       daemon.poll_preferences(lambda: preferences_module.effective(params))
-    time.sleep(0.003)
+    time.sleep(0.001 if per_frame else 0.003)
 
 
 if __name__ == "__main__":

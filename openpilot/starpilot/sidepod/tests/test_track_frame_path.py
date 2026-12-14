@@ -129,16 +129,23 @@ def test_closed_bin_guard_and_counter():
 
 
 def test_frames_before_tick_never_hit_a_closed_bin():
-  rnd = random.Random(7)
-  lags = lambda fr: [(f.t + rnd.uniform(0.0, 0.09), f) for f in fr]
-  tr, _, res = run_timing(lags)
+  tr, _, res = run_timing(jitter(7))
   assert tr.refused_by['closed_bin'] == 0, dict(tr.refused_by)
 
 
 # ------------------------------------------------------------------------------------------------ T-L4 / T-L13
 def jitter(seed, lo=0.0, hi=0.09):
   rnd = random.Random(seed)
-  return lambda fr: [(f.t + rnd.uniform(lo, hi), f) for f in fr]
+
+  def order(fr):
+    """a lag per frame; the frames of one camera keep their order (one link per camera), the other pod's frames interleave freely."""
+    last, out = {}, []
+    for f in sorted(fr, key=lambda f: f.t):
+      a = max(f.t + rnd.uniform(lo, hi), last.get(f.cam, 0.0) + 1e-4)
+      last[f.cam] = a
+      out.append((a, f))
+    return out
+  return order
 
 
 def test_verdicts_do_not_depend_on_arrival_order():
@@ -210,3 +217,38 @@ def test_a_frame_behind_a_newer_frame_of_its_own_camera_is_refused():
   (A, B), target = late_run(0.100)
   assert B.refused_by['not_newer'] == 1 and B.oos_frames == 0
   assert B.zone_last['left'].state == A.zone_last['left'].state
+
+# ------------------------------------------------------------------------------------------------ measurements (printed with -s)
+def test_measure_frame_and_tick_time_and_verdict_differences():
+  import time
+  rnd = random.Random(11)
+  tr = I.make('python')
+  feed_ego(tr, N_CYC)
+  fr = all_frames('12', 'rcar', N_CYC)
+  ev = sorted(jitter(11)(fr), key=lambda e: e[0])
+  tf, tt, ntr = [], [], 0
+  for a, f in ev:
+    t0 = time.perf_counter()
+    tr.frame(f, a)
+    t1 = time.perf_counter()
+    tr.tick(a)
+    t2 = time.perf_counter()
+    tf.append((t1 - t0) * 1e3)
+    tt.append((t2 - t1) * 1e3)
+    ntr = max(ntr, len(tr.tracker.tracks))
+  q = lambda v, p: float(np.percentile(v, p))
+  print(f'MEASURE python core, {len(tf)} frames, worst track count {ntr}: frame mean {np.mean(tf):.2f} ms p99 {q(tf, 99):.2f} ms max {max(tf):.2f} ms; '
+        f'tick mean {np.mean(tt):.3f} ms p99 {q(tt, 99):.2f} ms max {max(tt):.2f} ms; oos frames {tr.oos_frames} of {len(tf)}; refused {dict(tr.refused_by)}')
+  trs, vs, _ = run_timing(in_order, N_CYC, '12')
+  trj, vj, _ = run_timing(jitter(11), N_CYC, '12')
+  diff = 0
+  total = 0
+  for name in vs:
+    for k in range(5, N_CYC - 3):
+      t = k * 0.1 + 0.3
+      s0 = [s for a, s, _ in vs[name] if a <= t][-1]
+      s1 = [s for a, s, _ in vj[name] if a <= t][-1]
+      total += 1
+      diff += s0 != s1
+  print(f'MEASURE verdict history, jittered arrival vs strict order: {diff} differences of {total} samples; refused {dict(trj.refused_by)}')
+  assert diff == 0 and q(tf, 99) < 500.0       # the time is a measurement of the Python reference (the product core is the native one), not a budget
