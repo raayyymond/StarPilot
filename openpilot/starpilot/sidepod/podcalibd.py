@@ -5,7 +5,7 @@ process turns bus messages into the library's feeds, steps the library at 4 Hz, 
 
 Inputs (subscribed in `main`; rates are the services' nominal rates)
   podImu 100 Hz (batches)   podLanes 80 Hz (2 pods x 2 cameras x 20 Hz)   podLinkState 2 Hz   accelerometer + gyroscope ~104 Hz each
-  deviceMotion 20 Hz   extrinsicsCalibration 4 Hz   carState 100 Hz   carParams (slow; Params `CarParams` once at start)   modelV2 20 Hz
+  deviceMotion 20 Hz   extrinsicsCalibration 4 Hz   carState 100 Hz   carParams (0.02 Hz: until the first one the generic car is used)   modelV2 20 Hz
   Not subscribed: podDetections.  Its only consumer in the design is `feed_object` (an object "expands"), which confirms nothing and is
   counted in the library's stats; the design does not define "expands" from detections.  Listed as not approved.
 Output: `podCalibration` at 4 Hz (one message, every pod), never logged by loggerd (a pod service; podlogd records it).
@@ -66,7 +66,7 @@ FORWARD_GEARS = ("drive", "sport", "low", "eco", "manumatic")
 KNOWN_GEARS = FORWARD_GEARS + ("unknown", "park", "neutral", "reverse", "brake")
 _SERIAL = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _GENERATION = re.compile(r"[A-Za-z0-9._-]{1,64}")
-KEY_STORE, KEY_RESET, KEY_CAR_PARAMS = "SidePodCalibration", "SidePodCalibrationReset", "CarParams"
+KEY_STORE, KEY_RESET = "SidePodCalibration", "SidePodCalibrationReset"
 SIDE_NUMBER = {1: "left", 2: "right"}
 SIDE_ENUM = {"left": "left", "right": "right", "unknown": "unassigned"}
 
@@ -837,16 +837,6 @@ def main():  # pragma: no cover - needs sockets
   params = Params()
   daemon = PodCalibDaemon(params, read_prefs=lambda: preferences_module.effective(params),
                           redo_state_path=os.path.join(pod_isolation.pod_root(), "podcalibd_redo.txt"))
-  try:                                                       # carParams is published once per drive: read the stock Params copy at start (read only)
-    from cereal import car
-    raw = params.get(KEY_CAR_PARAMS)
-    if raw:
-      cp = car.CarParams.from_bytes(raw)
-      m = messaging.new_message("carParams")
-      m.carParams.carFingerprint, m.carParams.wheelbase = cp.carFingerprint, cp.wheelbase
-      daemon.on_car_params(m.as_reader(), None)
-  except Exception:
-    podlog.warning("podcalibd: no CarParams at start")
   socks = {n: messaging.sub_sock(n, conflate=False) for n in HANDLERS}
   pub = messaging.PubMaster(["podCalibration"])
   last_stats, last_log = {}, time.monotonic()
