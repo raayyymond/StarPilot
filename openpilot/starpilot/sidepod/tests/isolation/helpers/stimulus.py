@@ -1,8 +1,8 @@
 """World helper: publishes every pod service with marker payloads and, with --stock, logs the stock canaries.
 
 usage: stimulus.py <seconds> [--pods] [--stock] [--words]
---pods : the pod services that no real daemon of the world publishes (podCalibration), with a serial in the text; the real podlinkd /
-         podtrackd publish the others (msgq allows one publisher per service).
+--pods : the pod services that no real daemon of the world publishes (none now: podcalibd publishes podCalibration), with a serial in the text; the real podlinkd /
+         podtrackd / podcalibd publish the others (msgq allows one publisher per service).
 --stock: a stock daemon (no marker) logs one line per level, with STOCKCANARY_<level>.
 """
 import sys
@@ -19,7 +19,7 @@ except ImportError:                                    # before the design's tab
   POD_SERVICES = frozenset(s for s in SERVICE_LIST if s.startswith("pod"))
 
 
-DAEMON_PUBLISHED = frozenset({"podLinkState", "podFrame", "podDetections", "podLanes", "podImu", "podEncodeIdx", "podTracks"})
+DAEMON_PUBLISHED = frozenset({"podLinkState", "podFrame", "podDetections", "podLanes", "podImu", "podEncodeIdx", "podTracks", "podCalibration"})
 
 
 def pod_message(name: str):

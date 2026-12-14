@@ -126,7 +126,8 @@ def test_a_killed_manager_leaves_no_pod_process_within_two_seconds(sandbox):
 
 
 @pytest.mark.parametrize("module", ["openpilot.starpilot.sidepod.supervisor", "openpilot.starpilot.sidepod.podlog.podlogd",
-                                    "openpilot.starpilot.sidepod.entry_podtrackd", "openpilot.starpilot.sidepod.podinspect"])
+                                    "openpilot.starpilot.sidepod.entry_podtrackd", "openpilot.starpilot.sidepod.entry_podcalibd",
+                                    "openpilot.starpilot.sidepod.podinspect"])
 def test_every_entry_point_refuses_to_start_without_the_marker(module):
   env = {k: v for k, v in os.environ.items() if k != pod_isolation.POD_ENV}
   r = subprocess.run([sys.executable, "-m", module], env=env, cwd=BASEDIR, capture_output=True, text=True, timeout=60)
