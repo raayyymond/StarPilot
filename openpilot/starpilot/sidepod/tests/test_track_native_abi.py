@@ -1,10 +1,11 @@
 """ABI checks of the ctypes binding of the native tracker: version at load, struct sizes against the C header, fallback to Python."""
 import ctypes as C
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
+
+from openpilot.starpilot.sidepod.tests.cxx import cxx_command
 
 try:
   from openpilot.starpilot.sidepod.track import native
@@ -23,7 +24,7 @@ C_NAMES = {"Config": "pt_config", "CamCalib": "pt_camera_calib", "Detection": "p
 def test_binding_sizes_match_the_header_for_every_struct(tmp_path):
   # LaneLine, CommaLanes, Measurements and TrackOut were not covered by the library's own pt_sizeof (before: a layout change of
   # those would have crashed or silently corrupted); the header is compiled here and compared with the ctypes layouts
-  cxx = shutil.which("g++") or shutil.which("c++")
+  cxx = cxx_command()
   if cxx is None:
     pytest.skip("no C++ compiler")
   names = native.ABI_STRUCTS
@@ -33,7 +34,7 @@ def test_binding_sizes_match_the_header_for_every_struct(tmp_path):
                  "".join(f'  std::printf("{n} %zu\\n", sizeof({C_NAMES[n]}));\n' for n in names) +
                  '  std::printf("ABI %d\\n", PT_ABI_VERSION);\n  return 0;\n}\n')
   exe = tmp_path / "sizes"
-  subprocess.run([cxx, "-std=c++17", f"-I{HEADER_DIR}", str(src), "-o", str(exe)], check=True, capture_output=True)
+  subprocess.run([*cxx, "-std=c++17", f"-I{HEADER_DIR}", str(src), "-o", str(exe)], check=True, capture_output=True)
   out = dict(line.split() for line in subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.splitlines())
   assert int(out["ABI"]) == native.ABI_VERSION
   for n in names:

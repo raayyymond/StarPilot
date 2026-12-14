@@ -13,7 +13,7 @@ import time
 import pytest
 
 from openpilot.starpilot.sidepod.tests.test_podlinkd_basic import last_ok
-from openpilot.starpilot.sidepod.tests.test_podlinkd_util import make_bench, podlinkd_bin, fakepod_bin, prefs_doc, conversion_errors, seg_dir, step_timeline, audit_video_units, TF_CLOCK_MODEL_VIOLATED, POD_MARKER  # noqa: F401
+from openpilot.starpilot.sidepod.tests.test_podlinkd_util import make_bench, podlinkd_bin, fakepod_bin, prefs_doc, conversion_errors, seg_dir, step_timeline, held_messages, audit_video_units, TF_CLOCK_MODEL_VIOLATED, POD_MARKER  # noqa: F401
 
 CORPUS = json.loads((Path(__file__).parent / "prefs_corpus.json").read_text())
 U64_MAX = 2**64 - 1
@@ -106,7 +106,7 @@ def test_a_clock_step_is_flagged_and_published_converted_outside_the_bound_only_
     assert b.pod_state("PA").sync.stepCount >= 1
     assert t_detect is not None and t_detect < 0.25, t_detect
     assert t_resume is not None and 55.0 <= t_resume - t_detect <= 70.0, (t_detect, t_resume)
-    held = [m for t, m in evs if t_detect <= t < t_resume]
+    held = held_messages(evs)                                                  # by position: one drained batch shares one receive time
     assert len(held) > 500 and all(not m.timesConverted and m.syncBoundNs == U64_MAX for m in held)
     assert all(m.timeFlags & TF_CLOCK_MODEL_VIOLATED for m in held)
     print(f"step {step_ns} ns: detected {t_detect * 1000:.0f} ms after the command, converted again after {t_resume:.1f} s")
