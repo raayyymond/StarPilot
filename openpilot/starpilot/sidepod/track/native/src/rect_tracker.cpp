@@ -257,8 +257,15 @@ void RectTracker::tracker_update(Meas* meas, int nm, int cam) {
     if (dup) continue;
     if (nt >= MAXT) { dropped_tracks++; continue; }
     Track& nw = tracks[nt];
-    init_track(nw, next_id, m);
-    next_id++;
+    int nid;
+    if (!id_queue.empty()) {
+      nid = id_queue.front();
+      id_queue.erase(id_queue.begin());
+    } else {
+      nid = next_id++;
+    }
+    created.push_back(nid);
+    init_track(nw, nid, m);
     nw.hit_frames.add(frame);
     seq++;
     nw.seq = seq;

@@ -41,6 +41,8 @@ void Core::timing_reset() {
   pend.clear();
   sides_hit.clear();
   ring.clear();
+  has_ring_floor = false;
+  replay_runs = replay_frames = replay_closes = replay_f2o = replay_o2f = replay_other = 0;
   for (int i = 0; i < 2; i++) {
     zone_last[i] = ZoneLast();
     zone_last[i].reason[0] = 0;
@@ -166,66 +168,72 @@ int Core::timing_refusal(const pt_camera_frame& f, double now, bool has_now) con
   for (int i = 0; i < nlast; i++)
     if (last[i].cam == f.cam && f.t <= last[i].t) return REF_NOT_NEWER;
   if (has_bin_closed && bin_of(f.t) <= bin_closed) return REF_CLOSED_BIN;
+  if (has_ring_floor && has_t_prev && f.t < t_prev && f.t <= ring_floor) return REF_RING;
   return REF_NONE;
 }
 
-// ---------------------------------------------------------------- the ring of saved states (PodTracker._push_ring)
-void Core::push_ring() {
-  if (!has_t_prev) return;
-  if (!ring.empty() && ring.back().t == t_prev && ring.back().seq == tracker.seq) return;
-  RingEnt e;
-  e.t = t_prev;
-  e.seq = tracker.seq;
-  e.snaps.reserve(static_cast<size_t>(tracker.nt));
-  for (int i = 0; i < tracker.nt; i++) {
-    const Track& k = tracker.tracks[i];
-    TrackSnap s;
-    s.id = k.id;
-    for (int a = 0; a < 5; a++) {
-      s.x[a] = k.kf.x[a];
-      for (int b = 0; b < 5; b++) s.P[a][b] = k.kf.P[a][b];
-    }
-    s.q_scale = k.kf.q_scale;
-    s.has_rect = k.has_rect;
-    if (k.has_rect) {
-      for (int a = 0; a < 7; a++) {
-        s.rx[a] = k.rect.x[a];
-        for (int b = 0; b < 7; b++) s.rP[a][b] = k.rect.P[a][b];
-      }
-    }
-    e.snaps.push_back(s);
+// ---------------------------------------------------------------- the event log and the saved states (exact out-of-sequence handling by replay)
+std::unique_ptr<Core::CoreSnap> Core::capture() const {
+  auto s = std::make_unique<CoreSnap>();
+  tracker.save(s->tracker);
+  s->lm = lm;
+  s->em = em;
+  for (int i = 0; i < 2; i++) {
+    s->zones[i] = zones[i];
+    s->zone_last[i] = zone_last[i];
+    s->lane_last_rect[i] = lane_last_rect[i];
+    s->lane_last_occ[i] = lane_last_occ[i];
   }
-  ring.push_back(std::move(e));
-  while (!ring.empty() && ring.front().t < t_prev - RING_S) ring.pop_front();
+  for (int c = 0; c < MAXC; c++) {
+    s->pe[c] = pe[c];
+    s->pe_init[c] = pe_init[c];
+    s->ghist[c] = ghist[c];
+    s->views[c] = views[c];
+    s->views_cyc[c] = views_cyc[c];
+  }
+  s->nlast = nlast;
+  for (int i = 0; i < MAXC; i++) s->last[i] = last[i];
+  s->has_t_prev = has_t_prev; s->has_t_lane = has_t_lane; s->has_t_cycle = has_t_cycle; s->has_t_start = has_t_start;
+  s->t_prev = t_prev; s->t_lane = t_lane; s->t_cycle = t_cycle; s->t_start = t_start;
+  s->cycle = cycle;
+  s->has_bin_closed = has_bin_closed;
+  s->bin_closed = bin_closed;
+  s->last_close_frames = last_close_frames;
+  return s;
 }
 
-static void load_snap(Track& k, const Core::TrackSnap& s) {
-  for (int a = 0; a < 5; a++) {
-    k.kf.x[a] = s.x[a];
-    for (int b = 0; b < 5; b++) k.kf.P[a][b] = s.P[a][b];
+void Core::restore(const CoreSnap& s) {
+  tracker.load(s.tracker);
+  lm = s.lm;
+  em = s.em;
+  for (int i = 0; i < 2; i++) {
+    zones[i] = s.zones[i];
+    zone_last[i] = s.zone_last[i];
+    lane_last_rect[i] = s.lane_last_rect[i];
+    lane_last_occ[i] = s.lane_last_occ[i];
   }
-  k.kf.q_scale = s.q_scale;
-  if (k.has_rect && s.has_rect) {
-    for (int a = 0; a < 7; a++) {
-      k.rect.x[a] = s.rx[a];
-      for (int b = 0; b < 7; b++) k.rect.P[a][b] = s.rP[a][b];
-    }
+  for (int c = 0; c < MAXC; c++) {
+    pe[c] = s.pe[c];
+    pe_init[c] = s.pe_init[c];
+    ghist[c] = s.ghist[c];
+    views[c] = s.views[c];
+    views_cyc[c] = s.views_cyc[c];
   }
+  nlast = s.nlast;
+  for (int i = 0; i < MAXC; i++) last[i] = s.last[i];
+  has_t_prev = s.has_t_prev; has_t_lane = s.has_t_lane; has_t_cycle = s.has_t_cycle; has_t_start = s.has_t_start;
+  t_prev = s.t_prev; t_lane = s.t_lane; t_cycle = s.t_cycle; t_start = s.t_start;
+  cycle = s.cycle;
+  has_bin_closed = s.has_bin_closed;
+  bin_closed = s.bin_closed;
+  last_close_frames = s.last_close_frames;
 }
 
-static void save_snap(const Track& k, Core::TrackSnap& s) {
-  s.id = k.id;
-  for (int a = 0; a < 5; a++) {
-    s.x[a] = k.kf.x[a];
-    for (int b = 0; b < 5; b++) s.P[a][b] = k.kf.P[a][b];
-  }
-  s.q_scale = k.kf.q_scale;
-  s.has_rect = k.has_rect;
-  if (k.has_rect) {
-    for (int a = 0; a < 7; a++) {
-      s.rx[a] = k.rect.x[a];
-      for (int b = 0; b < 7; b++) s.rP[a][b] = k.rect.P[a][b];
-    }
+void Core::prune() {
+  while (!ring.empty() && ring.front().t < t_prev - RING_S) {
+    ring_floor = has_ring_floor ? std::max(ring_floor, ring.front().t) : ring.front().t;
+    has_ring_floor = true;
+    ring.pop_front();
   }
 }
 
@@ -328,6 +336,46 @@ void Core::snapshot_zones(double t, const OutRec*, int) {
   }
 }
 
+// ---------------------------------------------------------------- one frame applied to the state (the body of the in-order path)
+void Core::apply_frame(const pt_camera_frame& f, const double T[12], double m, long long b, int zi, CamGeom& g, pt_zone_out& Z, bool& changed) {
+  if (!has_t_start) { t_start = m; has_t_start = true; }
+  prepare(f, T, g);
+  const EgoMotion mot = has_t_prev ? ego.motion(t_prev, m) : EgoMotion::zero();
+  tracker.frame = static_cast<int>(b);
+  tracker.created.clear();
+  tracker.predict(m, mot);
+  tracker.geom = g;
+  tracker.has_geom = true;
+  tracker.update(meas_buf.data(), static_cast<int>(meas_buf.size()), f.cam);
+  t_prev = m;
+  has_t_prev = true;
+  int li = -1;
+  for (int i = 0; i < nlast; i++) if (last[i].cam == f.cam) li = i;
+  if (li < 0) { li = nlast++; last[li].cam = f.cam; }
+  last[li].t = m;
+  for (int i = 0; i < 12; i++) last[li].T[i] = T[i];
+  records(false);
+  zone_eval(zi, m, Z, changed);
+}
+
+void Core::log_frame(const pt_camera_frame& f, const double T[12], double m, long long b, int zi, std::unique_ptr<CoreSnap> snap, const pt_zone_out& Z) {
+  Ev e;
+  e.is_frame = true;
+  e.t = m;
+  e.snap = std::move(snap);
+  e.f = f;
+  e.dets.assign(f.det, f.det + f.n_det);
+  e.f.det = e.dets.data();
+  e.f.n_lane = -1;
+  e.f.lanes = nullptr;
+  for (int i = 0; i < 12; i++) e.T[i] = T[i];
+  e.b = b;
+  e.zi = zi;
+  e.ids = tracker.created;
+  e.verdict = Z.state;
+  ring.push_back(std::move(e));
+}
+
 // ---------------------------------------------------------------- PodTracker.frame
 int Core::frame(const pt_camera_frame& f, double now, bool has_now, pt_frame_result* res) {
   if (mode == 1) {
@@ -352,7 +400,6 @@ int Core::frame(const pt_camera_frame& f, double now, bool has_now, pt_frame_res
   const long long b = bin_of(m);
   const int zi = side_of(f.cam) == 1 ? 0 : 1;
   const pt_camera_calib& calib = cams[f.cam];
-  if (!has_t_start) { t_start = m; has_t_start = true; }
   double T[12];
   for (int i = 0; i < 12; i++) T[i] = f.has_T ? f.T_cam_to_vehicle[i] : calib.T_cam_to_vehicle[i];
   const bool oos = has_t_prev && m < t_prev;
@@ -360,27 +407,18 @@ int Core::frame(const pt_camera_frame& f, double now, bool has_now, pt_frame_res
   bool changed = false;
   pt_zone_out Z;
   if (!oos) {
-    if (has_t_prev && m > t_prev) push_ring();
-    prepare(f, T, g);
-    EgoMotion ego_m = has_t_prev ? ego.motion(t_prev, m) : EgoMotion::zero();
-    tracker.frame = static_cast<int>(b);
-    tracker.predict(m, ego_m);
-    tracker.geom = g;
-    tracker.has_geom = true;
-    tracker.update(meas_buf.data(), static_cast<int>(meas_buf.size()), f.cam);
-    t_prev = m;
-    has_t_prev = true;
-    records(false);
-    zone_eval(zi, m, Z, changed);
+    auto snap = capture();
+    apply_frame(f, T, m, b, zi, g, Z, changed);
+    log_frame(f, T, m, b, zi, std::move(snap), Z);
+    prune();
   } else {
-    int nm = 0;
-    frame_oos(f, calib, T, m, b, zi, g, Z, changed, nm);
+    ZoneLast before[2] = {zone_last[0], zone_last[1]};
+    replay(f, T, m, b, zi, g, Z);
+    for (int i = 0; i < 2; i++)
+      changed = changed || !before[i].has || before[i].state != zone_last[i].state || before[i].has_reason != zone_last[i].has_reason ||
+                (zone_last[i].has_reason && std::strncmp(before[i].reason, zone_last[i].reason, PT_REASON_LEN) != 0);
+    oos_frames++;
   }
-  int li = -1;
-  for (int i = 0; i < nlast; i++) if (last[i].cam == f.cam) li = i;
-  if (li < 0) { li = nlast++; last[li].cam = f.cam; }
-  last[li].t = m;
-  for (int i = 0; i < 12; i++) last[li].T[i] = T[i];
   PendFrame pf;
   pf.cam = f.cam;
   pf.t = m;
@@ -396,7 +434,6 @@ int Core::frame(const pt_camera_frame& f, double now, bool has_now, pt_frame_res
   }
   pend[b].push_back(std::move(pf));
   sides_hit[b] |= (zi == 0 ? 1u : 2u);
-  if (oos) oos_frames++;
   res->accepted = 1;
   res->reason = REF_NONE;
   res->side = zi == 0 ? 1 : -1;
@@ -408,80 +445,46 @@ int Core::frame(const pt_camera_frame& f, double now, bool has_now, pt_frame_res
   return PT_OK;
 }
 
-// ---------------------------------------------------------------- PodTracker._frame_oos
-void Core::frame_oos(const pt_camera_frame& f, const pt_camera_calib&, const double T[12], double m, long long b, int zi, CamGeom& g, pt_zone_out& Z,
-                     bool& changed, int& nmeas) {
-  RectTracker& tr = tracker;
-  const double t_core = t_prev;
-  struct Scratch { int id; TrackSnap snap; double t_update; };
-  std::vector<Scratch> scratch;
-  scratch.reserve(static_cast<size_t>(tr.nt));
-  for (int i = 0; i < tr.nt; i++) {
-    Scratch s;
-    s.id = tr.tracks[i].id;
-    save_snap(tr.tracks[i], s.snap);
-    s.t_update = tr.tracks[i].t_update;
-    scratch.push_back(s);
+// ---------------------------------------------------------------- replay: PodTracker._replay
+void Core::replay(const pt_camera_frame& f, const double T[12], double m, long long b, int zi, CamGeom& g, pt_zone_out& Z) {
+  const int live_next = tracker.next_id;
+  size_t k = 0;
+  while (k < ring.size() && !(ring[k].is_frame && ring[k].t > m)) k++;
+  std::vector<Ev> later;
+  for (size_t i = k; i < ring.size(); i++) later.push_back(std::move(ring[i]));
+  ring.erase(ring.begin() + static_cast<long>(k), ring.end());
+  restore(*later[0].snap);
+  tracker.next_id = live_next;
+  tracker.id_queue.clear();
+  bool ch;
+  {
+    auto snap = capture();
+    apply_frame(f, T, m, b, zi, g, Z, ch);
+    log_frame(f, T, m, b, zi, std::move(snap), Z);
   }
-  const int seq0 = tr.seq;
-  const bool saved_has_t = tr.has_t;
-  const double saved_t = tr.t, saved_v0 = tr.ego_v[0], saved_v1 = tr.ego_v[1], saved_yr = tr.yaw_rate;
-  const int saved_frame = tr.frame;
-  const RingEnt* snap = nullptr;
-  for (const RingEnt& e : ring)
-    if (e.t <= m) snap = &e;
-  const EgoMotion ego_back = ego.motion(m, t_core);
-  tr.frame = static_cast<int>(b);
-  const bool has_fwd = snap != nullptr && snap->t < m;
-  EgoMotion ego_fwd = EgoMotion::zero();
-  if (has_fwd) ego_fwd = ego.motion(snap->t, m);
-  for (int i = 0; i < tr.nt; i++) {
-    Track& k = tr.tracks[i];
-    const TrackSnap* st = nullptr;
-    if (snap)
-      for (const TrackSnap& s : snap->snaps)
-        if (s.id == k.id) { st = &s; break; }
-    if (st != nullptr && k.seq <= snap->seq) {
-      load_snap(k, *st);
-      if (has_fwd) tr.predict_track(k, ego_fwd);
+  replay_runs++;
+  for (Ev& e : later) {
+    e.snap = capture();
+    if (e.is_frame) {
+      tracker.id_queue = e.ids;
+      CamGeom g2;
+      pt_zone_out Z2;
+      apply_frame(e.f, e.T, e.t, e.b, e.zi, g2, Z2, ch);
+      replay_frames++;
+      if (Z2.state != e.verdict) {
+        if (e.verdict == 1 && Z2.state == 0) replay_f2o++;
+        else if (e.verdict == 0 && Z2.state == 1) replay_o2f++;
+        else replay_other++;
+      }
+      tracker.id_queue.clear();
+      e.ids = tracker.created;
+      e.verdict = Z2.state;
     } else {
-      tr.unpredict_track(k, ego_back);
+      close_core(e.b, e.recs, e.hit, e.has_comma ? &e.comma.c : nullptr, nullptr);
+      replay_closes++;
     }
+    ring.push_back(std::move(e));
   }
-  const EgoMotion ego_u = has_fwd ? ego_fwd : EgoMotion::zero();
-  prepare(f, T, g);
-  nmeas = static_cast<int>(meas_buf.size());
-  tr.t = m;
-  tr.has_t = true;
-  tr.ego_v[0] = ego_u.speed;
-  tr.ego_v[1] = 0.0;
-  tr.yaw_rate = ego_u.yaw_rate;
-  tr.geom = g;
-  tr.has_geom = true;
-  tr.skip_merge = true;
-  tr.update(meas_buf.data(), static_cast<int>(meas_buf.size()), f.cam);
-  tr.skip_merge = false;
-  records(false);
-  zone_eval(zi, m, Z, changed);
-  const EgoMotion ego_up = ego.motion(m, t_core);
-  for (int i = 0; i < tr.nt; i++) {
-    Track& k = tr.tracks[i];
-    const Scratch* s = nullptr;
-    for (const Scratch& c : scratch)
-      if (c.id == k.id) { s = &c; break; }
-    if (s == nullptr || k.seq > seq0) {
-      tr.predict_track(k, ego_up);
-      if (s != nullptr) k.t_update = std::max(s->t_update, k.t_update);
-    } else {
-      load_snap(k, s->snap);
-    }
-  }
-  tr.has_t = saved_has_t;
-  tr.t = saved_t;
-  tr.ego_v[0] = saved_v0;
-  tr.ego_v[1] = saved_v1;
-  tr.yaw_rate = saved_yr;
-  tr.frame = saved_frame;
 }
 
 // ---------------------------------------------------------------- lane + edge state of a closed bin (PodTracker._lane_state)
@@ -544,17 +547,45 @@ void Core::lane_state(double t, double Tend[3][3], double Tei[3][3], const std::
 
 // ---------------------------------------------------------------- PodTracker._close_bin
 int Core::close_bin(long long b, const pt_comma_lanes* comma, pt_tick_result* res) {
-  RectTracker& tr = tracker;
-  const double E = static_cast<double>(b + 1) * BIN_S;
   std::vector<PendFrame> recs;
   auto it = pend.find(b);
   if (it != pend.end()) { recs = std::move(it->second); pend.erase(it); }
   unsigned hit_sides = 0;
   auto is = sides_hit.find(b);
   if (is != sides_hit.end()) { hit_sides = is->second; sides_hit.erase(is); }
+  if (!has_t_prev || !ego.ready()) {
+    bin_closed = b;
+    has_bin_closed = true;
+    return PT_OK;
+  }
+  Ev e;
+  e.is_frame = false;
+  e.b = b;
+  e.hit = hit_sides;
+  e.snap = capture();
+  if (comma != nullptr) {
+    e.has_comma = true;
+    e.comma.c = *comma;
+    for (int k = 0; k < 4 && k < comma->n_lines; k++) {
+      e.comma.xs[k].assign(comma->x[k], comma->x[k] + comma->n_pts[k]);
+      e.comma.ys[k].assign(comma->y[k], comma->y[k] + comma->n_pts[k]);
+      e.comma.c.x[k] = e.comma.xs[k].data();
+      e.comma.c.y[k] = e.comma.ys[k].data();
+    }
+  }
+  e.recs = std::move(recs);
+  const int rc = close_core(b, e.recs, hit_sides, comma, res);
+  e.t = t_prev;
+  ring.push_back(std::move(e));
+  prune();
+  return rc;
+}
+
+int Core::close_core(long long b, const std::vector<PendFrame>& recs, unsigned hit_sides, const pt_comma_lanes* comma, pt_tick_result* res) {
+  RectTracker& tr = tracker;
+  const double E = static_cast<double>(b + 1) * BIN_S;
   bin_closed = b;
   has_bin_closed = true;
-  if (!has_t_prev || !ego.ready()) return PT_OK;
   if (E > t_prev) {
     tr.predict(E, ego.motion(t_prev, E));
     t_prev = E;
@@ -599,20 +630,16 @@ int Core::close_bin(long long b, const pt_comma_lanes* comma, pt_tick_result* re
   }
   for (int zi = 0; zi < 2; zi++) {
     if (hit_sides & (zi == 0 ? 1u : 2u)) continue;
+    pt_zone_out Zs;
+    bool ch;
+    zone_eval(zi, t, Zs, ch);
     if (res != nullptr && res->n < 64 * 2) {
       const int k = res->n++;
-      bool ch;
-      zone_eval(zi, t, res->zone[k], ch);
+      res->zone[k] = Zs;
       res->side[k] = zi == 0 ? 1 : -1;
       res->changed[k] = ch;
-    } else {
-      pt_zone_out Zs;
-      bool ch;
-      zone_eval(zi, t, Zs, ch);
     }
   }
-  ring.clear();
-  push_ring();
   return PT_OK;
 }
 
@@ -628,6 +655,7 @@ void Core::restart_timing(long long b_last) {
   pend.clear();
   sides_hit.clear();
   ring.clear();
+  has_ring_floor = false;
   zone_last[0].has = false;
   zone_last[1].has = false;
   bin_closed = b_last;

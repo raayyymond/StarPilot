@@ -17,7 +17,7 @@ extern "C" {
 #define PT_TIMING_ABI 1
 
 /* refusal reasons of pt_frame (pt_frame_result.reason) */
-enum { PT_REF_NONE = 0, PT_REF_CAMERA, PT_REF_EGO, PT_REF_TIME, PT_REF_FUTURE, PT_REF_AGE, PT_REF_NOT_NEWER, PT_REF_CLOSED_BIN, PT_REF_COUNT };
+enum { PT_REF_NONE = 0, PT_REF_CAMERA, PT_REF_EGO, PT_REF_TIME, PT_REF_FUTURE, PT_REF_AGE, PT_REF_NOT_NEWER, PT_REF_CLOSED_BIN, PT_REF_RING, PT_REF_COUNT };
 
 typedef struct {
   int accepted;          /* 1: processed (the verdict of the frame's side was evaluated at the frame's own time), 0: refused (reason) */
@@ -47,6 +47,10 @@ typedef struct {
   int lanes_late;        /* lane parts that arrived after their bin was closed (or for no frame) */
   int has_bin_closed;
   long long bin_closed;
+  /* replay (exact out-of-sequence handling): runs, frames and closes applied again, verdicts that differ from the one published before */
+  int replay_runs, replay_frames, replay_closes, replay_free_to_occupied, replay_occupied_to_free, replay_other;
+  int ring_events;       /* events in the log now */
+  int snap_bytes;        /* sizeof one saved state (heap, one per event) */
 } pt_timing_state;
 
 PT_API int pt_timing_abi(void);

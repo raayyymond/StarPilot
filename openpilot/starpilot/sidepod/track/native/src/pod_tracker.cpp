@@ -167,6 +167,9 @@ int Core::remove_camera(const char* name) {
 
 // PodTracker._drop_camera_state: RESEAT rules 1-3 (tracks, boxes, plane filter, gravity history, last view)
 void Core::drop_camera_state(int slot) {
+  ring.clear();                      // the event log no longer matches the configuration: nothing before now can be replayed
+  has_ring_floor = has_t_prev;
+  ring_floor = t_prev;
   reseat_retired += tracker.retire_source(slot);
   pe_init[slot] = false;
   ghist[slot].clear();

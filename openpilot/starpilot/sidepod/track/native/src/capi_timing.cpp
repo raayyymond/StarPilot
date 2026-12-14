@@ -117,6 +117,14 @@ PT_API int pt_timing_get_state(pt_tracker* t, pt_timing_state* st) {
   st->lanes_late = c.lanes_late;
   st->has_bin_closed = c.has_bin_closed;
   st->bin_closed = c.bin_closed;
+  st->replay_runs = c.replay_runs;
+  st->replay_frames = c.replay_frames;
+  st->replay_closes = c.replay_closes;
+  st->replay_free_to_occupied = c.replay_f2o;
+  st->replay_occupied_to_free = c.replay_o2f;
+  st->replay_other = c.replay_other;
+  st->ring_events = static_cast<int>(c.ring.size());
+  st->snap_bytes = static_cast<int>(sizeof(pt::Core::CoreSnap));
   return PT_OK;
 }
 

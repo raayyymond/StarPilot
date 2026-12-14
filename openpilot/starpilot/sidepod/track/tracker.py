@@ -132,6 +132,8 @@ class Tracker:
     self.distinct = set()   # track id pairs updated from the same image: never merged
     self.groups = {}        # camera name -> camera group (pod); a camera without an entry is in group 0 (docs/POD_TRACKER_TIMING.md D)
     self._next_id = 1
+    self.id_queue = []      # replay (per-frame path): the ids the replayed frame gave its new tracks the first time, in creation order
+    self.created = []       # ids of the tracks started since the caller cleared it
     self.seq = 0            # counts the updates (every matched and every new track gets the number of its update)
     self.skip_merge = False  # an out-of-sequence step does not examine duplicate pairs (2.3)
 
@@ -265,8 +267,13 @@ class Tracker:
     for m in rest_hi:
       if any(tr.kf.mahalanobis(m['zv'], m['Rtot'], np.zeros(2)) < P.DUP_D2 for tr in free):
         continue
-      nt = Track(self._next_id, m, self.t, self.ego_v, P)
-      self._next_id += 1
+      if self.id_queue:
+        nid = self.id_queue.pop(0)
+      else:
+        nid = self._next_id
+        self._next_id += 1
+      self.created.append(nid)
+      nt = Track(nid, m, self.t, self.ego_v, P)
       nt.hit_frames.add(self.frame)
       self.seq += 1
       nt.seq = self.seq

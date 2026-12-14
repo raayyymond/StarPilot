@@ -167,12 +167,13 @@ class TickResultC(C.Structure):
 
 
 class TimingStateC(C.Structure):
-  _fields_ = [('has_t_core', I), ('t_core', D), ('cycle', I), ('oos_frames', I), ('refused_by', I * 8), ('lanes_late', I), ('has_bin_closed', I),
-              ('bin_closed', C.c_longlong)]
+  _fields_ = [('has_t_core', I), ('t_core', D), ('cycle', I), ('oos_frames', I), ('refused_by', I * 9), ('lanes_late', I), ('has_bin_closed', I),
+              ('bin_closed', C.c_longlong), ('replay_runs', I), ('replay_frames', I), ('replay_closes', I), ('replay_free_to_occupied', I),
+              ('replay_occupied_to_free', I), ('replay_other', I), ('ring_events', I), ('snap_bytes', I)]
 
 
 TIMING_ABI = 1        # PT_TIMING_ABI of podtrack_timing.h: the per-frame entry points are ADDITIVE to ABI_VERSION (probed by symbol, sizes checked)
-REASONS = (None, 'camera', 'ego', 'time', 'future', 'age', 'not_newer', 'closed_bin')
+REASONS = (None, 'camera', 'ego', 'time', 'future', 'age', 'not_newer', 'closed_bin', 'ring')
 ABI_VERSION = 4       # PT_ABI_VERSION of podtrack.h this binding was written against (2: pt_set_camera / pt_remove_camera, trusted_range_m;
                       # 3: camera group, rect_consistency; 4: pt_track_out.rect_withheld / gate_d / gate_thr; pt_config.rect_consistency removed)
 # pt_sizeof(which) order, all ten exported by the library.  A library that answers -1 (an older build) for any is rejected as stale;
@@ -519,6 +520,12 @@ class NativePodTracker:
   def bin_closed(self):
     st = self._tstate()
     return int(st.bin_closed) if st.has_bin_closed else None
+
+  @property
+  def replay(self):
+    st = self._tstate()
+    return dict(runs=st.replay_runs, frames=st.replay_frames, closes=st.replay_closes, free_to_occupied=st.replay_free_to_occupied,
+                occupied_to_free=st.replay_occupied_to_free, other=st.replay_other, ring_events=st.ring_events, snap_bytes=st.snap_bytes)
 
   @property
   def refused_by(self):

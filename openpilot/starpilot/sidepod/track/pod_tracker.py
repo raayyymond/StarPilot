@@ -19,6 +19,7 @@ coupling 3 (both off in the configuration of record, E39 / E46), the lidar-truth
 than the pinhole `K` the research code uses.
 """
 # ruff: noqa: C408  (dict(...) calls kept as in the research code)
+import copy
 import math
 from collections import defaultdict, deque
 from dataclasses import replace
@@ -41,7 +42,7 @@ from .views import CamView, make_fov_fn, make_vis_fn
 from .zone import SideZone
 
 MAX_CAMERAS = 8                    # PT_MAX_CAMERAS of the native core: set_camera refuses a ninth camera
-RING_S = 0.25                      # out-of-sequence steps: how far back the saved states reach (FRAME_AGE_MAX_S plus the queue wait, with margin)
+RING_S = 0.25                      # replay: how far back the event log and its saved states reach (FRAME_AGE_MAX_S plus the queue wait, with margin)
 RECT_GATE_M, RECT_GATE_REL = 4.0, 0.3    # publish-time gate P: the association pre-gate of record (RectTrackerConfig.pre_m / pre_rel), not tuned
 
 
@@ -96,7 +97,9 @@ class PodTracker:
     self._cy = None                  # the open cycle of the cycle path: dict(t, t_c0, done, first)
     self.bin_closed = None           # newest bin whose bookkeeping was closed (timing)
     self.pend = {}                   # bin -> [(frame, geometry, calibration, extrinsics)] not yet closed (their lane outputs wait for the close)
-    self.ring = deque()              # (time, update number, {track id: saved state}) of the state before each advance of t_prev (out-of-sequence steps)
+    self.ring = deque()              # the event log of the last RING_S: frames and bin closes in the order they were applied, each with the state before it
+    self.ring_floor = None           # a frame at or before this time cannot be replayed any more (its events left the log): refused 'ring'
+    self.replay = defaultdict(int)   # replays: runs, events replayed, verdicts that differ from the one published before (by direction)
     self.unknown = {}                # side name -> reason: the daemon's external `unknown` (timing)
     self.refused_by = defaultdict(int)   # reason -> frames refused by frame()
     self.oos_frames = 0              # frames applied out of sequence
@@ -202,6 +205,12 @@ class PodTracker:
     self.pe.pop(name, None)
     self.ghist.pop(name, None)
     self.last_frame.pop(name, None)
+    self._drop_log()
+
+  def _drop_log(self):
+    """the event log no longer matches the configuration (a camera was reseated or removed): nothing before now can be replayed."""
+    self.ring.clear()
+    self.ring_floor = self.t_prev
 
   # ---------------------------------------------------------------- measurements of one image
   def _cam_geom(self, calib, T, n=None, h=None):
@@ -478,6 +487,8 @@ class PodTracker:
       return 'not_newer'
     if self.bin_closed is not None and self.bin_of(f.t) <= self.bin_closed:
       return 'closed_bin'
+    if self.ring_floor is not None and self.t_prev is not None and f.t < self.t_prev and f.t <= self.ring_floor:
+      return 'ring'
     return None
 
   def _refuse(self, reason, f):
@@ -500,21 +511,62 @@ class PodTracker:
     self.zone_last[zo.side] = zo
     return prev is None or (prev.state, prev.unknown_reason) != (zo.state, zo.unknown_reason)
 
-  def _push_ring(self):
-    """save the state of every track before the tracker's time advances (what an out-of-sequence frame restores untouched tracks from)."""
-    if self.t_prev is None:
-      return
-    if self.ring and self.ring[-1][0] == self.t_prev and self.ring[-1][1] == self.tracker.seq:
-      return
-    self.ring.append((self.t_prev, self.tracker.seq, {tr.id: self.tracker.save_track(tr) for tr in self.tracker.tracks}))
-    while self.ring and self.ring[0][0] < self.t_prev - RING_S:
-      self.ring.popleft()
+  # ---- EXACT out-of-sequence handling by replay.  METHOD CHOSEN BY THE ORCHESTRATOR (not the designer's text, not approved by the owner): a frame
+  # older than the tracker's time restores the whole state saved before the first event after its time, is applied there, and every later event (frames
+  # and bin closes, with their inputs) is applied again in the order of the log.  The result is what in-order processing of the same frames gives;
+  # there is no retrodiction and no touched / untouched distinction.
+  _STATE = ('tracker', 'lm', 'em', 'zones', 'pe', 'ghist', 'last_frame', 't_prev', 't_lane', 't_cycle', 't_start', 'cycle', 'st', 'bin_closed',
+            'lane_last', 'zone_last', 'last_close_frames')
+
+  def _capture(self):
+    """the state every event can change (the log keeps one before each event)."""
+    d = {k: copy.deepcopy(getattr(self, k)) for k in self._STATE if k not in ('last_frame', 'zone_last')}
+    d['last_frame'] = dict(self.last_frame)
+    d['zone_last'] = dict(self.zone_last)
+    return d
+
+  def _restore(self, d):
+    for k, v in d.items():
+      setattr(self, k, v)
+
+  def _prune(self):
+    while self.ring and self.ring[0]['t'] < self.t_prev - RING_S:
+      e = self.ring.popleft()
+      self.ring_floor = e['t'] if self.ring_floor is None else max(self.ring_floor, e['t'])
+
+  def _apply(self, f, calib, T, m, b, sd):
+    """apply one frame to the tracker state (the body of the in-order path) -> (geometry, measurements, verdict of its side at m)."""
+    tr = self.tracker
+    if self.t_start is None:
+      self.t_start = m
+    g, ml = self._measurements(f, calib, T)
+    ego_m = self.ego.motion(self.t_prev, m) if self.t_prev is not None else EgoMotion(0, 0, 0, 0)
+    tr.frame = b
+    tr.created = []
+    tr.predict(m, ego_m)
+    tr.geom = g
+    tr.update(ml, f.cam)
+    self.t_prev = m
+    self.last_frame[f.cam] = (m, T)
+    self.st['detections_in'] += len(ml)
+    outs, _ = self._records(False)
+    zo = self._zone_eval(sd, m, outs)
+    return g, ml, zo
+
+  def _log_frame(self, f, calib, T, m, b, sd, snap):
+    g, ml, zo = self._apply(f, calib, T, m, b, sd)
+    zl = self.zone_last.get(zo.side)
+    self.zone_last[zo.side] = zo
+    ev = dict(kind='f', t=m, f=f, calib=calib, T=T, b=b, sd=sd, snap=snap, ids=list(self.tracker.created), verdict=(zo.state, zo.unknown_reason))
+    self.ring.append(ev)
+    return g, ml, zo, ev, zl
 
   def frame(self, f, now=None):
     """One camera frame, on arrival.  `now`: the time of arrival on the frame's clock (the age and future tests; None: no such test, replay).
     Refused (counted per reason, nothing changed) when: unknown camera, no ego motion, time not finite, later than `now` + CLOCK_BOUND_S, older than
-    FRAME_AGE_MAX_S, not newer than this camera's previous frame, or its 0.1 s bin is already closed.  Otherwise: in order (time >= the tracker's) the
-    tracks are predicted to the frame, associated, updated, started; older than the tracker's time: applied out of sequence (2.3), whatever the lag.
+    FRAME_AGE_MAX_S, not newer than this camera's previous frame, its 0.1 s bin is already closed, or older than the event log ('ring').  Otherwise: in
+    order (time >= the tracker's): the tracks are predicted to the frame, associated, updated, started; older than the tracker's time: the state before
+    the first later event is restored, the frame applied and every later event applied again in time order (EXACT, see `_capture`).
     The zone of the frame's own side is evaluated at the frame's own time.  -> `FrameResult`.
     Inside a cycle (`begin_cycle`) the frame is a frame of that cycle (the cycle path)."""
     if self._cy is not None:
@@ -530,83 +582,52 @@ class PodTracker:
     m = float(f.t)
     b = self.bin_of(m)
     sd = self.side_of(calib)
-    tr = self.tracker
-    if self.t_start is None:
-      self.t_start = m
     T = calib.T_cam_to_vehicle if f.T_cam_to_vehicle is None else np.asarray(f.T_cam_to_vehicle, float).reshape(3, 4)
     oos = self.t_prev is not None and m < self.t_prev
+    before = dict(self.zone_last)
     if not oos:
-      if self.t_prev is not None and m > self.t_prev:
-        self._push_ring()
-      g, ml = self._measurements(f, calib, T)
-      ego_m = self.ego.motion(self.t_prev, m) if self.t_prev is not None else EgoMotion(0, 0, 0, 0)
-      tr.frame = b
-      tr.predict(m, ego_m)
-      tr.geom = g
-      tr.update(ml, f.cam)
-      self.t_prev = m
-      outs, _ = self._records(False)
-      zo = self._zone_eval(sd, m, outs)
+      g, ml, zo, ev, zl = self._log_frame(f, calib, T, m, b, sd, self._capture())
+      changed = zl is None or (zl.state, zl.unknown_reason) != (zo.state, zo.unknown_reason)
+      self._prune()
     else:
-      g, ml, zo = self._frame_oos(f, calib, T, m, b, sd)
-    self.last_frame[f.cam] = (m, T)
-    self.st['detections_in'] += len(ml)
+      g, zo = self._replay(f, calib, T, m, b, sd)
+      changed = any(k not in before or (before[k].state, before[k].unknown_reason) != (v.state, v.unknown_reason) for k, v in self.zone_last.items())
+      self.oos_frames += 1
     self.pend.setdefault(b, []).append((f, g, calib, T))
     self.sides_hit.setdefault(b, set()).add(sd)
-    if oos:
-      self.oos_frames += 1
-    changed = self._remember(zo)
     return FrameResult(True, None, SIDES[sd], oos, m, self.t_prev, zo, changed)
 
-  def _frame_oos(self, f, calib, T, m, b, sd):
-    """a frame older than the tracker's time (2.3): every track is taken back to m (from the saved state before the last advance that is not
-    later than m when the track was not updated since, else by the retrodiction of both filters), the ordinary update at m, the zone of this
-    frame's side with the tracks at m, then the tracks the step touched are predicted forward again and every other track is restored bit for bit."""
+  def _replay(self, f, calib, T, m, b, sd):
+    """a frame older than the tracker's time: restore, apply it, apply every later event again.  A track started in the replayed stretch keeps the
+    id it was published with; a track the late frame starts gets a fresh one.  Returns (geometry, verdict of the late frame's side at its time)."""
+    tr0 = self.tracker
+    live_next = tr0._next_id
+    log = list(self.ring)
+    k = next(i for i, e in enumerate(log) if e['kind'] == 'f' and e['t'] > m)
+    later = log[k:]
+    for _ in range(len(log) - k):
+      self.ring.pop()
+    self._restore(later[0]['snap'])
     tr = self.tracker
-    t_core = self.t_prev
-    scratch = {id(t_): (t_, tr.save_track(t_), t_.t_update) for t_ in tr.tracks}
-    seq0 = tr.seq
-    saved = (tr.t, tr.ego_v.copy(), tr.yaw_rate, tr.frame)
-    snap = None
-    for ent in self.ring:
-      if ent[0] <= m:
-        snap = ent
-    ego_back = self.ego.motion(m, t_core)
-    tr.frame = b
-    ego_fwd = None
-    if snap is not None and snap[0] < m:
-      ego_fwd = self.ego.motion(snap[0], m)
-    for t_ in tr.tracks:
-      st = None if snap is None else snap[2].get(t_.id)
-      if st is not None and t_.seq <= snap[1]:
-        tr.load_track(t_, st)
-        if ego_fwd is not None:
-          tr.predict_track(t_, ego_fwd)
+    tr._next_id = live_next
+    tr.id_queue = []
+    g, ml, zo, ev, _ = self._log_frame(f, calib, T, m, b, sd, self._capture())
+    rp = self.replay
+    rp['runs'] += 1
+    for e in later:
+      snap = self._capture()
+      if e['kind'] == 'f':
+        tr.id_queue = list(e['ids'])
+        _, _, z2, ev2, _ = self._log_frame(e['f'], e['calib'], e['T'], e['t'], e['b'], e['sd'], snap)
+        old, new = e['verdict'][0], z2.state
+        rp['frames'] += 1
+        if old != new:
+          rp[f'{old}_to_{new}'] += 1
       else:
-        tr.unpredict_track(t_, ego_back)
-    ego_u = ego_fwd if ego_fwd is not None else EgoMotion(0, 0, 0, 0)
-    g, ml = self._measurements(f, calib, T)
-    tr.t = m
-    tr.ego_v, tr.yaw_rate = ego_u.velocity()
-    tr.geom = g
-    tr.skip_merge = True
-    try:
-      tr.update(ml, f.cam)
-    finally:
-      tr.skip_merge = False
-    outs, _ = self._records(False)
-    zo = self._zone_eval(sd, m, outs)
-    ego_up = self.ego.motion(m, t_core)
-    for t_ in tr.tracks:
-      s = scratch.get(id(t_))
-      if s is None or t_.seq > seq0:                      # touched: updated or started by this frame -> forward to the tracker's time
-        tr.predict_track(t_, ego_up)
-        if s is not None:
-          t_.t_update = max(s[2], t_.t_update)
-      else:
-        tr.load_track(t_, s[1])
-    tr.t, tr.ego_v, tr.yaw_rate, tr.frame = saved
-    return g, ml, zo
+        self._close_apply(e['b'], e['recs'], e['hit'], e['comma'], snap)
+        rp['closes'] += 1
+      tr.id_queue = []
+    return g, zo
 
   def eval_side(self, side):
     """re-evaluate `side` ('left' / 'right') at the tracker's time without a frame (its unknown reason changed, or its pod is silent).
@@ -654,19 +675,25 @@ class PodTracker:
     self.pend = {}
     self.sides_hit = {}
     self.ring.clear()
+    self.ring_floor = None
     self.zone_last = {}
     self.bin_closed = b_last
     self.tracker.stats['gap_restarts'] += 1
 
   def _close_bin(self, b, comma_lanes):
+    recs = self.pend.pop(b, [])
+    hit_sides = self.sides_hit.pop(b, set())
+    if self.t_prev is None or not self.ego.ready():
+      self.bin_closed = b
+      return []
+    return self._close_apply(b, recs, hit_sides, comma_lanes, self._capture())
+
+  def _close_apply(self, b, recs, hit_sides, comma_lanes, snap):
     cfg = self.cfg
     tr = self.tracker
     E = (b + 1) * BIN_S
-    recs = self.pend.pop(b, [])
-    hit_sides = self.sides_hit.pop(b, set())
+    self.ring.append(dict(kind='c', t=E, b=b, recs=recs, hit=hit_sides, comma=comma_lanes, snap=snap))
     self.bin_closed = b
-    if self.t_prev is None or not self.ego.ready():
-      return []
     if E > self.t_prev:                                  # nothing newer than the bin's end arrived: the tracks are brought to it (they age)
       tr.predict(E, self.ego.motion(self.t_prev, E))
       self.t_prev = E
@@ -681,9 +708,9 @@ class PodTracker:
     self.t_cycle = t
     self.last_close_frames = len(recs)
     outs, _ = self._records(True)
-    snap = self.lm.snapshot()
+    snap_l = self.lm.snapshot()
     for sd in SIDES:
-      lz = lane_zone(snap, outs, sd, cfg.zone)
+      lz = lane_zone(snap_l, outs, sd, cfg.zone)
       self.lane_last[sd] = dict(mode=lz['mode'], occ=bool(lz['occ']))
     res = []
     for sd, name in SIDES.items():
@@ -691,8 +718,7 @@ class PodTracker:
         continue
       zo = self._zone_eval(sd, t, outs)                  # that pod delivered nothing in this bin: its hold timer and its coasting tracks move on
       res.append((name, zo, self._remember(zo)))
-    self.ring.clear()
-    self._push_ring()
+    self._prune()
     return res
 
   def snapshot(self):
