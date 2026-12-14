@@ -339,7 +339,8 @@ const char* const STAT_NAMES[S_COUNT] = {
   "line_init", "matched_kd_lt1", "matched_kd_1_3", "matched_kd_3_9", "matched_kd_ge9", "rect_reinit_kd", "long_by_votes",
   "long_by_extent", "rect_reinit", "rect_reinit_lt15m", "rect_reinit_15_30m", "rect_reinit_ge30m", "rect_update_lt15m",
   "rect_update_15_30m", "rect_update_ge30m", "slaved", "rect_init", "dup_new_merged", "pregate_reject", "kp_reject",
-  "kp_fallback", "acc_reject", "kp_cost_used", "merged", "gap_cycles", "gap_restarts", "rect_tie", "rect_withheld", "comp_clamped"};
+  "kp_fallback", "acc_reject", "kp_cost_used", "merged", "gap_cycles", "gap_restarts", "rect_tie", "rect_withheld", "comp_clamped",
+                                      "xpod_n_0", "xpod_n_1", "xpod_n_2", "xpod_n_3", "xpod_n_4", "xpod_r_0", "xpod_r_1", "xpod_r_2", "xpod_r_3", "xpod_r_4"};
 
 double box_iou(const double a[4], const double b[4]) {
   double x1 = std::max(a[0], b[0]), y1 = std::max(a[1], b[1]);

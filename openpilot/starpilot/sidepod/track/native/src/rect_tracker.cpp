@@ -192,6 +192,16 @@ void RectTracker::tracker_update(Meas* meas, int nm, int cam) {
   for (int k = 0; k < nmatched; k++) {
     Track& trk = *mt[k];
     const Meas& m = *mm_[k];
+    // cross-pod residual (S5 item 3; port of Tracker._xpod): statistics only
+    if (trk.state != ST_TENT && trk.kf.src >= 0 && trk.kf.src < MAXC && m.cam >= 0 && m.cam < MAXC && cam_group[trk.kf.src] != cam_group[m.cam]) {
+      const double xr = std::hypot(trk.kf.x[0], trk.kf.x[1]);
+      if (xr >= 1e-6) {
+        const int bin = xr < 5.0 ? 0 : (xr < 10.0 ? 1 : (xr < 15.0 ? 2 : (xr < 25.0 ? 3 : 4)));
+        stat_add(static_cast<Stat>(S_xpod_n_0 + bin));
+        const double sgn = cam_group[m.cam] > cam_group[trk.kf.src] ? 1.0 : -1.0;   // + = the higher-numbered pod reads farther out
+        stat_add(static_cast<Stat>(S_xpod_r_0 + bin), sgn * ((m.zv[0] - trk.kf.x[0]) * trk.kf.x[0] + (m.zv[1] - trk.kf.x[1]) * trk.kf.x[1]) / xr);
+      }
+    }
     if (trk.kf.src != m.cam) {
       trk.kf.reset_bias();
       trk.kf.src = m.cam;

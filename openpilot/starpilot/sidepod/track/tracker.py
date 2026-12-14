@@ -18,12 +18,14 @@ Per measurement batch (one camera image at its own timestamp):
 """
 # ruff: noqa: C408  (dict(...) calls kept as in the research code)
 import math
+from bisect import bisect_right
 
 import numpy as np
 
 from .kalman import ACC_LIMITS, KF, solve2
 
 TENTATIVE, CONFIRMED, COASTING = 'tentative', 'confirmed', 'coasting'
+XPOD_EDGES_M = (5.0, 10.0, 15.0, 25.0)       # range bins of the cross-pod residual: [0,5) [5,10) [10,15) [15,25) [25,inf) m
 CLASS_GROUP = {0: 'veh', 1: 'veh', 2: 'two', 4: 'two', 3: 'ped'}
 BOX_W = 0.5                        # image-box velocity smoothing: weight of the new value at every hit of the same camera (constant, docs/POD_TRACKER_TIMING.md B)
 
@@ -206,6 +208,22 @@ class Tracker:
       out.append((tracks[i], meas[j]))
     return out, [m for j, m in enumerate(meas) if j not in um]
 
+  def _xpod(self, tr, m):
+    """cross-pod residual (S5 item 3, docs/POD_TRACKER_LATENCY_ONE_STATE.md 7.6): the innovation of a measurement of one pod on an established track last
+    updated by the OTHER pod, per range bin of the track, counted as `xpod_n_<bin>` (updates) and `xpod_r_<bin>` (sum of the component along the line of
+    sight from the vehicle origin, m, counted + when the measuring pod has the higher group number than the pod that updated the track and - in the
+    other direction, so the two directions add instead of cancelling: the mean is the radial offset between the two pods).  A persistent non-zero mean is the calibration difference of the two pods.  Statistics only: nothing is changed."""
+    g_new, g_old = self.groups.get(m['cam'], 0), self.groups.get(tr.kf.src, 0)
+    if getattr(self, 'stats', None) is None or tr.state == TENTATIVE or g_new == g_old:
+      return
+    x = tr.kf.x[:2]
+    r = math.hypot(float(x[0]), float(x[1]))
+    if r < 1e-6:
+      return
+    b = bisect_right(XPOD_EDGES_M, r)
+    self.stats[f'xpod_n_{b}'] += 1
+    self.stats[f'xpod_r_{b}'] += (1.0 if g_new > g_old else -1.0) * float((m['zv'] - x) @ x) / r      # signed: + = the higher-numbered pod reads farther out
+
   # ---------------------------------------------------------------- one measurement batch
   def update(self, meas, cam):
     """meas: list of dict(zv (2,), Rv (2,2) vehicle frame, score, cls, box, cam, kind, yaw_v or None)."""
@@ -221,6 +239,7 @@ class Tracker:
     m2, _ = self._greedy(old, lo, P.GATE_D2_LOW)
     matched += m2
     for tr, m in matched:
+      self._xpod(tr, m)
       if tr.kf.src != m['cam']:
         tr.kf.reset_bias()
         tr.kf.src = m['cam']

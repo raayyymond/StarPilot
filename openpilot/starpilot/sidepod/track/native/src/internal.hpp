@@ -301,7 +301,9 @@ enum Stat {
   S_line_init, S_matched_kd_lt1, S_matched_kd_1_3, S_matched_kd_3_9, S_matched_kd_ge9, S_rect_reinit_kd, S_long_by_votes,
   S_long_by_extent, S_rect_reinit, S_rect_reinit_lt15m, S_rect_reinit_15_30m, S_rect_reinit_ge30m, S_rect_update_lt15m,
   S_rect_update_15_30m, S_rect_update_ge30m, S_slaved, S_rect_init, S_dup_new_merged, S_pregate_reject, S_kp_reject,
-  S_kp_fallback, S_acc_reject, S_kp_cost_used, S_merged, S_gap_cycles, S_gap_restarts, S_rect_tie, S_rect_withheld, S_comp_clamped, S_COUNT
+  S_kp_fallback, S_acc_reject, S_kp_cost_used, S_merged, S_gap_cycles, S_gap_restarts, S_rect_tie, S_rect_withheld, S_comp_clamped,
+  S_xpod_n_0, S_xpod_n_1, S_xpod_n_2, S_xpod_n_3, S_xpod_n_4, S_xpod_r_0, S_xpod_r_1, S_xpod_r_2, S_xpod_r_3, S_xpod_r_4,   // cross-pod residual (S5)
+  S_COUNT
 };
 extern const char* const STAT_NAMES[S_COUNT];
 
