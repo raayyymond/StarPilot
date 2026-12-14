@@ -101,6 +101,20 @@ Use `--profile large` for C3. `preview_typography`, `preview_home`,
 with `--help`. Previews require a graphics context. They do not launch driving
 services, operate a vehicle or establish device performance.
 
+## Side-pod status (SIDEPOD)
+
+Every surface asks one pure function, `starpilot/sidepod/calibration_display.py` (`sides`, `present`, `document`), for the
+icon colour, the number and the short text of each pod. Nothing else words or colours pod status. The surfaces only read
+`podLinkState`, `podCalibration` and `podTracks`; they never write to a pod service or add anything to what the device uploads.
+
+- comma 4 and the StarPort stream: an icon and a percentage only (no words). The StarPort stream adds the short debug line and
+  "Pod moved". comma 3X on-road: the icon, the percentage and a debug line for a yellow or red icon.
+- comma 3X System page: read-only "Side pods" rows (`sidepod_owner.py`). Galaxy: the Side pods page has the calibration card and
+  the only control, "Redo calibration", which writes `SidePodCalibrationReset`.
+- The widget is `pod_calibration` (`onroad_pod_calibration.py`, icon in `pod_icon.py`). With the pod preference off it draws nothing,
+  so the stock picture is unchanged.
+- Preview: `./simui --c4 --pods working` (scenes in `tools/simhil/pods.py`; `--pods-at S --pods-hold` freezes one moment).
+
 ## Arabesque Files
 
 The large UI's Developer panel opens Arabesque. Its dock offers Terminal and

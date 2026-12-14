@@ -7,9 +7,9 @@ gray = a diagonal slash, green = no mark, yellow = "!", red = "x" (the marks are
 from __future__ import annotations
 
 GRID = 24
-WIDGET_SIZES = {"large": (420, 84), "compact": (150, 28)}      # the widget box, logical px
+WIDGET_SIZES = {"large": (520, 84), "compact": (200, 28)}      # the widget box, logical px
 ICON_SIZES = {"large": 64, "compact": 24, "starport": 48}
-NUMBER_SIZES = {"large": 64, "compact": 24}
+NUMBER_SIZES = {"large": 56, "compact": 22}
 LINE_SIZE = {"large": 32}
 COLORS = {"gray": (140, 140, 140), "green": (22, 127, 64), "yellow": (255, 184, 0), "red": (201, 34, 49)}
 DARK = (20, 22, 26)
