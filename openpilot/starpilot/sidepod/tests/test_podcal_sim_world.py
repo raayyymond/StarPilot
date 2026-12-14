@@ -137,7 +137,8 @@ def test_a_creep_ends_at_its_stated_angle_and_the_pods_gyro_carries_it():
   assert 0.17 < np.linalg.norm(extra) / ps.DEG < 0.23
 
 
-@pytest.mark.parametrize("profile,seed,digest", [("town", 21, "c185c660f193ed7d5113180e"), ("stopgo", 22, "d4fee4c786a59777dd98844c")])
+# [4.4] E0: re-recorded once for H3 (the heading in lane now fades between 2 and 1 m/s: body rate, hence the gyro streams, differ in the pull-aways; no random draw changed)
+@pytest.mark.parametrize("profile,seed,digest", [("town", 21, "e36c2357ccf8fcd5314a46ee"), ("stopgo", 22, "99900eadd60b704b47de28c9")])
 def test_the_streams_of_an_existing_scenario_are_byte_identical_to_before_r4d(profile, seed, digest):
   import hashlib
   w = ps.World(ps.Scenario(profile=profile, duration_s=120, seed=seed, pods=(ps.PodSpec("P0", "left", dev_deg=(1.0, -0.5, 2.0)),),
@@ -146,3 +147,30 @@ def test_the_streams_of_an_existing_scenario_are_byte_identical_to_before_r4d(pr
   for arr in (*w.comma_stream()[1:], *w.pod_stream(w.scn.pods[0])[1:], w.v, w.w):
     h.update(np.ascontiguousarray(arr).tobytes())
   assert h.hexdigest()[:24] == digest
+
+
+# ---- revision 4.4, package R4e E0: H3, the heading in lane fades between 2 and 1 m/s (it stepped at 1.0 m/s and gave body-rate spikes)
+def _mc_scenario(case_id, set_name):
+  from openpilot.starpilot.sidepod.tests.podcal_mc import mc
+  c = next(x for x in mc.cases(set_name) if x["id"] == case_id)
+  inj = ps.Inject()
+  if set_name == "imu":
+    inj = ps.Inject(kerbs_per_min=3.0, bump_scale=3.0 if c["profile"] == "rough" else 1.0, stops=tuple(map(tuple, c["stops"])), slams=tuple(c["slams"]),
+                    hard_brakes=tuple(c["brakes"]), link_outages=tuple(map(tuple, c["outages"])))
+  return mc.scenario(c, inj)
+
+
+@pytest.mark.parametrize("case_id,set_name", [("imu-049", "imu"), ("clean-000", "clean"), ("clean-110", "clean")])
+def test_H3_the_body_rate_has_no_one_sample_spike_at_1_m_per_s(case_id, set_name):
+  w = ps.World(_mc_scenario(case_id, set_name))
+  n = int(ps.BASE_HZ)                                          # the first and the last second are left out: the array ends have their own gradient artefact
+  d = np.degrees(np.abs(np.diff(w.w[n:-n], axis=0)))
+  assert float(np.percentile(d, 99.99)) < 60.0, float(np.percentile(d, 99.99))
+
+
+@pytest.mark.parametrize("case_id", ["imu-049", "imu-082"])
+def test_H3b_the_handling_integral_of_the_two_spike_runs_is_under_2_5_deg(case_id):
+  from openpilot.starpilot.sidepod.tests.podcal_mc import mc
+  c = next(x for x in mc.cases("imu") if x["id"] == case_id)
+  d = mc.run_imu(c)
+  assert d["handling_max_deg"] < 2.5, d["handling_max_deg"]

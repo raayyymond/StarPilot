@@ -387,7 +387,7 @@ class World:
           self._lc.append((i * dt, (i + m) * dt))
         i += int(rng.uniform(35, 60) * BASE_HZ)
     y_abs = wander + lane_change
-    chi = np.gradient(y_abs, dt) / np.maximum(np.abs(v), 3.0) * (np.abs(v) > 1.0)
+    chi = np.gradient(y_abs, dt) / np.maximum(np.abs(v), 3.0) * np.clip(np.abs(v) - 1.0, 0.0, 1.0)      # [4.4] H3: the heading in lane fades between 2 and 1 m/s (it stepped at 1.0 m/s)
     self.chi = np.clip(chi, -0.1, 0.1)
     self.y_abs = y_abs
     om += np.gradient(self.chi, dt)
