@@ -151,7 +151,7 @@ def test_a_reseat_of_one_side_retires_its_tracks_and_leaves_the_other_side_untou
   assert run.between(9.0, 10.0)[-1]["left"] == ("occupied", "none")
 
 
-@pytest.mark.parametrize("core,pf", [c for c in COMBOS if c.id.startswith("python") or NATIVE][:2])
+@pytest.mark.parametrize("core,pf", COMBOS)
 def test_the_two_pods_swapped_between_the_sides_while_running(core, pf):
   d, s = session(core, pf)
   frame_ids = {}
@@ -175,7 +175,7 @@ def gap_of(t_from, t_to, cams=(("left", 0), ("left", 1))):
 
 
 @pytest.mark.parametrize("outage", [0.5, 3.0, 30.0])
-@pytest.mark.parametrize("core,pf", [COMBOS[0], COMBOS[1]])
+@pytest.mark.parametrize("core,pf", COMBOS)
 def test_a_link_drop_stops_the_feeding_and_never_resets(core, pf, outage):
   d, s = session(core, pf, cars=[STAND_L, STAND_R])
   t_end = 6.0 + outage + 3.0
@@ -194,9 +194,10 @@ def test_a_link_drop_stops_the_feeding_and_never_resets(core, pf, outage):
   print(f"[{core}-{'frame' if pf else 'cycle'}] outage {outage} s: occupied again {(back[0]['t'] - T0 - at(6.0 + outage)) * 1e-9:.2f} s after the frames returned, same id {side_ids(s.rec[-1], 'left') == car}")
 
 
+@pytest.mark.parametrize("core", ["python", pytest.param("native", marks=pytest.mark.skipif(not NATIVE, reason="no native library"))])
 @pytest.mark.parametrize("outage,warm", [(0.5, False), (3.0, False), (30.0, True)])
-def test_after_a_link_drop_free_is_withheld_for_the_confirmation_and_the_warmup_only_after_a_long_outage(outage, warm):
-  d, s = session("python", False, cars=[])
+def test_after_a_link_drop_free_is_withheld_for_the_confirmation_and_the_warmup_only_after_a_long_outage(core, outage, warm):
+  d, s = session(core, False, cars=[])
   t_end = 6.0 + outage + 3.0
   s.run(T0, t_end, keep=gap_of(6.0, 6.0 + outage))
   assert all(r["left"][0] == "free" for r in s.between(2.0, 6.2))
@@ -225,10 +226,9 @@ def zone_msg(d, t):
   return str(z.state), str(z.reason), bool(z.calibrationMeasured)
 
 
-def test_status_sequence_calibrating_calibrated_recalibrating_invalid():
-  d = U.new_daemon(prefs=U.prefs())
-  d.load_calibration = lambda name, serial: U.example_calibration(serial, provenance="measured")
-  d.set_preferences(d.prefs)
+@pytest.mark.parametrize("core,pf", COMBOS)
+def test_status_sequence_calibrating_calibrated_recalibrating_invalid(core, pf):
+  d = H.make_daemon(core, pf)
   cal = [dict(status="calibrating")]
   stage = []
 

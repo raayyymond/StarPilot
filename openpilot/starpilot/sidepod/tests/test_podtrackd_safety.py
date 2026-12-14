@@ -132,6 +132,7 @@ def test_a_result_computed_while_a_newer_calibration_arrived_is_published():
   release.set()
   th.join(5.0)
   assert d.output is not None and d.counters.cycles == 1 and d.gen == 0
+  assert zone(d.build(t), "left")[0] == "unknown"            # but the re-seated side never reads free from the result of the old seat
   while d.process_one():
     pass
   assert ("set", "l0", "reseat") in cores[0].cal_calls                      # applied before the next step
