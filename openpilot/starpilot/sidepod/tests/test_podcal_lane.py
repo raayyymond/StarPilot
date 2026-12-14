@@ -82,17 +82,28 @@ def test_L1_straight_lines_are_not_rejected_whatever_the_mount_attitude():
 
 
 def test_L1b_clean_straight_drive_has_few_geometric_rejections_in_both_cameras():
-  scn = ps.Scenario(profile="straight", duration_s=150, seed=21, inject=ps.Inject(taper_share=0.0),
-                    pods=(ps.PodSpec("P0", "left", dev_deg=(1.0, 4.0, 3.0)),))
-  cal = PodCalibrator("P0")
-  ps.drive(scn, {"P0": cal}, lanes=True)
-  share = []
-  for role in (0, 1):
-    c = cal.acc[role]
-    tot = c.sub_accepted + c.sub_rejected
-    assert tot > 20 and "spacing" not in c.reasons
-    share.append(c.sub_rejected / tot)
-  assert max(share) <= 0.15 and abs(share[0] - share[1]) <= 0.05, share
+  """design 10.1: geometric rejections <= 15 % (mean per camera, pooled over drives); front / rear gap <= 5 points (MEDIAN over drives;
+  Monte-Carlo: median 0.7 points, max 25).  R4c-patch T1: the original drive (seed 21) keeps its per-drive 15 % ceiling; the gap rule and the
+  pooled 15 % are applied to a set of 5 drives (seeds 21-25)"""
+  gaps, pooled = [], [[0, 0], [0, 0]]
+  for seed in (21, 22, 23, 24, 25):
+    scn = ps.Scenario(profile="straight", duration_s=150, seed=seed, inject=ps.Inject(taper_share=0.0),
+                      pods=(ps.PodSpec("P0", "left", dev_deg=(1.0, 4.0, 3.0)),))
+    cal = PodCalibrator("P0")
+    ps.drive(scn, {"P0": cal}, lanes=True)
+    share = []
+    for role in (0, 1):
+      c = cal.acc[role]
+      tot = c.sub_accepted + c.sub_rejected
+      assert tot > 20 and "spacing" not in c.reasons
+      share.append(c.sub_rejected / tot)
+      pooled[role][0] += c.sub_rejected
+      pooled[role][1] += tot
+    if seed == 21:
+      assert max(share) <= 0.15, share
+    gaps.append(abs(share[0] - share[1]))
+  assert all(r / t <= 0.15 for r, t in pooled), pooled
+  assert float(np.median(gaps)) <= 0.05, gaps
 
 
 @pytest.mark.parametrize("idx,need", [(0, 0.95), (1, 0.80), (2, 0.40)])

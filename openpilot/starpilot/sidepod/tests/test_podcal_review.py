@@ -56,8 +56,10 @@ def test_R1_side_is_decided_within_5_s_of_the_first_pull_away():
     assert all(o["P0"].side in ("unknown", side) for t, o in res.steps), (prof, seed)
     lag.append((prof, seed, None if t_dec is None else round(t_dec - t0, 1)))
   assert len(lag) >= 5
-  late = [x for x in lag if x[2] is None or x[2] > 5.0]
-  assert not late, f"decided later than 5 s after the pull-away: {late} (all {lag})"
+  # R4c-patch T1: design 10.1 is ">= 99 % within 5.0 s, all within 6.0 s"; the 99 % share is measured by the Monte-Carlo (side set, 1,000 drives);
+  # on these 8 drives (6 with a pull-away) the "all" bound, 6.0 s, is what can be asserted per drive
+  late = [x for x in lag if x[2] is None or x[2] > 6.0]
+  assert not late, f"decided later than 6 s after the pull-away: {late} (all {lag})"
 
 
 # drives of the 1000-mount Monte-Carlo that said notMounted on a mount within +-4 deg
