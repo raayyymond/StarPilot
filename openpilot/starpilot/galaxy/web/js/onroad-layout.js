@@ -226,6 +226,15 @@ export const LayoutWidgetPreview = {
         <text :x="widget.width / 2" :y="widget.height * 101 / 112" text-anchor="middle" dominant-baseline="middle" :font-size="widget.height * 30 / 112" font-weight="500" fill="#fffffff2"
           style="filter: drop-shadow(2px 2px 1px #000000aa)">14 seconds</text>
       </template>
+      <g v-else-if="widget.kind === 'pod_calibration'">
+        <g v-for="side in ['left', 'right']" :key="side" :transform="`translate(${side === 'left' ? 0 : widget.width - widget.height}, 0) scale(${widget.height / 24})`">
+          <rect :x="side === 'left' ? 11 : 5" y="7" width="8" height="10" rx="2" fill="#168040" />
+          <circle :cx="side === 'left' ? 13 : 11" cy="12" r="3" fill="#14161a" />
+          <path :d="side === 'left' ? 'M7 10 L3 7 L3 17 L7 14' : 'M17 10 L21 7 L21 17 L17 14'" fill="none" stroke="#168040" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+        </g>
+        <text :x="widget.height * 1.15" :y="widget.height / 2" dominant-baseline="middle" :font-size="widget.height * .75" font-weight="700" fill="#ffffff"
+          style="filter: drop-shadow(2px 2px 1px #000000aa)">56%</text>
+      </g>
       <g v-else-if="widget.kind === 'weather'">
         <rect x="1" y="1" :width="widget.width - 2" :height="widget.height - 2" :rx="widget.height * .1"
           :fill="palette.cardFill" :stroke="palette.cardBorder" />

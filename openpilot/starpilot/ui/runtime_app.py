@@ -1465,6 +1465,8 @@ class StarShellSession(TeslaSpeedActions):
                                   onroad_view_only=mode == ShellMode.ONROAD, stopped_timer_profile=str(self.profile))
     from openpilot.starpilot.ui.onroad_rear_fog import update_rear_fog
     snapshot = update_rear_fog(self, snapshot, onroad=mode == ShellMode.ONROAD)
+    from openpilot.starpilot.ui.onroad_pod_calibration import update_pod_sides
+    snapshot = update_pod_sides(self, snapshot, onroad=mode == ShellMode.ONROAD)
     if mode == ShellMode.ONROAD and self.profile == Profile.LARGE:
       width = getattr(self, '_onroad_page_width', 2160.0) - (SIDEBAR_WIDTH if snapshot.onroad.appearance.show_developer_sidebar else 0)
       snapshot = fit_road_snapshot(snapshot, width)

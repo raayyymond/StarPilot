@@ -319,6 +319,10 @@ def read_sm(sm: Any, now_ns: int) -> tuple[Observed | None, Observed | None, Obs
       if isinstance(alive, dict) and alive.get(name) is False:
         out.append(None)
         continue
+      valid = getattr(sm, "valid", None)
+      if isinstance(valid, dict) and valid.get(name) is False:
+        out.append(None)
+        continue
       stamp = int(sm.logMonoTime[name])
       out.append(Observed(sm[name], stamp) if stamp > 0 else None)
     except (AttributeError, KeyError, TypeError, ValueError):
@@ -331,6 +335,29 @@ def sides_from_sm(enabled: bool, sm: Any, now_ns: int) -> tuple[PodSideStatus, P
     return ()
   link, calibration, tracks = read_sm(sm, now_ns)
   return sides(True, link, calibration, tracks, now_ns)
+
+
+class LiveSource:
+  """What a live surface holds: the saved preference (re-read at most once a second) and the SubMaster. No other state."""
+  PREFERENCE_TTL_NS = 1_000_000_000
+
+  def __init__(self, params: Any):
+    self._params = params
+    self._enabled = False
+    self._read_ns: int | None = None
+
+  def enabled(self, now_ns: int) -> bool:
+    if self._read_ns is None or not 0 <= now_ns - self._read_ns < self.PREFERENCE_TTL_NS:
+      from openpilot.starpilot.sidepod import preferences
+      try:
+        self._enabled = bool(preferences.enabled(self._params))
+      except (AttributeError, OSError, ValueError, TypeError):
+        self._enabled = False
+      self._read_ns = now_ns
+    return self._enabled
+
+  def sides(self, sm: Any, now_ns: int) -> tuple[PodSideStatus, PodSideStatus] | tuple[()]:
+    return sides_from_sm(self.enabled(now_ns), sm, now_ns)
 
 
 # ----------------------------------------------------------------------------------------------------------------

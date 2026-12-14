@@ -18,6 +18,7 @@ from typing import Protocol
 from openpilot.starpilot.ui.raylib import rl
 
 from openpilot.starpilot.ui.onroad_rear_fog import render_rear_fog
+from openpilot.starpilot.ui.onroad_pod_calibration import POD_WIDGET, render_pod_calibration
 from openpilot.starpilot.ui import clip, drive_render
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.starpilot.ui.onroad_customization import (CLOCK_WIDGET, MODE_WIDGET, NAV_CHIP_WIDGET, RAIL_WIDGETS, STOPPED_TIMER_WIDGET, placement, rgba,
@@ -473,6 +474,8 @@ class OnroadView:
     submit("weather", lambda: self._weather(state, (width - 1860) / 2 if large else 0))
     if state.alert.size != AlertSize.FULL:
       submit("rear_fog", lambda: render_rear_fog(state, profile))
+    if state.pod_sides and not driver_camera and (state.alert.size != AlertSize.FULL if large else state.alert.size == AlertSize.NONE):
+      submit(POD_WIDGET, lambda: render_pod_calibration(self.fonts, state, profile))
     pending = manual_slc_confirmation(self.fonts.profile, state)
     for key in widget_order(state.customization, profile):
       if only_widget is not None and key != only_widget:
@@ -570,6 +573,8 @@ class OnroadView:
         quick_select(content, state)
       if not ordered and state.alert.size != AlertSize.FULL:
         render_rear_fog(state, "large")
+        if state.pod_sides:
+          render_pod_calibration(self.fonts, state, "large")
       if not ordered and (pip_layer := self._legacy_pip_layer(state)) is not None:
         pip_layer(content, state)
       self.alert.render(content, state.alert)
@@ -677,6 +682,8 @@ class OnroadView:
       direction = (-1 if signals.left_blinker else 1 if signals.right_blinker else 0) if signals else 0
       if not ordered and state.alert.size != AlertSize.FULL:
         render_rear_fog(state, "compact")
+      if not ordered and state.pod_sides and not driver_camera and state.alert.size == AlertSize.NONE:
+        render_pod_calibration(self.fonts, state, "compact")
       if not ordered and not driver_camera and state.appearance.camera_view != CameraViewChoice.NONE and \
          (pip_layer := self._legacy_pip_layer(state)) is not None:
         pip_layer(frame, state)

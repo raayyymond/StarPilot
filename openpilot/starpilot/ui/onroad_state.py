@@ -258,6 +258,7 @@ class OnroadState:
   weather: WeatherReading | None = None
   ford_rear_fog_on: bool = False
   ford_rear_fog_source_ns: int = 0
+  pod_sides: tuple = ()  # side-pod status per side (calibration_display.PodSideStatus); empty while the feature is off
   slc_offset_schedule: OffsetSchedule | None = None
   speed_display_offset_percent: float = 0.0
   horizon_layout: bool = False
