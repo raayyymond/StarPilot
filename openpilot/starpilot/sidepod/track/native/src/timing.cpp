@@ -169,7 +169,15 @@ int Core::timing_refusal(const pt_camera_frame& f, double now, bool has_now) con
     if (last[i].cam == f.cam && f.t <= last[i].t) return REF_NOT_NEWER;
   if (has_bin_closed && bin_of(f.t) <= bin_closed) return REF_CLOSED_BIN;
   if (has_ring_floor && has_t_prev && f.t < t_prev && f.t <= ring_floor) return REF_RING;
+  if (has_t_prev && f.t < t_prev && replay_cost(f.t) > replay_max) return REF_REPLAY;
   return REF_NONE;
+}
+
+// events (frames and bin closes) a replay of a frame at time m applies again: everything in the log from the first frame after m
+int Core::replay_cost(double m) const {
+  size_t k = 0;
+  while (k < ring.size() && !(ring[k].is_frame && ring[k].t > m)) k++;
+  return static_cast<int>(ring.size() - k);
 }
 
 // ---------------------------------------------------------------- the event log and the saved states (exact out-of-sequence handling by replay)
@@ -432,7 +440,12 @@ int Core::frame(const pt_camera_frame& f, double now, bool has_now, pt_frame_res
     ol.pts.assign(f.lanes[k].pts, f.lanes[k].pts + 2 * static_cast<size_t>(f.lanes[k].n_pts));
     pf.lines.push_back(std::move(ol));
   }
-  pend[b].push_back(std::move(pf));
+  {
+    std::vector<PendFrame>& pv = pend[b];
+    size_t i = pv.size();
+    while (i > 0 && pv[i - 1].t > m) i--;      // time order inside the bin: the lane input order is the strict one
+    pv.insert(pv.begin() + static_cast<long>(i), std::move(pf));
+  }
   sides_hit[b] |= (zi == 0 ? 1u : 2u);
   res->accepted = 1;
   res->reason = REF_NONE;

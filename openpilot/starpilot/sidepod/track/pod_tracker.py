@@ -43,6 +43,8 @@ from .views import CamView, make_fov_fn, make_vis_fn
 from .zone import SideZone
 
 MAX_CAMERAS = 8                    # PT_MAX_CAMERAS of the native core: set_camera refuses a ninth camera
+REPLAY_MAX_EVENTS = 4              # a late frame whose replay would apply more than this many events again (frames and bin closes after it) is REFUSED ('replay_cost'):
+# NOT APPROVED BY THE OWNER.  4 x 9.5 ms (the measured cost of one frame on the device's cycle path) <= 40 ms; a camera that keeps being refused goes stale.
 RING_S = 0.25                      # replay: how far back the event log and its saved states reach (FRAME_AGE_MAX_S plus the queue wait, with margin)
 RECT_GATE_M, RECT_GATE_REL = 4.0, 0.3    # publish-time gate P: the association pre-gate of record (RectTrackerConfig.pre_m / pre_rel), not tuned
 
@@ -72,6 +74,7 @@ class PodTracker:
     self.cfg = config or TrackerConfig()
     self.cams = {c.name: c for c in calib}
     self.slots = {n: i for i, n in enumerate(self.cams)}     # camera name -> slot (stable while the camera exists)
+    self.replay_max_events = REPLAY_MAX_EVENTS    # settable per tracker (tests, tools); not touched by reset()
     self.calib_seq = 0               # successful set_camera / remove_camera calls (health; kept by reset)
     self.reseat_retired = 0          # tracks retired by RESEAT / removal (health)
     self._out_ref = None             # reference time of the next output (set_out_ref), consumed by it
@@ -94,6 +97,7 @@ class PodTracker:
     self.t_start = None
     self.cycle = 0
     self.st = defaultdict(float)
+    self.comp_clamped = 0            # delay compensation: outputs whose lead was clamped (output-only counter, never captured or restored by a replay)
     # ---- per-frame timing state (frame / tick / snapshot; docs/POD_TRACKER_LATENCY_ONE_STATE.md 2)
     self._mode = None                # None until the first call: 'cycle' (step / begin_cycle) or 'timing' (frame); the two are not mixed
     self._cy = None                  # the open cycle of the cycle path: dict(t, t_c0, done, first)
@@ -493,7 +497,14 @@ class PodTracker:
       return 'closed_bin'
     if self.ring_floor is not None and self.t_prev is not None and f.t < self.t_prev and f.t <= self.ring_floor:
       return 'ring'
+    if self.t_prev is not None and f.t < self.t_prev and self._replay_cost(f.t) > self.replay_max_events:
+      return 'replay_cost'
     return None
+
+  def _replay_cost(self, m):
+    """the number of events (frames and bin closes) a replay of a frame at time `m` applies again: everything in the log from the first frame after `m`."""
+    k = next((i for i, e in enumerate(self.ring) if e['kind'] == 'f' and e['t'] > m), len(self.ring))
+    return len(self.ring) - k
 
   def _refuse(self, reason, f):
     self.refused_by[reason] += 1
@@ -597,7 +608,11 @@ class PodTracker:
       g, zo = self._replay(f, calib, T, m, b, sd)
       changed = any(k not in before or (before[k].state, before[k].unknown_reason) != (v.state, v.unknown_reason) for k, v in self.zone_last.items())
       self.oos_frames += 1
-    self.pend.setdefault(b, []).append((f, g, calib, T))
+    pend = self.pend.setdefault(b, [])
+    i = len(pend)
+    while i > 0 and pend[i - 1][0].t > f.t:      # time order inside the bin (a late frame goes before the newer ones): the lane input order is the strict one
+      i -= 1
+    pend.insert(i, (f, g, calib, T))
     self.sides_hit.setdefault(b, set()).add(sd)
     return FrameResult(True, None, SIDES[sd], oos, m, self.t_prev, zo, changed)
 
@@ -725,7 +740,7 @@ class PodTracker:
     self._prune()
     return res
 
-  def snapshot(self):
+  def snapshot(self, debug=True):
     """the full published state at the tracker's time (the time of the newest frame): tracks, lane and edge boundaries, the newest verdict of
     each side.  Built on demand (publication); nothing is recomputed for the zones.  None before the first frame."""
     if self.t_prev is None:
@@ -805,7 +820,7 @@ class PodTracker:
     ref, self._out_ref = self._out_ref, None
     lead, clamped = CP.lead_of(t, ref)
     if clamped:
-      tr.stats['comp_clamped'] += 1
+      self.comp_clamped += 1       # kept OUTSIDE the tracker's stats: a replay restores those, and a counter that goes back is read as a rebuilt core
     if lead > 0.0:
       outs_c, _ = self._records(False)       # at the core's time: the lane state is there too, and `comp` is the difference
       view = CP.predict_view(tr, lead)
@@ -868,6 +883,8 @@ class PodTracker:
     stats = {k: float(v) for k, v in tr.stats.items()}
     for k, v in self.lm.stats.items():
       stats['lane_' + k] = float(v)
+    if self.comp_clamped:
+      stats['comp_clamped'] = float(self.comp_clamped)
     if self.st.get('frames_refused'):
       stats['frames_refused'] = float(self.st['frames_refused'])      # since the last reset; absent while zero
     health = Health(t=t, cycle=self.cycle, n_tracks_alive=len(tr.tracks), n_tracks_published=len(outs), n_frames=n_frames,

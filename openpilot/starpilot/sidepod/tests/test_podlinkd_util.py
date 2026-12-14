@@ -492,6 +492,18 @@ def step_timeline(bench, pod, step_ns, n0, horizon_s=80.0):
   return t_detect, t_resume, evs
 
 
+def held_messages(evs):
+  """The podFrames of step_timeline's evs from the first unconverted one after the step command up to (not including) the first converted one
+  after it, chosen by POSITION in the stream, not by receive time: the collector stamps every message of one drained batch with the same time,
+  so on a loaded machine a pre-step frame, correctly converted, drained in the same batch as the first unconverted one has time == t_detect and a
+  selection `t_detect <= t < t_resume` counts it as "held" (seen 2 in about 50 loaded runs, never a wrong conversion)."""
+  i = next((k for k, (t, m) in enumerate(evs) if t > 0 and not m.timesConverted), None)
+  if i is None:
+    return []
+  j = next((k for k in range(i + 1, len(evs)) if evs[k][1].timesConverted), len(evs))
+  return [m for _, m in evs[i:j]]
+
+
 def audit_video_units(bench, truth, serial_slot=0, start_idx=0, start_frame=0):
   """Per podEncodeIdx entry of one pod: how its times relate to the truth and to its FRAME_META. Returns a list of dicts:
   cam, frame, converted, mid_valid, flags, bound, sync_state, hold_ms (pubNs - rxNs), meta_late_ms (the unit's FRAME_META receive

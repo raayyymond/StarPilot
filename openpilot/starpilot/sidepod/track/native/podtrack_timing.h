@@ -17,7 +17,8 @@ extern "C" {
 #define PT_TIMING_ABI 1
 
 /* refusal reasons of pt_frame (pt_frame_result.reason) */
-enum { PT_REF_NONE = 0, PT_REF_CAMERA, PT_REF_EGO, PT_REF_TIME, PT_REF_FUTURE, PT_REF_AGE, PT_REF_NOT_NEWER, PT_REF_CLOSED_BIN, PT_REF_RING, PT_REF_COUNT };
+enum { PT_REF_NONE = 0, PT_REF_CAMERA, PT_REF_EGO, PT_REF_TIME, PT_REF_FUTURE, PT_REF_AGE, PT_REF_NOT_NEWER, PT_REF_CLOSED_BIN, PT_REF_RING, PT_REF_REPLAY, PT_REF_COUNT };
+/* PT_REF_REPLAY: a late frame whose replay would apply more than the tracker's replay_max events again (pt_set_replay_max; default 4) */
 
 typedef struct {
   int accepted;          /* 1: processed (the verdict of the frame's side was evaluated at the frame's own time), 0: refused (reason) */
@@ -51,6 +52,7 @@ typedef struct {
   int replay_runs, replay_frames, replay_closes, replay_free_to_occupied, replay_occupied_to_free, replay_other;
   int ring_events;       /* events in the log now */
   int snap_bytes;        /* sizeof one saved state (heap, one per event) */
+  int replay_max;        /* the replay cost cap in events */
 } pt_timing_state;
 
 PT_API int pt_timing_abi(void);
@@ -67,6 +69,7 @@ PT_API int pt_set_unknown(pt_tracker* tr, int side, const char* reason);   /* si
 PT_API int pt_eval_side(pt_tracker* tr, int side, pt_zone_out* z, int* changed);   /* 1 evaluated, 0 before the first frame */
 PT_API int pt_snapshot(pt_tracker* tr, const pt_output** out);                   /* 1 filled, 0 before the first frame */
 PT_API int pt_timing_get_state(pt_tracker* tr, pt_timing_state* st);
+PT_API int pt_set_replay_max(pt_tracker* tr, int n_events);   /* the cap on events one replay may apply again; a later frame costing more is refused (PT_REF_REPLAY) */
 
 #ifdef __cplusplus
 }

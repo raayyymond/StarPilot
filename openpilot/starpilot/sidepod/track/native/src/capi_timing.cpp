@@ -125,6 +125,13 @@ PT_API int pt_timing_get_state(pt_tracker* t, pt_timing_state* st) {
   st->replay_other = c.replay_other;
   st->ring_events = static_cast<int>(c.ring.size());
   st->snap_bytes = static_cast<int>(sizeof(pt::Core::CoreSnap));
+  st->replay_max = c.replay_max;
+  return PT_OK;
+}
+
+PT_API int pt_set_replay_max(pt_tracker* t, int n) {
+  if (!t || n < 0) return PT_ERR_ARG;
+  t->core.replay_max = n;
   return PT_OK;
 }
 

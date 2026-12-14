@@ -226,6 +226,18 @@ PT_API int pt_test_plant_rect(pt_tracker* tr, int id, double dx, double dy) {
     }
   return 0;
 }
+
+// test hook (not part of the device build): the hold timers of one side (+1 left, -1 right): the STORED zone state (stored != 0) or the output-only one
+// of the per-frame path.  out[4] = has_last_on, last_on_t, has_t_hold, t_hold.  Returns 1.
+PT_API int pt_test_zone_hold(pt_tracker* tr, int stored, int side, double* out) {
+  if (!tr || !out) return 0;
+  const pt::SideZoneState& z = (stored ? tr->core.zones : tr->core.out_zone)[side > 0 ? 0 : 1];
+  out[0] = z.has_last_on ? 1.0 : 0.0;
+  out[1] = z.last_on_t;
+  out[2] = z.has_t_hold ? 1.0 : 0.0;
+  out[3] = z.t_hold;
+  return 1;
+}
 #endif
 
 }  // extern "C"

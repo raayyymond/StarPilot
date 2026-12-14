@@ -181,13 +181,13 @@ class TickResultC(C.Structure):
 
 
 class TimingStateC(C.Structure):
-  _fields_ = [('has_t_core', I), ('t_core', D), ('cycle', I), ('oos_frames', I), ('refused_by', I * 9), ('lanes_late', I), ('has_bin_closed', I),
+  _fields_ = [('has_t_core', I), ('t_core', D), ('cycle', I), ('oos_frames', I), ('refused_by', I * 10), ('lanes_late', I), ('has_bin_closed', I),
               ('bin_closed', C.c_longlong), ('replay_runs', I), ('replay_frames', I), ('replay_closes', I), ('replay_free_to_occupied', I),
-              ('replay_occupied_to_free', I), ('replay_other', I), ('ring_events', I), ('snap_bytes', I)]
+              ('replay_occupied_to_free', I), ('replay_other', I), ('ring_events', I), ('snap_bytes', I), ('replay_max', I)]
 
 
 TIMING_ABI = 1        # PT_TIMING_ABI of podtrack_timing.h: the per-frame entry points are ADDITIVE to ABI_VERSION (probed by symbol, sizes checked)
-REASONS = (None, 'camera', 'ego', 'time', 'future', 'age', 'not_newer', 'closed_bin', 'ring')
+REASONS = (None, 'camera', 'ego', 'time', 'future', 'age', 'not_newer', 'closed_bin', 'ring', 'replay_cost')
 ABI_VERSION = 4       # PT_ABI_VERSION of podtrack.h this binding was written against (2: pt_set_camera / pt_remove_camera, trusted_range_m;
                       # 3: camera group, rect_consistency; 4: pt_track_out.rect_withheld / gate_d / gate_thr; pt_config.rect_consistency removed)
 # pt_sizeof(which) order, all ten exported by the library.  A library that answers -1 (an older build) for any is rejected as stale;
@@ -509,6 +509,7 @@ class NativePodTracker:
       L.pt_eval_side.argtypes = [C.c_void_p, I, C.POINTER(ZoneOutC), C.POINTER(I)]
       L.pt_snapshot.argtypes = [C.c_void_p, C.POINTER(C.POINTER(OutputC))]
       L.pt_timing_get_state.argtypes = [C.c_void_p, C.POINTER(TimingStateC)]
+      L.pt_set_replay_max.argtypes = [C.c_void_p, I]
       L._timing_ok = True
     return L
 
@@ -563,6 +564,15 @@ class NativePodTracker:
     d = {name: int(st.refused_by[i]) for i, name in enumerate(REASONS) if i}
     d['lanes_late'] = int(st.lanes_late)
     return d
+
+  @property
+  def replay_max_events(self):
+    return self._tstate().replay_max
+
+  @replay_max_events.setter
+  def replay_max_events(self, n):
+    if self._tlib().pt_set_replay_max(self._h, int(n)) != 0:
+      raise ValueError('replay_max_events')
 
   @property
   def zone_last(self):
@@ -640,18 +650,20 @@ class NativePodTracker:
     self._zone_last[zo.side] = zo
     return zo, bool(ch.value)
 
-  def snapshot(self):
+  def snapshot(self, debug=True):
+    """the published state (see `PodTracker.snapshot`).  debug=False: the `debug` dict (records, alive list, lane snapshots, raw zone dicts: read by tests
+    and tools only) is not built; the daemon's publish path asks for that."""
     out = C.POINTER(OutputC)()
     if not self._tlib().pt_snapshot(self._h, C.byref(out)):
       return None
-    o = self._convert(out.contents, self.t_prev)
+    o = self._convert(out.contents, self.t_prev, debug)
     if o.t_ref is None:        # a compensated snapshot's verdicts are output only: they are not the core's stored ones
       for name, zo in o.zones.items():
         self._zone_last.setdefault(name, zo)
     return o
 
   # ------------------------------------------------------------ output conversion
-  def _convert(self, O, t):
+  def _convert(self, O, t, debug=True):
     cam_names = self._names
     outs, tracks = [], []
     for i in range(O.n_tracks):
@@ -660,33 +672,35 @@ class NativePodTracker:
       rect = np.array(o.rect) if o.has_rect_state else None
       rect_P = np.array(o.rect_P).reshape(3, 3) if o.has_rect_state else None
       P4 = np.array(o.point_cov).reshape(4, 4)
-      outs.append(dict(id=o.id, cls=o.cls, x=np.array(o.point), yaw=float(o.yaw) if o.has_yaw else None, state=state, age=o.age,
-                       p_exist=o.p_exist, rect=rect, rect_P=rect_P, rect_withheld=bool(o.rect_withheld),
-                       gate=(o.gate_d, o.gate_thr) if (o.has_rect_state or o.rect_withheld) else None, P2=P4[:2, :2].copy(), long=bool(o.is_long)))
+      if debug:
+        outs.append(dict(id=o.id, cls=o.cls, x=np.array(o.point), yaw=float(o.yaw) if o.has_yaw else None, state=state, age=o.age,
+                         p_exist=o.p_exist, rect=rect, rect_P=rect_P, rect_withheld=bool(o.rect_withheld),
+                         gate=(o.gate_d, o.gate_thr) if (o.has_rect_state or o.rect_withheld) else None, P2=P4[:2, :2].copy(), long=bool(o.is_long)))
       tracks.append(TrackOut(
         id=o.id, cls=o.cls, class_probs={o.class_ids[k]: o.class_probs[k] for k in range(o.n_class_probs)}, state=state, p_exist=o.p_exist,
         x=o.x, y=o.y, heading=o.heading, length=o.length, width=o.width, speed=o.speed, cov=np.array(o.cov).reshape(3, 3), point=np.array(o.point),
         point_cov=P4, nearest=(o.nearest[0], o.nearest[1]), has_rect=bool(o.has_rect), long=bool(o.is_long), in_view=bool(o.in_view),
         occluded=bool(o.occluded), seen_by=tuple(cam_names[o.seen_by[k]] for k in range(o.n_seen_by)), age=o.age, hits=o.hits, miss=o.miss,
         n_meas=o.n_meas, yaw=float(o.yaw) if o.has_yaw else None, rect_withheld=bool(o.rect_withheld)))
-    alive = [(a.id, STATE_NAMES[a.state], a.p_exist, a.x, a.y, a.cls) for a in (O.alive[i] for i in range(O.n_alive))]
+    alive = [(a.id, STATE_NAMES[a.state], a.p_exist, a.x, a.y, a.cls) for a in (O.alive[i] for i in range(O.n_alive))] if debug else []
     ns = O.n_stations
     xs = np.array(O.stations[:ns])
     lanes = [self._boundary(O.lanes[k], xs, key) for k, key in enumerate(KEYS)]
     edges = [self._boundary(O.edges[k], xs, key) for k, key in enumerate(EKEYS)] if O.n_edges else []
     sub = self._sub
-    snap = dict(y={k.key: k.y[::sub].astype(np.float32) for k in lanes}, var={k.key: k.var[::sub].astype(np.float32) for k in lanes})
-    esnap = dict(y={k.key: k.y[::sub].astype(np.float32) for k in edges}, var={k.key: k.var[::sub].astype(np.float32) for k in edges}) if edges else None
+    snap = dict(y={k.key: k.y[::sub].astype(np.float32) for k in lanes}, var={k.key: k.var[::sub].astype(np.float32) for k in lanes}) if debug else None
+    esnap = dict(y={k.key: k.y[::sub].astype(np.float32) for k in edges}, var={k.key: k.var[::sub].astype(np.float32) for k in edges}) if (debug and edges) else None
     zones, lz, zraw = {}, {}, {}
     for zi, (sd, name) in enumerate(((1, 'left'), (-1, 'right'))):
       z = O.zones[zi]
       reason = bytes(z.unknown_reason).split(b'\0')[0].decode() if z.has_reason else None
       ids = tuple(z.ids[k] for k in range(z.n_ids))
-      zraw[sd] = dict(state=ZONE_STATES[z.state], p=z.p_occupied, raw_on=bool(z.raw_on), on_hold=bool(z.on_hold), ids=list(ids), unknown_reason=reason)
-      lz[sd] = dict(mode='rect' if z.lane_mode_rect else 'lane', occ=bool(z.lane_occupied),
-                    strip=np.array(z.strip) if z.has_strip else None)
+      mode = 'rect' if z.lane_mode_rect else 'lane'
+      if debug:
+        zraw[sd] = dict(state=ZONE_STATES[z.state], p=z.p_occupied, raw_on=bool(z.raw_on), on_hold=bool(z.on_hold), ids=list(ids), unknown_reason=reason)
+        lz[sd] = dict(mode=mode, occ=bool(z.lane_occupied), strip=np.array(z.strip) if z.has_strip else None)
       zones[name] = SideZoneOut(side=name, state=ZONE_STATES[z.state], p_occupied=z.p_occupied, raw_on=bool(z.raw_on), occupying_ids=ids,
-                                unknown_reason=reason, lane_mode=lz[sd]['mode'], lane_occupied=lz[sd]['occ'])
+                                unknown_reason=reason, lane_mode=mode, lane_occupied=bool(z.lane_occupied))
     H = O.health
     stats = {H.stat_name[k].value.decode(): H.stat_value[k] for k in range(H.n_stats)}
     health = Health(t=t, cycle=H.cycle, n_tracks_alive=H.n_tracks_alive, n_tracks_published=H.n_tracks_published, n_frames=H.n_frames,

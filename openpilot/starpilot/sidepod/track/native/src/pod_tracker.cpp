@@ -66,6 +66,7 @@ void Core::sync_groups() {
 void Core::reset() {
   const pt_lane_config& L = cfg.lane;
   tracker.reset();
+  comp_clamped = 0;
   lm.init(4, NOMINAL, L.confirm, L.q_miss, true, L.spacing, L.carry_info != 0, L.lane_max_gap, L.lane_max_extrap);
   has_em = L.edges != 0;
   if (has_em) em.init(2, E_NOM, L.confirm, L.q_miss, false, L.spacing, L.carry_info != 0, L.edge_max_gap, L.edge_max_extrap);
@@ -491,7 +492,7 @@ void Core::build_output(double t, double t_start_local, const char* unk_left, co
   bool clamped = false;
   if (has_ref) lead = comp_lead(t, out_ref, clamped);
   has_out_ref = false;                                       // consumed by this output
-  if (clamped) tr.stat_add(S_comp_clamped);
+  if (clamped) comp_clamped++;                               // outside the tracker's stats: a replay restores those (the counter must not go back)
   const bool comp_on = lead > 0.0;
   EgoMotion arc = EgoMotion::zero();
   if (comp_on) arc = EgoMotion::from_can_imu(tr.ego_v[0], tr.yaw_rate, lead);
@@ -730,6 +731,11 @@ void Core::build_output(double t, double t_start_local, const char* unk_left, co
   for (int k = 0; k < 6 && ns < PT_MAX_STATS; k++) {
     std::snprintf(H.stat_name[ns], PT_NAME_LEN, "lane_%s", LN[k]);
     H.stat_value[ns] = lm.stats[k];
+    ns++;
+  }
+  if (comp_clamped > 0 && ns < PT_MAX_STATS) {
+    std::snprintf(H.stat_name[ns], PT_NAME_LEN, "comp_clamped");
+    H.stat_value[ns] = static_cast<double>(comp_clamped);
     ns++;
   }
   if (refused > 0 && ns < PT_MAX_STATS) {
