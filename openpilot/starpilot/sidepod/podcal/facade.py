@@ -69,13 +69,12 @@ GATE_REASONS = {"speed", "curvature", "vertical", "blinker", "heading", "spacing
 
 
 class PodCalibrator:
-  def __init__(self, serial, slot=0, car=None, lens=None, imu_only_feeds_zones=False, preference="auto", factory_source="design",
+  def __init__(self, serial, slot=0, car=None, lens=None, preference="auto", factory_source="design",
                factory_crc=0, body_from_imu=None, lever_enabled=True):
     self.lever_enabled = bool(lever_enabled)           # test-only: False switches form 2 of the side check off (the form-1-alone Monte-Carlo set)
     self.serial, self.slot = serial, slot
     self.car = car if car is not None else _generic_car()
     self.lens = lens or Lens()
-    self.imu_only_feeds_zones = imu_only_feeds_zones
     self.preference = preference
     self.factory_source, self.factory_crc = factory_source, factory_crc     # source None = no record at all
     self.body_from_imu = body_from_imu

@@ -61,3 +61,18 @@ def test_P2_s1_does_not_run_on_the_preliminary_estimate():
   r.run(3.0, pod_w=spin(r.t, r.t + 3.0, [0.0, 0.0, 2.5 * DEG / 3.0]))
   r.run(6.0)
   assert r.cal.disturbance_log == [] and not r.cal.s1_open and r.cal.s1_max_deg == 0.0, (r.cal.disturbance_log, r.cal.s1_max_deg)
+
+
+# ---------------------------------------------------------------------------------------------------- harness: range back to zero at the output rate
+def test_harness_range_back_to_zero_sees_a_dip_of_one_output_step():
+  """the clean-set check sampled the trace at 1 Hz (stride 4) and missed dips under 1 s; it now reads every 4 Hz output"""
+  from types import SimpleNamespace as NS
+
+  def out(r0, r1):
+    return {"P0": NS(cameras=[NS(trustedRangeM=r0), NS(trustedRangeM=r1)])}
+
+  steps = [(0.25 * i, out(8.0 if i != 5 else 0.0, 8.0)) for i in range(40)]     # camera 0 dips to zero for ONE 0.25 s output
+  steps[0] = (0.0, out(0.0, 0.0))                                                  # starts at zero (not "back to zero")
+  assert mc.range_returns_to_zero(steps) == 1
+  assert mc.range_returns_to_zero(steps[::4]) == 0                                 # the old 1 Hz sampling: the dip is invisible
+  assert mc.range_returns_to_zero([(0.25 * i, out(8.0, 8.0)) for i in range(8)]) == 0

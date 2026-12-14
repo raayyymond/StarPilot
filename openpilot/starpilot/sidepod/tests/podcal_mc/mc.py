@@ -188,6 +188,21 @@ def first(rows, pred):
   return next((t for t, p, e, at in rows if pred(p)), None)
 
 
+def range_returns_to_zero(steps, serial="P0"):
+  """number of cameras (0-2) whose trusted range, once above zero, is zero again in some later output step; `steps` = every output
+  (res.steps, 4 Hz), not the 1 Hz trace"""
+  n = 0
+  for k in range(2):
+    above = False
+    for t, out in steps:
+      if out[serial].cameras[k].trustedRangeM > 0:
+        above = True
+      elif above:
+        n += 1
+        break
+  return n
+
+
 def clean_metrics(c, res, cal, probe, rows):
   p_end = rows[-1][1]
   d = dict(id=c["id"], set=c["set"], profile=c["profile"], side=c["side"], seed=c["seed"])
@@ -201,17 +216,8 @@ def clean_metrics(c, res, cal, probe, rows):
   d["t_pairs3"] = probe.t3
   d["status_end"] = p_end.status.name
   d["reasons_end"] = "|".join(r.name for r in p_end.reasons)
-  # range never returns to zero once above it
-  ret0 = 0
-  for k in range(2):
-    above = False
-    for t, p, e, at in rows:
-      r = p.cameras[k].trustedRangeM
-      if r > 0:
-        above = True
-      elif above:
-        ret0 += 1
-        break
+  # range never returns to zero once above it: read at the 4 Hz output rate (the trace is 1 Hz and missed dips under 1 s)
+  ret0 = range_returns_to_zero(res.steps)
   d["range_back_to_zero"] = ret0
   d["range_end"] = round(max(cm.trustedRangeM for cm in p_end.cameras), 2)
   # sigma coverage at 10 s after calibrated and at the end (error / sigma per axis)
