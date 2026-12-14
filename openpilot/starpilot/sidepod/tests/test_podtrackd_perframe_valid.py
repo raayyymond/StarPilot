@@ -22,8 +22,8 @@ class Corrupt(TT.Proxy):
     object.__setattr__(self, "armed", False)
     object.__setattr__(self, "hit", 0)
 
-  def snapshot(self):
-    out = self._core.snapshot()
+  def snapshot(self, **kw):
+    out = self._core.snapshot(**kw)
     if out is not None and self.armed and out.tracks:
       t = out.tracks[0]
       if self.how == "nan":
@@ -50,8 +50,11 @@ def test_a_corrupt_per_frame_snapshot_is_a_fault_not_a_verdict(core, how):
     TT.feed(d, scene, a, f, i)
   assert d.output is not None and d.output.tracks and not d.faulted, "the scene must have published tracks before the corruption"
   holder["c"].armed = True
-  a, f = ev[150]
-  TT.feed(d, scene, a, f, 150)
+  for i in range(150, 170):                           # the worker snapshots at most every SNAP_MIN_GAP_NS: the next snapshot hits the corruption
+    a, f = ev[i]
+    TT.feed(d, scene, a, f, i)
+    if holder["c"].hit:
+      break
   assert holder["c"].hit == 1
   assert d.faulted and d.counters.core_errors == 1 and d.core is None and d.output is None
   full = d.build(int(round(a * 1e9)) + 1)

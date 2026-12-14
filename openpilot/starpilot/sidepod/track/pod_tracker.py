@@ -726,7 +726,7 @@ class PodTracker:
     self._prune()
     return res
 
-  def snapshot(self):
+  def snapshot(self, debug=True):
     """the full published state at the tracker's time (the time of the newest frame): tracks, lane and edge boundaries, the newest verdict of
     each side.  Built on demand (publication); nothing is recomputed for the zones.  None before the first frame."""
     if self.t_prev is None:

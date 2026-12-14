@@ -67,25 +67,23 @@ import numpy as np
 from openpilot.common.transformations.orientation import rot_from_euler
 from openpilot.starpilot.sidepod import calibration as calibration_module
 from openpilot.starpilot.sidepod import preferences as preferences_module
+from openpilot.starpilot.sidepod.limits import (CYCLE_NS, LATENCY_BUDGET_ENV, LATENCY_BUDGET_MAX_MS, LATENCY_BUDGET_MIN_MS, LATENCY_BUDGET_S, PUBLISH_PERIOD_NS,  # noqa: F401
+                                                latency_budget_ns, valid_age_max_ns)
 from openpilot.starpilot.sidepod.track import CameraFrame, CommaLanes, EgoSample, Measurements, PodTracker, TrackerConfig
 from openpilot.starpilot.sidepod.track import compensate as comp_module
 
 # ---- constants (provisional ones are marked)
 CYCLE_S = 0.100            # PROVISIONAL: one tracker step per window of this length (see module docstring)
-CYCLE_NS = 100_000_000
 # SUPERSEDED (owner, 2026-12-13): the target is 100 ms photon-to-action in total; this fixed wait after each window (measurements 120-220 ms old when
 # published) is replaced by a per-frame, event-driven design that is being written.  Kept as the single named parameter until then.
-LATENCY_BUDGET_S = 0.100   # D: a window closes this long after its end (TIMING A.2: budget - p99 of the product-like link >= 30 ms)
-LATENCY_BUDGET_ENV = "PODTRACKD_LATENCY_BUDGET_MS"     # development override (4K boards with video: 150), read once at start
-LATENCY_BUDGET_MIN_MS, LATENCY_BUDGET_MAX_MS = 60.0, 250.0
 COMP_ENV = "PODTRACKD_COMP"                            # delay compensation of the output (2.8): on unless this is "0" (main() only; the constructor default is off)
 T_PROC_NS = int(round(comp_module.T_PROC_S * 1e9))     # processing allowance added to the receive stamp to form the reference time
 PHOTON_BUDGET_MS = 100.0                               # owner: photon to the USB packet at the comma
 PHOTON_RING = 200                                      # frames per camera behind photonToRxMs
 PROC_BUDGET_S = 0.020      # core step + loop granularity between a window's close and its first publication (processMsP99 <= 15 ms)
+SNAP_MIN_GAP_NS = 20_000_000   # per-frame path: NOT APPROVED BY THE OWNER: no snapshot more often than this (arrival clock) unless a verdict changed: the 20 Hz publication needs no more
 SNAP_MAX_GAP_NS = 50_000_000   # per-frame path: with frames always waiting the worker still snapshots at least this often
 MAX_BACKLOG = 2            # cycles waiting for the core; more -> the oldest are dropped whole
-PUBLISH_PERIOD_NS = 50_000_000
 SYNC_BOUND_NS = 5_000_000
 EXPECTED_PERIOD_NS = 50_000_000                         # one camera: 20 Hz
 STALE_NS = max(300_000_000, 3 * EXPECTED_PERIOD_NS)     # wall-clock freshness of the ego inputs (carState, gyroscope, model) and plausibility
@@ -97,6 +95,8 @@ FUTURE_NS = 50_000_000
 CLOCK_BOUND_NS = 10_000_000                             # per-frame path: a frame stamped later than its arrival + this is refused (clockFault)
 FRAME_AGE_MAX_NS = 150_000_000                          # per-frame path: older than this on arrival = refused (the out-of-sequence bound)
 GC_PERIOD_NS = 1_000_000_000                            # per-frame path: one young-generation collection per second, in the idle part
+GC1_PERIOD_NS = 10_000_000_000                          # ... and one collection of generation 1 every 10 s (also in the idle part: never inside frame handling)
+HEALTH_PERIOD_NS = 1_000_000_000                        # the percentiles of the health block are recomputed this often (a published value is at most this old)
 WARMUP_S = 0.5
 DETECTOR_FAULT_MASK = 0x17                              # fault bits 0 cam0, 1 cam1, 2 ISP, 4 NPU / model
 CLASSES = {"car": 0, "largeVehicle": 1, "rider": 2, "pedestrian": 3, "parkedTwoWheeler": 4}
@@ -143,20 +143,6 @@ def boot_ns():
     return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
   except AttributeError:  # not Linux
     return time.monotonic_ns()
-
-
-def latency_budget_ns(env=None):
-  """the latency budget D in ns: LATENCY_BUDGET_S, or the environment override in ms clamped to 60..250 (an unreadable value is
-  ignored).  Read once when the daemon starts."""
-  env = os.environ if env is None else env
-  raw = env.get(LATENCY_BUDGET_ENV)
-  try:
-    ms = float(raw) if raw not in (None, "") else None
-  except ValueError:
-    ms = None
-  if ms is None or not math.isfinite(ms):
-    return int(round(LATENCY_BUDGET_S * 1e9))
-  return int(round(min(max(ms, LATENCY_BUDGET_MIN_MS), LATENCY_BUDGET_MAX_MS) * 1e6))
 
 
 def next_publish_ns(now_ns, phase_ns, period_ns=PUBLISH_PERIOD_NS):
@@ -291,6 +277,7 @@ class PodTrackDaemon:
     self.latency_ms = deque(maxlen=2000)   # arrival -> verdict of every processed frame (ms)
     self.refused_core = {}            # reason -> count of the core's own refusals
     self.last_gc_ns = 0
+    self.last_gc1_ns = 0
     self.done_frames = {}             # key -> (side, cam, mid_ns) of the frames given to the core (their late lane parts are attached)
     self.late_lanes = []              # (key, podLanes body) that arrived after their detections were processed
     self.rx_last_ns = 0               # per-frame path: the newest arrival stamp of a frame the core accepted (the reference time is this + T_PROC)
@@ -300,7 +287,7 @@ class PodTrackDaemon:
     # timing (TIMING A.2-A.5): the budget is fixed for the life of the process
     self.budget_ns = latency_budget_ns() if latency_budget_ms is None else \
       latency_budget_ns({LATENCY_BUDGET_ENV: str(latency_budget_ms)})
-    self.valid_age_max_ns = CYCLE_NS + self.budget_ns + 2 * PUBLISH_PERIOD_NS
+    self.valid_age_max_ns = valid_age_max_ns(self.budget_ns)
     self.publish_phase_ns = (self.budget_ns + int(round(PROC_BUDGET_S * 1e9))) % PUBLISH_PERIOD_NS
     self.config = config or TrackerConfig(frame_dt=None)      # elapsed time from the cycle ends, not a fixed 0.1 s per step (POD_TRACKER_NOISE.md)
     self.core_choice = core
@@ -1068,6 +1055,9 @@ class PodTrackDaemon:
     if self.now_ns - self.last_gc_ns >= GC_PERIOD_NS and gc.isenabled() is False:
       self.last_gc_ns = self.now_ns
       gc.collect(0)
+    if self.now_ns - self.last_gc1_ns >= GC1_PERIOD_NS and gc.isenabled() is False:
+      self.last_gc1_ns = self.now_ns
+      gc.collect(1)
 
   def _snapshot_if_due(self):
     """per-frame path, WORKER THREAD ONLY (the only thread that calls the core, so the core needs no lock of its own): after its frames the worker takes
@@ -1076,8 +1066,9 @@ class PodTrackDaemon:
     with self.lock:
       if not self.snap_dirty or self.core is None:
         return
-      now = time.monotonic_ns()
-      if self.frame_q and now - self.snap_mono_ns < SNAP_MAX_GAP_NS:
+      now = self.now_ns
+      gap = now - self.snap_mono_ns
+      if not self.changed_pending and (gap < SNAP_MIN_GAP_NS or (self.frame_q and gap < SNAP_MAX_GAP_NS)):
         return
       self.snap_mono_ns = now
       self.snap_dirty = False
@@ -1101,7 +1092,7 @@ class PodTrackDaemon:
         core.set_out_ref(max(self.rx_last_ns + T_PROC_NS, self.valid_ref_ns) * 1e-9)       # output only: the core predicts copies (docs 2.8)
       except RuntimeError:       # a native library without podtrack_comp.h: no compensation, not a fault
         self.compensate = False
-    out = core.snapshot()
+    out = core.snapshot(debug=False)         # no debug structures on the publish path (tests and tools read them)
     if out is None:
       return None
     t_ref = getattr(out, "t_ref", None)
@@ -1213,11 +1204,8 @@ class PodTrackDaemon:
         zone.verdictTimeNs = int(p.validTimeNs) if state != "unknown" else 0     # the time this verdict refers to
         cal = self._pod_of(s)[1]
         zone.calibrationMeasured = bool(cal is not None and cal.measured)     # an unmeasured calibration is for inspection only
-      if out is not None and fresh:
-        self._fill_tracks(p, out)
-      else:
-        p.init("tracks", 0)
-      self._fill_lanes(p, out if fresh else None)
+      fill = out if fresh else None            # filled after the lock is released (they read `out` only: immutable, the worker stores a new one)
+      last_seen = dict(self.last_seen)
       h = p.health
       c = self.counters
       h.measurementsUsed, h.refusedSyncBound, h.refusedAge = c.used, c.refused_sync_bound, c.refused_age
@@ -1232,10 +1220,9 @@ class PodTrackDaemon:
       h.refusedLateByCamera = [int(v) for v in c.refused_late_by_cam]
       h.lateCameraMask = self.late_camera_mask(now_ns)
       h.droppedFrames = c.dropped_frames
-      h.photonToRxMsP50 = [float(np.percentile(r, 50)) if r else -1.0 for r in self.photon_ms]
-      h.photonToRxMsP99 = [float(np.percentile(r, 99)) if r else -1.0 for r in self.photon_ms]
-      h.latencyOverMask = sum(1 << i for i, r in enumerate(self.photon_ms) if r and np.percentile(r, 99) > PHOTON_BUDGET_MS)
-      rp = float(np.percentile(self.rx_proc_ms, 99)) if self.rx_proc_ms else 0.0
+      hp = self._health_percentiles(now_ns)
+      h.photonToRxMsP50, h.photonToRxMsP99, h.latencyOverMask = list(hp[0]), list(hp[1]), hp[2]
+      rp = hp[3]
       h.procRxMsP99 = rp
       h.procOver = bool(rp > comp_module.T_PROC_S * 1e3)
       h.compClamped = int(self.clamped_total)
@@ -1243,10 +1230,8 @@ class PodTrackDaemon:
       nb = [float(st.get(f"xpod_n_{b}", 0.0)) for b in range(5)]
       h.crossPodN = [int(v) for v in nb]
       h.crossPodMeanM = [float(st.get(f"xpod_r_{b}", 0.0)) / v if v > 0 else 0.0 for b, v in enumerate(nb)]
-      pm = list(self.proc_ms)
-      h.cycleMs = float(pm[-1]) if pm else 0.0
-      h.processMsP50 = float(np.percentile(pm, 50)) if pm else 0.0
-      h.processMsP99 = float(np.percentile(pm, 99)) if pm else 0.0
+      h.cycleMs = float(self.proc_ms[-1]) if self.proc_ms else 0.0
+      h.processMsP50, h.processMsP99 = hp[4], hp[5]
       h.podsUsed = sum(1 << i for i, s in enumerate(SIDES) if reasons[s] is None)
       h.leftAgeMs = -1.0 if self.last_proc_ns["left"] is None else (now_ns - self.last_proc_ns["left"]) * 1e-6
       h.rightAgeMs = -1.0 if self.last_proc_ns["right"] is None else (now_ns - self.last_proc_ns["right"]) * 1e-6
@@ -1259,7 +1244,36 @@ class PodTrackDaemon:
       h.mountIdentity = bool(h.yawSource == YAW_GYRO and not self.mount_valid)
       names = [f"{s[0]}{c}" for s in SIDES for c in (0, 1)]
       h.gravityMask = sum(1 << i for i, n in enumerate(names) if self.gravity_cams.get(n))
+    if fill is not None:
+      self._fill_tracks(p, fill, last_seen)
+    else:
+      p.init("tracks", 0)
+    self._fill_lanes(p, fill)
     return msg
+
+  def _health_percentiles(self, now_ns):
+    """-> (photon P50 per camera, photon P99 per camera, over-budget mask, rx-to-ready P99, process P50, process P99), recomputed at most once per
+    HEALTH_PERIOD_NS (`now_ns`: the publication's clock) and reused in between; the photon P99 is computed once per camera.  Lock held."""
+    c = getattr(self, "_hp", None)
+    if c is not None and 0 <= now_ns - c[0] < HEALTH_PERIOD_NS:
+      return c[1]
+    p50, p99, mask = [], [], 0
+    for i, r in enumerate(self.photon_ms):
+      if r:
+        a, b = np.percentile(r, [50, 99])
+        p50.append(float(a))
+        p99.append(float(b))
+        if b > PHOTON_BUDGET_MS:
+          mask |= 1 << i
+      else:
+        p50.append(-1.0)
+        p99.append(-1.0)
+    rp = float(np.percentile(self.rx_proc_ms, 99)) if self.rx_proc_ms else 0.0
+    pm = list(self.proc_ms)
+    a50, a99 = (float(v) for v in np.percentile(pm, [50, 99])) if pm else (0.0, 0.0)
+    res = (p50, p99, mask, rp, a50, a99)
+    self._hp = (now_ns, res)
+    return res
 
   def _update_sides(self, now_ns):
     """per-side reasons; the warm-up clock starts when a side becomes usable and restarts every time it stops being usable.
@@ -1272,7 +1286,8 @@ class PodTrackDaemon:
         self.ready_since[s] = now_ns
     return reasons
 
-  def _fill_tracks(self, p, out):
+  def _fill_tracks(self, p, out, last_seen=None):
+    last_seen = self.last_seen if last_seen is None else last_seen
     tr = p.init("tracks", len(out.tracks))
     for t, o in zip(out.tracks, tr, strict=True):
       o.id = int(t.id)
@@ -1300,7 +1315,7 @@ class PodTrackDaemon:
       for name in t.seen_by:
         mask |= 1 << ((0 if name[0] == "l" else 1) * 2 + int(name[1]))
       o.seenByMask = mask
-      o.lastMeasurementNs = int(self.last_seen.get(t.id, 0))
+      o.lastMeasurementNs = int(last_seen.get(t.id, 0))
       comp = getattr(t, "comp", None)
       o.comp = [float(v) for v in comp] if comp is not None else []
 
