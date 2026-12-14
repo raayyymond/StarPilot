@@ -193,6 +193,7 @@ def late_run(lag, n_cyc=40):
   out = []
   for held in (False, True):
     tr = make_py()
+    tr.replay_max_events = 10 ** 6       # this test is about the state after an out-of-sequence frame; the replay cost cap (F6, default 4 events) refuses a 35 ms late frame (test_track_replay_cap.py)
     feed_ego(tr, n_cyc)
     pending = []
     for f in fr:
