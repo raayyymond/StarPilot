@@ -34,7 +34,7 @@ def test_TF2_one_handling_is_one_event():
   r.run(4.0, pod_w=spin(r.t, r.t + 3.0, [0.2, 0.0, 0.0]))                # a 3 s handling: the 5 deg threshold is crossed every 0.5 s
   r.run(4.0)
   assert len(r.cal.moved_log) == 1 and r.cal.fusion.mount_events == 1, (r.cal.moved_log, r.cal.fusion.mount_events)
-  r.run(15.0)                                                            # a second handling, more than 10 s later, is a second event
+  r.run(15.0, v=5.0, standstill=False)                                   # [R4d D9: old -> new] a second handling is a second event only after the car exceeded 2.0 m/s (was: more than 10 s later)
   r.run(3.0, pod_w=spin(r.t, r.t + 2.0, [0.2, 0.0, 0.0]))
   r.run(3.0)
   assert len(r.cal.moved_log) == 2 and r.cal.fusion.mount_events == 2, (r.cal.moved_log, r.cal.fusion.mount_events)

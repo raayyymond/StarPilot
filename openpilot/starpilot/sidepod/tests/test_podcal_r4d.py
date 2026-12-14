@@ -48,8 +48,8 @@ def test_fusion_estimate_separates_the_measured_steps_from_the_sigmas():
     f2.add_a1(np.eye(3), R_VW)
   f2.pending_tilt = 1.0 * D
   e2 = f2.estimate(R_VW)
-  assert e2.bias[0] == pytest.approx(D) and e2.bias[1] == pytest.approx(D) and e2.bias[2] == 0.0       # the pending tilt: its two tilt axes
-  assert e2.sigma_rss[1] / D < 1.0 and e2.sigma[1] / D > 1.3 and e2.bias_settled[1] == 0.0
+  assert np.allclose(e2.bias, 0.0)                                       # the pending tilt stays a root-summed sigma (7.3 table; see test_B4)
+  assert e2.sigma_rss[1] > e2.sigma_settled_rss[1] and e2.bias_settled[1] == 0.0
 
 
 @pytest.fixture(scope="module")
@@ -179,3 +179,19 @@ def test_D9_m1_reading_is_set_at_a_counted_link_up_with_the_car_at_rest():
   res = ps.drive(scn, {"P0": cal})
   assert cal.m1_reading_deg is not None and 1.5 < cal.m1_reading_deg < 3.5, cal.m1_reading_deg
   assert res.steps[-1][1]["P0"].m1ReadingDeg == pytest.approx(cal.m1_reading_deg, abs=1e-6)
+
+
+# ------------------------------------------------------------------ the pending tilt keeps the root sum of the 7.3 table
+@pytest.mark.parametrize("p,expected", [(0.5, 7.5), (1.0, 6.5), (2.0, 5.0), (3.0, 3.5)])
+def test_B4_a_pending_tilt_from_the_B_and_G_state_gives_the_range_of_table_7_3_i(p, expected):
+  """the pending tilt is NOT a straight bias (that would read 5.5 / 4.5 / 1.5 / 0.5 m): all three sigmas carry it, root-summed"""
+  f = fu.Fusion()
+  for _ in range(8):
+    f.add_a1(np.eye(3), R_VW)
+  f.pending_tilt = p * D
+  est = f.estimate(R_VW)
+  assert np.allclose(est.bias, 0.0)
+  base = dict(roll=1.0 * D, pitch=0.5 * D, yaw=0.6 * D, height=0.10, x=0.30, y=0.06)
+  sig = {k: (math.hypot(base[k], p * D) if k in ("roll", "pitch", "yaw") else base[k]) for k in base}
+  assert budget.trusted_range(sig) == expected
+  assert est.sigma_rss[0] == pytest.approx(est.sigma[0]) and est.sigma_rss[1] == pytest.approx(est.sigma[1])    # the range sees what is published

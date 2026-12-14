@@ -416,9 +416,9 @@ class Fusion:
     if self.pending_tilt > 0:
       pt = self.pending_tilt / D
       roll, pitch, yaw = math.hypot(roll, pt), math.hypot(pitch, pt), math.hypot(yaw, pt)   # a knock that tilts usually also turns
-      bias[0] += pt                                          # [4.3 D2] the pending tilt is a measured step on its two tilt axes; its unknown yaw companion stays a sigma
-      bias[1] += pt
-      rss[2] = math.hypot(rss[2], pt)
+      # [4.3 D2] the 7.3 table (i) (B and G: 7.5 / 6.5 / 5.0 / 3.5 m at p = 0.5 / 1 / 2 / 3 deg) is root-summed on all three axes; read as a straight bias on
+      # the two tilt axes it gives 5.5 / 4.5 / 1.5 / 0.5 m.  The numbers of the table win over the sentence of D2 (listed as a mismatch)
+      rss[0], rss[1], rss[2] = math.hypot(rss[0], pt), math.hypot(rss[1], pt), math.hypot(rss[2], pt)
     if self.s1_phi > 0:
       sp = self.s1_phi / D
       roll, pitch, yaw = math.hypot(roll, sp), math.hypot(pitch, sp), math.hypot(yaw, sp)
