@@ -109,6 +109,43 @@ class Removal:
 
 
 @dataclass
+class Creep:
+  """R4d D0: the pod turns smoothly by `dev_deg` (droll, dpitch, dyaw) between t and t + dur_s, whatever the car does (a slow re-seat while
+  driving; with the car standing it is a slow turn at rest)"""
+  t: float
+  dur_s: float = 20.0
+  dev_deg: tuple = (0.0, 0.0, 0.0)
+
+
+@dataclass
+class Wash:
+  """R4d D0: a car wash.  The car stands (creep_mps = 0) or creeps on the conveyor (speed `creep_mps`, no yaw) from `t` to `t + dur_s`; the pod is
+  pushed about the vertical every 1.2-2 s by up to `push_deg` (a bounded random walk of the yaw offset) and ends `end_dev_deg` (droll, dpitch,
+  dyaw) off where it was; the body rocks `rock_deg`.  The car stands `lead_s` before."""
+  t: float
+  dur_s: float = 60.0
+  push_deg: float = 2.5
+  end_dev_deg: tuple = (0.0, 0.0, 0.0)
+  creep_mps: float = 0.25
+  rock_deg: float = 0.4
+  lead_s: float = 25.0
+
+
+@dataclass
+class People:
+  """R4d D0: at a stop of `stop_s` from `t`, `n` people get in, `first_s` after the stop begins and every `gap_s`: the whole body rolls
+  `roll_deg` and pitches `pitch_deg` (a step of at most `rate_dps` deg/s); the pod is rigid on the body"""
+  t: float
+  stop_s: float = 75.0
+  n: int = 3
+  roll_deg: float = 0.8
+  pitch_deg: float = 0.3
+  rate_dps: float = 6.0
+  first_s: float = 12.0
+  gap_s: float = 15.0
+
+
+@dataclass
 class Inject:
   cross_axis: float = 0.01
   scale: float = 0.01
@@ -146,6 +183,9 @@ class Inject:
   knocks: tuple = ()                         # ((t_s, (droll, dpitch, dyaw) deg), ...) of serial 0: the pod is knocked mid-drive
   remounts: tuple = ()                       # ((t_s, yaw_deg), ...): yaw-only re-mounts of pod 0 (its yaw changes, then link-up, no outage)
   removals: tuple = ()                       # (Removal, ...) of pod 0
+  creeps: tuple = ()                         # (Creep, ...) of pod 0: smooth shifts of the pod while the car drives on (R4d D0)
+  washes: tuple = ()                         # (Wash, ...): car washes (R4d D0)
+  people: tuple = ()                         # (People, ...): people getting in at a stop (R4d D0)
   link_outages: tuple = ()                   # ((t_s, duration_s), ...) of pod 0 (a data gap; the mount does not change)
   slams: tuple = ()                          # (t_s, ...) door slams (a shock on both IMUs); give times inside a stop
   hard_brakes: tuple = ()                    # (t_s, ...) braking to a stop at 0.8 g
@@ -196,6 +236,23 @@ def _removal_window(r):
   """(t_start, t_end) of the pod's absence / handling"""
   span = r.reseat_s if r.kind == "cable_in" else r.dur_s
   return r.t, r.t + span
+
+
+def _wash_window(w):
+  return w.t, w.t + w.dur_s
+
+
+def _smoothstep(u):
+  u = min(1.0, max(0.0, u))
+  return 3 * u * u - 2 * u ** 3
+
+
+def _dynamic_windows(inj):
+  """(t0, t1) of every stretch in which the pod's mounting rotation changes continuously (its gyro then carries the relative rate)"""
+  out = [_removal_window(r) for r in inj.removals if r.kind == "cable_in"]
+  out += [(c.t, c.t + c.dur_s) for c in inj.creeps]
+  out += [_wash_window(w) for w in inj.washes]
+  return out
 
 
 def _stand_window(r, lead):
@@ -258,6 +315,11 @@ class World:
     for r in inj.removals:                                   # the car stands still around a removal
       b0, b1 = _stand_window(r, inj.removal_stop_lead_s)
       target[int(b0 * BASE_HZ):int(b1 * BASE_HZ)] = 0.0
+    for w in inj.washes:                                     # the car stands, or creeps on the conveyor, in the wash
+      target[int(max(0.0, w.t - w.lead_s) * BASE_HZ):int((w.t + w.dur_s + 6.0) * BASE_HZ)] = 0.0
+      target[int(w.t * BASE_HZ):int((w.t + w.dur_s) * BASE_HZ)] = w.creep_mps
+    for pp in inj.people:                                    # the stop the people get in at
+      target[int(pp.t * BASE_HZ):int((pp.t + pp.stop_s) * BASE_HZ)] = 0.0
     for tb in inj.hard_brakes:                               # braking at 0.8 g to a stop, held 5 s
       ib = int(tb * BASE_HZ)
       target[ib:ib + int(14 * BASE_HZ)] = 0.0
@@ -304,6 +366,10 @@ class World:
     for r in inj.removals:
       b0, b1 = _stand_window(r, inj.removal_stop_lead_s)
       om[int(b0 * BASE_HZ):int(b1 * BASE_HZ)] = 0.0
+    for w in inj.washes:                                     # no yaw in the wash (the conveyor is straight)
+      om[int(max(0.0, w.t - w.lead_s) * BASE_HZ):int((w.t + w.dur_s + 6.0) * BASE_HZ)] = 0.0
+    for pp in inj.people:
+      om[int(pp.t * BASE_HZ):int((pp.t + pp.stop_s) * BASE_HZ)] = 0.0
     # ---------------- lateral: lane index, lane changes, wander
     wander = _noise(rng, n, BASE_HZ, 0.04, 0.14) * (0.12 if not hw else 0.18)     # heading in lane about 0.15 deg rms at 25 m/s
     lane_change = np.zeros(n)
@@ -361,6 +427,25 @@ class World:
           sg = kr.choice([-1, 1], 2)
           th_b[k0:k0 + m] += sg[0] * 1.0 * DEG * bump[:len(th_b[k0:k0 + m])]
           phi_b[k0:k0 + m] += sg[1] * 1.0 * DEG * bump[:len(phi_b[k0:k0 + m])]
+    if inj.washes or inj.people:                              # R4d D0: own random streams; nothing is drawn when the features are off
+      th_b, phi_b = th_b.copy(), phi_b.copy()
+      for j, w in enumerate(inj.washes):
+        k0, k1 = int(w.t * BASE_HZ), min(n, int((w.t + w.dur_s) * BASE_HZ))
+        wr = np.random.default_rng(scn.seed + 1717 + j)
+        env = np.sin(np.linspace(0, np.pi, k1 - k0)) ** 0.5
+        th_b[k0:k1] += _noise(wr, k1 - k0, BASE_HZ, 0.3, 1.5) * w.rock_deg * DEG * env
+        phi_b[k0:k1] += _noise(wr, k1 - k0, BASE_HZ, 0.3, 1.5) * w.rock_deg * DEG * env
+      for j, pp in enumerate(inj.people):
+        pr = np.random.default_rng(scn.seed + 1919 + j)
+        for q in range(pp.n):
+          tq = pp.t + pp.first_s + q * pp.gap_s
+          sr, sp_ = float(pr.choice([-1.0, 1.0])), float(pr.choice([-1.0, 1.0]))
+          for amp, arr in ((pp.roll_deg * sr, phi_b), (pp.pitch_deg * sp_, th_b)):
+            dur = max(1.5 * abs(amp) / pp.rate_dps, 2.0 / BASE_HZ)      # the peak rate of a smoothstep is 1.5 amp / dur
+            k0 = int(tq * BASE_HZ)
+            if k0 < n:
+              u = np.clip((np.arange(n - k0) / BASE_HZ) / dur, 0.0, 1.0)
+              arr[k0:] += amp * DEG * (3 * u * u - 2 * u ** 3)
     self.theta_susp = -0.5 * DEG * self.a + th_b           # pitch down positive (about +y), relative to the road
     self.phi_susp = 0.5 * DEG * a_lat + phi_b              # roll positive = right side down
     theta = self.theta_susp - grade                         # nose up on a climb: grade > 0
@@ -475,6 +560,10 @@ class World:
       if t >= tr:
         dev = dev + np.array([0.0, 0.0, yaw])
     handling = None
+    for c in inj.creeps:
+      dev = dev + np.array(c.dev_deg, float) * _smoothstep((t - c.t) / c.dur_s)
+    for j, w in enumerate(inj.washes):
+      dev = dev + self._wash_dev(j, w, t)
     for r in inj.removals:
       a0, a1 = _removal_window(r)
       d = np.array(r.dev_deg, float)
@@ -485,6 +574,33 @@ class World:
         dev = dev + d * (3 * u * u - 2 * u ** 3)
         handling = (u, r.lift_deg)
     return dev, handling
+
+  def _wash_plan(self, j, w):
+    """[(t_k, (roll, pitch, yaw) deg)]: the pod's offset after each push; the last push (3 s before the wash ends) lands on `end_dev_deg`"""
+    if not hasattr(self, "_wplans"):
+      self._wplans = {}
+    if j not in self._wplans:
+      pr = np.random.default_rng(self.scn.seed + 1515 + j)
+      plan, tk, x = [(w.t, np.zeros(3))], w.t + 1.0, 0.0
+      while tk < w.t + w.dur_s - 4.0:
+        x = float(np.clip(x + pr.uniform(-1, 1) * w.push_deg, -w.push_deg, w.push_deg))
+        plan.append((tk, np.array([0.0, 0.0, x])))
+        tk += float(pr.uniform(1.2, 2.0))
+      plan.append((w.t + w.dur_s - 3.0, np.array(w.end_dev_deg, float)))
+      self._wplans[j] = plan
+    return self._wplans[j]
+
+  def _wash_dev(self, j, w, t):
+    if t < w.t:
+      return np.zeros(3)
+    if t >= w.t + w.dur_s:
+      return np.array(w.end_dev_deg, float)
+    plan = self._wash_plan(j, w)
+    k = max(i for i, (tk, _) in enumerate(plan) if tk <= t)
+    if k == 0:
+      return np.zeros(3)
+    prev = plan[k - 1][1]
+    return prev + (plan[k][1] - prev) * _smoothstep((t - plan[k][0]) / (0.3 if k < len(plan) - 1 else 3.0))
 
   def r_vb(self, spec, t, k_idx=0):
     """true pod rotation at time t: nominal side mount, mounting deviation, knocks, re-mounts, removals (the lift of a handled pod included)"""
@@ -511,6 +627,8 @@ class World:
     change = {0.0} | {k[0] for k in inj.knocks} | {r[0] for r in inj.remounts}
     for r in inj.removals:
       change |= set(_removal_window(r))
+    for a0, a1 in _dynamic_windows(inj):
+      change |= {a0, a1}
     change = sorted(change)
     fb = np.empty_like(f)
     wb = np.empty_like(w)
@@ -521,10 +639,7 @@ class World:
       fb[m] = f[m] @ r
       wb[m] = w[m] @ r
     if spec is self.scn.pods[0]:                              # handled pods: rotation changes continuously
-      for rm in inj.removals:
-        if rm.kind != "cable_in":
-          continue
-        a0, a1 = _removal_window(rm)
+      for a0, a1 in _dynamic_windows(inj):
         for i in np.nonzero((times >= a0) & (times < a1))[0]:
           t_i = times[i]
           r0 = self.r_vb(spec, t_i)

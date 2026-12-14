@@ -80,3 +80,69 @@ def test_device_motion_rate_is_bias_small_and_valid_from_10_s_or_never():
     assert np.linalg.norm(rate[rest].mean(0)) < 0.08 * ps.DEG
   w2 = ps.World(ps.Scenario(profile="straight", duration_s=60, seed=4, inject=ps.Inject(device_motion=False)))
   assert not w2.device_motion_stream()[2].any()
+
+
+# ---- revision 4.3 simulator scenarios (package R4d, D0): none of them a default
+def _angle_deg(ra, rb):
+  return float(np.degrees(np.linalg.norm(ps._log(ra @ rb.T))))
+
+
+def test_in_a_wash_the_car_speed_is_the_conveyors_and_it_does_not_yaw():
+  for creep in (0.25, 0.0):
+    wash = ps.Wash(200.0, dur_s=60.0, push_deg=2.5, creep_mps=creep)
+    w = ps.World(ps.Scenario(profile="town", duration_s=300, seed=11, inject=ps.Inject(washes=(wash,))))
+    k0, k1 = int(205.0 * ps.BASE_HZ), int(255.0 * ps.BASE_HZ)
+    assert np.abs(w.v[k0:k1] - creep).max() < 0.03, (creep, w.v[k0:k1].min(), w.v[k0:k1].max())
+    assert np.abs(w.om[int(190.0 * ps.BASE_HZ):int(266.0 * ps.BASE_HZ)]).max() < 1e-9
+    assert np.abs(w.v[int(190.0 * ps.BASE_HZ):int(197.0 * ps.BASE_HZ)]).max() < 0.05      # the car stands before it
+
+
+def test_a_wash_pushes_the_pod_every_1_2_to_2_s_by_at_most_the_push_and_leaves_it_where_stated():
+  wash = ps.Wash(100.0, dur_s=60.0, push_deg=5.0, end_dev_deg=(0.3, 0.4, 3.5))
+  w = ps.World(ps.Scenario(profile="town", duration_s=200, seed=12, inject=ps.Inject(washes=(wash,))))
+  plan = w._wash_plan(0, wash)
+  gaps = np.diff([tk for tk, _ in plan[1:-1]])
+  assert gaps.min() >= 1.2 - 1e-9 and gaps.max() <= 2.0 + 1e-9 and len(plan) > 20
+  yaw = [x[2] for _, x in plan[:-1]]
+  assert np.abs(np.diff(yaw)).max() <= 5.0 + 1e-9 and np.abs(yaw).max() <= 5.0 + 1e-9
+  spec = w.scn.pods[0]
+  assert abs(_angle_deg(w.r_vb(spec, 190.0), w.r_vb(spec, 90.0)) - np.linalg.norm([0.3, 0.4, 3.5])) < 0.05
+
+
+def test_with_people_getting_in_the_pods_rate_equals_the_bodys_and_peaks_near_6_deg_per_s():
+  inj = ps.Inject(people=(ps.People(100.0),), gyro_bias_dps=0.0, pod_gyro_vib_dps=0.0, cross_axis=0.0, scale=0.0)
+  w = ps.World(ps.Scenario(profile="town", duration_s=200, seed=13, inject=inj))
+  spec = w.scn.pods[0]
+  t, acc, gyro = w.pod_stream(spec)
+  r = w.r_vb(spec, 150.0)
+  body = w.w[1::2][:len(t)]
+  pod_in_v = gyro @ r.T
+  win = (t > 105.0) & (t < 160.0)
+  assert np.abs(pod_in_v[win] - body[win]).max() < 0.2 * ps.DEG           # the pod is rigid on the body (noise of the sensor model only)
+  peak = np.abs(body[win][:, :2]).max() / ps.DEG
+  assert 3.0 < peak <= 6.5, peak
+  assert np.abs(w.v[int(111.0 * ps.BASE_HZ):int(172.0 * ps.BASE_HZ)]).max() < 0.05      # at a stop (the car brakes into it first)
+
+
+def test_a_creep_ends_at_its_stated_angle_and_the_pods_gyro_carries_it():
+  inj = ps.Inject(creeps=(ps.Creep(100.0, 20.0, (0.8, 0.6, 2.5)),), gyro_bias_dps=0.0, pod_gyro_vib_dps=0.0, cross_axis=0.0, scale=0.0)
+  w = ps.World(ps.Scenario(profile="straight", duration_s=160, seed=14, inject=inj))
+  spec = w.scn.pods[0]
+  assert abs(_angle_deg(w.r_vb(spec, 140.0), w.r_vb(spec, 90.0)) - np.linalg.norm([0.8, 0.6, 2.5])) < 0.02
+  assert _angle_deg(w.r_vb(spec, 110.0), w.r_vb(spec, 90.0)) > 0.4 * np.linalg.norm([0.8, 0.6, 2.5])
+  t, acc, gyro = w.pod_stream(spec)
+  body = w.w[1::2][:len(t)]
+  idx = np.nonzero((t > 109.5) & (t < 110.5))[0]
+  extra = np.array([gyro[i] @ w.r_vb(spec, t[i]).T - body[i] for i in idx]).mean(0)       # the creep's own rate at its middle: 1.5 * 2.7 / 20 = 0.2 deg/s
+  assert 0.17 < np.linalg.norm(extra) / ps.DEG < 0.23
+
+
+@pytest.mark.parametrize("profile,seed,digest", [("town", 21, "c185c660f193ed7d5113180e"), ("stopgo", 22, "d4fee4c786a59777dd98844c")])
+def test_the_streams_of_an_existing_scenario_are_byte_identical_to_before_r4d(profile, seed, digest):
+  import hashlib
+  w = ps.World(ps.Scenario(profile=profile, duration_s=120, seed=seed, pods=(ps.PodSpec("P0", "left", dev_deg=(1.0, -0.5, 2.0)),),
+                           inject=ps.Inject(knocks=((60.0, (0.5, 0.2, 1.0)),))))
+  h = hashlib.sha256()
+  for arr in (*w.comma_stream()[1:], *w.pod_stream(w.scn.pods[0])[1:], w.v, w.w):
+    h.update(np.ascontiguousarray(arr).tobytes())
+  assert h.hexdigest()[:24] == digest
