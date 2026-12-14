@@ -1,0 +1,28 @@
+R4d experiment: the library at the R4d commits with D3 (P3) switched off (apply_tilt clears pending/candidate blocks as before): D2 + D4 only.
+Sets: knock 20, gentle 40, creep 20. Compare with results/ (D2+D3+D4) and results_r4d_baseline/ (before R4d).
+
+### gentle slow
+  base: n=20 never=1 all: med/p90/max 168/290/368 s | 2-3: n5 88/263/289 never 0 ; 3-4.5: n5 119/305/368 never 0 ; <2: n5 170/194/204 never 1 ; >=4.5: n5 191/270/296 never 0
+      yellow (sourcesDisagree) s 466; over bar s 1977; z>3 s 0; max z 6.05
+  D2+D4: n=20 never=0 all: med/p90/max 117/335/434 s | 2-3: n5 88/256/289 never 0 ; 3-4.5: n5 114/269/369 never 0 ; <2: n5 162/278/331 never 0 ; >=4.5: n5 101/337/434 never 0
+      yellow (sourcesDisagree) s 452; over bar s 1866; z>3 s 0; max z 6.05
+  D2+D3+D4: n=20 never=0 all: med/p90/max 106/168/177 s | 2-3: n5 88/152/177 never 0 ; 3-4.5: n5 114/116/117 never 0 ; <2: n5 122/168/168 never 0 ; >=4.5: n5 90/107/111 never 0
+      yellow (sourcesDisagree) s 573; over bar s 1331; z>3 s 0; max z 6.05
+### gentle fast
+  base: n=20 never=0 all: med/p90/max 47/127/138 s | 2-3: n10 67/134/138 never 0 ; 3-4.5: n5 44/56/60 never 0 ; <2: n5 31/82/96 never 0
+      yellow (sourcesDisagree) s 60; over bar s 828; z>3 s 0; max z 2.35
+  D2+D4: n=20 never=0 all: med/p90/max 43/99/134 s | 2-3: n10 52/124/134 never 0 ; 3-4.5: n5 40/54/60 never 0 ; <2: n5 31/81/96 never 0
+      yellow (sourcesDisagree) s 151; over bar s 674; z>3 s 0; max z 2.35
+  D2+D3+D4: n=20 never=0 all: med/p90/max 43/99/134 s | 2-3: n10 52/124/134 never 0 ; 3-4.5: n5 40/54/60 never 0 ; <2: n5 31/81/96 never 0
+      yellow (sourcesDisagree) s 425; over bar s 674; z>3 s 0; max z 2.35
+### creep (yaw/mixed/nolines)
+  base: n=20 never=0 all: med/p90/max 108/272/307 s | 2 deg: n6 114/250/286 never 0 ; 3 deg: n10 130/251/307 never 0 ; 4 deg: n4 81/218/271 never 0
+      yellow (sourcesDisagree) s 276; over bar s 1696; z>3 s 1247; max z 6.46
+  D2+D4: n=20 never=0 all: med/p90/max 99/216/286 s | 2 deg: n6 106/250/286 never 0 ; 3 deg: n10 99/187/242 never 0 ; 4 deg: n4 99/170/183 never 0
+      yellow (sourcesDisagree) s 298; over bar s 1149; z>3 s 847; max z 6.46
+  D2+D3+D4: n=20 never=0 all: med/p90/max 57/181/213 s | 2 deg: n6 77/198/213 never 0 ; 3 deg: n10 49/119/181 never 0 ; 4 deg: n4 39/108/133 never 0
+      yellow (sourcesDisagree) s 443; over bar s 865; z>3 s 534; max z 6.46
+
+base: knocks 40, lower than 0.5 m: 1, drop median 0.45 p90 0.50 max 1.00; yellow (disagree) s total 54 in 7 knocks, max 21; min range during disagreement 6.0; moved 0
+noP3 (D2+D4 only): knocks 40, lower than 0.5 m: 8, drop median 0.48 p90 1.52 max 3.96; yellow (disagree) s total 150 in 14 knocks, max 36; min range during disagreement 3.5; moved 0
+new (D2+D3+D4): knocks 40, lower than 0.5 m: 11, drop median 0.50 p90 1.52 max 3.46; yellow (disagree) s total 524 in 19 knocks, max 201; min range during disagreement 3.5; moved 0
