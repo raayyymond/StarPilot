@@ -1,0 +1,463 @@
+"""Side-pod status for every screen: one pure function from the newest messages to what each side shows.
+
+Design: ppusb/docs/POD_UI_DESIGN.md 2.2 and 5, amended by the owner's rulings of 2026-12-12 and 2026-12-14.
+
+`sides` maps (preference, podLinkState, podCalibration, podTracks, now) to one `PodSideStatus` per side: the icon colour,
+the number (calibration progress, only while a pod calibrates), the debug line and whether that side's zone output is
+valid. `present` turns a status into what one screen draws (comma four: icon and number only, never a word; the
+comma 3X on-road view and StarPort: the line as well). The renderers, the 3X settings rows and the Galaxy card all
+call these functions and keep no state of their own: nothing here remembers the previous frame.
+
+HARD RULE (owner): an icon is never green while that side's zone output is invalid or stale. Green without a number
+(row 19) therefore needs a fresh `podTracks` zone that is not `unknown`; green WITH a number (row 18) is a pod that is
+still calibrating, where the number itself says there is no zone output yet.
+
+Read-only: this module only reads messages. It writes nothing and adds nothing to any logged message or Params key.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+GRAY, GREEN, YELLOW, RED = "gray", "green", "yellow", "red"
+COLOURS = (GRAY, GREEN, YELLOW, RED)
+MARKS = {GRAY: "slash", GREEN: "", YELLOW: "!", RED: "x"}
+SIDES = ("left", "right")
+SCREENS = ("compact", "large", "starport")
+
+LINK_MAX_AGE_NS = 3_000_000_000      # podLinkState is published at 2 Hz
+FRESH_MAX_AGE_NS = 1_500_000_000     # podCalibration (4 Hz) and podTracks (20 Hz): the tracker's own limit
+LINE_MAX = 28                        # characters of a debug line with its prefix
+
+MOVED_TEXT = "Pod moved"             # the one translated string (registered in translation_strings.py)
+
+# podLinkState fault bits (starpilot/sidepod/link/podlink.h PL_FAULT_*)
+CAM0, CAM1, ISP, ENCODER, NPU, IMU, OVERTEMP, MEM_LOW, WATCHDOG, CLOCK_ADJ = (1 << n for n in range(10))
+KNOWN_FAULT_BITS = CAM0 | CAM1 | ISP | ENCODER | NPU | IMU | OVERTEMP | MEM_LOW | WATCHDOG | CLOCK_ADJ
+
+# Row 7: the reason that makes a pod unusable, in the order the first match wins, with its line.
+INVALID_LINES: tuple[tuple[str, str], ...] = (
+  ("noFactoryRecord", "no factory record"),
+  ("sideContradicted", "side contradicted"),
+  ("roleMismatch", "role mismatch"),
+  ("sideMismatch", "wrong side"),
+  ("sideConflict", "side conflict"),
+  ("tiltedDown", "mount tilted down"),
+  ("tiltedUp", "mount tilted up"),
+  ("rolled", "mount rolled"),
+  ("turnedForward", "mount turned fwd"),
+  ("turnedRearward", "mount turned back"),
+  ("notMounted", "not mounted"),
+  ("upsideDown", "upside down"),
+  ("visionDisagrees", "vision disagrees"),
+)
+INVALID_OTHER = "cal invalid"
+REDUCED_REASONS = ("heightSuspect", "sourcesDisagree")
+CALIBRATING = ("uncalibrated", "calibrating", "recalibrating")
+
+
+@dataclass(frozen=True)
+class Observed:
+  """A message and the time it was logged (the clock of logMonoTime)."""
+  message: Any
+  mono_ns: int
+
+
+@dataclass(frozen=True)
+class PodSideStatus:
+  side: str                  # "left" | "right"
+  colour: str                # gray | green | yellow | red
+  row: int                   # the row of design 2.2 that matched (1..19)
+  percent: int | None        # the number beside the icon, None = no number
+  text: str | None           # the reason without prefix ("cam rear down"), None for gray / green
+  moved: bool                # the "pod moved" event (row 8)
+  zone_valid: bool           # this side's zone output is fresh and not unknown
+  serial: str = ""
+  pod_known: bool = False    # a pod is connected on this side
+
+  @property
+  def mark(self) -> str:
+    return MARKS[self.colour]
+
+  @property
+  def identifier(self) -> str | None:
+    """`POD L: cam rear down`, or `Pod moved`; None when there is nothing to say."""
+    if self.text is None:
+      return None
+    if self.moved:
+      return MOVED_TEXT
+    return f"POD {self.side[0].upper()}: {self.text}"
+
+
+@dataclass(frozen=True)
+class Presentation:
+  """What one screen draws for one side."""
+  side: str
+  colour: str
+  mark: str
+  number: int | None
+  line: str | None           # None on the comma four, always
+
+
+def _name(value: Any) -> str:
+  return str(value) if value is not None else ""
+
+
+def _items(sequence: Any) -> list:
+  try:
+    return list(sequence)
+  except TypeError:
+    return []
+
+
+def _fresh(observed: Observed | None, now_ns: int, limit: int) -> Any | None:
+  if observed is None or observed.message is None:
+    return None
+  age = now_ns - int(observed.mono_ns)
+  return observed.message if 0 <= age <= limit else None
+
+
+def _decided_side(link_pod: Any | None, cal_pod: Any | None, slot: int) -> str:
+  """The side C gives, else L's, else the slot's (0 left, 1 right) until the side is decided."""
+  for pod in (cal_pod, link_pod):
+    side = _name(getattr(pod, "side", "")) if pod is not None else ""
+    if side in SIDES:
+      return side
+  return SIDES[slot & 1]
+
+
+@dataclass(frozen=True)
+class _Pod:
+  link: Any | None
+  cal: Any | None
+  side: str
+  serial: str
+
+
+def _join(link: Any | None, calibration: Any | None) -> list[_Pod]:
+  """One record per pod, L and C joined by serial (by slot when a serial is missing)."""
+  link_pods = _items(getattr(link, "pods", ())) if link is not None else []
+  cal_pods = _items(getattr(calibration, "pods", ())) if calibration is not None else []
+  used: set[int] = set()
+  pods: list[_Pod] = []
+  for lp in link_pods:
+    serial = _name(getattr(lp, "serial", ""))
+    match = None
+    for index, cp in enumerate(cal_pods):
+      if index in used:
+        continue
+      cs = _name(getattr(cp, "serial", ""))
+      if (serial and cs == serial) or (not serial and not cs and int(getattr(cp, "slot", -1)) == int(getattr(lp, "slot", -2))):
+        match, _ = cp, used.add(index)
+        break
+    pods.append(_Pod(lp, match, _decided_side(lp, match, int(getattr(lp, "slot", 0))), serial))
+  for index, cp in enumerate(cal_pods):
+    if index not in used and bool(getattr(cp, "connected", False)):
+      pods.append(_Pod(None, cp, _decided_side(None, cp, int(getattr(cp, "slot", 0))), _name(getattr(cp, "serial", ""))))
+  return pods
+
+
+def _reasons(cal: Any | None) -> set[str]:
+  return {_name(r) for r in _items(getattr(cal, "reasons", ()))} if cal is not None else set()
+
+
+def _camera_text(fault_cam: int, cal: Any | None) -> str:
+  """`cam front down` / `cam rear down` from the role the calibration gave that physical camera; `cam 0 down` before."""
+  for camera in _items(getattr(cal, "cameras", ())) if cal is not None else []:
+    if int(getattr(camera, "physical", -1)) == fault_cam:
+      return "cam rear down" if int(getattr(camera, "role", 0)) == 1 else "cam front down"
+  return f"cam {fault_cam} down"
+
+
+def _range_reduced(cal: Any, reasons: set[str]) -> bool:
+  """Row 16: a camera in the reduced mount band, a reduced-range reason, or a camera with no trusted range at all."""
+  cameras = _items(getattr(cal, "cameras", ()))
+  return (any(int(getattr(c, "mountBand", 0)) == 1 for c in cameras) or any(r in reasons for r in REDUCED_REASONS) or
+          any(float(getattr(c, "trustedRangeM", 1.0)) <= 0.0 for c in cameras))
+
+
+def _zone(tracks: Any | None, side: str) -> Any | None:
+  return getattr(tracks, side, None) if tracks is not None else None
+
+
+def _zone_known(zone: Any | None) -> bool:
+  return zone is not None and _name(getattr(zone, "state", "unknown")) in ("free", "occupied")
+
+
+def _status(pod: _Pod, calibration: Any | None, tracks: Any | None) -> PodSideStatus:
+  """The first matching row of design 2.2 for one connected pod. `calibration` / `tracks` are None when stale or absent."""
+  side, lp, cp = pod.side, pod.link, pod.cal
+  bits = int(getattr(lp, "faultBits", 0) or 0) if lp is not None else 0
+  reasons = _reasons(cp) if calibration is not None else set()
+  cal = cp if calibration is not None else None
+  status = _name(getattr(cal, "status", "")) if cal is not None else ""
+  zone = _zone(tracks, side)
+  zone_valid = _zone_known(zone) and bool(getattr(zone, "calibrationMeasured", True))
+  percent = int(getattr(cal, "progress", 0)) if cal is not None and status in CALIBRATING else None
+  if percent is not None:
+    percent = max(0, min(100, percent))
+
+  def make(colour: str, row: int, text: str | None, *, moved: bool = False) -> PodSideStatus:
+    number = percent if colour in (GREEN, YELLOW) else None
+    return PodSideStatus(side, colour, row, number, text, moved, zone_valid and colour in (GREEN, YELLOW), pod.serial, True)
+
+  recovery = _name(getattr(lp, "recoveryStep", "none")) if lp is not None else "none"
+  state = _name(getattr(lp, "state", "unknown")) if lp is not None else "unknown"
+  # --- red: this side gives no output until a person acts ---
+  if lp is not None and bool(getattr(lp, "protocolMismatch", False)):
+    return make(RED, 2, "update needed")
+  if state == "fault":
+    return make(RED, 3, "pod fault")
+  if recovery == "waitingForPod":
+    return make(RED, 4, "not responding")
+  if bits & CAM0 and bits & CAM1:
+    return make(RED, 5, "both cams down")
+  if bits & (NPU | ISP | IMU) or "imuDead" in reasons:
+    text = "npu fault" if bits & NPU else "isp fault" if bits & ISP else "imu dead"
+    return make(RED, 6, text)
+  if status == "invalid":
+    text = next((line for reason, line in INVALID_LINES if reason in reasons), INVALID_OTHER)
+    return make(RED, 7, text)
+  # --- yellow: recovers by itself or by driving, or works with less ---
+  if status == "recalibrating" and "mountChanged" in reasons:
+    return make(YELLOW, 8, MOVED_TEXT, moved=True)
+  if recovery in ("resendConfig", "restartCommand", "usbReset"):
+    return make(YELLOW, 9, "link recovering")
+  if state == "update":
+    return make(YELLOW, 9, "updating")
+  if cal is None or tracks is None:
+    return make(YELLOW, 10, "no data")
+  sync = _name(getattr(getattr(lp, "sync", None), "state", "init")) if lp is not None else "init"
+  if sync in ("init", "lost") or "unsynced" in reasons:
+    return make(YELLOW, 11, "no time sync")
+  stale_mask = int(getattr(getattr(tracks, "health", None), "staleCameraMask", 0) or 0) >> (2 * (side == "right")) & 3
+  dead = (bits & 3) | stale_mask
+  if dead in (1, 2):
+    return make(YELLOW, 12, _camera_text(dead - 1, cal))
+  if dead == 3:
+    return make(YELLOW, 12, "cams not updating")
+  if status == "calibrated":
+    if not bool(getattr(cal, "sideConfirmed", False)):
+      return make(YELLOW, 13, "zone unknown")
+    if zone is not None and _name(getattr(zone, "state", "unknown")) in ("free", "occupied") and not bool(getattr(zone, "calibrationMeasured", True)):
+      return make(YELLOW, 13, "zone unmeasured")
+    if not zone_valid:
+      return make(YELLOW, 13, "zone unknown")
+  if sync == "holdover":
+    return make(YELLOW, 14, "sync holdover")
+  if bits & OVERTEMP or int(getattr(getattr(lp, "health", None), "throttleLevel", 0) or 0) > 0:
+    return make(YELLOW, 15, "thermal throttle")
+  if status == "calibrated" and _range_reduced(cal, reasons):
+    return make(YELLOW, 16, "range reduced")
+  other = bits & (ENCODER | MEM_LOW | WATCHDOG | CLOCK_ADJ)
+  if other:
+    return make(YELLOW, 17, f"fault 0x{other:x}")
+  # --- green ---
+  if status in CALIBRATING:
+    return make(GREEN, 18, None)
+  if status == "calibrated" and zone_valid:
+    return make(GREEN, 19, None)
+  return make(YELLOW, 13, "zone unknown")      # an unknown status string or a state not covered above: never green alone
+
+
+def _gray(side: str) -> PodSideStatus:
+  return PodSideStatus(side, GRAY, 1, None, None, False, False)
+
+
+def sides(enabled: bool, link: Observed | None, calibration: Observed | None, tracks: Observed | None,
+          now_ns: int) -> tuple[PodSideStatus, PodSideStatus] | tuple[()]:
+  """The status of the left and the right side, or () while the feature is off. A pure function of its arguments."""
+  if not enabled:
+    return ()
+  link_msg = _fresh(link, now_ns, LINK_MAX_AGE_NS)
+  if link_msg is None:
+    return (_gray("left"), _gray("right"))
+  cal_msg = _fresh(calibration, now_ns, FRESH_MAX_AGE_NS)
+  tracks_msg = _fresh(tracks, now_ns, FRESH_MAX_AGE_NS)
+  pods = _join(link_msg, cal_msg)
+  connected = [p for p in pods if bool(getattr(p.link, "connected", False)) or (p.link is None and bool(getattr(p.cal, "connected", False)))]
+  conflict = cal_msg is not None and any("sideConflict" in _reasons(p.cal) for p in connected)
+  result = []
+  for side in SIDES:
+    on_side = [p for p in connected if p.side == side]
+    if conflict and connected:
+      pod = next((p for p in on_side), connected[0])
+      result.append(PodSideStatus(side, RED, 7, None, "side conflict", False, False, pod.serial, True))
+      continue
+    if not on_side:
+      result.append(_gray(side))
+      continue
+    # Two pods claiming one side without a conflict reason: the worse one speaks (red beats yellow beats green).
+    candidates = [_status(p, cal_msg, tracks_msg) for p in on_side]
+    order = {RED: 3, YELLOW: 2, GREEN: 1, GRAY: 0}
+    result.append(max(candidates, key=lambda s: order[s.colour]))
+  return (result[0], result[1])
+
+
+def present(status: PodSideStatus, screen: str) -> Presentation:
+  """What `screen` draws for one side: the comma four never draws a word; the larger screens add the debug line."""
+  if screen not in SCREENS:
+    raise ValueError(f"unknown screen {screen!r}")
+  line = None if screen == "compact" else status.identifier
+  return Presentation(status.side, status.colour, status.mark, status.percent, line)
+
+
+def present_all(enabled: bool, link: Observed | None, calibration: Observed | None, tracks: Observed | None,
+                now_ns: int, screen: str) -> tuple[Presentation, ...]:
+  return tuple(present(s, screen) for s in sides(enabled, link, calibration, tracks, now_ns))
+
+
+def read_sm(sm: Any, now_ns: int) -> tuple[Observed | None, Observed | None, Observed | None]:
+  """The three services from a SubMaster-like object. A service never seen, not alive or not valid reads as absent."""
+  out = []
+  for name in ("podLinkState", "podCalibration", "podTracks"):
+    try:
+      if not sm.seen[name]:
+        out.append(None)
+        continue
+      alive = getattr(sm, "alive", None)
+      if isinstance(alive, dict) and alive.get(name) is False:
+        out.append(None)
+        continue
+      stamp = int(sm.logMonoTime[name])
+      out.append(Observed(sm[name], stamp) if stamp > 0 else None)
+    except (AttributeError, KeyError, TypeError, ValueError):
+      out.append(None)
+  return out[0], out[1], out[2]
+
+
+def sides_from_sm(enabled: bool, sm: Any, now_ns: int) -> tuple[PodSideStatus, PodSideStatus] | tuple[()]:
+  if not enabled:
+    return ()
+  link, calibration, tracks = read_sm(sm, now_ns)
+  return sides(True, link, calibration, tracks, now_ns)
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# The text model for the 3X settings rows and the Galaxy card (design 3, 4 and 6). English; the wording lives here only.
+
+STATUS_WORDS = {"uncalibrated": "Not calibrated", "calibrating": "Calibrating", "calibrated": "Calibrated",
+                "recalibrating": "Recalibrating", "invalid": "Cannot be used"}
+REQ_LABELS = {"sideDecision": "First start or stop", "headingEvents": "Stops and starts", "rotation": "Driving",
+              "lanePairs": "Straight marked road", "laneFront": "Straight marked road, front", "laneRear": "Straight marked road, rear",
+              "gravityRoll": "Steady driving", "sideCheck": "Left / right check", "commaReady": "comma calibration",
+              "laneBlock": "One lane block"}
+REQ_TEXTS = {"sideDecision": "Needs one firm start or stop", "headingEvents": "Needs a few stops and starts",
+             "rotation": "Needs a little driving", "lanePairs": "Longer range needs a straight stretch with lane markings",
+             "laneFront": "Longer range needs a straight stretch with lane markings",
+             "laneRear": "Longer range needs a straight stretch with lane markings",
+             "gravityRoll": "Needs steady straight driving",
+             "sideCheck": "Needs a few bumps or bends, or lane markings while the car drifts in its lane",
+             "commaReady": "Waiting for the comma's own calibration", "laneBlock": "Needs one clear lane-marking stretch"}
+REASON_TEXTS = {
+  "needAcceleration": "Needs a few stops and starts", "needTurns": "Needs a turn or two",
+  "needStraightRoad": "Needs a straight stretch of road", "needLaneLines": "Needs clear lane markings",
+  "needLaneWander": "Needs lane markings while the car drifts a little in its lane or changes lane",
+  "commaNotCalibrated": "Waiting for the comma's own calibration",
+  "unsynced": "Waiting for the pod's clock to synchronise", "redoRequested": "Calibration is being redone",
+  "mountChanged": "The pod has moved. Calibrating again.",
+  "visionDisagrees": "The camera and the motion sensor disagree. Re-mount the pod pointing straight.",
+  "sourcesDisagree": "The measurements disagree for now: range reduced until they agree again",
+  "tiltedDown": "Tilted down too far: re-mount it more level", "tiltedUp": "Tilted up too far: re-mount it pointing lower",
+  "rolled": "Rotated too far: re-mount it upright",
+  "turnedForward": "Turned too far toward the front: re-mount it straight",
+  "turnedRearward": "Turned too far toward the rear: re-mount it straight",
+  "heightSuspect": "The mounting height looks unusual: range reduced. Mount the pod on the side panel above the front wheel.",
+  "notMounted": "The pod does not seem to be mounted on the car", "upsideDown": "The pod is upside down: re-mount it",
+  "sideConflict": "Both pods seem to be on the same side. Put one on each side.",
+  "sideMismatch": "The pod is on the other side than the one set for it. Move it, or change the setting.",
+  "sideContradicted": "Left and right could not be confirmed. Redo the calibration; if this comes back, report it.",
+  "roleMismatch": "The pod and the comma disagree about which camera faces forward. Reconnect the pod; if this comes back, report it.",
+  "noFactoryRecord": "The pod has no factory data and cannot be used", "imuDead": "The pod's motion sensor does not answer",
+}
+REDUCED_HINTS = {"tiltedDown": "Tilted down: range reduced. Re-mount it more level for full range.",
+                 "tiltedUp": "Tilted up: range reduced. Re-mount it pointing lower for full range.",
+                 "rolled": "Rotated: range reduced. Re-mount it upright for full range.",
+                 "turnedForward": "Turned toward the front: range reduced. Re-mount it straight for full range.",
+                 "turnedRearward": "Turned toward the rear: range reduced. Re-mount it straight for full range."}
+FAULT_REASONS = {"visionDisagrees", "tiltedDown", "tiltedUp", "rolled", "turnedForward", "turnedRearward", "notMounted", "upsideDown",
+                 "sideConflict", "sideMismatch", "sideContradicted", "roleMismatch", "noFactoryRecord", "imuDead"}
+WAITING_REASONS = {"needAcceleration", "needTurns", "needStraightRoad", "needLaneLines", "needLaneWander", "commaNotCalibrated",
+                   "unsynced", "redoRequested", "mountChanged"}
+LINK_WORDING = "See the Galaxy Side pods page"
+IDENTIFIER_PENDING = {2, 3, 4, 5, 6, 9, 10, 11, 12, 14, 15, 17}   # rows whose wording the link / tracker owners have not supplied
+
+
+def reason_severity(reason: str, mount_band: int) -> str:
+  if reason in REDUCED_HINTS and mount_band == 1:
+    return "hint"
+  if reason in FAULT_REASONS:
+    return "fault"
+  if reason in WAITING_REASONS:
+    return "waiting"
+  return "hint"
+
+
+def reason_text(reason: str, mount_band: int = 2) -> str | None:
+  if reason in REDUCED_HINTS and mount_band == 1:
+    return REDUCED_HINTS[reason]
+  return REASON_TEXTS.get(reason)
+
+
+def range_text(cal: Any | None) -> str:
+  """`front 8.0 m · rear 6.0 m` from trustedRangeM per camera role; `-` when there is none."""
+  parts = {0: "front", 1: "rear"}
+  found = []
+  for camera in _items(getattr(cal, "cameras", ())) if cal is not None else []:
+    metres = float(getattr(camera, "trustedRangeM", 0.0))
+    if metres > 0 and int(getattr(camera, "role", 0)) in parts:
+      found.append((int(getattr(camera, "role", 0)), f"{parts[int(camera.role)]} {metres:.1f} m"))
+  return " · ".join(text for _, text in sorted(found)) or "-"
+
+
+def _title(pod: _Pod) -> str:
+  if pod.cal is not None and _name(getattr(pod.cal, "side", "")) in SIDES:
+    source = _name(getattr(pod.cal, "sideSource", "none"))
+    how = {"detected": "detected", "manual": "set by hand"}.get(source, "")
+    return f"{pod.side.capitalize()}, {how}" if how else pod.side.capitalize()
+  return "Side not known yet"
+
+
+def document(enabled: bool, link: Observed | None, calibration: Observed | None, tracks: Observed | None, now_ns: int) -> dict:
+  """The text model of the 3X settings rows and the Galaxy card: one entry per known pod, each with the colour and the
+  identifier `sides` gives, so a screen never recomputes them. `live` is false when no fresh calibration message exists."""
+  status_pair = sides(enabled, link, calibration, tracks, now_ns)
+  link_msg = _fresh(link, now_ns, LINK_MAX_AGE_NS)
+  cal_msg = _fresh(calibration, now_ns, FRESH_MAX_AGE_NS)
+  doc: dict = {"enabled": bool(enabled), "live": cal_msg is not None, "resetGeneration": _name(getattr(cal_msg, "resetGeneration", "")),
+               "commaCalibrated": bool(getattr(cal_msg, "commaCalibrated", False)), "pods": []}
+  if not enabled:
+    return doc
+  by_side = {s.side: s for s in status_pair}
+  for pod in _join(link_msg, cal_msg):
+    cal = pod.cal
+    if cal is None and not bool(getattr(pod.link, "connected", False)):
+      continue
+    status = _name(getattr(cal, "status", "")) if cal is not None else ""
+    reasons = [r for r in _reasons(cal) if r != "none"] if cal is not None else []
+    bands = [int(getattr(c, "mountBand", 0)) for c in _items(getattr(cal, "cameras", ()))] if cal is not None else []
+    band = max(bands) if bands else 2
+    side_status = by_side.get(pod.side)
+    on_side = side_status is not None and side_status.serial == pod.serial
+    entry = {
+      "serial": pod.serial, "side": pod.side, "title": _title(pod),
+      "connected": bool(getattr(pod.link, "connected", False)) or bool(getattr(cal, "connected", False)),
+      "colour": side_status.colour if on_side else GRAY, "mark": side_status.mark if on_side else MARKS[GRAY],
+      "identifier": side_status.identifier if on_side else None,
+      "status": status, "status_text": STATUS_WORDS.get(status, "Cannot be used" if cal is not None else "Not calibrated"),
+      "progress": int(getattr(cal, "progress", 0)) if cal is not None else 0,
+      "refinement": int(getattr(cal, "refinement", 0)) if cal is not None else 0,
+      "moved": bool(on_side and side_status.moved), "mountEvents": int(getattr(cal, "mountEvents", 0)) if cal is not None else 0,
+      "requirements": [{"kind": _name(r.kind), "label": REQ_LABELS.get(_name(r.kind), _name(r.kind)), "have": int(r.have),
+                        "need": int(r.need), "group": int(r.group), "text": REQ_TEXTS.get(_name(r.kind), "")}
+                       for r in _items(getattr(cal, "requirements", ()))] if cal is not None else [],
+      "waiting": [REQ_TEXTS[_name(r)] for r in _items(getattr(cal, "waitingFor", ())) if _name(r) in REQ_TEXTS] if cal is not None else [],
+      "reasons": [{"id": r, "text": reason_text(r, band) or r, "severity": reason_severity(r, band)} for r in reasons],
+      "range": range_text(cal), "sideConfirmed": bool(getattr(cal, "sideConfirmed", False)),
+      "rpyDeg": [round(float(v) * 57.29578, 1) for v in _items(getattr(cal, "rpy", ()))] if cal is not None else [],
+    }
+    if entry["identifier"] and side_status is not None and side_status.row in IDENTIFIER_PENDING and not entry["moved"]:
+      entry["detail"] = LINK_WORDING
+    doc["pods"].append(entry)
+  doc["pods"].sort(key=lambda p: (SIDES.index(p["side"]) if p["side"] in SIDES else 2, p["serial"]))
+  return doc

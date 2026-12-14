@@ -23519,3 +23519,7 @@ msgstr "Almacenamiento y cuenta"
 
 msgid "End to End"
 msgstr "De extremo a extremo"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Pod moved"
+msgstr "Pod movido"
