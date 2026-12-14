@@ -103,6 +103,7 @@ def test_late_frame_that_starts_a_track(core):
   fr = frames(20, '4')
   ev = with_ticks(R.monotone([(0, f) for f in fr], lambda f: 0.02 + (0.08 if f.cam == 'L1' else 0.0)))
   tr = R.make(core)
+  tr.replay_max_events = 10 ** 6      # exactness of any replay length: the cost cap (default 4 events) is off here
   for k in range(20):
     tr.add_ego(I.ego_for(k))
   seen, born_late = {}, 0
