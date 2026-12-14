@@ -110,7 +110,6 @@ struct KF {
   void reset_bias();
   void acc_sigma(double& lon, double& lat, double& sp) const;
   void predict(const EgoMotion& ego);
-  void unpredict(const EgoMotion& ego);   // out-of-sequence retrodiction (KF.unpredict)
   void clamp_speed();
   double mahalanobis(const double z[2], const double R[2][2], const double hb[2]) const;
   double implied_accel(const double z[2], const double R[2][2], const double hb[2], double dt_since) const;
@@ -174,7 +173,6 @@ struct RectKF {
   int n;
   void init(const double s6[6], const double P6[6][6], double v0);
   void predict(double dt, const double d[2], double dpsi, const RectKFConfigI& cfg);
-  void unpredict(double dt, const double d[2], double dpsi, const RectKFConfigI& cfg);   // out-of-sequence retrodiction (RectKF.unpredict)
   bool update(const double kpts[5][3], int cls, const CamGeom& cam, const double box[4], const RectKFConfigI& cfg, bool line2);
 };
 
@@ -296,7 +294,6 @@ struct Track {
   bool tied;     // K2: the two filters were tied at the first miss of this coast (cleared when the track is not coasting)
   bool is_long;
   int long_ext_n;
-  int seq = 0;   // number of the track's last update (the per-frame path: "updated since a snapshot" is a sequence test)
   int cls() const { return votes.argmax(); }
   BoxRec* box_for(int cam);
   const BoxRec* box_for(int cam) const;
@@ -327,7 +324,7 @@ struct RtSnap {   // the saved state of a RectTracker (the event log of the per-
   std::vector<Track> tracks;
   bool has_t, has_geom, has_fov, has_fov_cyc;
   double t, ego_v[2], yaw_rate;
-  int frame, next_id, stat_next, dropped_tracks, seq;
+  int frame, next_id, stat_next, dropped_tracks;
   std::vector<unsigned long long> distinct;
   int cam_group[MAXC];
   double stat_val[S_COUNT];
@@ -361,10 +358,8 @@ struct RectTracker {
   FovFn fov_cyc;         // views of the cameras that delivered a frame in this cycle
   bool has_fov_cyc = false;
   int dropped_tracks = 0;
-  int seq = 0;                // counts the updates (every matched and every new track gets the number of its update)
   std::vector<int> id_queue;  // replay: the ids the replayed frame gave its new tracks the first time, in creation order
   std::vector<int> created;   // ids of the tracks started since the caller cleared it
-  bool skip_merge = false;    // an out-of-sequence step does not examine duplicate pairs
   std::vector<Meas> scratch_meas;
   std::vector<Pair> pairs;
 
@@ -382,9 +377,6 @@ struct RectTracker {
   void predict(double t_, const EgoMotion& ego);
   void update(Meas* meas, int nm, int cam);
   void end_frame(double dt_frame, double t_frame_start, bool has_bin = false, int bin = 0);   // has_bin: the per-frame close of bin `bin`
-  double q_scale_of(const Track& tr) const;
-  void predict_track(Track& tr, const EgoMotion& ego);     // the prediction of one track (what predict does for every track)
-  void unpredict_track(Track& tr, const EgoMotion& ego);   // its state ego.dt earlier
   bool evidence(const double p[2]) const;
   int retire_source(int cam);
   void published_cov(const Track& tr, double P4[4][4]) const;

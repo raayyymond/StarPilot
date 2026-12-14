@@ -103,7 +103,6 @@ class Track:
     self.flags = dict(in_view=True, occluded=False)
     self.hit_frames = set()
     self.R_last = m['Rv']
-    self.seq = 0             # number of the last update ("updated since a snapshot" is a sequence test, docs/POD_TRACKER_LATENCY_ONE_STATE.md 2.3)
 
   def vote(self, c, s):
     self.cls_votes[c] = self.cls_votes.get(c, 0.0) + s
@@ -134,8 +133,6 @@ class Tracker:
     self._next_id = 1
     self.id_queue = []      # replay (per-frame path): the ids the replayed frame gave its new tracks the first time, in creation order
     self.created = []       # ids of the tracks started since the caller cleared it
-    self.seq = 0            # counts the updates (every matched and every new track gets the number of its update)
-    self.skip_merge = False  # an out-of-sequence step does not examine duplicate pairs (2.3)
 
   def restart(self, reason):
     """every track retired (logged with `reason`; ids are never reused), the filter clock and the per-cycle state cleared; statistics, the
@@ -250,8 +247,6 @@ class Tracker:
         tr.yaw = m['yaw_v']
       tr.p = 1.0 - (1.0 - tr.p) * (1.0 - P.P_HIT)
       tr.hit_frames.add(self.frame)
-      self.seq += 1
-      tr.seq = self.seq
       tr.max_score = max(tr.max_score, m['score'])
       if tr.state == TENTATIVE and len(tr.hit_frames) >= self._n_confirm(tr):
         tr.state = CONFIRMED
@@ -275,13 +270,10 @@ class Tracker:
       self.created.append(nid)
       nt = Track(nid, m, self.t, self.ego_v, P)
       nt.hit_frames.add(self.frame)
-      self.seq += 1
-      nt.seq = self.seq
       for t in upd:
         self.distinct.add((t.id, nt.id))
       self.tracks.append(nt)
-    if not self.skip_merge:
-      self._merge(cam)
+    self._merge(cam)
 
   def end_frame(self, dt_frame, t_frame_start, bin=None):
     """called once per frame after all camera batches: misses, existence decay, deletion.

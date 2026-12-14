@@ -230,8 +230,6 @@ void RectTracker::tracker_update(Meas* meas, int nm, int cam) {
     if (m.has_yaw_v) { trk.has_yaw = true; trk.yaw = m.yaw_v; }
     trk.p = 1.0 - (1.0 - trk.p) * (1.0 - P->P_HIT);
     trk.hit_frames.add(frame);
-    seq++;
-    trk.seq = seq;
     trk.max_score = std::max(trk.max_score, m.score);
     if (trk.state == ST_TENT && trk.hit_frames.n >= n_confirm(trk)) trk.state = ST_CONF;
     else if (trk.state == ST_COAST) trk.state = ST_CONF;
@@ -267,12 +265,10 @@ void RectTracker::tracker_update(Meas* meas, int nm, int cam) {
     created.push_back(nid);
     init_track(nw, nid, m);
     nw.hit_frames.add(frame);
-    seq++;
-    nw.seq = seq;
     for (int k = 0; k < nmatched; k++) distinct_add(mt[k]->id, nw.id);
     nt++;
   }
-  if (!skip_merge) merge_tracks(cam);
+  merge_tracks(cam);
 }
 
 void RectTracker::init_track(Track& trk, int tid, const Meas& m) {
