@@ -985,8 +985,19 @@ class StarShellSession(TeslaSpeedActions):
       device_power = FeatureRow("device_power", "Device Power", "", available=power_available,
                                 actions=(("Reboot", True), ("Power Off", power_available and ui_state.is_offroad() and self.confirmed_offroad())))
       master = replace(display_rows[0], page="display", reason=display_rows[0].reason or "Brightness and screen timing")
-      state = replace(state, page="system", rows=(drive_row, device_power, master) + power_rows + maps.rows)
+      state = replace(state, page="system", rows=(drive_row, device_power, master) + power_rows + self.sidepod_rows() + maps.rows)
     return state
+
+  def sidepod_rows(self):
+    """The read-only side-pod rows of the System page; none while the feature is off."""
+    owner = getattr(self, "sidepod_owner", None)
+    if owner is None:
+      ui = getattr(getattr(self, "adapter", None), "ui_state", None)
+      if getattr(ui, "params", None) is None or getattr(ui, "sm", None) is None:
+        return ()
+      from openpilot.starpilot.ui.sidepod_owner import SidePodOwner
+      owner = self.sidepod_owner = SidePodOwner(ui)
+    return owner.rows(time.monotonic_ns())
 
   def map_snapshot(self):
     source = getattr(self, "map_source", None)
