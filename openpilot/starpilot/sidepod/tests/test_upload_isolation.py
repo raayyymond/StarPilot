@@ -46,11 +46,15 @@ def ensure_host_loggerd(names=("loggerd", "encoderd")):
   want = {"x86_64": 0x3E, "aarch64": 0xB7}[platform.machine()]
   targets = [f"openpilot/system/loggerd/{n}" for n in names]
   def machine(path):
-    with open(os.path.join(BASEDIR, path), "rb") as f:
-      return int.from_bytes(f.read(20)[18:20], "little")
+    try:
+      with open(os.path.join(BASEDIR, path), "rb") as f:
+        return int.from_bytes(f.read(20)[18:20], "little")
+    except FileNotFoundError:                          # the source-build branch does not track the device builds (sidepod/BUILD.md): nothing there yet
+      return None
   if any(machine(t) != want for t in targets):
     for t in targets:                                  # scons would call the restored device binary up to date
-      os.unlink(os.path.join(BASEDIR, t))
+      if machine(t) is not None:
+        os.unlink(os.path.join(BASEDIR, t))
     subprocess.check_call([sys.executable, "-m", "SCons", "-j6", *targets], cwd=BASEDIR)
 
 
