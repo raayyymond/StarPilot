@@ -11,28 +11,56 @@ re-read at most once per PREFERENCE_PERIOD_NS.
 Clock: `podTracks` is published by a Python process through `messaging.new_message`, which stamps `logMonoTime` with
 time.monotonic() (CLOCK_MONOTONIC), not the boot clock that C++ publishers use.  `now_ns` must be the same clock (modeld's
 `mono_now_ns`); with the boot clock the age would be wrong by (boot - monotonic) and above 300 ms the pod would never block.
+
+Verdict time (delay compensation): a zone carries `verdictTimeNs`, the boot-clock time its verdict refers to.  When it is stated (non-zero) and the
+boot clock is known, a verdict older than VERDICT_MAX_NS (or further ahead than STALE_NS) is not used: that side reads False, like a stale message.
+0 (an old message, an unknown zone) = not stated: judged by the message age alone, as before.  Only `occupied` can ever add a block, so ignoring a
+verdict never reads as `free`.
 """
+import time
+
 from openpilot.starpilot.sidepod import preferences
 
 STALE_NS = 300_000_000
+VERDICT_MAX_NS = 400_000_000          # the daemon's own VALID_AGE_MAX (CYCLE + D + 2 x PUBLISH_PERIOD): a verdict older than the daemon itself tolerates
 PREFERENCE_PERIOD_NS = 1_000_000_000
 OCCUPIED = "occupied"
 
 
-def pod_zone_blocks(msg, log_mono_time_ns, now_ns):
-  """(left, right) from one podTracks reader; (False, False) when stale or malformed.  Both times on the monotonic clock."""
+def verdict_fresh(zone, boot_now_ns):
+  """False for a zone whose stated verdict time is too old (or too far ahead) against the boot clock; True when not stated or no clock."""
+  try:
+    v = int(zone.verdictTimeNs)
+  except Exception:
+    return True
+  if v <= 0 or boot_now_ns is None:
+    return True
+  return -STALE_NS <= boot_now_ns - v <= VERDICT_MAX_NS
+
+
+def pod_zone_blocks(msg, log_mono_time_ns, now_ns, boot_now_ns=None):
+  """(left, right) from one podTracks reader; (False, False) when stale or malformed.  `now_ns` and `log_mono_time_ns` on the monotonic clock,
+  `boot_now_ns` (optional) on the boot clock of `verdictTimeNs`."""
   try:
     if msg is None or log_mono_time_ns <= 0 or now_ns - log_mono_time_ns > STALE_NS or now_ns < log_mono_time_ns - STALE_NS:
       return (False, False)
-    return tuple(str(z.state) == OCCUPIED and bool(z.calibrationMeasured) for z in (msg.left, msg.right))
+    return tuple(str(z.state) == OCCUPIED and bool(z.calibrationMeasured) and verdict_fresh(z, boot_now_ns) for z in (msg.left, msg.right))
   except Exception:
     return (False, False)
 
 
+def boot_ns():
+  try:
+    return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+  except Exception:
+    return None
+
+
 class PodBlindspot:
-  def __init__(self, params, read=preferences.block_lane_change):
+  def __init__(self, params, read=preferences.block_lane_change, boot_clock=boot_ns):
     self.params = params
     self.read = read
+    self.boot_clock = boot_clock
     self.enabled = False
     self.checked_ns = None
 
@@ -47,6 +75,6 @@ class PodBlindspot:
     if not self.enabled:
       return None
     try:
-      return pod_zone_blocks(sm['podTracks'], int(sm.logMonoTime['podTracks']), now_ns)
+      return pod_zone_blocks(sm['podTracks'], int(sm.logMonoTime['podTracks']), now_ns, self.boot_clock())
     except Exception:
       return (False, False)

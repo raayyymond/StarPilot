@@ -330,11 +330,18 @@ def cmd_sync(spec, root=None, window_s=10.0, limit=DEFAULT_LIMIT):
 def _zone(z, rel):
   z = z or {}
   return {"state": z.get("state", "unknown"), "probability": round(z.get("probability", 0.0), 4), "reason": z.get("reason", "none"),
+          "verdict_t": rel(z["verdictTimeNs"]) if z.get("verdictTimeNs") else None,
           "occupying_ids": z.get("occupyingIds", []), "since": rel(z["sinceNs"]) if z.get("sinceNs") else None}
 
 
 def _track_row(tr):
-  return {"id": tr.get("id", 0), "x": round(tr.get("x", 0.0), 3), "y": round(tr.get("y", 0.0), 3),
+  """one published track.  With delay compensation x, y, heading are predicted to validTimeNs; `comp` (dx, dy, dpsi) is what the prediction added, so
+  x_meas, y_meas, heading_meas = published minus comp is where the filter held the car at measTimeNs (what a camera frame of that time shows)."""
+  comp = [float(v) for v in tr.get("comp", [])]
+  has = len(comp) == 3
+  return {"id": tr.get("id", 0), "comp": [round(v, 4) for v in comp],
+          "x_meas": round(tr.get("x", 0.0) - (comp[0] if has else 0.0), 3), "y_meas": round(tr.get("y", 0.0) - (comp[1] if has else 0.0), 3),
+          "heading_meas": round(tr.get("heading", 0.0) - (comp[2] if has else 0.0), 4), "x": round(tr.get("x", 0.0), 3), "y": round(tr.get("y", 0.0), 3),
           "heading": round(tr.get("heading", 0.0), 4), "length": round(tr.get("length", 0.0), 3),
           "width": round(tr.get("width", 0.0), 3), "speed": round(tr.get("speed", 0.0), 3),
           "existence": round(tr.get("existence", 0.0), 3), "flags": tr.get("flags", 0), "seen_by_mask": tr.get("seenByMask", 0),
@@ -362,11 +369,12 @@ def iter_tracks(sel, t0=None, t1=None, side=None, lanes=False):
     for r in d.rows:
       if r["k"] != "tracks":
         continue
-      t = r.get("validTimeNs") or r["t"]
+      t_valid = r.get("validTimeNs") or r["t"]
+      t = r.get("measTimeNs") or t_valid           # the time of the measurements (what frames are compared with); old messages: the valid time
       if t < lo or t > hi:
         continue
       trs = [tr for tr in r.get("tracks", []) if side is None or (tr.get("y", 0) > 0) == (side == "left")]
-      rec = {"t": rel(t), "zones": {s: _zone(r.get(s), rel) for s in ("left", "right") if side in (None, s)},
+      rec = {"t": rel(t), "valid_t": rel(t_valid), "compensated": bool(r.get("measTimeNs")), "zones": {s: _zone(r.get(s), rel) for s in ("left", "right") if side in (None, s)},
              "tracks": [_track_row(tr) for tr in trs], "health": r.get("health", {}), "timing": _timing(r.get("health", {}))}
       if lanes:
         rec["lanes"] = {"stations_m": [round(x, 2) for x in r.get("laneStationsM", [])],
@@ -512,7 +520,8 @@ def cmd_frame(spec, cam, t, root=None, overlay=("dets", "lanes"), out=None, widt
   sel = select(spec, root)
   tracks = None
   if "tracks" in overlay:
-    tracks = next((r["tracks"] for r in iter_tracks(sel, t - 0.1, t + 0.1)), None)
+    # a frame shows the world at its own time: the tracks go in as the filter held them at measTimeNs (published minus comp), not as predicted to validTimeNs
+    tracks = next(([dict(tr, x=tr["x_meas"], y=tr["y_meas"], heading=tr["heading_meas"]) for tr in r["tracks"]] for r in iter_tracks(sel, t - 0.1, t + 0.1)), None)
   img, meta = render_frame(sel, cam, t, tuple(overlay), width=width, calib_path=calib, tracks=tracks)
   data = encode(img, fmt)
   if out:
