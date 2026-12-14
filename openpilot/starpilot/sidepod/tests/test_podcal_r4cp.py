@@ -31,3 +31,18 @@ def test_H2_a_standing_car_does_not_roll_with_the_road_clock():
   emptying the window: phi 1.07 deg against a true angle of 2.69 (bar 0.3); 2.67 with the road clock frozen at standstill"""
   d = case("gentle", "gentle-fast-015")
   assert d["s1_opened"] and abs(d["s1_phi"] - d["angle_true"]) <= 0.3, (d["s1_phi"], d["angle_true"])
+
+
+# ---------------------------------------------------------------------------------------------------- P1a: A3 norm-difference gate
+def test_P1a_one_vibration_bin_does_not_become_the_pending_tilt_imu228():
+  """imu-228 (63.05 s): one quiet 0.5 s bin whose accelerometer norm differs by 0.90 m/s^2 from the comma's gave a tilt change of 2.02 deg
+  (bar < 2.0); 1.12 with the norm-difference gate"""
+  d = case("imu", "imu-228")
+  assert d["tilt_max"] < 2.0, d["tilt_max"]
+
+
+def test_P1a_one_vibration_bin_does_not_zero_the_range_clean085():
+  """clean-085 (175.55 s): a bin with |a_pod| - |a_comma| = 0.9 m/s^2 set the pending tilt to 5.42 deg, the trusted range of both cameras went
+  to zero for about 6 s in a clean drive; no return to zero with the gate"""
+  d = case("clean", "clean-085")
+  assert d["range_back_to_zero"] == 0, d["range_back_to_zero"]

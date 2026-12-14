@@ -42,6 +42,7 @@ COMMA_POS_V = (1.4, 0.0, 1.2)      # [A] windshield position in V (design 8.3: t
 QUIET_RATE = math.radians(3.0)     # rad/s: gravity bins for A3
 QUIET_ACC = 0.5                    # m/s^2 horizontal comma acceleration
 QUIET_GRAV_TOL = 1.5               # m/s^2: |a| within this of g
+TILT_NORM_DEV = 0.3                # m/s^2: A3 bin only if |a_pod| - |a_comma| is within this of its running median (R4c-patch P1a)
 
 
 def wrap(a):
@@ -396,6 +397,7 @@ class TiltTracker:
   def __init__(self):
     self.ref = None
     self.win = []
+    self.dn = []                                # R4c-patch P1a: recent |a_pod| - |a_comma| of quiet bins (constant offsets make it nonzero)
 
   def reset(self):
     self.__init__()
@@ -405,6 +407,12 @@ class TiltTracker:
     a, c = hb.a_b, hb.a_w
     quiet = (speed_ok and np.linalg.norm(hb.w_w) < QUIET_RATE and np.linalg.norm(hb.dw_w) < MAX_ANG_ACC and abs(np.linalg.norm(a) - frames.G) < QUIET_GRAV_TOL
              and abs(np.linalg.norm(c) - frames.G) < QUIET_GRAV_TOL)
+    if quiet:                                   # R4c-patch P1a: a tilt never changes the norm difference of the two accelerometers; a bin whose
+      dn = float(np.linalg.norm(a) - np.linalg.norm(c))       # difference departs from the running median carries a lever-arm / vibration transient
+      ok = len(self.dn) < 8 or abs(dn - float(np.median(self.dn))) < TILT_NORM_DEV
+      self.dn.append(dn)
+      del self.dn[:-60]
+      quiet = ok
     if not quiet:
       self.win = []
       return
