@@ -201,6 +201,12 @@ def preference_bytes(scene: PodScene) -> bytes:
   return P.encode(P.Preferences(enabled=scene.enabled, pods=pods))
 
 
+def preference_value(scene: PodScene) -> dict:
+  """The same document as a JSON value, the type of the Params key."""
+  import json
+  return json.loads(preference_bytes(scene))
+
+
 def link_message(scene: PodScene):
   msg = messaging.new_message("podLinkState", valid=True)
   state = msg.podLinkState

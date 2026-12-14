@@ -210,7 +210,7 @@ class SimPublisher:
     from openpilot.common.params import Params
     root = os.environ.get("PARAMS_ROOT")
     params = Params(root) if root else Params()
-    params.put("SidePodPreferences", self.pods.preference_bytes(self.pods.SCENES[self.config.pods](self.config.pods_at)), block=True)
+    params.put("SidePodPreferences", self.pods.preference_value(self.pods.SCENES[self.config.pods](self.config.pods_at)), block=True)
 
   def run(self, max_seconds: float | None = None) -> None:
     if self.pods is not None:
