@@ -460,7 +460,7 @@ class PodCalibrator:
     gate = self.connected and self.v < S1_REST_SPEED and self.standstill and self.rest_since is not None and b.t - self.rest_since >= S1_REST_S \
         and len(self.bias_p) >= BIAS_MIN_BINS and len(self.bias_c) >= BIAS_MIN_BINS and b.t - self.m3_last_t > S1_AFTER_M3_S
     est = self._estimate() if gate else None
-    if gate and est.r_wb is not None:
+    if gate and est.r_wb is not None and est.source == "a1":      # R4c-patch P2: design 7.3, R_BW from a valid A1 (not the preliminary estimate)
       wc = self.dm[-1][1] if (self.dm and b.t - self.dm[-1][0] <= RATE_MAX_AGE_S) else (b.g_w - self._rest_bias(self.bias_c))
       gate = float(np.linalg.norm(wc)) < math.radians(S1_COMMA_DPS)
     else:

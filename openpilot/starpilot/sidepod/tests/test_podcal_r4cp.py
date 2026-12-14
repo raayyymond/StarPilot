@@ -46,3 +46,18 @@ def test_P1a_one_vibration_bin_does_not_zero_the_range_clean085():
   to zero for about 6 s in a clean drive; no return to zero with the gate"""
   d = case("clean", "clean-085")
   assert d["range_back_to_zero"] == 0, d["range_back_to_zero"]
+
+
+# ---------------------------------------------------------------------------------------------------- P2: S1 needs a valid A1
+def test_P2_s1_does_not_run_on_the_preliminary_estimate():
+  """design 7.3: S1 reads R_BW from a valid A1.  With only the preliminary estimate (no A1 block yet, imu-145 after a counted link-up) the standing
+  body's roll leaked through the wrong R_BW: a 2.5 deg turn at rest opened a disturbance (imu-145: S1 window sum 0.53 deg)"""
+  from openpilot.starpilot.sidepod.tests.test_podcal_r4c import spin
+  r = Rig(seed=2)
+  r.cal.fusion.a2.items = [np.eye(3)]                                      # a preliminary R_WB from A2, no A1 block
+  r.run(8.0)
+  est = r.cal._estimate()
+  assert est.source == "prelim" and est.r_wb is not None
+  r.run(3.0, pod_w=spin(r.t, r.t + 3.0, [0.0, 0.0, 2.5 * DEG / 3.0]))
+  r.run(6.0)
+  assert r.cal.disturbance_log == [] and not r.cal.s1_open and r.cal.s1_max_deg == 0.0, (r.cal.disturbance_log, r.cal.s1_max_deg)
