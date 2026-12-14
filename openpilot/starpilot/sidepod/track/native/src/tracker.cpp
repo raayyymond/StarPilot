@@ -370,6 +370,29 @@ void RectTracker::init(const pt_params* P_, const pt_rect_tracker_config* C_) {
 
 RectTracker::~RectTracker() { delete[] tracks; }
 
+void RectTracker::save(RtSnap& s) const {
+  s.tracks.assign(tracks, tracks + nt);
+  s.has_t = has_t; s.has_geom = has_geom; s.has_fov = has_fov; s.has_fov_cyc = has_fov_cyc;
+  s.t = t; s.ego_v[0] = ego_v[0]; s.ego_v[1] = ego_v[1]; s.yaw_rate = yaw_rate;
+  s.frame = frame; s.next_id = next_id; s.stat_next = stat_next; s.dropped_tracks = dropped_tracks;
+  s.distinct = distinct;
+  for (int i = 0; i < MAXC; i++) s.cam_group[i] = cam_group[i];
+  for (int i = 0; i < S_COUNT; i++) { s.stat_val[i] = stat_val[i]; s.stat_seq[i] = stat_seq[i]; }
+  s.geom = geom; s.fov = fov; s.fov_cyc = fov_cyc;
+}
+
+void RectTracker::load(const RtSnap& s) {
+  nt = static_cast<int>(s.tracks.size());
+  for (int i = 0; i < nt; i++) tracks[i] = s.tracks[static_cast<size_t>(i)];
+  has_t = s.has_t; has_geom = s.has_geom; has_fov = s.has_fov; has_fov_cyc = s.has_fov_cyc;
+  t = s.t; ego_v[0] = s.ego_v[0]; ego_v[1] = s.ego_v[1]; yaw_rate = s.yaw_rate;
+  frame = s.frame; next_id = s.next_id; stat_next = s.stat_next; dropped_tracks = s.dropped_tracks;
+  distinct = s.distinct;
+  for (int i = 0; i < MAXC; i++) cam_group[i] = s.cam_group[i];
+  for (int i = 0; i < S_COUNT; i++) { stat_val[i] = s.stat_val[i]; stat_seq[i] = s.stat_seq[i]; }
+  geom = s.geom; fov = s.fov; fov_cyc = s.fov_cyc;
+}
+
 void RectTracker::reset() {
   nt = 0;
   has_t = false;
@@ -378,6 +401,8 @@ void RectTracker::reset() {
   yaw_rate = 0.0;
   frame = 0;
   next_id = 1;
+  id_queue.clear();
+  created.clear();
   distinct.clear();
   for (int i = 0; i < S_COUNT; i++) { stat_val[i] = 0.0; stat_seq[i] = -1; }
   stat_next = 0;
@@ -452,6 +477,7 @@ void RectTracker::predict(double t_, const EgoMotion& ego) {
   yaw_rate = ego.yaw_rate;
 }
 
+// ---------------------------------------------------------------- per-track prediction (out-of-sequence steps)
 double RectTracker::v0(double psi) const {
   double e = ego_v[0];
   return 0.5 * e * (C->v0_abs ? std::fabs(std::cos(psi)) : std::cos(psi));

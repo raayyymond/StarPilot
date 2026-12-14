@@ -269,10 +269,17 @@ class Fusion:
     if r0 is not None:                                     # the road direction in B changes with the pod: d_B' = R'^T R d_B
       m = r0.T @ q_w.T @ r0
       self.bp.items = [(m @ d, chi) for d, chi in self.bp.items]
-    for ring in (self.a1, self.a2, self.bp):
-      ring.pending, ring.cand, ring.disagree = [], [], 0.0
     ang = rot.angle(q_w)
     big = ang >= KNOCK_RECENTRE_DEG * D
+    if big:
+      for ring in (self.a1, self.a2, self.bp):
+        ring.pending, ring.cand, ring.disagree = [], [], 0.0
+    else:                                                  # [4.3 D3, P3] a small tilt turns the disagreement evidence like the ring
+      for ring in (self.a1, self.a2):
+        ring.pending, ring.cand = [q_w @ r for r in ring.pending], [q_w @ r for r in ring.cand]
+      if r0 is not None:
+        self.bp.pending = [(m @ d, chi) for d, chi in self.bp.pending]
+        self.bp.cand = [(m @ d, chi) for d, chi in self.bp.cand]
     for kind in ("a1", "b"):
       if kind == "b" and not self.bp.count:
         continue                                           # no lane pair yet: there is nothing in B's ring that the knock made wrong

@@ -1,10 +1,15 @@
 // Internal declarations shared by the translation units of the tracker core.  Module names follow the Python reference
 // (openpilot/starpilot/sidepod/track/<module>.py); every function names the Python function it ports.
 #pragma once
+#include <cmath>
+#include <deque>
+#include <memory>
+#include <map>
 #include <vector>
 
 #include "../podtrack.h"
 #include "../podtrack_comp.h"
+#include "../podtrack_timing.h"
 #include "numerics.hpp"
 
 namespace pt {
@@ -318,6 +323,19 @@ struct Pair {
   int i, j;
 };
 
+struct RtSnap {   // the saved state of a RectTracker (the event log of the per-frame path): the alive tracks and the counters
+  std::vector<Track> tracks;
+  bool has_t, has_geom, has_fov, has_fov_cyc;
+  double t, ego_v[2], yaw_rate;
+  int frame, next_id, stat_next, dropped_tracks;
+  std::vector<unsigned long long> distinct;
+  int cam_group[MAXC];
+  double stat_val[S_COUNT];
+  int stat_seq[S_COUNT];
+  CamGeom geom;
+  FovFn fov, fov_cyc;
+};
+
 struct RectTracker {
   const pt_params* P = nullptr;
   const pt_rect_tracker_config* C = nullptr;
@@ -343,6 +361,8 @@ struct RectTracker {
   FovFn fov_cyc;         // views of the cameras that delivered a frame in this cycle
   bool has_fov_cyc = false;
   int dropped_tracks = 0;
+  std::vector<int> id_queue;  // replay: the ids the replayed frame gave its new tracks the first time, in creation order
+  std::vector<int> created;   // ids of the tracks started since the caller cleared it
   std::vector<Meas> scratch_meas;
   std::vector<Pair> pairs;
 
@@ -353,11 +373,13 @@ struct RectTracker {
   ~RectTracker();
   void init(const pt_params* P_, const pt_rect_tracker_config* C_);
   void reset();
+  void save(RtSnap& s) const;
+  void load(const RtSnap& s);
   void stat_add(Stat s, double v = 1.0);
   void erase_track(int i);
   void predict(double t_, const EgoMotion& ego);
   void update(Meas* meas, int nm, int cam);
-  void end_frame(double dt_frame, double t_frame_start);
+  void end_frame(double dt_frame, double t_frame_start, bool has_bin = false, int bin = 0);   // has_bin: the per-frame close of bin `bin`
   bool evidence(const double p[2]) const;
   int retire_source(int cam);
   void published_cov(const Track& tr, double P4[4][4]) const;
@@ -520,6 +542,7 @@ struct Core {
   MapR lm, em;
   bool has_em = false;
   SideZoneState zones[2];  // [0] left (+1), [1] right (-1)
+  SideZoneState out_zone[2];   // delay compensation on the per-frame path: the output-only hold timers (never captured, never restored by a replay)
   EgoTrack ego;
   CamPlaneEstimator pe[MAXC];
   bool pe_init[MAXC];
@@ -570,7 +593,102 @@ struct Core {
   void plane_update(const pt_camera_frame& f, int cam, const CamGeom& g0, const std::vector<Meas>* /*unused*/, const double* dets_box,
                     const double* dets_kp, const int* dets_cls, const double* dets_score, int ndet, double n_out[3], double* sig,
                     double* h_out);
-  void build_output(double t, double t_start_local, const pt_measurements* meas, int n_frames);
+  void build_output(double t, double t_start_local, const char* unk_left, const char* unk_right, int n_frames, int mode);
+
+  // ---------------------------------------------------------------- the per-frame timing path (timing.cpp; PodTracker.frame / tick / ...)
+  static constexpr double BIN_S = 0.1, FRAME_AGE_MAX_S = 0.150, CLOCK_BOUND_S = 0.010, SLOW_LAG_S = 0.150, RING_S = 0.25;
+  enum { REF_NONE = 0, REF_CAMERA, REF_EGO, REF_TIME, REF_FUTURE, REF_AGE, REF_NOT_NEWER, REF_CLOSED_BIN, REF_RING, REF_COUNT };
+  struct OwnedLane { int kind; double score; std::vector<double> pts; };
+  struct PendFrame {
+    int cam;
+    double t;
+    double T[12];
+    CamGeom g;
+    int n_lane;                       // < 0: the frame has no lane part (yet)
+    std::vector<OwnedLane> lines;     // deep copy: the caller's frame memory is not persistent
+  };
+  struct ZoneLast { bool has = false; int state = 0; bool has_reason = false; char reason[PT_REASON_LEN]; pt_zone_out z; };
+  int mode = 0;                       // 0 none yet, 1 cycle (step), 2 timing (frame / tick); the two are not mixed
+  bool has_bin_closed = false;
+  long long bin_closed = 0;
+  std::map<long long, std::vector<PendFrame>> pend;
+  std::map<long long, unsigned> sides_hit;   // bit 0 left, bit 1 right
+  // ---- EXACT out-of-sequence handling by replay (METHOD CHOSEN BY THE ORCHESTRATOR, not the designer's text, not owner-approved): the event log of the
+  // last RING_S (frames and bin closes, with their inputs), each event with the state saved before it.  A frame older than the tracker's time restores
+  // the state before the first later event, is applied, and every later event is applied again in order.
+  struct CoreSnap {
+    RtSnap tracker;
+    MapR lm, em;
+    SideZoneState zones[2];
+    CamPlaneEstimator pe[MAXC];
+    bool pe_init[MAXC];
+    std::vector<GravSample> ghist[MAXC];
+    int nlast;
+    LastFrame last[MAXC];
+    bool has_t_prev, has_t_lane, has_t_cycle, has_t_start;
+    double t_prev, t_lane, t_cycle, t_start;
+    int cycle;
+    ZoneLast zone_last[2];
+    bool lane_last_rect[2], lane_last_occ[2];
+    bool has_bin_closed;
+    long long bin_closed;
+    int last_close_frames;
+    CamView views[MAXC], views_cyc[MAXC];
+  };
+  struct OwnedComma {
+    pt_comma_lanes c;
+    std::vector<double> xs[4], ys[4];
+  };
+  struct Ev {
+    bool is_frame = true;
+    double t = 0;
+    std::unique_ptr<CoreSnap> snap;
+    pt_camera_frame f;                  // frame: the input (detections owned below; the lane part is not needed again)
+    std::vector<pt_detection> dets;
+    double T[12];
+    long long b = 0;
+    int zi = 0;
+    std::vector<int> ids;               // ids this frame gave its new tracks
+    int verdict = -1;                   // the verdict of its side when it was applied (0 occupied, 1 free, 2 unknown)
+    std::vector<PendFrame> recs;        // close: the frames of the bin
+    unsigned hit = 0;
+    bool has_comma = false;
+    OwnedComma comma;
+  };
+  std::deque<Ev> ring;
+  bool has_ring_floor = false;
+  double ring_floor = 0;
+  int replay_runs = 0, replay_frames = 0, replay_closes = 0, replay_f2o = 0, replay_o2f = 0, replay_other = 0;
+  ZoneLast zone_last[2];
+  bool lane_last_rect[2] = {true, true}, lane_last_occ[2] = {false, false};
+  bool unk_has[2] = {false, false};
+  char unk_reason[2][PT_REASON_LEN];
+  int refused_by[REF_COUNT];
+  int oos_frames = 0, last_close_frames = 0, lanes_late = 0;
+  static long long bin_of(double t) { return static_cast<long long>(std::floor(t * 10.0 + 1e-9)); }
+  int side_of(int cam) const { return cams[cam].group == 1 ? -1 : 1; }
+  int timing_refusal(const pt_camera_frame& f, double now, bool has_now) const;
+  void timing_reset();
+  std::unique_ptr<CoreSnap> capture() const;
+  void restore(const CoreSnap& s);
+  void prune();
+  void apply_frame(const pt_camera_frame& f, const double T[12], double m, long long b, int zi, CamGeom& g, pt_zone_out& Z, bool& changed);
+  void log_frame(const pt_camera_frame& f, const double T[12], double m, long long b, int zi, std::unique_ptr<CoreSnap> snap, const pt_zone_out& Z);
+  void replay(const pt_camera_frame& f, const double T[12], double m, long long b, int zi, CamGeom& g, pt_zone_out& Z);
+  int close_core(long long b, const std::vector<PendFrame>& recs, unsigned hit_sides, const pt_comma_lanes* comma, pt_tick_result* res);
+  void records(bool count);                                   // `outs` from the tracker as it is
+  void zone_eval(int zi, double tz, pt_zone_out& Z, bool& changed);   // the verdict of side zi at tz from `outs`, recorded as the newest
+  void snapshot_zones(double t, const OutRec* o, int n);
+  int frame(const pt_camera_frame& f, double now, bool has_now, pt_frame_result* res);
+  bool prepare(const pt_camera_frame& f, const double T[12], CamGeom& g);   // _measurements: meas_buf and the geometry of the frame
+  int tick(double now, const pt_comma_lanes* comma, pt_tick_result* res);
+  int close_bin(long long b, const pt_comma_lanes* comma, pt_tick_result* res);
+  void restart_timing(long long b_last);
+  void lane_state(double t, double Tend[3][3], double Tei[3][3], const std::vector<PendFrame>& recs, const pt_comma_lanes* comma, int nvc, double dt_frame);
+  int attach_lanes(int cam, double t, int n_lane, const pt_lane_line* lanes);
+  int snapshot(const pt_output** o);
+  int eval_side(int side, pt_zone_out* z, int* changed);
+  int set_unknown(int side, const char* reason);
 };
 
 }  // namespace pt

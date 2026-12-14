@@ -31,6 +31,12 @@ KIND_LANE, KIND_EDGE = 0, 1
 #   frame_dt        lane_sys_run: end_frame(0.1, ...): the research cycle is one PandaSet frame = 10 Hz
 CYCLE_REF_S = 0.1     # the cycle of the product (10 Hz): per-cycle counters, the existence decay and the lane ageing are defined on this grid
 GAP_RESET_S = 2.0     # a step this long after the previous cycle restarts the tracker (docs/POD_TRACKER_TIMING.md E.3)
+# per-frame timing (docs/POD_TRACKER_LATENCY_ONE_STATE.md 2; every value is "Claude, not approved", section 12; the native core has the same numbers in internal.hpp)
+BIN_S = 0.1           # the grid of the per-0.1 s bookkeeping (hits, misses, decay, deletion, lanes): bin k = measurement times [k BIN_S, (k + 1) BIN_S)
+FRAME_AGE_MAX_S = 0.150   # a frame older than this (photon time to arrival) is refused
+CLOCK_BOUND_S = 0.010     # a frame whose photon time is later than its arrival by more than this is refused (a clock step forward)
+SLOW_LAG_S = 0.150        # a bin is closed this long after its end (= FRAME_AGE_MAX_S: no frame of the bin can still arrive)
+REFUSAL_REASONS = ('camera', 'ego', 'time', 'future', 'age', 'not_newer', 'closed_bin')   # why `frame()` refused a frame (counted per reason)
 
 
 @dataclass
@@ -208,6 +214,21 @@ class Health:
   stats: dict                # counters of the rectangle tracker / lane states (diagnostics)
   calib_seq: int = 0         # successful set_camera / remove_camera calls so far (kept by reset())
   reseat_retired: int = 0    # tracks retired by RESEAT / camera removal so far
+
+
+@dataclass
+class FrameResult:
+  """what `frame()` did with one camera frame (per-frame timing).  accepted False: `reason` is one of REFUSAL_REASONS and nothing changed.
+  oos: the frame was older than the tracker's time and was applied out of sequence.  zone: the verdict of the frame's own side, recomputed
+  at the frame's time (None when refused); changed: its (state, reason) differs from that side's previous verdict (the daemon publishes at once)."""
+  accepted: bool
+  reason: str | None = None
+  side: str | None = None
+  oos: bool = False
+  t: float = 0.0
+  t_core: float | None = None
+  zone: SideZoneOut | None = None
+  changed: bool = False
 
 
 @dataclass

@@ -133,6 +133,8 @@ class Tracker:
     self.distinct = set()   # track id pairs updated from the same image: never merged
     self.groups = {}        # camera name -> camera group (pod); a camera without an entry is in group 0 (docs/POD_TRACKER_TIMING.md D)
     self._next_id = 1
+    self.id_queue = []      # replay (per-frame path): the ids the replayed frame gave its new tracks the first time, in creation order
+    self.created = []       # ids of the tracks started since the caller cleared it
 
   def restart(self, reason):
     """every track retired (logged with `reason`; ids are never reused), the filter clock and the per-cycle state cleared; statistics, the
@@ -279,20 +281,32 @@ class Tracker:
     for m in rest_hi:
       if any(tr.kf.mahalanobis(m['zv'], m['Rtot'], np.zeros(2)) < P.DUP_D2 for tr in free):
         continue
-      nt = Track(self._next_id, m, self.t, self.ego_v, P)
-      self._next_id += 1
+      if self.id_queue:
+        nid = self.id_queue.pop(0)
+      else:
+        nid = self._next_id
+        self._next_id += 1
+      self.created.append(nid)
+      nt = Track(nid, m, self.t, self.ego_v, P)
       nt.hit_frames.add(self.frame)
       for t in upd:
         self.distinct.add((t.id, nt.id))
       self.tracks.append(nt)
     self._merge(cam)
 
-  def end_frame(self, dt_frame, t_frame_start):
-    """called once per frame after all camera batches: misses, existence decay, deletion."""
+  def end_frame(self, dt_frame, t_frame_start, bin=None):
+    """called once per frame after all camera batches: misses, existence decay, deletion.
+    bin (per-frame timing, docs/POD_TRACKER_LATENCY_ONE_STATE.md 2.1): the number of the 0.1 s bin of measurement time that is closed; "hit in this
+    cycle" is then "the bin is in hit_frames" (the frames entered their hits in the bin of their own time) and `frame` is the number of the newest
+    bin that got a hit (set by the caller), not a cycle count.  None: the cycle path, unchanged."""
     P = self.P
-    self.frame += 1
+    if bin is None:
+      self.frame += 1
+
+    def hit(tr):
+      return tr.t_update >= t_frame_start - 1e-6 if bin is None else bin in tr.hit_frames
     keep = []
-    confirmed = [tr for tr in self.tracks if tr.state == CONFIRMED and tr.t_update >= t_frame_start - 1e-6]
+    confirmed = [tr for tr in self.tracks if tr.state == CONFIRMED and hit(tr)]
     for tr in self.tracks:
       tr.age += 1
       # a tentative track is charged a miss / an age cycle only when the cycle could have shown it: not when it lies in the view of a camera
@@ -300,7 +314,7 @@ class Tracker:
       evid = self._evidence(tr.kf.x[:2])
       if evid:
         tr.tent_age += 1
-      if tr.t_update < t_frame_start - 1e-6:
+      if not hit(tr):
         if tr.state == TENTATIVE:
           if evid:
             tr.miss += 1

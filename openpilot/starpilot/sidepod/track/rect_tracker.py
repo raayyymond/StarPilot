@@ -103,8 +103,8 @@ class RectTracker(Tracker):
           r.predict(ego.dt, np.array([ego.dx, ego.dy]), ego.dpsi)
     super().predict(t, ego)
 
-  def end_frame(self, dt_frame, t_frame_start):
-    super().end_frame(dt_frame, t_frame_start)
+  def end_frame(self, dt_frame, t_frame_start, bin=None):
+    super().end_frame(dt_frame, t_frame_start, bin)
     for tr in self.tracks:
       if tr.state != COASTING:
         tr.tied = False

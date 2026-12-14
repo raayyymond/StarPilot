@@ -114,12 +114,19 @@ def test_R15b_with_a_scatter_of_1_deg_and_G_in_the_range_without_lane_pairs_is_s
 
 
 # ------------------------------------------------------------------ D8: the side decision keeps out sharp-turn bins
-@pytest.mark.xfail(reason="case ids of the 7.0 s / 6.7 s turning pull-aways not yet identified in the new side set (baseline side run pending); strict-less xfail, listed as not done", strict=False)
-@pytest.mark.parametrize("case,old", [(60, 7.0), (267, 6.7)])
-def test_R1b_a_pull_away_into_a_right_angle_corner_is_decided_within_5_5_s(case, old):
+# The two slow cases of R4c (side-0060 / side-0267, 7.0 and 6.7 s) are no longer slow in the new simulator: the library before D8 decides all 574
+# pull-aways of the new side set within 3.2 s.  Pinned instead: pull-aways into a corner of the new set.  side-0110: the corner of the design text
+# (-16 deg/s peak); side-0300: 26 deg/s falling to 10 over the whole 3 s of acceleration.
+@pytest.mark.parametrize("cid,limit", [
+    ("side-0110", 5.5),
+    pytest.param("side-0300", 8.0, marks=pytest.mark.xfail(strict=True, reason="[R4d D8] the gate of 6.2 keeps the only excitation (yaw 26 -> 10 deg/s over the 3 s pull) "
+                                                                              "out of the decision block: decided after 22.6 s, 3.0 s without the gate; 7 of 555 turning "
+                                                                              "pull-aways exceed 8.0 s: mismatch for the designer")),
+])
+def test_R1b_a_pull_away_into_a_corner_is_decided_in_time(cid, limit):
   from openpilot.starpilot.sidepod.tests.podcal_mc import mc
-  r = mc.run_side(mc.cases("side")[case])
-  assert r["wrong"] == 0 and r["decided_lag"] is not None and r["decided_lag"] <= 5.5, (r, old)         # red: 7.0 / 6.7 s
+  r = mc.run_side(next(c for c in mc.cases("side") if c["id"] == cid))
+  assert r["wrong"] == 0 and r["decided_lag"] is not None and r["decided_lag"] <= limit, r
 
 
 # ------------------------------------------------------------------ D9: one event per handling episode, the new fields
@@ -195,3 +202,62 @@ def test_B4_a_pending_tilt_from_the_B_and_G_state_gives_the_range_of_table_7_3_i
   sig = {k: (math.hypot(base[k], p * D) if k in ("roll", "pitch", "yaw") else base[k]) for k in base}
   assert budget.trusted_range(sig) == expected
   assert est.sigma_rss[0] == pytest.approx(est.sigma[0]) and est.sigma_rss[1] == pytest.approx(est.sigma[1])    # the range sees what is published
+
+
+# ------------------------------------------------------------------ D3 (P3): a small applied tilt turns the disagreement evidence
+def _pairs_then_two_disagreeing(az_deg=2.0):
+  from openpilot.starpilot.sidepod.tests.test_podcal_r4c import fusion_with_pairs, pair_dir
+  f = fusion_with_pairs()
+  d = pair_dir(az_deg, 0.0)
+  assert [f.add_pair(d, 0.0, R_VW), f.add_pair(d, 0.0, R_VW)] == ["outlier", "disagree"]
+  return f, d
+
+
+def _turned(f, d, q):
+  r0 = f._r_wb0()[0]
+  return (r0.T @ q.T @ r0) @ d
+
+
+def test_P3a_a_small_tilt_keeps_two_disagreeing_pairs_and_the_third_recentres_the_ring():
+  f, d = _pairs_then_two_disagreeing()
+  q = rot.from_euler(0.3 * D, 0.0, 0.0)
+  d3 = _turned(f, d, q)                                      # the road direction in the turned pod
+  f.apply_tilt(q)
+  assert len(f.bp.pending) == 2 and f.bp.disagree > 0       # red: the tilt wiped them
+  assert f.add_pair(d3, 0.0, R_VW) == "recentre"
+
+
+def test_P3b_a_tilt_of_0_7_deg_still_clears_them_the_knock_path():
+  f, d = _pairs_then_two_disagreeing()
+  q = rot.from_euler(0.7 * D, 0.0, 0.0)
+  d3 = _turned(f, d, q)
+  f.apply_tilt(q)
+  assert f.bp.pending == [] and f.bp.disagree == 0.0
+  assert f.add_pair(d3, 0.0, R_VW) == "outlier"
+
+
+# ------------------------------------------------------------------ D4: T2's step evidence survives small tilts and lapses
+def test_T2a_a_small_applied_tilt_turns_the_rejected_directions_and_keeps_the_verdicts():
+  from openpilot.starpilot.sidepod.tests.test_podcal_lane import Road, run
+  road = Road(5, offsets=(1.8, 5.4))
+  cam, subs = run(road, 15)
+  cam, subs = run(road, 8, taper_idx=1, taper=0.02, cam=cam)
+  n_rej, n_ver = len(cam.rejected_dirs), sum(cam.verdicts)
+  assert n_rej >= 5 and n_ver >= 6
+  m = rot.from_euler(0.3 * D, 0.0, 0.0)
+  before = [d.copy() for d in cam.rejected_dirs]
+  cam.rotate_reference(m)
+  assert len(cam.rejected_dirs) == n_rej and sum(cam.verdicts) == n_ver                 # red: 0 and 0
+  assert all(np.allclose(a, m @ b / np.linalg.norm(m @ b)) for a, b in zip(cam.rejected_dirs, before))
+  assert cam.step_candidate
+
+
+def test_T2b_a_candidate_followed_by_10_accepted_sub_blocks_is_no_candidate():
+  from openpilot.starpilot.sidepod.tests.test_podcal_lane import Road, run
+  road = Road(5, offsets=(1.8, 5.4))
+  cam, subs = run(road, 15)
+  cam, subs = run(road, 12, taper_idx=1, taper=0.02, cam=cam)
+  assert cam.step_candidate
+  cam, subs = run(road, 14, cam=cam)                                                    # the taper is over: straight road again
+  assert sum(1 for s in subs if not s.reason) >= 10
+  assert not cam.step_candidate                                                         # red: latched for ever

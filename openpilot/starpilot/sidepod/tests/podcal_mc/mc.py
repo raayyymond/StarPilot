@@ -656,7 +656,7 @@ def run_knock(c):
     pitch_after_apply = [(t, float(p.rpyStd[1]) * DEG, pend.get(round(t * 4), 0.0) / D) for t, p, e, at in rows
                          if applied_t.get(tk) is not None and t >= applied_t[tk] and t <= min(tk + 120.0, t_end) and not open_(p)]
     first0 = next((s for t, s, pd in pitch_after_apply if pd == 0.0), None)
-    pitch_over = max((s - math.hypot(0.53, pd) for t, s, pd in pitch_after_apply), default=-1.0)
+    pitch_over = max((s - math.hypot(0.5, pd) for t, s, pd in pitch_after_apply), default=-1.0)
     lo = min((max(cm.trustedRangeM for cm in p.cameras) for t, p in settled), default=r_before)
     btw = [max(cm.trustedRangeM for cm in p.cameras) for t, p, e, at in rows if tk <= t < (applied_t.get(tk, tk + 5.0))]
     pitch_before = float(before[1].rpyStd[1]) * DEG
@@ -700,7 +700,8 @@ def run_side(c):
   res = ps.drive(scn, {"P0": cal}, lanes=False)
   rows = ps.trace(res, "P0", stride=1)                          # the 4 Hz output itself (design 10.1: R4b sampled 1 Hz)
   t2 = pull_away(res.world)
-  yaw_first2 = None if t2 is None else round(float(np.abs(res.world.om[int(t2 * ps.BASE_HZ):int((t2 + 2.0) * ps.BASE_HZ)]).max() * DEG), 2)       # deg/s (the gate of 6.2 is 10)
+  yaw_first2 = None if t2 is None else round(float(np.abs(res.world.om[int(t2 * ps.BASE_HZ):int((t2 + 2.0) * ps.BASE_HZ)][:4 * (ps.BASE_HZ // 2)]
+                                                             .reshape(4, -1).mean(1)).max() * DEG), 2)       # deg/s, largest 0.5 s mean in the first 2 s (the gate of 6.2 is 10)
   t_dec = first(rows, lambda p: p.side != "unknown")
   t_conf = first(rows, lambda p: p.sideConfirmed)
   p_end = rows[-1][1]

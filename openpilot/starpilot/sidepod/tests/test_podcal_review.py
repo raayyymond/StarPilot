@@ -138,7 +138,8 @@ def test_R6_T2_step_candidate_is_accepted_only_when_the_fusion_has_a_knock(knock
     if t >= 120.0 and "t" not in state:
       state["t"] = t
       for cam in cal.acc.values():
-        cam.step_candidate = True
+        cam.verdicts.extend([True] * 10)                              # [R4d D4: old -> new] step_candidate is computed from the verdicts and 5 rejected directions
+        cam.rejected_dirs.extend([cam.ref[-1]] * 5 if cam.ref else [])
       cal.fusion.knock = knock
 
   ps.drive(scn, {"P0": cal}, step_hook=hook)

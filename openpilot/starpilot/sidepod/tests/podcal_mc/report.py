@@ -450,7 +450,7 @@ def knock(rows, T, notes):
   po = [(r["id"], k["tk"], k["pitch_over"]) for r in good for k in r["knocks"] if k["pairs_before"] >= 3 and k.get("pitch_over", -1) > 0.01]
   n3 = sum(1 for k in ks if k["pairs_before"] >= 3)
   T.add("knock: B had 3 pairs: pitch sigma at the first output with the pending change at zero after the application", "<= 0.53 deg", f"{len(pf)} knocks above {pf[:4]}; {n3} knocks had 3 pairs", not pf, "[D]", n_cases=n3)
-  T.add("knock: B had 3 pairs: pitch sigma never above hypot(0.53, pending) at any sample after the application (design: hypot(0.5, pending))", "all", f"{len(po)} knocks above {po[:4]}", not po, "[D]", n_cases=n3)
+  T.add("knock: B had 3 pairs: pitch sigma never above hypot(0.5, pending) at any sample after the application (design: hypot(0.5, pending))", "all", f"{len(po)} knocks above {po[:4]}", not po, "[D]", n_cases=n3)
   dl = [(r["id"], k["tk"], k["dis_last"], k["t_closed"]) for r in good for k in r["knocks"] if k.get("dis_last") is not None and (k["t_closed"] is None or k["dis_last"] > k["t_closed"] + 5.0)]
   T.add("knock: an open ring disagreement ends by the time the ring replacement closes (+5 s)", "all", f"{len(dl)} knocks later {dl[:6]}", not dl, "[D]", n_cases=len(dk))
   nc = [k for k in ks if k["t_closed"] is None]

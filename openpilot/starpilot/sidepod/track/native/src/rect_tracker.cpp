@@ -265,8 +265,15 @@ void RectTracker::tracker_update(Meas* meas, int nm, int cam) {
     if (dup) continue;
     if (nt >= MAXT) { dropped_tracks++; continue; }
     Track& nw = tracks[nt];
-    init_track(nw, next_id, m);
-    next_id++;
+    int nid;
+    if (!id_queue.empty()) {
+      nid = id_queue.front();
+      id_queue.erase(id_queue.begin());
+    } else {
+      nid = next_id++;
+    }
+    created.push_back(nid);
+    init_track(nw, nid, m);
     nw.hit_frames.add(frame);
     for (int k = 0; k < nmatched; k++) distinct_add(mt[k]->id, nw.id);
     nt++;
@@ -474,11 +481,12 @@ double RectTracker::tau(Track& trk, const int* confirmed, int nconf, int self_id
   return P->TAU_INVIEW[P->n_tau_inview - 1][1];
 }
 
-void RectTracker::end_frame(double dt_frame, double t_frame_start) {
-  frame += 1;
+void RectTracker::end_frame(double dt_frame, double t_frame_start, bool has_bin, int bin) {
+  if (!has_bin) frame += 1;
+  auto hit = [&](const Track& k) { return has_bin ? k.hit_frames.has(bin) : k.t_update >= t_frame_start - 1e-6; };
   int confirmed[MAXT], nconf = 0;
   for (int i = 0; i < nt; i++)
-    if (tracks[i].state == ST_CONF && tracks[i].t_update >= t_frame_start - 1e-6) confirmed[nconf++] = i;
+    if (tracks[i].state == ST_CONF && hit(tracks[i])) confirmed[nconf++] = i;
   bool keep[MAXT];
   for (int i = 0; i < nt; i++) {
     Track& trk = tracks[i];
@@ -488,7 +496,7 @@ void RectTracker::end_frame(double dt_frame, double t_frame_start) {
     const double pk[2] = {trk.kf.x[0], trk.kf.x[1]};
     const bool evid = evidence(pk);
     if (evid) trk.tent_age += 1;
-    if (trk.t_update < t_frame_start - 1e-6) {
+    if (!hit(trk)) {
       if (trk.state == ST_TENT) {
         if (evid) {
           trk.miss += 1;
