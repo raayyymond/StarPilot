@@ -168,9 +168,15 @@ def _modeld_tree():
 
 def test_modeld_passes_the_monotonic_now_to_the_hook():
   import ast
-  calls = [n for n in ast.walk(_modeld_tree()) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "sample"
-           and isinstance(n.func.value, ast.Name) and n.func.value.id == "pod_blindspot"]
+  # since dae3f7a80c modeld resolves the hook ONCE at init (`pod_blindspot_sample = pod_isolation.resolve("blindspot_sample", ...)`) and calls the
+  # bound name in the frame; the property is unchanged: the one call passes (sm, mono_now_ns).  Old matcher: `pod_blindspot.sample(...)` -> new:
+  # a call of the name `pod_blindspot_sample`, plus a check that this name is bound to the resolve of "blindspot_sample".
+  tree = _modeld_tree()
+  calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "pod_blindspot_sample"]
   assert len(calls) == 1 and isinstance(calls[0].args[1], ast.Name) and calls[0].args[1].id == "mono_now_ns"
+  binds = [n for n in ast.walk(tree) if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "pod_blindspot_sample" for t in n.targets)]
+  assert len(binds) == 1 and isinstance(binds[0].value, ast.Call) and binds[0].value.func.attr == "resolve" \
+    and binds[0].value.args[0].value == "blindspot_sample"
 
 
 def test_modeld_submaster_keeps_podtracks_out_of_alive_valid_and_frequency_checks():
