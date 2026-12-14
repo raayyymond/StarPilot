@@ -690,7 +690,7 @@ class NativePodTracker:
         zraw[sd] = dict(state=ZONE_STATES[z.state], p=z.p_occupied, raw_on=bool(z.raw_on), on_hold=bool(z.on_hold), ids=list(ids), unknown_reason=reason)
         lz[sd] = dict(mode=mode, occ=bool(z.lane_occupied), strip=np.array(z.strip) if z.has_strip else None)
       zones[name] = SideZoneOut(side=name, state=ZONE_STATES[z.state], p_occupied=z.p_occupied, raw_on=bool(z.raw_on), occupying_ids=ids,
-                                unknown_reason=reason, lane_mode=lz[sd]['mode'], lane_occupied=lz[sd]['occ'])
+                                unknown_reason=reason, lane_mode=mode, lane_occupied=bool(z.lane_occupied))
     H = O.health
     stats = {H.stat_name[k].value.decode(): H.stat_value[k] for k in range(H.n_stats)}
     health = Health(t=t, cycle=H.cycle, n_tracks_alive=H.n_tracks_alive, n_tracks_published=H.n_tracks_published, n_frames=H.n_frames,
