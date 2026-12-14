@@ -78,7 +78,7 @@ def words(fonts):
 
 def icon_colours(rl):
   """The fill colour of each icon body (the first rounded rectangle drawn per icon), as names."""
-  names = {pod_icon.color(Rl(), name): name for name in pod_icon.COLORS}
+  names = {pod_icon.color(Rl(), name, palette=palette): name for name in pod_icon.COLORS for palette in (None, pod_icon.ROAD_PALETTE)}
   return [names[args[3]] for call, args in rl.calls if call == "draw_rectangle_rounded"]
 
 
@@ -119,7 +119,8 @@ def test_moved_draws_exactly_one_pod_moved_on_the_larger_view_and_none_on_the_co
   assert words(fonts).count("Pod moved") == 1
   assert icon_colours(rl) == ["yellow", "green"]
   left = next(d for d in fonts.drawn if d[0] == "Pod moved")
-  assert left[2] == pytest.approx(placement(state_for("moved", 8.0, "large").customization, "large", widget.POD_WIDGET)["x"])
+  centre = placement(state_for("moved", 8.0, "large").customization, "large", widget.POD_WIDGET)["x"] + pod_icon.widget_size("large")[0] / 2
+  assert left[2] < centre < left[2] + 0.6 * left[1] * len("Pod moved")                 # centred under the pair
   fonts = draw(rl, "moved", 8.0, "compact")
   assert all(w.endswith("%") for w in words(fonts)) and icon_colours(rl) == ["yellow", "green"]
   for t in (3.0, 16.0):
@@ -136,9 +137,26 @@ def test_lines_on_the_large_view_and_their_places(rl):
   assert words(fonts) == ["POD L: range reduced", "POD R: cam rear down"]
   assert icon_colours(rl) == ["yellow", "yellow"]
   (_, lsize, lx, ly, _), (_, rsize, rx, ry, _) = fonts.drawn
-  box_x, box_y = placement(default_document(), "large", widget.POD_WIDGET)["x"], placement(default_document(), "large", widget.POD_WIDGET)["y"]
-  assert lx == box_x and ry < ly < box_y                                  # the right side's line is one row higher
-  assert rx + 0.55 * rsize * len("POD R: cam rear down") == pytest.approx(box_x + pod_icon.widget_size("large")[0])
+  position = placement(default_document(), "large", widget.POD_WIDGET)
+  size = pod_icon.ICON_SIZES["large"]
+  centre = position["x"] + pod_icon.widget_size("large")[0] / 2
+  assert position["y"] + size < ly < ry                                  # under the pair, the left pod's line first
+  assert lx + 0.55 * lsize * len("POD L: range reduced") / 2 == pytest.approx(centre, abs=lsize)
+  assert rx + 0.55 * rsize * len("POD R: cam rear down") / 2 == pytest.approx(centre, abs=rsize)
+
+
+def test_the_pair_is_one_glyph_at_the_top_centre_with_numbers_beside_it(rl):
+  for profile in ("large", "compact"):
+    fonts = draw(rl, "calibrating_done", 3.0, profile)
+    position = placement(default_document(), profile, widget.POD_WIDGET)
+    width, height = pod_icon.widget_size(profile)
+    size = pod_icon.ICON_SIZES[profile]
+    pair_x = position["x"] + (width - pod_icon.pair_width(size)) / 2
+    bodies = sorted(args[0][0] for call, args in rl.calls if call == "draw_rectangle_rounded" and args[1] == 0.3)
+    assert len(bodies) == 2 and bodies[1] - bodies[0] == pytest.approx(size * (1 + pod_icon.PAIR_GAP - 2 / 24))   # side by side, one glyph (the bodies are mirrored)
+    assert position["y"] <= 30 and position["y"] + height <= 240 * (1 if profile == "compact" else 4.5)
+    (_, nsize, lx, _, _), (_, _, rx, _, _) = fonts.drawn                                                  # left pod's number first
+    assert lx < pair_x and rx > pair_x + pod_icon.pair_width(size)
 
 
 def test_fault_lines_and_no_numbers(rl):
@@ -181,8 +199,9 @@ def test_widget_is_movable_and_switchable(rl):
   state.customization["layouts"]["compact"][widget.POD_WIDGET]["x"] += 20
   draw_state = lambda: (rl.calls.clear(), widget.render_pod_calibration(Fonts(), state, "compact"))   # noqa: E731
   draw_state()
-  first = next(args for call, args in rl.calls if call == "draw_rectangle_rounded")[0][0]
-  assert first == pytest.approx(PROFILES["compact"]["widgets"][widget.POD_WIDGET]["default"]["x"] + 20 + 0.0, abs=40)
+  first = min(args[0][0] for call, args in rl.calls if call == "draw_rectangle_rounded")
+  box = PROFILES["compact"]["widgets"][widget.POD_WIDGET]["default"]["x"] + 20
+  assert box <= first <= box + pod_icon.widget_size("compact")[0]
   state.customization["layouts"]["compact"][widget.POD_WIDGET]["enabled"] = False
   draw_state()
   assert rl.calls == []

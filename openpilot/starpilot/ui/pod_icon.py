@@ -7,11 +7,15 @@ gray = a diagonal slash, green = no mark, yellow = "!", red = "x" (the marks are
 from __future__ import annotations
 
 GRID = 24
-WIDGET_SIZES = {"large": (520, 84), "compact": (200, 28)}      # the widget box, logical px
-ICON_SIZES = {"large": 64, "compact": 24, "starport": 48}
-NUMBER_SIZES = {"large": 56, "compact": 22}
+# The two icons are ONE glyph, left pod beside right pod, along the top edge (owner, 2026-12-14). The widget box holds the pair
+# with each calibration number beside it and, on the larger views, the two debug lines under it.
+WIDGET_SIZES = {"large": (520, 172), "compact": (210, 40)}     # the widget box, logical px
+ICON_SIZES = {"large": 72, "compact": 36, "starport": 56}      # one half of the pair, a square
+NUMBER_SIZES = {"large": 56, "compact": 20}
+PAIR_GAP = -0.33                                               # the halves' boxes overlap so their bodies sit ~0.08 of a half apart: one glyph
 LINE_SIZE = {"large": 32}
 COLORS = {"gray": (140, 140, 140), "green": (22, 127, 64), "yellow": (255, 184, 0), "red": (201, 34, 49)}
+ROAD_PALETTE = {"gray": (140, 140, 140), "green": (64, 220, 120), "yellow": (255, 184, 0), "red": (255, 72, 72)}   # readable on a dark road view
 DARK = (20, 22, 26)
 WHITE = (255, 255, 255)
 
@@ -19,7 +23,18 @@ WHITE = (255, 255, 255)
 BODY = (5, 7, 12, 10)                           # x, y, width, height of the rounded body
 LENS = (11, 12, 3)                              # centre and radius of the lens (drawn dark)
 WEDGE = ((17, 10), (21, 7), (21, 17), (17, 14))  # outline of the view wedge
-SLASH = ((3, 21), (21, 3))
+SLASH = ((9, 21), (21, 3))                        # on the outer part only, so the two halves' slashes never cross
+
+
+def pair_width(size: float) -> float:
+  return size * (2 + PAIR_GAP)
+
+
+def draw_pair(rl, x: float, y: float, size: float, left: tuple, right: tuple, palette: dict | None = None) -> None:
+  """Draw the two icons as one glyph, the left pod's on the left, top left of the pair at (x, y). `left` and `right` are
+  (colour, mark) of each half."""
+  draw_icon(rl, x, y, size, "left", left[0], left[1], palette)
+  draw_icon(rl, x + size * (1 + PAIR_GAP), y, size, "right", right[0], right[1], palette)
 
 
 def widget_size(profile: str) -> tuple[int, int]:
@@ -63,9 +78,9 @@ def draw_icon(rl, x: float, y: float, size: float, side: str, colour: str, mark:
 
 
 def _draw_mark(rl, x, y, size, side, mark) -> None:
-  """A dark disc of 45 % of the icon at its lower inner corner with a white "!" or "x" in it."""
+  """A dark disc of 45 % of the icon at its lower outer corner with a white "!" or "x" in it."""
   diameter = 0.45 * size
-  cx = x + (size - diameter / 2 if side == "left" else diameter / 2)
+  cx = x + (diameter / 2 if side == "left" else size - diameter / 2)    # the outer corner: the two halves meet at the inner ones
   cy = y + size - diameter / 2
   centre = rl.Vector2(cx, cy)
   rl.draw_circle_v(centre, diameter / 2 + max(1.0, size / 24), rl.Color(*WHITE, 255))

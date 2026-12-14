@@ -19,7 +19,6 @@ SHADOW = (2, 2)
 SHADOW_COLOR = (0, 0, 0, 170)
 TEXT_COLOR = (255, 255, 255, 255)
 ICON_GAP = 6                       # between an icon and its number, logical px at the large size (scaled for the small one)
-LINE_LIFT = 52   # logical px the debug lines sit higher than the box top, clear of the torque bar
 LINE_GAP = 6
 
 
@@ -51,6 +50,8 @@ def _text(fonts, text, role, size, x, y, color=TEXT_COLOR):
 
 
 def render_pod_calibration(fonts, state, profile) -> None:
+  """The pod pair along the top edge: both icons as one glyph, each pod's number beside it (left pod's to the left, right pod's
+  to the right) and, on the large view, the two debug lines under it, one row each, centred on the pair."""
   sides = state.pod_sides
   if not sides:
     return
@@ -64,23 +65,24 @@ def render_pod_calibration(fonts, state, profile) -> None:
   number_size = pod_icon.NUMBER_SIZES[profile]
   gap = ICON_GAP * size / 64
   screen = "large" if profile == "large" else "compact"
-  for status in sides:
-    shown = display.present(status, screen)
-    right = shown.side == "right"
-    icon_x = left + width - size if right else left
-    icon_y = top + (height - size) / 2
-    pod_icon.draw_icon(rl, icon_x, icon_y, size, shown.side, shown.colour, shown.mark)
-    if shown.number is not None:
-      text = f"{shown.number}%"
+  shown = {s.side: s for s in (display.present(status, screen) for status in sides)}
+  pair_x = left + (width - pod_icon.pair_width(size)) / 2
+  icon_y = top if profile == "large" else top + (height - size) / 2
+  pod_icon.draw_pair(rl, pair_x, icon_y, size, *((shown[side].colour, shown[side].mark) for side in ("left", "right")), pod_icon.ROAD_PALETTE)
+  for side in ("left", "right"):
+    one = shown[side]
+    if one.number is not None:
+      text = f"{one.number}%"
       measured = fonts.measure(text, FontRole.BOLD, number_size)
-      x = icon_x - gap - measured.width if right else icon_x + size + gap
-      _text(fonts, text, FontRole.BOLD, number_size, x, top + (height - measured.height) / 2)
-    if shown.line is not None:
-      line = tr(shown.line) if shown.line == display.MOVED_TEXT else shown.line
-      line_size = _fit(fonts, line, FontRole.BOLD, pod_icon.LINE_SIZE["large"], width)
-      measured = fonts.measure(line, FontRole.BOLD, line_size)
-      y = top - LINE_LIFT - LINE_GAP - measured.height   # above the torque bar, which reaches into the box's top
-      if right:
-        y -= measured.height + LINE_GAP        # one row higher than the left side's line
-      x = left + width - measured.width if right else left
-      _text(fonts, line, FontRole.BOLD, line_size, x, y)
+      x = pair_x - gap - measured.width if side == "left" else pair_x + pod_icon.pair_width(size) + gap
+      _text(fonts, text, FontRole.BOLD, number_size, x, icon_y + (size - measured.height) / 2)
+  y = icon_y + size + LINE_GAP
+  for side in ("left", "right"):
+    line = shown[side].line
+    if line is None:
+      continue
+    line = tr(line) if line == display.MOVED_TEXT else line
+    line_size = _fit(fonts, line, FontRole.BOLD, pod_icon.LINE_SIZE["large"], width)
+    measured = fonts.measure(line, FontRole.BOLD, line_size)
+    _text(fonts, line, FontRole.BOLD, line_size, pair_x + pod_icon.pair_width(size) / 2 - measured.width / 2, y)
+    y += measured.height + LINE_GAP
