@@ -1,10 +1,10 @@
-"""Monte-Carlo acceptance of design 10.1 (revision 4.2, package R4c).  Not part of CI.
+"""Monte-Carlo acceptance of design 10.1 (revision 4.3, package R4d D1; sets of R4c kept, new sets creep / wash / people).  Not part of CI.
 
     python -m openpilot.starpilot.sidepod.tests.podcal_mc.mc run SET [--workers 6] [--limit N]
     python -m openpilot.starpilot.sidepod.tests.podcal_mc.mc report            # writes RESULTS.md and the per-run CSVs
 
-SET = clean (120 + 20 `nodm` x 10 min) | imu (300 x 10 min = 50 h, IMU and link only) | m1 (4 x 20, IMU and link only) | removal (80) |
-      gentle (40) | signerr (30 + 10 form-1-alone) | knock (20 x 2 knocks) | side (1000 random mounts, IMU only).
+SET = clean (120 + 20 `nodm` x 10 min) | imu (300 x 10 min = 50 h, IMU and link only) | m1 (6 x 20, IMU and link only) | removal (80) |
+      gentle (40) | creep (20) | wash (36) | people (20) | signerr (30 + 10 form-1-alone) | knock (20 x 2 knocks) | side (1000 random mounts, IMU only).
 One JSONL line per run in results/<set>.jsonl (resumable: finished case ids are skipped); `report` derives results/<set>.csv and RESULTS.md.
 Every run is a deterministic function of its case (seeds are in the case); the library under test is the one in the tree.
 The factory record is a jig record (`factory_source="jig"`): see make_cal.
@@ -37,6 +37,20 @@ def make_cal(**kw):
   if os.environ.get("MC_STUB") == "1":
     return PodCalibrator("P0", **kw)
   return PodCalibrator("P0", factory_source="jig", factory_crc=1, **kw)
+
+
+def lib(cal):
+  """what the library keeps for the R4d fields (design 8.2): the gravity change read at the last counted link-up (None: none / skipped), the turns
+  applied by S2 or the direction step as [(t, yaw deg, kind)], S2's largest reading over its threshold.  A library before R4d has none of them"""
+  tl = [(float(t), float(a), str(k)) for t, a, k in getattr(cal, "turn_log", [])]
+  m1 = getattr(cal, "m1_reading_deg", None)
+  return dict(m1_reading_deg=None if m1 is None or m1 != m1 else round(float(m1), 3), turns_applied=len(tl), turn_log=[(round(t, 2), round(a, 3), k) for t, a, k in tl],
+              rest_turn_max=round(float(getattr(cal, "rest_turn_max", 0.0)), 3))
+
+
+def disagree_s(res, serial="P0"):
+  """seconds (4 Hz outputs) with the reason `sourcesDisagree` (the yellow "range reduced" state)"""
+  return round(0.25 * sum(1 for t, out in res.steps if any(r.name == "sourcesDisagree" for r in out[serial].reasons)), 2)
 
 
 def rand_dev(rng, lim=4.0):
@@ -77,9 +91,9 @@ def cases(name):
         out.append(dict(id=f"imu-{i:03d}", set="imu", profile=prof, seed=20000 + i, side=SIDES[int(rng.integers(2))], dev=rand_dev(rng), dur=dur,
                         stops=stops, slams=slams, brakes=brakes, outages=outs))
         i += 1
-  elif name == "m1":                                         # (a) untouched, car standing at the link-up; (b) untouched, car already moving; (c) 1.1-1.2 deg; (d) 1.8-1.9 deg
-    i = 0
-    for var, lo, hi in (("a", 0.0, 0.0), ("b", 0.0, 0.0), ("c", 1.1, 1.2), ("d", 1.8, 1.9)):
+  elif name == "m1":                                         # (a) untouched, car standing at the link-up; (b) untouched, car already moving; [4.3] (c) 0.5-0.6 deg
+    i = 0                                                    # (zero "moved"); (d) 2.4-2.5 deg (M1 in 20 / 20); (e) 1.1-1.2 and (f) 1.8-1.9 deg REPORTED (the R4c
+    for var, lo, hi in (("a", 0.0, 0.0), ("b", 0.0, 0.0), ("e", 1.1, 1.2), ("f", 1.8, 1.9), ("c", 0.5, 0.6), ("d", 2.4, 2.5)):     # (c) / (d); same seeds as there)
       for k in range(20):
         rng = np.random.default_rng(7000 + i)
         tilt, ang = float(rng.uniform(lo, hi)), float(rng.uniform(0, 2 * math.pi))
@@ -106,12 +120,58 @@ def cases(name):
       for k in range(n):
         rng = np.random.default_rng(3000 + i)
         t0 = float(rng.uniform(220, 300))
-        if kind == "slide":
-          dev = [0.0, 0.0, 4.0 * (1 if rng.random() < 0.5 else -1)]
-        else:                                                    # re-placed within +-4 deg per axis; a third of the cases within 1 / 3 deg
+        side = SIDES[int(rng.integers(2))]
+        if kind == "cable_in":                                   # re-placed within +-4 deg per axis; a third of the cases within 1 / 3 deg (as in R4c)
           dev = rand_dev(rng, 4.0 if k % 3 else 0.9)
-        out.append(dict(id=f"removal-{i:03d}", set="removal", kind=kind, profile=("town", "straight")[i % 2], seed=30000 + i,
-                        side=SIDES[int(rng.integers(2))], dev=rand_dev(rng), t0=t0, rdur=float(rng.uniform(10, 40)), rdev=[round(float(x), 3) for x in dev], dur=760))
+          group = "handled"
+        else:                                                    # [4.3] drawn by TILT, the yaw part +-4 deg in all (design 10.1); slide: 10 yaw-only, 10 with a tilt
+          if kind == "unplug":
+            lo, hi, group = (2.4, 4.0, "high") if k < 20 else ((0.0, 0.6, "low") if k < 30 else (0.7, 2.3, "mid"))
+          else:
+            lo, hi, group = (0.0, 0.0, "yawonly") if k < 10 else (2.4, 4.0, "high")
+          tilt, ang = float(rng.uniform(lo, hi)), float(rng.uniform(0, 2 * math.pi))
+          yaw = 4.0 * (1 if rng.random() < 0.5 else -1) if kind == "slide" else float(rng.uniform(-4.0, 4.0))
+          dev = [tilt * math.cos(ang), tilt * math.sin(ang), yaw]
+        out.append(dict(id=f"removal-{i:03d}", set="removal", kind=kind, group=group, profile=("town", "straight")[i % 2], seed=30000 + i,
+                        side=side, dev=rand_dev(rng), t0=t0, rdur=float(rng.uniform(10, 40)), rdev=[round(float(x), 3) for x in dev], dur=760))
+        i += 1
+  elif name == "creep":                                     # [4.3] the pod turns about the vertical WHILE THE CAR DRIVES (design 10.1, `creep`)
+    i = 0
+    items = [("yaw", 2.0, 20.0)] * 4 + [("yaw", 3.0, 20.0)] * 4 + [("yaw", 4.0, 20.0)] * 4 + [("yaw", 3.0, 120.0)] * 4 \
+        + [("mixed", (0.5, 0.0, 0.5), 20.0), ("mixed", (0.7, 0.7, 0.0), 20.0)] + [("nolines", 3.0, 20.0)] * 2
+    for k, (kind, v, dur_s) in enumerate(items):
+      rng = np.random.default_rng(9000 + i)
+      sg = 1.0 if rng.random() < 0.5 else -1.0
+      if kind == "mixed":                                    # 0.5 / 0.7 / 2.0 deg mixed: roll, pitch and yaw parts
+        rdev = [round(sg * v[0], 3), round(v[1], 3), round(2.0 * sg, 3)]
+      else:
+        rdev = [0.0, 0.0, sg * v]
+      prof = "town_nolines" if kind == "nolines" else ("town", "straight", "motorway")[k % 3]
+      out.append(dict(id=f"creep-{i:03d}", set="creep", kind=kind, profile=prof, seed=90000 + i, side=SIDES[int(rng.integers(2))], dev=rand_dev(rng),
+                      t0=float(rng.uniform(250, 300)), cdur=dur_s, rdev=rdev, angle_true=round(float(np.linalg.norm(rdev)), 3), dur=640 if dur_s < 100 else 720,
+                      lines=(kind != "nolines")))
+      i += 1
+  elif name == "wash":                                       # [4.3] decision 11: 60 s, the car stands or creeps at 0.25 m/s, pushes of up to 1.0 / 2.5 / 5.0 deg
+    i = 0
+    ends = {"stays": (0.0, 0.0, 0.0), "yaw2": (0.0, 0.0, 2.0), "mixed": (0.3, 0.4, 3.5)}
+    for push in (1.0, 2.5, 5.0):
+      for en, edev in ends.items():
+        for k in range(4):
+          rng = np.random.default_rng(10000 + i)
+          sg = 1.0 if rng.random() < 0.5 else -1.0
+          out.append(dict(id=f"wash-{i:03d}", set="wash", push=push, end=en, end_dev=[round(sg * x, 3) for x in edev], creep=(0.0 if k % 2 == 0 else 0.25),
+                          profile=("town", "straight")[(k // 2) % 2], seed=100000 + i, side=SIDES[int(rng.integers(2))], dev=rand_dev(rng),
+                          t0=float(rng.uniform(250, 300)), dur=460))
+          i += 1
+  elif name == "people":                                     # [4.3] a stop of 75 s, three people get in; 10 untouched, 10 with the pod turned 2.5 deg in 3 s
+    i = 0
+    for variant, n in (("untouched", 10), ("turned", 10)):
+      for k in range(n):
+        rng = np.random.default_rng(11000 + i)
+        sg = 1.0 if rng.random() < 0.5 else -1.0
+        t0 = float(rng.uniform(230, 280))
+        out.append(dict(id=f"people-{variant}-{i:03d}", set="people", variant=variant, profile=("town", "straight")[k % 2], seed=110000 + i, side=SIDES[int(rng.integers(2))],
+                        dev=rand_dev(rng), t0=t0, t_turn=t0 + 12.0 + 15.0 + float(rng.uniform(0, 3.0)), rdev=[0.0, 0.0, 2.5 * sg], dur=420))
         i += 1
   elif name == "signerr":
     i = 0
@@ -254,6 +314,9 @@ def clean_metrics(c, res, cal, probe, rows):
   d["q_cam"] = q
   d["disturbances"] = len(getattr(cal, "disturbance_log", []))
   d["handling_max_deg"] = round(float(getattr(cal, "handling_max_deg", 0.0)), 3)
+  d.update(lib(cal))
+  d["disagree_s"] = disagree_s(res)
+  d["height_true_m"] = round(0.90 + res.world.pos_err[2], 3)                # the drawn true height of the pod (prior 0.90 m): the q tail is explained by it (design 3.5)
 
   # lane test
   for r, name in ((0, "front"), (1, "rear")):
@@ -296,7 +359,7 @@ def run_imu(c):
               short_outages=cal.stats.get("shortOutage", 0), t_cal=first(rows, lambda p: p.status.name == "calibrated"),
               mount_changed_seen=int(any("mountChanged" in [r.name for r in p.reasons] for t, p, e, at in rows)),
               disturbances=len(getattr(cal, "disturbance_log", [])), s1_max_deg=round(float(getattr(cal, "s1_max_deg", 0.0)), 3),
-              handling_max_deg=round(float(getattr(cal, "handling_max_deg", 0.0)), 3))
+              handling_max_deg=round(float(getattr(cal, "handling_max_deg", 0.0)), 3), **lib(cal))
 
 
 def removal_metrics(c, rem, scn, d_extra=None, lanes=True, redo=True):
@@ -326,7 +389,8 @@ def removal_metrics(c, rem, scn, d_extra=None, lanes=True, redo=True):
   d = dict(id=c["id"], set=c["set"], kind=kind, profile=c["profile"], calibrated_before=int(cal_before), t0=a0, t_back=t_back, rdev=list(rem.dev_deg),
            tilt_deg=round(tilt, 3), yaw_deg=abs(rem.dev_deg[2]), moved=len(ev), moved_kinds=",".join(k for _, k in ev),
            latency_from_action=round(ev[0][0] - a0, 2) if ev else None, latency_from_back=round(ev[0][0] - t_back, 2) if ev else None,
-           must_catch=int(tilt > 1.8), must_not_catch=int(tilt < 1.2), tilt_max=round(cal.tilt_log_max, 3),
+           group=c.get("group"), must_catch=int(tilt >= 2.35 and kind != "cable_in"), must_not_catch=int(tilt <= 0.65 and kind != "cable_in"),
+           tilt_max=round(cal.tilt_log_max, 3), **lib(cal),
            m3_in_handling=int(bool(m3)), events_in_handling=len([1 for t, k in ev if a0 - 0.5 <= t <= a1 + 12.0]),
            handling_max_deg=round(float(getattr(cal, "handling_max_deg", 0.0)), 3))
   # a link-up that counts / a handling publishes range 0 until side and A1 are fresh
@@ -350,6 +414,7 @@ def removal_metrics(c, rem, scn, d_extra=None, lanes=True, redo=True):
   d["status_end"] = rows[-1][1].status.name
   w = [(fa / BAR_FA, sd / BAR_SD) for t, p, e, at in rows if t_ref < t and (not redo or t < t_redo) for cm, (fa, sd) in zip(p.cameras, at) if cm.trustedRangeM > 0]
   d["range_worst_ratio_after"] = round(max((max(x) for x in w), default=0.0), 3)
+  d["mount_events_end"] = rows[-1][1].mountEvents
   if redo:
     after = [(t, p) for t, p, e, at in rows if t > rd.get("t", 1e9)]
     d["redo_moved"] = len(cal.moved_log) - rd.get("moved_before", 0)
@@ -406,13 +471,124 @@ def run_gentle(c):
   back = next((t - a1 for t, y in yaw_after if abs(y - e_before) <= 1.0), None)
   fa = max((max(a[0] for a in at) for t, p, e, at in after), default=0.0)
   sd = max((max(a[1] for a in at) for t, p, e, at in after), default=0.0)
-  return dict(id=c["id"], set="gentle", speed=c["speed"], profile=c["profile"], rdev=c["rdev"], angle_true=c["angle_true"], moved=len(ev),
+  L = lib(cal)
+  turns = [x for x in L["turn_log"] if a0 - 1.0 <= x[0] <= a1 + 60.0]
+  applied_yaw = sum(abs(x[1]) for x in turns)
+  late5 = [abs(y - e_before) for t, p, e, at in after if t > a1 + 5.0 for y in [float(e[2])]]
+  sd_before = max((max(a[1] for a, cm in zip(at, p.cameras) if cm.trustedRangeM > 0) for t, p, e, at in before if any(cm.trustedRangeM > 0 for cm in p.cameras)), default=0.0)
+  over_bar_s = 0.25 * sum(1 for t, p, e, at in after if any(a[1] > BAR_SD and cm.trustedRangeM > 0 for a, cm in zip(at, p.cameras)))
+  return dict(id=c["id"], set="gentle", **L, s2_lag_s=None if not turns else round(turns[0][0] - a1, 2), s2_applied_yaw=round(applied_yaw, 3),
+              s2_err_deg=round(abs(applied_yaw - abs(c["rdev"][2])), 3) if turns else None, yaw_dev_after5_max=round(max(late5, default=0.0), 3),
+              sd_before_m=round(sd_before, 3), over_bar_s=round(over_bar_s, 2), disagree_s=disagree_s(res), speed=c["speed"], profile=c["profile"], rdev=c["rdev"], angle_true=c["angle_true"], moved=len(ev),
               moved_kinds=",".join(k for _, k in ev), calibrated_before=int(cal_before), status_bad_samples=st_bad, range_zero_samples=zero_after,
               s1_opened=int(bool(log)), s1_phi=round(max((phi for _, phi in log), default=0.0), 3), s1_n=len(log),
               z_max_after=round(max((z for _, z in zs), default=0.0), 3), z_over3_until=round(max(zbad) - a1, 1) if zbad else None,
               yaw_e_before=round(e_before, 3), yaw_e_max_after=round(e_max, 3), yaw_back_within_1deg_s=None if back is None else round(back, 1),
               fa_max_m=round(fa, 3), sd_max_m=round(sd, 3), worst_ratio=round(max(fa / BAR_FA, sd / BAR_SD), 3),
               disturbances_total=len(getattr(cal, "disturbance_log", [])), status_end=rows[-1][1].status.name)
+
+
+def _calibrated_with_pairs(cal, need_pairs):
+  return cal.status == cal.status.__class__.calibrated and (cal.fusion.bp.count >= need_pairs)
+
+
+def _rows_after(rows, t):
+  return [r for r in rows if r[0] > t]
+
+
+def _yaw_back(rows, t_end, e_before, tol=1.0):
+  return next((round(t - t_end, 1) for t, p, e, at in rows if t > t_end and abs(float(e[2]) - e_before) <= tol), None)
+
+
+def run_creep(c):
+  """[4.3] the pod turns about the vertical while the car drives (marked roads, town / straight / motorway).  A run that is not `calibrated` with 3 lane
+  pairs before the shift (lines present) is redrawn (another seed offset, up to 4 tries; the attempt is in the row)"""
+  attempt = 0
+  while True:
+    cc = dict(c, seed=c["seed"] + 1000 * attempt)
+    cr = ps.Creep(cc["t0"], cc["cdur"], tuple(cc["rdev"]))
+    scn = scenario(cc, ps.Inject(creeps=(cr,)), lanes_marked=bool(c["lines"]) if not c["profile"].endswith("nolines") else False)
+    cal = make_cal()
+    probe = Probe(cal)
+    ok = {}
+
+    def hook(t, outs, cal=cal, probe=probe, ok=ok, cc=cc):
+      probe(t, outs)
+      if "ok" not in ok and t >= cc["t0"] - 0.5:
+        ok["ok"] = cal.status.name == "calibrated" and (cal.fusion.bp.count >= 3 or not cc["lines"])
+
+    res = ps.drive(scn, {"P0": cal}, step_hook=hook)
+    if ok.get("ok") or attempt >= 3:
+      break
+    attempt += 1
+  rows = ps.trace(res, "P0", stride=1)
+  a0, a1 = cc["t0"], cc["t0"] + cc["cdur"]
+  before = [r for r in rows if a0 - 20.0 <= r[0] < a0 - 0.5]
+  e_before = float(np.median([float(r[2][2]) for r in before])) if before else 0.0
+  after = [r for r in rows if r[0] > a0]
+  L = lib(cal)
+  steps = [x for x in L["turn_log"] if x[0] >= a0 - 1.0]
+  dsteps = [x for x in steps if x[2] == "dirstep"]
+  yaw_true = abs(cc["rdev"][2])
+  zs = [max(abs(float(e[i])) / max(float(p.rpyStd[i]) * DEG, 1e-9) for i in range(3)) for t, p, e, at in after]
+  sd_before = max((max(a[1] for a, cm in zip(at, p.cameras) if cm.trustedRangeM > 0) for t, p, e, at in before if any(cm.trustedRangeM > 0 for cm in p.cameras)), default=0.0)
+  over_bar_s = 0.25 * sum(1 for t, p, e, at in after if any(a[1] > BAR_SD and cm.trustedRangeM > 0 for a, cm in zip(at, p.cameras)))
+  return dict(id=c["id"], set="creep", kind=c["kind"], profile=c["profile"], lines=bool(c["lines"]), rdev=cc["rdev"], cdur=cc["cdur"], attempt=attempt,
+              angle_true=c["angle_true"], moved=len(cal.moved_log), moved_kinds=",".join(k for _, k in cal.moved_log), **L,
+              status_bad_samples=sum(1 for t, p, e, at in after if p.status.name != "calibrated"), range_zero_samples=sum(1 for t, p, e, at in after if max(cm.trustedRangeM for cm in p.cameras) == 0.0),
+              yaw_e_before=round(e_before, 3), yaw_back_within_1deg_s=_yaw_back(rows, a1, e_before), dirstep_err_deg=[round(abs(abs(x[1]) - yaw_true), 3) for x in dsteps],
+              z_max_after=round(max(zs, default=0.0), 3), z_over3_s=round(0.25 * sum(1 for z in zs if z > 3.0), 2), sd_before_m=round(sd_before, 3),
+              over_bar_s=round(over_bar_s, 2), disagree_s=disagree_s(res), disturbances=len(getattr(cal, "disturbance_log", [])), status_end=rows[-1][1].status.name)
+
+
+def run_wash(c):
+  """[4.3] decision 11: a 60 s wash; the car stands or creeps at 0.25 m/s; the pod is pushed about the vertical and ends where stated"""
+  w = ps.Wash(c["t0"], 60.0, c["push"], tuple(c["end_dev"]), c["creep"])
+  scn = scenario(c, ps.Inject(washes=(w,)))
+  cal = make_cal()
+  probe = Probe(cal)
+  res = ps.drive(scn, {"P0": cal}, step_hook=probe)
+  rows = ps.trace(res, "P0", stride=1)
+  a0, a1 = c["t0"], c["t0"] + 60.0
+  ev = [(t, k) for t, k in cal.moved_log if a0 - 1.0 <= t <= a1 + 20.0]
+  t_ref = ev[0][0] if ev else None
+  worst_before_fresh, t_fresh = 0.0, None
+  if t_ref is not None:
+    for t, p, e, at in rows:
+      if t <= t_ref + 0.3:
+        continue
+      if probe.fresh_at.get(int(t)) and t > t_ref + 3.0 and t_fresh is None:
+        t_fresh = t
+      if t_fresh is None:
+        worst_before_fresh = max(worst_before_fresh, max(cm.trustedRangeM for cm in p.cameras))
+  zs = [max(abs(float(e[i])) / max(float(p.rpyStd[i]) * DEG, 1e-9) for i in range(3)) for t, p, e, at in rows if t >= a1 + 60.0 and any(cm.trustedRangeM > 0 for cm in p.cameras)]
+  t_off = next((t for t, p, e, at in rows if t >= a1 + 5.0 and abs(float(res.world.v[min(int(t * ps.BASE_HZ), res.world.n - 1)])) > 1.0), None)
+  t_cal2 = None if t_off is None else next((round(t - t_off, 1) for t, p, e, at in rows if t >= t_off and p.status.name == "calibrated" and max(cm.trustedRangeM for cm in p.cameras) > 0), None)
+  L = lib(cal)
+  return dict(id=c["id"], set="wash", push=c["push"], end=c["end"], creep=c["creep"], profile=c["profile"], moved=len(ev), moved_kinds=",".join(k for _, k in ev),
+              m3=int(any(k == "M3" for _, k in ev)), mount_events_end=rows[-1][1].mountEvents, **L,
+              max_range_before_fresh=round(worst_before_fresh, 2), t_fresh=None if (t_fresh is None or t_ref is None) else round(t_fresh - t_ref, 1),
+              z_max_60_after=round(max(zs, default=0.0), 3), n_range_samples_after=len(zs), t_drive_off_to_calibrated=t_cal2,
+              handling_max_deg=round(float(getattr(cal, "handling_max_deg", 0.0)), 3), status_end=rows[-1][1].status.name, wrong_confirmed=int(any(p.sideConfirmed and p.side != c["side"] for t, p, e, at in rows)))
+
+
+def run_people(c):
+  """[4.3] at a stop of 75 s three people get in (the body rolls and pitches, the pod rigid); `turned`: the pod turns 2.5 deg in 3 s meanwhile"""
+  inj = ps.Inject(people=(ps.People(c["t0"]),), creeps=(ps.Creep(c["t_turn"], 3.0, tuple(c["rdev"])),) if c["variant"] == "turned" else ())
+  scn = scenario(c, inj)
+  cal = make_cal()
+  probe = Probe(cal)
+  res = ps.drive(scn, {"P0": cal}, step_hook=probe)
+  rows = ps.trace(res, "P0", stride=1)
+  L = lib(cal)
+  t_end = c["t_turn"] + 3.0
+  turns = [x for x in L["turn_log"] if x[0] >= c["t0"]]
+  applied = sum(abs(x[1]) for x in turns)
+  e_after = [abs(float(e[2])) for t, p, e, at in rows if t > t_end + 40.0 and t < t_end + 120.0]
+  return dict(id=c["id"], set="people", variant=c["variant"], profile=c["profile"], moved=len(cal.moved_log), moved_kinds=",".join(k for _, k in cal.moved_log), **L,
+              disturbances=len(getattr(cal, "disturbance_log", [])), s2_lag_s=None if not turns else round(turns[0][0] - t_end, 2), s2_applied_yaw=round(applied, 3),
+              s2_err_deg=round(abs(applied - 2.5), 3) if turns else None, yaw_err_late_deg=round(float(np.median(e_after)), 3) if e_after else None,
+              status_end=rows[-1][1].status.name, calibrated_before=int(any(p.status.name == "calibrated" for t, p, e, at in rows if t < c["t0"])))
 
 
 def run_signerr(c):
@@ -461,7 +637,7 @@ def run_knock(c):
 
   res = ps.drive(scn, {"P0": cal}, step_hook=hook)
   rows = ps.trace(res, "P0", stride=1)
-  out = dict(id=c["id"], set="knock", profile=c["profile"], moved=len(cal.moved_log), tilt_max=round(cal.tilt_log_max, 3), knocks=[])
+  out = dict(id=c["id"], set="knock", profile=c["profile"], moved=len(cal.moved_log), tilt_max=round(cal.tilt_log_max, 3), knocks=[], **lib(cal))
   for n, (tk, d) in enumerate(c["knocks"]):
     t_end = c["knocks"][n + 1][0] - 1.0 if n + 1 < len(c["knocks"]) else tk + 240.0
     m_tilt = math.hypot(d[0], d[1])
@@ -470,9 +646,17 @@ def run_knock(c):
     t_app = applied_t[tk] - tk if tk in applied_t else None
     t_det = detect_t.get(tk, tk + 5.0)
     after = [r for r in rows if t_det <= r[0] <= min(tk + 120.0, t_end)]
-    zs = [max(abs(float(e[i])) / max(float(p.rpyStd[i]) * DEG, 1e-9) for i in range(3)) for t, p, e, at in after]
+    open_ = lambda p: any(r.name == "sourcesDisagree" for r in p.reasons)                    # a ring disagreement is open: a measured step (rule (2) of 2.2)
+    zs = [max(abs(float(e[i])) / max(float(p.rpyStd[i]) * DEG, 1e-9) for i in range(3)) for t, p, e, at in rows
+          if tk + 0.75 <= t <= min(tk + 120.0, t_end) and not open_(p)]                       # [4.3] from 0.75 s after the knock, outside an open disagreement
     z1 = [all(abs(float(e[i])) <= float(p.rpyStd[i]) * DEG for i in range(3)) for t, p, e, at in after]
-    settled = [(t, p) for t, p, e, at in rows if t_det <= t <= min(tk + 120.0, t_end) and pend.get(round(t * 4), 0.0) == 0.0]
+    settled = [(t, p) for t, p, e, at in rows if t_det <= t <= min(tk + 120.0, t_end) and pend.get(round(t * 4), 0.0) == 0.0 and not open_(p)]
+    dis = [(t, p) for t, p, e, at in rows if tk <= t <= min(tk + 240.0, t_end) and open_(p)]
+    dis_min = min((max(cm.trustedRangeM for cm in p.cameras) for t, p in dis), default=None)
+    pitch_after_apply = [(t, float(p.rpyStd[1]) * DEG, pend.get(round(t * 4), 0.0) / D) for t, p, e, at in rows
+                         if applied_t.get(tk) is not None and t >= applied_t[tk] and t <= min(tk + 120.0, t_end) and not open_(p)]
+    first0 = next((s for t, s, pd in pitch_after_apply if pd == 0.0), None)
+    pitch_over = max((s - math.hypot(0.53, pd) for t, s, pd in pitch_after_apply), default=-1.0)
     lo = min((max(cm.trustedRangeM for cm in p.cameras) for t, p in settled), default=r_before)
     btw = [max(cm.trustedRangeM for cm in p.cameras) for t, p, e, at in rows if tk <= t < (applied_t.get(tk, tk + 5.0))]
     pitch_before = float(before[1].rpyStd[1]) * DEG
@@ -483,11 +667,16 @@ def run_knock(c):
                               share_within_1sigma=round(float(np.mean(z1)), 3) if z1 else None, t_detected=round(t_det - tk, 2),
                               pairs_before=int(probe.pairs_at.get(int(before[0]), 0)), pitch_sig_before=round(pitch_before, 3),
                               pitch_sig_after=round(pitch_after, 3), t_closed=round(closed_t[tk] - tk, 1) if tk in closed_t else None,
+                              pitch_first0=None if first0 is None else round(first0, 3), pitch_over=round(pitch_over, 3), z_all=round(max(
+                                  (max(abs(float(e[i])) / max(float(p.rpyStd[i]) * DEG, 1e-9) for i in range(3)) for t, p, e, at in rows
+                                   if tk + 0.75 <= t <= min(tk + 120.0, t_end)), default=0.0), 3),
+                              dis_s=round(0.25 * len(dis), 2), dis_range_min=None if dis_min is None else round(dis_min, 2),
+                              dis_last=None if not dis else round(dis[-1][0] - tk, 1),
                               status_after=after[0][1].status.name if after else None))
   return out
 
 
-def pull_away(w, a_min=2.0, hold=2.5, rest_s=1.5):
+def pull_away(w, a_min=2.0, hold=3.0, rest_s=1.5):
   """time of the first pull-away from rest that holds >= a_min m/s^2 for >= hold s (design 10.1), None when the drive has none"""
   hz = ps.BASE_HZ
   ok = w.a >= a_min
@@ -511,17 +700,19 @@ def run_side(c):
   res = ps.drive(scn, {"P0": cal}, lanes=False)
   rows = ps.trace(res, "P0", stride=1)                          # the 4 Hz output itself (design 10.1: R4b sampled 1 Hz)
   t2 = pull_away(res.world)
+  yaw_first2 = None if t2 is None else round(float(np.abs(res.world.om[int(t2 * ps.BASE_HZ):int((t2 + 2.0) * ps.BASE_HZ)]).max() * DEG), 2)       # deg/s (the gate of 6.2 is 10)
   t_dec = first(rows, lambda p: p.side != "unknown")
   t_conf = first(rows, lambda p: p.sideConfirmed)
   p_end = rows[-1][1]
   wrong = int(any(p.side not in ("unknown", c["side"]) for t, p, e, at in rows))
   wrong_conf = int(any(p.sideConfirmed and p.side != c["side"] for t, p, e, at in rows))
-  return dict(id=c["id"], set="side", profile=c["profile"], t_first_pull=None if t2 is None else round(t2, 1), t_decided=t_dec,
+  return dict(id=c["id"], set="side", profile=c["profile"], t_first_pull=None if t2 is None else round(t2, 1), yaw_first2_dps=yaw_first2, t_decided=t_dec,
               decided_lag=None if (t2 is None or t_dec is None) else round(t_dec - t2, 1), wrong=wrong, wrong_confirmed=wrong_conf, t_confirmed=t_conf,
               not_mounted=int(any("notMounted" in [r.name for r in p.reasons] for t, p, e, at in rows)), side_end=p_end.side)
 
 
-RUNNERS = dict(clean=run_clean, imu=run_imu, removal=run_removal, m1=run_m1, gentle=run_gentle, signerr=run_signerr, knock=run_knock, side=run_side)
+RUNNERS = dict(clean=run_clean, imu=run_imu, removal=run_removal, m1=run_m1, gentle=run_gentle, creep=run_creep, wash=run_wash, people=run_people,
+               signerr=run_signerr, knock=run_knock, side=run_side)
 
 
 def work(c):

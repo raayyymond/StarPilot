@@ -583,7 +583,8 @@ class World:
       pr = np.random.default_rng(self.scn.seed + 1515 + j)
       plan, tk, x = [(w.t, np.zeros(3))], w.t + 1.0, 0.0
       while tk < w.t + w.dur_s - 4.0:
-        x = float(np.clip(x + pr.uniform(-1, 1) * w.push_deg, -w.push_deg, w.push_deg))
+        sg = -math.copysign(1.0, x) if abs(x) > 0.4 * w.push_deg else float(pr.choice([-1.0, 1.0]))     # brushes push back and forth: big jumps
+        x = float(np.clip(x + sg * pr.uniform(0.6, 1.0) * w.push_deg, -w.push_deg, w.push_deg))
         plan.append((tk, np.array([0.0, 0.0, x])))
         tk += float(pr.uniform(1.2, 2.0))
       plan.append((w.t + w.dur_s - 3.0, np.array(w.end_dev_deg, float)))
