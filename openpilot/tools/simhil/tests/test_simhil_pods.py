@@ -66,17 +66,17 @@ def test_off_has_no_message_and_a_disabled_preference():
 def test_gray_and_one_calibrating():
   assert summary(status_at("gray", 3.0)) == [(D.GRAY, None, None)] * 2
   left, right = status_at("one_calibrating", 3.0)
-  assert (left.colour, left.percent, right.colour) == (D.GREEN, 36, D.GRAY)
+  assert (left.colour, left.percent, right.colour) == (D.YELLOW, 36, D.GRAY)   # calibrating is yellow
 
 
 def test_calibrating_done_switches_at_the_stated_seconds():
-  assert [(s.colour, s.percent is not None) for s in status_at("calibrating_done", 3.0)] == [(D.GREEN, True)] * 2
+  assert [(s.colour, s.percent is not None) for s in status_at("calibrating_done", 3.0)] == [(D.YELLOW, True)] * 2
   left, right = status_at("calibrating_done", 4.9)
   assert right.percent is not None and left.percent is not None
   left, right = status_at("calibrating_done", 5.2)                     # right calibrated, its zone still warming up
   assert (right.percent, right.colour, right.text) == (None, D.YELLOW, "zone unknown")
   left, right = status_at("calibrating_done", 6.0)
-  assert (right.colour, right.percent, left.colour, left.percent is not None) == (D.GREEN, None, D.GREEN, True)
+  assert (right.colour, right.percent, left.colour, left.percent is not None) == (D.GREEN, None, D.YELLOW, True)
   left, right = status_at("calibrating_done", 8.2)
   assert (left.percent, left.colour) == (None, D.YELLOW)               # a number never beside a calibrated pod
   assert [(s.colour, s.percent) for s in status_at("calibrating_done", 9.0)] == [(D.GREEN, None)] * 2
@@ -105,9 +105,9 @@ def test_moved_shows_yellow_with_number_then_green():
   assert all(not s.moved for t in TIMES for s in status_at("moved", t)[1:])        # the right side never "moves"
 
 
-def test_redo_is_green_with_60_and_no_line():
+def test_redo_is_yellow_with_60_and_no_line():
   left, right = status_at("redo", 3.0)
-  assert (left.colour, left.percent, left.text, right.colour) == (D.GREEN, 60, None, D.GREEN)
+  assert (left.colour, left.percent, left.text, right.colour) == (D.YELLOW, 60, None, D.GREEN)
 
 
 def test_degraded_shows_two_yellow_lines_without_numbers():
@@ -144,7 +144,7 @@ def test_stale_tracker_and_link_lost():
 
 def test_mixed_left_calibrating_right_unusable():
   left, right = status_at("mixed", 3.0)
-  assert (left.colour, left.percent, right.colour, right.percent, right.text) == (D.GREEN, 55, D.RED, None, "mount tilted down")
+  assert (left.colour, left.percent, right.colour, right.percent, right.text) == (D.YELLOW, 55, D.RED, None, "mount tilted down")
 
 
 def test_the_scene_catalogue_covers_the_pictures():

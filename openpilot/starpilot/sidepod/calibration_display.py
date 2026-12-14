@@ -8,9 +8,9 @@ valid. `present` turns a status into what one screen draws (comma four: icon and
 comma 3X on-road view and StarPort: the line as well). The renderers, the 3X settings rows and the Galaxy card all
 call these functions and keep no state of their own: nothing here remembers the previous frame.
 
-HARD RULE (owner): an icon is never green while that side's zone output is invalid or stale. Green without a number
-(row 19) therefore needs a fresh `podTracks` zone that is not `unknown`; green WITH a number (row 18) is a pod that is
-still calibrating, where the number itself says there is no zone output yet.
+HARD RULES (owner): an icon is never green while that side's zone output is invalid or stale, and never green while the
+pod calibrates or recalibrates (owner, 2026-12-14: calibrating is YELLOW, with its number). Green (row 19) therefore needs a
+calibrated pod and a fresh `podTracks` zone that is not `unknown`.
 
 Read-only: this module only reads messages. It writes nothing and adds nothing to any logged message or Params key.
 """
@@ -254,7 +254,7 @@ def _status(pod: _Pod, calibration: Any | None, tracks: Any | None) -> PodSideSt
     return make(YELLOW, 17, f"fault 0x{other:x}")
   # --- green ---
   if status in CALIBRATING:
-    return make(GREEN, 18, None)
+    return make(YELLOW, 18, None)
   if status == "calibrated" and zone_valid:
     return make(GREEN, 19, None)
   return make(YELLOW, 13, "zone unknown")      # an unknown status string or a state not covered above: never green alone

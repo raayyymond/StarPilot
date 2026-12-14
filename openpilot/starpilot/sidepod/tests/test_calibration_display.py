@@ -134,9 +134,9 @@ ROWS = [
   ("16 no range", lambda: left_case(cal_extra={"cameras": [{"role": 0, "physical": 0, "trustedRangeM": 0.0}, GOOD_CAMERAS[1]]}), YELLOW, 16,
    None, "range reduced", False),
   ("17 other fault bit", lambda: left_case({"faultBits": D.WATCHDOG}), YELLOW, 17, None, "fault 0x100", False),
-  ("18 uncalibrated", lambda: left_case(status="uncalibrated", progress=0), GREEN, 18, 0, None, False),
-  ("18 calibrating", lambda: left_case(status="calibrating", progress=42), GREEN, 18, 42, None, False),
-  ("18 redo", lambda: left_case(cal_extra={"reasons": ["redoRequested"]}, status="recalibrating", progress=60), GREEN, 18, 60, None, False),
+  ("18 uncalibrated", lambda: left_case(status="uncalibrated", progress=0), YELLOW, 18, 0, None, False),
+  ("18 calibrating", lambda: left_case(status="calibrating", progress=42), YELLOW, 18, 42, None, False),
+  ("18 redo", lambda: left_case(cal_extra={"reasons": ["redoRequested"]}, status="recalibrating", progress=60), YELLOW, 18, 60, None, False),
   ("19 working", lambda: left_case(), GREEN, 19, None, None, False),
 ]
 
@@ -173,12 +173,12 @@ def test_side_conflict_turns_both_red():
 
 def test_pod_without_decided_side_uses_its_slot():
   pair = run([link_pod("unassigned", 1)], [cal_pod("unassigned", 1, status="calibrating", progress=20)])
-  assert (pair[0].colour, pair[1].colour, pair[1].percent) == (GRAY, GREEN, 20)
+  assert (pair[0].colour, pair[1].colour, pair[1].percent) == (GRAY, YELLOW, 20)
 
 
 def test_calibration_side_beats_link_side():
   pair = run([link_pod("left", 0)], [cal_pod("right", 0, status="calibrating", progress=5)])
-  assert (pair[0].colour, pair[1].colour) == (GRAY, GREEN)
+  assert (pair[0].colour, pair[1].colour) == (GRAY, YELLOW)
 
 
 def test_priority_red_beats_yellow_beats_green():
@@ -231,7 +231,7 @@ def test_every_calibration_status_of_the_schema_is_handled():
   for status in names:
     pair = left_case(status=status, progress=0 if status != "calibrated" else 100)
     colour = pair[0].colour
-    assert colour == {"uncalibrated": GREEN, "calibrating": GREEN, "calibrated": GREEN, "recalibrating": GREEN, "invalid": RED}[status]
+    assert colour == {"uncalibrated": YELLOW, "calibrating": YELLOW, "calibrated": GREEN, "recalibrating": YELLOW, "invalid": RED}[status]
     assert (pair[0].percent is not None) == (status in D.CALIBRATING)
     assert D.STATUS_WORDS[status]
 
@@ -329,7 +329,11 @@ def test_hard_rule_sweep():
       if status.identifier is not None:
         assert len(status.identifier) <= D.LINE_MAX
       assert (status.colour == GRAY) == (status.row == 1)
-      assert (status.colour in (GRAY, GREEN)) == (status.text is None)
+      assert (status.colour in (GRAY, GREEN) or status.row == 18) == (status.text is None)
+      if status.colour == GREEN:   # owner 2026-12-14: never green while the pod calibrates or recalibrates
+        assert cal_extra["status"] == "calibrated" and status.percent is None
+      if cal_extra["status"] in D.CALIBRATING and status.percent is not None:
+        assert status.colour == YELLOW or status.colour == YELLOW
   assert count > 1500
 
 

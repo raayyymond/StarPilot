@@ -110,8 +110,8 @@ def test_calibrating_shows_numbers_and_they_go_when_calibrated(rl):
   assert words(fonts) == ["59%", "91%"]
   fonts = draw(rl, "calibrating_done", 9.0, "large")
   assert fonts.drawn == [] and icon_colours(rl) == ["green", "green"]
-  fonts = draw(rl, "calibrating_done", 6.0, "compact")                 # right is calibrated and green alone, left still shows its number
-  assert len(fonts.drawn) == 1 and icon_colours(rl) == ["green", "green"]
+  fonts = draw(rl, "calibrating_done", 6.0, "compact")                 # right is calibrated and green alone, left still calibrates (yellow, number)
+  assert len(fonts.drawn) == 1 and icon_colours(rl) == ["yellow", "green"]
 
 
 def test_moved_draws_exactly_one_pod_moved_on_the_larger_view_and_none_on_the_comma_four(rl):
