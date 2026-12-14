@@ -169,15 +169,17 @@ class SideZone:
     self.cfg = cfg or ZoneConfig()
     self.last_on_t = None
 
-  def update(self, t, t_start, outs, unknown_reason=None):
-    """-> dict(state, p, raw_on, ids, unknown_reason).  t: time of this cycle; t_start: time of the first cycle."""
+  def update(self, t, t_start, outs, unknown_reason=None, t_hold=None):
+    """-> dict(state, p, raw_on, ids, unknown_reason).  t: time of this cycle; t_start: time of the first cycle.  t_hold (delay compensation, 2.8): the
+    time the hold timer runs in = the reference time the footprints refer to (None: `t`); the warm-up window stays in `t`."""
     c = self.cfg
     x0, x1, (y0, y1) = c.bsz(self.side)
     p, ids = p_occupied(outs, (x0, x1, y0, y1), c.scale)
     raw_on = p >= c.p_on
+    th = t if t_hold is None else t_hold
     if raw_on:
-      self.last_on_t = t
-    on = raw_on or (self.last_on_t is not None and t - self.last_on_t <= c.hold_s + c.hold_tol_s)
+      self.last_on_t = th
+    on = raw_on or (self.last_on_t is not None and th - self.last_on_t <= c.hold_s + c.hold_tol_s)
     reason = unknown_reason
     if reason is None and t - t_start < c.warmup_s:
       reason = 'warmup'

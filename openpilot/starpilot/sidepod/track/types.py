@@ -170,6 +170,8 @@ class TrackOut:
   yaw: float | None          # heading of the last single-frame measurement, or None
   rect_withheld: bool = False   # publish-time gate P: the track owns a rectangle that lies too far from its point state to be published; has_rect is False,
                                 # x / y / heading / size / speed / cov are those of the point state (docs/POD_TRACKER_LATENCY_ONE_STATE.md 6.1)
+  comp: tuple | None = None     # delay compensation (2.8): (dx, dy, dpsi) = what the prediction to the reference time added to the published x, y, heading;
+                                # None without compensation.  Published x - dx etc. is the uncompensated output (exactly)
 
 
 @dataclass
@@ -217,3 +219,5 @@ class TrackerOutput:
   zones: dict                # 'left' | 'right' -> SideZoneOut
   health: Health
   debug: dict = field(default_factory=dict)    # research-format records (outs / alive / lane snapshots) for the replay test
+  t_ref: float | None = None   # delay compensation (2.8): the reference time the tracks and zone states refer to (None: `t`, uncompensated)
+  lead_s: float = 0.0          # the lead applied = clamp(t_ref - t, 0, COMP_MAX_S)

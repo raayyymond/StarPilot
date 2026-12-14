@@ -535,9 +535,11 @@ void RectTracker::end_frame(double dt_frame, double t_frame_start) {
 }
 
 // ---------------------------------------------------------------------------------------------- published covariance
-void RectTracker::published_cov(const Track& trk, double P4[4][4]) const {
+void RectTracker::published_cov(const Track& trk, double P4[4][4]) const { published_cov_of(trk.kf, trk.R_last, P4); }
+
+void RectTracker::published_cov_of(const KF& kf, const double R_last[2][2], double P4[4][4]) const {
   for (int i = 0; i < 4; i++)
-    for (int j = 0; j < 4; j++) P4[i][j] = trk.kf.P[i][j];
+    for (int j = 0; j < 4; j++) P4[i][j] = kf.P[i][j];
   double k = P->OUT_VEL_SCALE;
   for (int i = 2; i < 4; i++)
     for (int j = 0; j < 4; j++) P4[i][j] *= k;
@@ -546,7 +548,7 @@ void RectTracker::published_cov(const Track& trk, double P4[4][4]) const {
   double f = P->OUT_POS_FLOOR;
   if (f > 0) {
     double ev[2], V[4];
-    eigh(2, &trk.R_last[0][0], ev, V);
+    eigh(2, &R_last[0][0], ev, V);
     for (int i = 0; i < 2; i++) {
       double u[2] = {V[0 * 2 + i], V[1 * 2 + i]};
       Mat<2, 2> P2;

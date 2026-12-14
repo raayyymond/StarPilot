@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "../podtrack.h"
+#include "../podtrack_comp.h"
 #include "numerics.hpp"
 
 namespace pt {
@@ -300,7 +301,7 @@ enum Stat {
   S_line_init, S_matched_kd_lt1, S_matched_kd_1_3, S_matched_kd_3_9, S_matched_kd_ge9, S_rect_reinit_kd, S_long_by_votes,
   S_long_by_extent, S_rect_reinit, S_rect_reinit_lt15m, S_rect_reinit_15_30m, S_rect_reinit_ge30m, S_rect_update_lt15m,
   S_rect_update_15_30m, S_rect_update_ge30m, S_slaved, S_rect_init, S_dup_new_merged, S_pregate_reject, S_kp_reject,
-  S_kp_fallback, S_acc_reject, S_kp_cost_used, S_merged, S_gap_cycles, S_gap_restarts, S_rect_tie, S_rect_withheld, S_COUNT
+  S_kp_fallback, S_acc_reject, S_kp_cost_used, S_merged, S_gap_cycles, S_gap_restarts, S_rect_tie, S_rect_withheld, S_comp_clamped, S_COUNT
 };
 extern const char* const STAT_NAMES[S_COUNT];
 
@@ -358,6 +359,7 @@ struct RectTracker {
   bool evidence(const double p[2]) const;
   int retire_source(int cam);
   void published_cov(const Track& tr, double P4[4][4]) const;
+  void published_cov_of(const KF& kf, const double R_last[2][2], double P4[4][4]) const;   // the same for the filter `kf` (a predicted copy)
   int n_confirm(const Track& tr) const;
   // internals
   bool point_cost(const Track& trk, const Meas& m, double gate, double& out);
@@ -488,7 +490,21 @@ struct GravSample {
 struct SideZoneState {
   bool has_last_on = false;
   double last_on_t = 0.0;
+  bool has_t_hold = false;   // delay compensation: the newest hold time (reference time) given to this side, monotone
+  double t_hold = 0.0;
 };
+
+// ================================================================================================ compensate.cpp (delay compensation, T7)
+constexpr double T_PROC_S = 0.010, COMP_MAX_S = 0.160, CLAMP_EPS_S = 1e-9;
+// lead = clamp(t_ref - t_core, 0, COMP_MAX_S); `clamped`: the raw lead was outside the range (or not finite).  Port of compensate.lead_of.
+double comp_lead(double t_core, double t_ref, bool& clamped);
+struct PredState {   // a track's filters predicted by the lead (copies; the track is not touched)
+  KF kf;
+  RectKF rect;
+  bool has_rect;
+};
+// Port of compensate.predict_view for one track: the ordinary KF::predict / RectKF::predict applied to copies.
+void out_predict_track(const RectTracker& tr, const Track& trk, const EgoMotion& ego, PredState& out);
 
 struct Core {
   pt_config cfg;
@@ -529,6 +545,11 @@ struct Core {
   std::vector<OutRec> outs;
   CamView views[MAXC];
   CamView views_cyc[MAXC];   // the views of the cameras that delivered a frame in this cycle
+  // delay compensation (T7): the reference time of the NEXT output (consumed by it) and the compensation record of the newest output
+  bool has_out_ref = false;
+  double out_ref = 0.0;
+  pt_comp_out* comp_out = nullptr;
+  std::vector<OutRec> outs_core;   // the published records at the core's time (only filled when a lead is applied)
 
   Core();
   ~Core();

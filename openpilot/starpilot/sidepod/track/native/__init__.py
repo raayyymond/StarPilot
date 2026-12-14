@@ -154,6 +154,20 @@ class OutputC(C.Structure):
               ('edges', BoundaryOutC * 2), ('zones', ZoneOutC * 2), ('health', HealthOutC)]
 
 
+class CompOutC(C.Structure):
+  """pt_comp_out of podtrack_comp.h (delay compensation, T7): additive to podtrack.h, probed through pt_comp_abi()."""
+  _fields_ = [('has_ref', I), ('t_ref', D), ('lead_s', D), ('n', I), ('has_comp', I * MAX_TRACKS), ('comp', (D * 3) * MAX_TRACKS)]
+
+
+COMP_ABI = 1
+
+
+def has_comp():
+  """the library carries the delay-compensation entry points of podtrack_comp.h with this binding's layout."""
+  L = lib()
+  return hasattr(L, 'pt_comp_abi') and L.pt_comp_abi() == COMP_ABI and L.pt_comp_sizeof() == C.sizeof(CompOutC)
+
+
 ABI_VERSION = 4       # PT_ABI_VERSION of podtrack.h this binding was written against (2: pt_set_camera / pt_remove_camera, trusted_range_m;
                       # 3: camera group, rect_consistency; 4: pt_track_out.rect_withheld / gate_d / gate_thr; pt_config.rect_consistency removed)
 # pt_sizeof(which) order, all ten exported by the library.  A library that answers -1 (an older build) for any is rejected as stale;
@@ -188,6 +202,12 @@ def lib():
       size = L.pt_sizeof(which)
       if size != C.sizeof(globals()[name]):             # -1 (unknown number: a library older than the ten-struct export) is a mismatch too
         raise NativeTrackerUnavailable(f'ABI mismatch: sizeof {name} (#{which}) native {size} != binding {C.sizeof(globals()[name])} (rebuild the library)')
+    if hasattr(L, 'pt_set_out_ref'):             # podtrack_comp.h (additive)
+      L.pt_set_out_ref.argtypes = [C.c_void_p, D]
+      L.pt_clear_out_ref.argtypes = [C.c_void_p]
+      L.pt_get_comp.argtypes = [C.c_void_p, C.POINTER(C.POINTER(CompOutC))]
+      L.pt_comp_sizeof.restype = I
+      L.pt_comp_abi.restype = I
     _lib = L
   return _lib
 
@@ -424,6 +444,16 @@ class NativePodTracker:
         e.pose[:] = [float(v) for v in s.pose]
     return m, es, keep
 
+  def set_out_ref(self, t_ref):
+    """as `PodTracker.set_out_ref`: the reference time (the clock of `step`) the NEXT output refers to (delay compensation, 2.8)."""
+    L = lib()
+    if not has_comp():
+      raise RuntimeError('libpodtrack.so has no delay compensation (podtrack_comp.h): rebuild the library')
+    if t_ref is None:
+      L.pt_clear_out_ref(self._h)
+    else:
+      L.pt_set_out_ref(self._h, float(t_ref))
+
   def step(self, t, meas, ego):
     self._finite('step time', t)
     m, es, keep = self._marshal(meas, list(ego))
@@ -478,10 +508,18 @@ class NativePodTracker:
                     camera_age_s={cam_names[H.camera_age_cam[k]]: H.camera_age_s[k] for k in range(H.n_camera_age)}, ego_age_s=H.ego_age_s,
                     warmup=bool(H.warmup), stats=stats, calib_seq=H.calib_seq, reseat_retired=H.reseat_retired)
     self.raise_cases += H.ref_raise_cases
+    t_ref, lead = None, 0.0
+    if has_comp():                                   # delay compensation (podtrack_comp.h): the reference time and the per-track `comp`
+      co = C.POINTER(CompOutC)()
+      if lib().pt_get_comp(self._h, C.byref(co)) == 0 and co.contents.has_ref:
+        t_ref, lead = co.contents.t_ref, co.contents.lead_s
+        for i, tk in enumerate(tracks):
+          if co.contents.has_comp[i]:
+            tk.comp = tuple(co.contents.comp[i])
     return TrackerOutput(t=t, tracks=tracks, lanes=lanes, edges=edges, zones=zones, health=health,
                          debug=dict(outs=outs, alive=alive, lane=snap, edge=esnap, lzone=lz, zone=zraw,
                                     native=dict(ref_raise_cases=H.ref_raise_cases, dropped_dets=H.dropped_dets, dropped_tracks=H.dropped_tracks,
-                                                dropped_other=H.dropped_other)))
+                                                dropped_other=H.dropped_other)), t_ref=t_ref, lead_s=lead)
 
   @staticmethod
   def _boundary(b, xs, key):

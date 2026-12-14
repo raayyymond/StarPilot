@@ -44,8 +44,10 @@ Core::Core() {
   for (int i = 0; i < MAXC; i++) pe_init[i] = false;
   out = new pt_output();
   std::memset(out, 0, sizeof *out);
+  comp_out = new pt_comp_out();
+  std::memset(comp_out, 0, sizeof *comp_out);
 }
-Core::~Core() { delete out; }
+Core::~Core() { delete out; delete comp_out; }
 
 bool Core::init(const pt_config* c, const pt_camera_calib* calib, int n) {
   cfg = *c;
@@ -464,46 +466,89 @@ void Core::build_output(double t, double t_start_local, const pt_measurements* m
   RectTracker& tr = tracker;
   O.t = t;
   outs.clear();
+  outs_core.clear();
   O.n_tracks = 0;
   health_ref_raise = 0;
-  for (int ti = 0; ti < tr.nt; ti++) {
-    Track& trk = tr.tracks[ti];
-    if (trk.state == ST_TENT) continue;
-    if (trk.state == ST_COAST && trk.p < P.P_OUTPUT) continue;
-    double P4[4][4];
-    tr.published_cov(trk, P4);
+  // delay compensation (T7, docs/POD_TRACKER_LATENCY_ONE_STATE.md 2.8): the tracks and zone states are published predicted by `lead` from the core's time.
+  // Every record is built twice then: at the core's time (the lane state is there, and `comp` is the difference) and from the predicted copies.
+  const bool has_ref = has_out_ref;
+  double lead = 0.0;
+  bool clamped = false;
+  if (has_ref) lead = comp_lead(t, out_ref, clamped);
+  has_out_ref = false;                                       // consumed by this output
+  if (clamped) tr.stat_add(S_comp_clamped);
+  const bool comp_on = lead > 0.0;
+  EgoMotion arc = EgoMotion::zero();
+  if (comp_on) arc = EgoMotion::from_can_imu(tr.ego_v[0], tr.yaw_rate, lead);
+  pt_comp_out& CO = *comp_out;
+  std::memset(&CO, 0, sizeof CO);
+  CO.has_ref = has_ref;
+  CO.t_ref = has_ref ? t + lead : t;
+  CO.lead_s = lead;
+  struct Built {
     OutRec rec;
-    std::memset(&rec, 0, sizeof rec);
+    double P4[4][4];
+    double gate_d, gate_thr;
+    bool withheld;
+  };
+  // the record of one track from the filters `kf` / `rect` (the track's own, or predicted copies); `count`: advance the counter of the publish-time gate P
+  auto build = [&](const Track& trk, const KF& kf, const RectKF* rect, bool count, Built& b, int force = -1) {
+    std::memset(&b.rec, 0, sizeof b.rec);
+    tr.published_cov_of(kf, trk.R_last, b.P4);
+    OutRec& rec = b.rec;
     rec.id = trk.id;
     rec.cls = trk.cls();
-    for (int k = 0; k < 4; k++) rec.x[k] = trk.kf.x[k];
+    for (int k = 0; k < 4; k++) rec.x[k] = kf.x[k];
     rec.has_yaw = trk.has_yaw;
     rec.yaw = trk.yaw;
     rec.state = trk.state;
     rec.age = trk.age;
     rec.p_exist = round3(trk.p);
     // publish-time gate P (PodTracker._output): a rectangle farther than max(4 m, 0.3 x range) from its own track's point state is withheld
-    double gate_d = 0.0, gate_thr = 0.0;
-    bool withheld = false;
-    if (trk.has_rect) {
-      gate_d = std::hypot(trk.rect.x[0] - trk.kf.x[0], trk.rect.x[1] - trk.kf.x[1]);
-      gate_thr = std::max(RECT_GATE_M, RECT_GATE_REL * std::hypot(trk.kf.x[0], trk.kf.x[1]));
-      withheld = gate_d > gate_thr;
+    b.gate_d = b.gate_thr = 0.0;
+    b.withheld = false;
+    if (rect) {
+      b.gate_d = std::hypot(rect->x[0] - kf.x[0], rect->x[1] - kf.x[1]);
+      b.gate_thr = std::max(RECT_GATE_M, RECT_GATE_REL * std::hypot(kf.x[0], kf.x[1]));
+      b.withheld = b.gate_d > b.gate_thr;
+      if (force >= 0) b.withheld = force != 0;   // `comp`: the core-time record is rebuilt with the published record's flag
 #ifdef PODTRACK_TEST_API
-      if (test_no_gate) withheld = false;      // test hook (pt_test_switch): P off
+      if (test_no_gate) b.withheld = false;      // test hook (pt_test_switch): P off
 #endif
-      if (withheld) tr.stat_add(S_rect_withheld);
+      if (b.withheld && count) tr.stat_add(S_rect_withheld);
     }
-    const bool pub = trk.has_rect && !withheld;
+    const bool pub = rect != nullptr && !b.withheld;
     rec.has_rect = pub;
     if (pub) {
-      for (int k = 0; k < 7; k++) rec.rect[k] = trk.rect.x[k];
-      for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) rec.rect_P[i * 3 + j] = trk.rect.P[i][j];
+      for (int k = 0; k < 7; k++) rec.rect[k] = rect->x[k];
+      for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) rec.rect_P[i * 3 + j] = rect->P[i][j];
     }
-    for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) rec.P2[i * 2 + j] = P4[i][j];
+    for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) rec.P2[i * 2 + j] = b.P4[i][j];
     rec.is_long = trk.is_long;
+  };
+  static thread_local std::vector<PredState> pred;
+  if (comp_on) pred.resize(static_cast<size_t>(tr.nt));
+  for (int ti = 0; ti < tr.nt; ti++) {
+    Track& trk = tr.tracks[ti];
+    if (trk.state == ST_TENT) continue;
+    if (trk.state == ST_COAST && trk.p < P.P_OUTPUT) continue;
+    Built bc, bp, bf;
+    build(trk, trk.kf, trk.has_rect ? &trk.rect : nullptr, !comp_on, bc);
+    if (comp_on) {
+      PredState& ps = pred[static_cast<size_t>(ti)];
+      out_predict_track(tr, trk, arc, ps);
+      build(trk, ps.kf, ps.has_rect ? &ps.rect : nullptr, true, bp);
+      build(trk, trk.kf, trk.has_rect ? &trk.rect : nullptr, false, bf, bp.withheld ? 1 : 0);
+    } else {
+      bp = bc;
+    }
+    const OutRec& rec = bp.rec;
+    const double (*P4)[4] = bp.P4;
+    const bool withheld = bp.withheld;
+    const bool pub = rec.has_rect;
     if (O.n_tracks >= PT_MAX_TRACKS) { dropped_other++; continue; }
     outs.push_back(rec);
+    if (comp_on) outs_core.push_back(bc.rec);
     pt_track_out& to = O.tracks[O.n_tracks++];
     std::memset(&to, 0, sizeof to);
     double s[5];
@@ -522,11 +567,11 @@ void Core::build_output(double t, double t_start_local, const pt_measurements* m
     to.x = s[0]; to.y = s[1]; to.heading = s[2]; to.length = s[3]; to.width = s[4];
     to.has_rect_state = pub;
     to.rect_withheld = withheld;
-    to.gate_d = gate_d;
-    to.gate_thr = gate_thr;
+    to.gate_d = bp.gate_d;
+    to.gate_thr = bp.gate_thr;
     if (has) {
-      to.speed = trk.rect.x[6];
-      for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) to.cov[i * 3 + j] = trk.rect.P[i][j];
+      to.speed = rec.rect[6];
+      for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) to.cov[i * 3 + j] = rec.rect_P[i * 3 + j];
     } else {
       to.speed = std::hypot(rec.x[2], rec.x[3]);
       for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) to.cov[i * 3 + j] = P4[i][j];
@@ -552,10 +597,23 @@ void Core::build_output(double t, double t_start_local, const pt_measurements* m
     to.yaw = trk.yaw;
     to.t_update = 0.0;
     if (pub) {
-      for (int k = 0; k < 7; k++) to.rect[k] = trk.rect.x[k];
-      for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) to.rect_P[i * 3 + j] = trk.rect.P[i][j];
+      for (int k = 0; k < 7; k++) to.rect[k] = rec.rect[k];
+      for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) to.rect_P[i * 3 + j] = rec.rect_P[i * 3 + j];
+    }
+    if (comp_on) {   // `comp`: what the prediction added to the published x, y, heading
+      double sc[5];
+      bool hc;
+      rect_state(bf.rec, sc, hc);
+      const int n = O.n_tracks - 1;
+      CO.has_comp[n] = 1;
+      CO.comp[n][0] = s[0] - sc[0];
+      CO.comp[n][1] = s[1] - sc[1];
+      CO.comp[n][2] = std::fmod(s[2] - sc[2] + M_PI, 2.0 * M_PI);
+      if (CO.comp[n][2] < 0.0) CO.comp[n][2] += 2.0 * M_PI;
+      CO.comp[n][2] -= M_PI;
     }
   }
+  CO.n = O.n_tracks;
   O.n_alive = 0;
   for (int ti = 0; ti < tr.nt; ti++) {
     const Track& trk = tr.tracks[ti];
@@ -569,7 +627,8 @@ void Core::build_output(double t, double t_start_local, const pt_measurements* m
   }
   const int nouts = static_cast<int>(outs.size());
   LaneZone lz[2];
-  for (int zi = 0; zi < 2; zi++) lane_zone(lm, outs.data(), nouts, zi == 0 ? 1 : -1, C.zone, lz[zi]);
+  const OutRec* lane_outs = comp_on ? outs_core.data() : outs.data();      // the lane state is at the core's time
+  for (int zi = 0; zi < 2; zi++) lane_zone(lm, lane_outs, nouts, zi == 0 ? 1 : -1, C.zone, lz[zi]);
   const char* unk[2] = {meas->unknown_left, meas->unknown_right};
   for (int zi = 0; zi < 2; zi++) {
     int sd = zi == 0 ? 1 : -1;
@@ -592,8 +651,15 @@ void Core::build_output(double t, double t_start_local, const pt_measurements* m
     double p = 1.0 - q;
     bool raw_on = p >= zc.p_on;
     SideZoneState& zs = zones[zi];
-    if (raw_on) { zs.last_on_t = t; zs.has_last_on = true; }
-    bool on = raw_on || (zs.has_last_on && t - zs.last_on_t <= zc.hold_s + zc.hold_tol_s);
+    double th = t;                       // the hold timer runs in reference time (2.8), monotone per side; without a reference it is `t`
+    if (has_ref) {
+      th = t + lead;
+      if (zs.has_t_hold && th < zs.t_hold) th = zs.t_hold;
+      zs.t_hold = th;
+      zs.has_t_hold = true;
+    }
+    if (raw_on) { zs.last_on_t = th; zs.has_last_on = true; }
+    bool on = raw_on || (zs.has_last_on && th - zs.last_on_t <= zc.hold_s + zc.hold_tol_s);
     const char* reason = unk[zi];
     bool has_reason = reason != nullptr;
     if (!has_reason && t - t_start < zc.warmup_s) { reason = "warmup"; has_reason = true; }

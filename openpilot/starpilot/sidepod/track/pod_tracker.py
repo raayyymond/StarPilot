@@ -19,12 +19,14 @@ coupling 3 (both off in the configuration of record, E39 / E46), the lidar-truth
 than the pinhole `K` the research code uses.
 """
 # ruff: noqa: C408  (dict(...) calls kept as in the research code)
+import copy
 import math
 from collections import defaultdict
 from dataclasses import replace
 
 import numpy as np
 
+from . import compensate as CP
 from . import measurement as MM
 from . import plane_state as PSE
 from .ego import EgoTrack
@@ -71,6 +73,7 @@ class PodTracker:
     self.slots = {n: i for i, n in enumerate(self.cams)}     # camera name -> slot (stable while the camera exists)
     self.calib_seq = 0               # successful set_camera / remove_camera calls (health; kept by reset)
     self.reseat_retired = 0          # tracks retired by RESEAT / removal (health)
+    self._out_ref = None             # reference time of the next output (set_out_ref), consumed by it
     self.reset()
 
   # ---------------------------------------------------------------- state
@@ -100,6 +103,7 @@ class PodTracker:
     self.em = MapR(EKEYS, E_NOM, L.confirm, L.q_miss, spacing=L.spacing, carry=L.carry,
                    max_gap=L.edge_max_gap, max_extrap=L.edge_max_extrap) if L.edges else None
     self.zones = {sd: SideZone(sd, cfg.zone) for sd in SIDES}
+    self._t_hold = dict.fromkeys(SIDES)       # per side: the newest hold time (reference time) given to the zone, monotone
 
   def _restart(self, t):
     """docs/POD_TRACKER_TIMING.md E.3: a step more than GAP_RESET_S after the previous cycle.  Every track is retired (reason 'gap', ids are
@@ -376,8 +380,87 @@ class PodTracker:
     return self._output(t, t_start, meas, len(done))
 
   # ---------------------------------------------------------------- output assembly
+  def set_out_ref(self, t_ref):
+    """Delay compensation (docs/POD_TRACKER_LATENCY_ONE_STATE.md 2.8): the reference time (seconds, the clock of `step`) the NEXT output refers to; it is
+    consumed by that output.  None / never called: no compensation (the output is bit-identical to a core without this feature)."""
+    self._out_ref = None if t_ref is None else float(t_ref)
+
+  def out_predict(self, t_ref):
+    """The published state of every track predicted to `t_ref` (lead clamped to [0, COMP_MAX_S] from the core's time `self.tracker.t`): copies of both
+    filters and the lead.  -> (lead, clamped, {track id: (point KF copy, rectangle copy or None)}).  Writes nothing."""
+    lead, clamped = CP.lead_of(self.tracker.t, t_ref)
+    return lead, clamped, (CP.predict_view(self.tracker, lead) if lead > 0.0 else {})
+
   def _output(self, t, t_start, meas, n_frames):
     cfg = self.cfg
+    tr = self.tracker
+    ref, self._out_ref = self._out_ref, None
+    lead, clamped = CP.lead_of(t, ref)
+    if clamped:
+      tr.stats['comp_clamped'] += 1
+    if lead > 0.0:
+      outs_c, tracks_c = self._build_tracks(t_start, count=False)       # at the core's time: the lane state is there too, and `comp` is the difference
+      view = CP.predict_view(tr, lead)
+      real = tr.tracks
+      clones = []
+      for t_ in real:
+        c = copy.copy(t_)
+        c.kf, r = view[t_.id]
+        if r is not None:
+          c.rect = r
+        clones.append(c)
+      tr.tracks = clones
+      try:
+        outs, tracks = self._build_tracks(t_start, count=True)
+      finally:
+        tr.tracks = real
+      # `comp` = published minus core time of the SAME source: the core-time record is rebuilt with the published record's rectangle-withheld flag
+      # (a rectangle the gate withholds at one time and not at the other must not turn the difference into rectangle-minus-point)
+      _, tracks_f = self._build_tracks(t_start, count=False, force={tk.id: tk.rect_withheld for tk in tracks})
+      core = {tk.id: tk for tk in tracks_f}
+      for tk in tracks:
+        c = core.get(tk.id)
+        if c is not None:
+          tk.comp = (float(tk.x - c.x), float(tk.y - c.y), float((tk.heading - c.heading + math.pi) % (2 * math.pi) - math.pi))
+    else:
+      outs, tracks = self._build_tracks(t_start, count=True)
+      outs_c = outs
+    alive = [(t_.id, t_.state, round(t_.p, 3), float(t_.kf.x[0]), float(t_.kf.x[1]), t_.cls) for t_ in tr.tracks]
+    snap = self.lm.snapshot()
+    esnap = self.em.snapshot() if self.em is not None else None
+    lz = {sd: lane_zone(snap, outs_c, sd, cfg.zone) for sd in SIDES}
+    zones, zraw = {}, {}
+    for sd, name in SIDES.items():
+      th = None
+      if ref is not None:                 # the hold timer runs in reference time, monotone per side (a reference that steps back does not shorten a hold)
+        th = t + lead
+        if self._t_hold[sd] is not None and th < self._t_hold[sd]:
+          th = self._t_hold[sd]
+        self._t_hold[sd] = th
+      z = self.zones[sd].update(t, self.t_start, outs, meas.unknown.get(name), t_hold=th)
+      zraw[sd] = z
+      zones[name] = SideZoneOut(side=name, state=z['state'], p_occupied=z['p'], raw_on=z['raw_on'], occupying_ids=tuple(z['ids']),
+                                unknown_reason=z['unknown_reason'], lane_mode=lz[sd]['mode'], lane_occupied=bool(lz[sd]['occ']))
+    lanes = [self._boundary(self.lm, k) for k in KEYS]
+    edges = [self._boundary(self.em, k) for k in EKEYS] if self.em is not None else []
+    stats = {k: float(v) for k, v in tr.stats.items()}
+    for k, v in self.lm.stats.items():
+      stats['lane_' + k] = float(v)
+    if self.st.get('frames_refused'):
+      stats['frames_refused'] = float(self.st['frames_refused'])      # since the last reset; absent while zero
+    health = Health(t=t, cycle=self.cycle, n_tracks_alive=len(tr.tracks), n_tracks_published=len(outs), n_frames=n_frames,
+                    camera_age_s={c: t - tf for c, (tf, _) in self.last_frame.items()}, ego_age_s=self.ego.age(t),
+                    warmup=t - self.t_start < cfg.zone.warmup_s, stats=stats, calib_seq=self.calib_seq,
+                    reseat_retired=self.reseat_retired)
+    dbg = dict(outs=outs, alive=alive, lane=snap, edge=esnap, lzone=lz, zone=zraw)
+    if lead > 0.0:
+      dbg['outs_core'] = outs_c
+    return TrackerOutput(t=t, tracks=tracks, lanes=lanes, edges=edges, zones=zones, health=health, debug=dbg,
+                         t_ref=None if ref is None else t + lead, lead_s=lead)
+
+  def _build_tracks(self, t_start, count, force=None):
+    """the published records of the tracker's CURRENT track list -> (outs, tracks); `count`: the publish-time gate P's counter is advanced (the
+    published build only, not the core-time build that `comp` is measured against)."""
     tr = self.tracker
     byid = {t_.id: t_ for t_ in tr.tracks}
     outs, tracks = [], []
@@ -392,7 +475,9 @@ class PodTracker:
         pk = t_.kf.x
         gate = (float(math.hypot(r.x[0] - pk[0], r.x[1] - pk[1])), max(RECT_GATE_M, RECT_GATE_REL * float(math.hypot(pk[0], pk[1]))))
         withheld = gate[0] > gate[1]
-        if withheld:
+        if force is not None:
+          withheld = force.get(o['id'], withheld)
+        if withheld and count:
           tr.stats['rect_withheld'] += 1
       pub = r is not None and not withheld
       rec = dict(id=o['id'], cls=o['cls'], x=o['x'], yaw=o['yaw'], state=o['state'], age=o['age'], p_exist=o['p_exist'],
@@ -413,29 +498,7 @@ class PodTracker:
         long=rec['long'], rect_withheld=withheld, in_view=o['in_view'], occluded=o['occluded'],
         seen_by=tuple(c for c, b in t_.boxes.items() if b[0] >= t_start - 1e-6), age=o['age'], hits=o['hits'], miss=o['miss'],
         n_meas=o['n_meas'], yaw=o['yaw']))
-    alive = [(t_.id, t_.state, round(t_.p, 3), float(t_.kf.x[0]), float(t_.kf.x[1]), t_.cls) for t_ in tr.tracks]
-    snap = self.lm.snapshot()
-    esnap = self.em.snapshot() if self.em is not None else None
-    lz = {sd: lane_zone(snap, outs, sd, cfg.zone) for sd in SIDES}
-    zones, zraw = {}, {}
-    for sd, name in SIDES.items():
-      z = self.zones[sd].update(t, self.t_start, outs, meas.unknown.get(name))
-      zraw[sd] = z
-      zones[name] = SideZoneOut(side=name, state=z['state'], p_occupied=z['p'], raw_on=z['raw_on'], occupying_ids=tuple(z['ids']),
-                                unknown_reason=z['unknown_reason'], lane_mode=lz[sd]['mode'], lane_occupied=bool(lz[sd]['occ']))
-    lanes = [self._boundary(self.lm, k) for k in KEYS]
-    edges = [self._boundary(self.em, k) for k in EKEYS] if self.em is not None else []
-    stats = {k: float(v) for k, v in tr.stats.items()}
-    for k, v in self.lm.stats.items():
-      stats['lane_' + k] = float(v)
-    if self.st.get('frames_refused'):
-      stats['frames_refused'] = float(self.st['frames_refused'])      # since the last reset; absent while zero
-    health = Health(t=t, cycle=self.cycle, n_tracks_alive=len(tr.tracks), n_tracks_published=len(outs), n_frames=n_frames,
-                    camera_age_s={c: t - tf for c, (tf, _) in self.last_frame.items()}, ego_age_s=self.ego.age(t),
-                    warmup=t - self.t_start < cfg.zone.warmup_s, stats=stats, calib_seq=self.calib_seq,
-                    reseat_retired=self.reseat_retired)
-    return TrackerOutput(t=t, tracks=tracks, lanes=lanes, edges=edges, zones=zones, health=health,
-                         debug=dict(outs=outs, alive=alive, lane=snap, edge=esnap, lzone=lz, zone=zraw))
+    return outs, tracks
 
   @staticmethod
   def _boundary(state, key):
