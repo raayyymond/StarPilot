@@ -10,7 +10,6 @@
 import ctypes as C
 import dataclasses
 import os
-import shutil
 import subprocess
 import time
 
@@ -18,6 +17,7 @@ import numpy as np
 import pytest
 
 from openpilot.starpilot.sidepod.tests import test_track_parity as TP
+from openpilot.starpilot.sidepod.tests.cxx import cxx_command
 from openpilot.starpilot.sidepod.tests import test_track_scene as S
 from openpilot.starpilot.sidepod.tests.native_golden import gen_reconfig_goldens as G
 from openpilot.starpilot.sidepod.track import PodTracker, TrackerConfig
@@ -48,7 +48,7 @@ def test_abi_version_and_exports():
 
 @needs_lib
 def test_header_constants_and_field_offsets_match_the_binding(tmp_path):
-  cxx = shutil.which('g++') or shutil.which('c++')
+  cxx = cxx_command()
   if cxx is None:
     pytest.skip('no C++ compiler')
   src = tmp_path / 'abi2.cpp'
@@ -64,7 +64,7 @@ def test_header_constants_and_field_offsets_match_the_binding(tmp_path):
                  '  std::printf("has_rect_consistency %d\\nwithheld %zu\\ngate_d %zu\\ngate_thr %zu\\ntrack_size %zu\\n", int(has_rc<pt_config>::value),\n'
                  '              offsetof(pt_track_out, rect_withheld), offsetof(pt_track_out, gate_d), offsetof(pt_track_out, gate_thr), sizeof(pt_track_out));\n  return 0;\n}\n')
   exe = tmp_path / 'abi2'
-  subprocess.run([cxx, '-std=c++17', f'-I{HEADER_DIR}', str(src), '-o', str(exe)], check=True, capture_output=True)
+  subprocess.run([*cxx, '-std=c++17', f'-I{HEADER_DIR}', str(src), '-o', str(exe)], check=True, capture_output=True)
   out = dict(line.split() for line in subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.splitlines())
   assert (int(out['ERR_FULL']), int(out['ERR_ARG']), int(out['REFINE']), int(out['RESEAT']), int(out['MAXC'])) == \
          (N.PT_ERR_FULL, N.PT_ERR_ARG, N.PT_CAL_REFINE, N.PT_CAL_RESEAT, N.MAX_CAMERAS)

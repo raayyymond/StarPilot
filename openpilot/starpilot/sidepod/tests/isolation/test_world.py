@@ -4,6 +4,7 @@ C-NOPOD, C-BRANCH, C-MISSING, T-ATHENA. One session fixture per world (pods / no
 """
 import importlib
 import json
+import os
 import re
 import sys
 from dataclasses import dataclass, field
@@ -166,7 +167,31 @@ def collect_uploads(w: World, res: Result):
   res.athena["uploader"] = [(n, k) for n, k, _ in up.list_upload_files(False)]
 
 
+RUN_WORLD = "cd openpilot/starpilot/sidepod/tests/isolation && ./run_world.sh python -m pytest test_world.py -q   (from ./dev shell)"
+
+
+def isolation_problem() -> str | None:
+  """None when this runner is PID 1 of its own PID namespace with its own /proc (run_world.sh, mutations.py) and its command line names no pod
+  word. proclogd reports EVERY process it can see and the C-NOPOD check reads `ps`: outside such a namespace both read the HOST (other sessions'
+  pytest runs, whose paths name this package, and this runner's own command line), so the scan and the with / without pod comparison would be
+  red for the wrong reason, or green only because the host happened to be quiet."""
+  if os.getpid() != 1:
+    return f"this pytest is pid {os.getpid()}, not PID 1 of its own PID namespace"
+  try:
+    if os.readlink("/proc/self") != "1":
+      return "/proc is not the namespace's own (unshare without --mount-proc)"
+  except OSError as e:
+    return f"/proc/self unreadable: {e}"
+  hits = scan.find_tokens({"cmdline": Path("/proc/self/cmdline").read_bytes()})
+  if hits:
+    return f"the runner's own command line names {sorted({t for _, t in hits})} (start it from the tests folder with a bare file name)"
+  return None
+
+
 def build(tmp_path_factory, name, **kw) -> Result:
+  problem = isolation_problem()
+  if problem:
+    pytest.fail(f"the world test must run in its own PID namespace: {problem}.\n  {RUN_WORLD}", pytrace=False)
   tmp = tmp_path_factory.mktemp(name)
   shim = None
   res = Result(items={})

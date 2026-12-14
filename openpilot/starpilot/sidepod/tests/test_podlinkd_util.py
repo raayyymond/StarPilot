@@ -20,6 +20,7 @@ import time
 
 import pytest
 
+from openpilot.starpilot.sidepod.tests.cxx import cxx_command
 from openpilot.cereal import log, messaging
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params
@@ -109,7 +110,9 @@ def fakepod_bin(tmp_path_factory):
   if env:
     return env
   out = tmp_path_factory.mktemp("fakepod") / "fakepod"
-  r = subprocess.run(["g++", "-std=c++17", "-O2", "-pthread", "-o", str(out), str(LINK_DIR / "tests" / "fakepod.cpp")],
+  cxx = cxx_command()
+  assert cxx, "no C++ compiler (CXX, c++, g++, clang++)"
+  r = subprocess.run([*cxx, "-std=c++17", "-O2", "-pthread", "-o", str(out), str(LINK_DIR / "tests" / "fakepod.cpp")],
                      capture_output=True, text=True)
   assert r.returncode == 0, f"fakepod build failed:\n{r.stderr[-4000:]}"
   return str(out)
@@ -487,6 +490,18 @@ def step_timeline(bench, pod, step_ns, n0, horizon_s=80.0):
       if t_resume is not None:
         break
   return t_detect, t_resume, evs
+
+
+def held_messages(evs):
+  """The podFrames of step_timeline's evs from the first unconverted one after the step command up to (not including) the first converted one
+  after it, chosen by POSITION in the stream, not by receive time: the collector stamps every message of one drained batch with the same time,
+  so on a loaded machine a pre-step frame, correctly converted, drained in the same batch as the first unconverted one has time == t_detect and a
+  selection `t_detect <= t < t_resume` counts it as "held" (seen 2 in about 50 loaded runs, never a wrong conversion)."""
+  i = next((k for k, (t, m) in enumerate(evs) if t > 0 and not m.timesConverted), None)
+  if i is None:
+    return []
+  j = next((k for k in range(i + 1, len(evs)) if evs[k][1].timesConverted), len(evs))
+  return [m for _, m in evs[i:j]]
 
 
 def audit_video_units(bench, truth, serial_slot=0, start_idx=0, start_frame=0):
