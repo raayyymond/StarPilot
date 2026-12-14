@@ -127,6 +127,9 @@ class PublisherConfig:
   duration: float = 60.0
   device_type: str = "mici"
   realtime: float = 1.0
+  pods: str | None = None      # a scene of tools/simhil/pods.py; None publishes no pod message and sets no pod preference
+  pods_at: float = 0.0         # scene time at the start, seconds
+  pods_hold: bool = False      # hold the scene at pods_at instead of letting it run
 
 
 class SimPublisher:
@@ -135,7 +138,14 @@ class SimPublisher:
       raise ValueError(f"device type must be one of {sorted(DEVICE_SENSORS)}")
     self.config = config
     self.sim = Simulation(config.scenario, seed=config.seed, speed=config.speed, duration=config.duration)
-    self.pm = messaging.PubMaster([name for name in RATES if name not in ("modelV2", "narrowRoadCameraState")])
+    self.pods = None
+    if config.pods is not None:
+      from openpilot.tools.simhil import pods
+      if config.pods not in pods.SCENES:
+        raise ValueError(f"pod scene must be one of {sorted(pods.SCENES)}")
+      self.pods = pods
+    pod_services = list(self.pods.POD_RATES) if self.pods is not None else []
+    self.pm = messaging.PubMaster([name for name in RATES if name not in ("modelV2", "narrowRoadCameraState")] + pod_services)
     self.camera_pm = messaging.PubMaster(["modelV2", "narrowRoadCameraState"])
     self.camera = RoadCameraRenderer(device_camera(config.device_type), self.sim.frame(0).height)
     self.vipc = VisionIpcServer("camerad")
@@ -179,8 +189,32 @@ class SimPublisher:
            and (tick == 0 or tick % max(1, round(BASE_RATE / rate)) == 0)]
     for name in due:
       self.pm.send(name, getattr(self, "_" + name)(frame))
+    if self.pods is not None:
+      self.publish_pods(tick)
+
+  def pod_time(self) -> float:
+    return self.config.pods_at + (0.0 if self.config.pods_hold else self.sim_time())
+
+  def publish_pods(self, tick: int) -> None:
+    """The named pod scene: each service at its own rate, silent when the scene says its daemon has stopped."""
+    messages = None
+    for name, rate in self.pods.POD_RATES.items():
+      if tick == 0 or tick % max(1, round(BASE_RATE / rate)) == 0:
+        messages = self.pods.messages_at(self.config.pods, self.pod_time()) if messages is None else messages
+        if name in messages:
+          self.pm.send(name, messages[name])
+
+  def seed_pod_preference(self) -> None:
+    """Set the feature preference of the scene in this session's Params (only with --pods)."""
+    import os
+    from openpilot.common.params import Params
+    root = os.environ.get("PARAMS_ROOT")
+    params = Params(root) if root else Params()
+    params.put("SidePodPreferences", self.pods.preference_bytes(self.pods.SCENES[self.config.pods](self.config.pods_at)), block=True)
 
   def run(self, max_seconds: float | None = None) -> None:
+    if self.pods is not None:
+      self.seed_pod_preference()
     worker = threading.Thread(target=self.camera_loop, name="simhil-camera", daemon=True)
     worker.start()
     rk = Ratekeeper(BASE_RATE, print_delay_threshold=None)
@@ -372,8 +406,12 @@ def main(argv: list[str] | None = None) -> int:
   parser.add_argument("--duration", type=float, default=60.0, help="scenario length in seconds; live runs loop it")
   parser.add_argument("--device-type", choices=sorted(DEVICE_SENSORS), default="mici")
   parser.add_argument("--max-seconds", type=float, default=None, help="exit after this many wall seconds")
+  parser.add_argument("--pods", default=None, help="publish a side-pod scene (tools/simhil/pods.py) and set the pod preference")
+  parser.add_argument("--pods-at", type=float, default=0.0, help="scene time the pod scene starts at, seconds")
+  parser.add_argument("--pods-hold", action="store_true", help="hold the pod scene at --pods-at")
   args = parser.parse_args(argv)
-  publisher = SimPublisher(PublisherConfig(args.scenario, args.seed, args.speed, args.duration, args.device_type))
+  publisher = SimPublisher(PublisherConfig(args.scenario, args.seed, args.speed, args.duration, args.device_type,
+                                           pods=args.pods, pods_at=args.pods_at, pods_hold=args.pods_hold))
   print(f"simhil: publishing {args.scenario} (seed {args.seed}, {args.speed} m/s, {args.device_type})", flush=True)
   try:
     publisher.run(args.max_seconds)

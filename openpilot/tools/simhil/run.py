@@ -8,6 +8,7 @@ clock is created, so the UI runs in its live mode on the host monotonic clock.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 from pathlib import Path
 import secrets
@@ -39,10 +40,18 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
   parser.add_argument("--record", type=Path, default=None, help="also record the UI to this .mp4")
   parser.add_argument("--gpu", action="store_true", help="WSL: render with the host GPU (GALLIUM_DRIVER=d3d12)")
   parser.add_argument("--prefix", default=None, help="private session name replay-NAME (default: random)")
+  parser.add_argument("--pods", default=None, help="publish a fake side-pod scene (tools/simhil/pods.py) and enable the pod preference")
+  parser.add_argument("--pods-at", type=float, default=0.0, help="with --pods: scene time to start at, seconds")
+  parser.add_argument("--pods-hold", action="store_true", help="with --pods: hold the scene at --pods-at")
+  parser.add_argument("--params-root", type=Path, default=None, help="use this Params directory (kept) instead of a private temporary one")
   parser.set_defaults(ui="c4")
   args = parser.parse_args(argv)
   if args.frames < 1:
     parser.error("--frames must be positive")
+  if args.pods is not None:
+    from openpilot.tools.simhil.pods import SCENES
+    if args.pods not in SCENES:
+      parser.error(f"--pods must be one of {', '.join(SCENES)}")
   if args.headless and args.seconds is None:
     args.seconds = HEADLESS_SECONDS
   return args
@@ -150,7 +159,11 @@ def run(args: argparse.Namespace) -> int:
   record = args.record.resolve() if args.record else (out_dir / "sim.mp4" if out_dir else None)
 
   host_params.parent.mkdir(parents=True, exist_ok=True)
-  with tempfile.TemporaryDirectory(prefix="simhil-params-", dir=host_params.parent) as params_root:
+  if args.params_root is not None:
+    args.params_root.mkdir(parents=True, exist_ok=True)
+  params_context = (contextlib.nullcontext(str(args.params_root.resolve())) if args.params_root is not None
+                    else tempfile.TemporaryDirectory(prefix="simhil-params-", dir=host_params.parent))
+  with params_context as params_root:
     env = {**source, "OPENPILOT_PREFIX": prefix, "PARAMS_ROOT": params_root,
            "COMMA_CACHE": str(host_params.parent / "download-cache")}
     for key in ("SP_REPLAY_CLOCK_PATH", "SP_REPLAY_DEVICE_TYPE", "SP_ONROAD_VISUAL_PREVIEW"):
@@ -167,6 +180,8 @@ def run(args: argparse.Namespace) -> int:
     publisher_cmd = [sys.executable, "-m", "openpilot.tools.simhil.publisher", "--scenario", args.scenario,
                      "--seed", str(args.seed), "--speed", str(args.speed), "--duration", str(args.duration),
                      "--device-type", device_type]
+    if args.pods is not None:
+      publisher_cmd += ["--pods", args.pods, "--pods-at", str(args.pods_at)] + (["--pods-hold"] if args.pods_hold else [])
     ui_cmd = [sys.executable, "-m", "openpilot.starpilot.ui.host_launch", "large" if args.ui == "c3" else "compact"]
     mode = ("; headless" if args.headless else "") + ("; GPU d3d12" if args.gpu else "")
     print(f"simhil prefix {prefix}; UI {args.ui}; scenario {args.scenario}{mode}", flush=True)
