@@ -54,28 +54,30 @@ def l0_extrinsics(core):
   return next(c.T_cam_to_vehicle for c in core.calibs if c.name == "l0")
 
 
-def test_core_is_rebuilt_when_a_calibration_file_is_edited_in_place():
-  # before: `_ensure_core` compared only the camera names, the core kept the old extrinsics (and there was no re-read at all)
+def test_core_is_never_rebuilt_a_big_calibration_file_edit_is_a_reseat():
+  # H4: the old behaviour (`_drop_core` on any change) is gone: ONE core, the edited camera is told `reseat`, the side is unknown until it re-proved itself
   FakeCore.instances.clear()
   documents = docs()
   d = daemon_with(documents)
   t = warm(d)
   assert zone(d.build(t), "left")[0] == "free" and len(FakeCore.instances) == 1
   old = l0_extrinsics(FakeCore.instances[0])
-  d.reload_calibrations()                                   # nothing changed: nothing rebuilt
-  assert d.core is FakeCore.instances[0]
+  d.reload_calibrations()                                   # nothing changed: nothing told to the core
+  n_calls = len(FakeCore.instances[0].cal_calls)
+  assert d.core is FakeCore.instances[0] and d.gen == 0
   documents["LSER.json"]["cameras"][0]["extrinsics"]["yawDeg"] = 52.0
   d.reload_calibrations()
-  assert d.core is None and d.ready_since == {"left": None, "right": None}
+  assert d.core is FakeCore.instances[0] and d.ready_since["left"] is None
   assert zone(d.build(t), "left")[0] == "unknown"             # no free from the old geometry for even one publish
   t = feed_stream(d, t, t + 300 * MS, dets=DET)
-  assert len(FakeCore.instances) == 2 and not np.allclose(l0_extrinsics(FakeCore.instances[1]), old)
+  core = FakeCore.instances[0]
+  assert len(FakeCore.instances) == 1 and core.cal_calls[n_calls:] == [("set", "l0", "reseat")] and not np.allclose(l0_extrinsics(core), old)
   assert zone(d.build(t), "left")[0] == "unknown"             # warming up again
   t = feed_stream(d, t, t + 1200 * MS, dets=DET)
-  assert zone(d.build(t), "left")[0] == "free"
+  assert zone(d.build(t), "left")[0] == "free" and d.gen == 0
 
 
-def test_core_is_rebuilt_when_the_preferences_name_another_file_or_serial():
+def test_the_preferences_naming_another_file_or_serial_never_rebuild_the_core():
   FakeCore.instances.clear()
   documents = {**docs(), "other.json": example_document("L2SER", "left", "measured")}
   documents["other.json"]["cameras"][1]["extrinsics"]["yawDeg"] = 140.0
@@ -86,11 +88,11 @@ def test_core_is_rebuilt_when_the_preferences_name_another_file_or_serial():
   d.set_preferences(same)
   assert d.core is FakeCore.instances[0]                      # identical effective configuration: kept
   d.set_preferences(Preferences(enabled=True, pods=(("L2SER", PodEntry("left", "other.json")), ("RSER", PodEntry("right", "RSER.json")))))
-  assert d.core is None and zone(d.build(t), "left")[1] != "none"
+  assert d.core is FakeCore.instances[0] and zone(d.build(t), "left")[1] != "none"
   d.on_link_state(link_msg([dict(serial="L2SER"), dict(serial="RSER")]), t)
   t = feed_stream(d, t, t + 300 * MS, dets=DET, link_pods=[dict(serial="L2SER"), dict(serial="RSER")])
-  assert len(FakeCore.instances) == 2
-  assert FakeCore.instances[1].calibs and not np.allclose(FakeCore.instances[0].calibs[1].T_cam_to_vehicle, FakeCore.instances[1].calibs[1].T_cam_to_vehicle)
+  assert len(FakeCore.instances) == 1
+  assert ("set", "l1", "reseat") in FakeCore.instances[0].cal_calls[4:]      # the other serial's other mounting of camera 1: a re-seat, in the same core
 
 
 def test_swapping_the_pods_between_the_sides_cannot_keep_the_old_geometry():
@@ -99,22 +101,28 @@ def test_swapping_the_pods_between_the_sides_cannot_keep_the_old_geometry():
   t = warm(d)
   swapped = Preferences(enabled=True, pods=(("LSER", PodEntry("right", "LSER.json")), ("RSER", PodEntry("left", "RSER.json"))))
   d.set_preferences(swapped)
-  assert d.core is None
+  assert d.core is FakeCore.instances[0]
   m = d.build(t)
   assert zone(m, "left") == ("unknown", "uncalibrated") and zone(m, "right") == ("unknown", "uncalibrated")   # left geometry under right
   assert m.podTracks.health.rejectedCalibrationMask == 0b11
 
 
-def test_a_result_computed_for_an_old_geometry_is_discarded():
+def test_a_result_computed_while_a_newer_calibration_arrived_is_published():
+  # H4 (hand-over 4.3, point 4): a calibration never clears the output; the result of the cycle in flight is valid for its own cycle
   documents = docs()
   d = daemon_with(documents)
   release = threading.Event()
+  cores = []
 
   class Slow(FakeCore):
     def step(self, t, meas, ego):
       release.wait(5.0)
       return super().step(t, meas, ego)
-  d.make_core = lambda config, calibs, which=None: (Slow(config, calibs), "python")
+
+  def make(config, calibs, which=None):
+    cores.append(Slow(config, calibs))
+    return cores[-1], "python"
+  d.make_core = make
   t = feed_stream(d, T0, T0 + 400 * MS, dets=DET, process=False)
   th = threading.Thread(target=d.process_one)
   th.start()
@@ -123,7 +131,11 @@ def test_a_result_computed_for_an_old_geometry_is_discarded():
   d.reload_calibrations()
   release.set()
   th.join(5.0)
-  assert d.output is None and d.counters.cycles == 0 and zone(d.build(t), "left")[0] == "unknown"
+  assert d.output is not None and d.counters.cycles == 1 and d.gen == 0
+  assert zone(d.build(t), "left")[0] == "unknown"            # but the re-seated side never reads free from the result of the old seat
+  while d.process_one():
+    pass
+  assert ("set", "l0", "reseat") in cores[0].cal_calls                      # applied before the next step
 
 
 # ================================================================ M1: nothing dies silently

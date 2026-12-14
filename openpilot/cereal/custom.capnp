@@ -2142,7 +2142,7 @@ struct PodTracks @0xc679046b2570d6f8 {
     covariance @9 :List(Float32);        # row-major 4 x 4 over (x, y, heading, speed)
     nearestX @10 :Float32;               # point of the rectangle nearest to the ego
     nearestY @11 :Float32;
-    flags @12 :UInt32;                   # bit 0 coasting (no measurement this cycle), 1 parked, 2 newly confirmed, 3 diagnostic: point and rectangle states disagree, or the rectangle was withheld by the publish-time gate (the track is then published from its point state; the zone reads that one estimate)
+    flags @12 :UInt32;                   # bit 0 coasting (no measurement this cycle), 1 parked, 2 newly confirmed, 3 diagnostic: point and rectangle states disagree, or the rectangle was withheld by the publish-time gate (the track is then published from its point state; the zone reads that one estimate), bit 4 the track lies beyond the trusted range of the camera that covers it (published, not counted by the zone)
     seenByMask @13 :UInt8;               # bit = side * 2 + cam, side 0 left, 1 right, cam as on the wire
     lastMeasurementNs @14 :UInt64;
     comp @15 :List(Float32);             # 3 entries (dx, dy, dpsi): x, y, heading minus what they were at measTimeNs, so x - comp[0] is where the filter holds the car; empty = no compensation
@@ -2230,6 +2230,16 @@ struct PodTracks @0xc679046b2570d6f8 {
     crossPodN @37 :List(UInt32);         # 5 entries, range bins [0,5) [5,10) [10,15) [15,25) [25,inf) m: updates of an established track by the pod that did not update it last, since the core started
     crossPodMeanM @38 :List(Float32);    # 5 entries: their mean innovation along the line of sight, m, + when the pod with the higher number reads farther out; 0 where none. A persistent non-zero mean is the calibration difference of the two pods
     compClamped @36 :UInt32;             # outputs whose lead (reference time minus measurement time) was outside 0..160 ms and was clamped, since start
+    # Live calibration (POD_TRACKER_HANDOVER.md 4.4, H4): the one core is never rebuilt; counters of the daemon (output only)
+    calibrationSeq @39 :UInt32;          # calibration changes applied to the core (add, refine, reseat, remove), since start
+    calibrationTimeNs @40 :UInt64;       # arrival (boot clock) of the podCalibration message or calibration file read in force
+    reseatCount @41 :UInt32;             # re-seats applied (that camera's tracks retired)
+    calibRejected @42 :UInt32;           # calibrations the core refused, and malformed podCalibration pods (nothing changed)
+    calibJumpUnannounced @43 :UInt32;    # re-seats made only because the step exceeded 1.0 deg / 5 cm without a mount event
+    refineCount @44 :UInt32;             # refinements applied (nothing retired, plane filter re-based)
+    lastCalibMode @45 :UInt8;            # the last change: 0 none, 1 add, 2 refine, 3 reseat, 4 remove
+    refusedCalibration @46 :UInt32;      # per-frame path: frames older than the last calibration change, refused (the replay log does not cross it)
+    coverageFailMask @47 :UInt8;         # bit per side: the cameras' declared fields do not cover the zone (that side reads unknown / uncalibrated)
   }
 }
 

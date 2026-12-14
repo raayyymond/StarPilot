@@ -284,7 +284,21 @@ class FakeCore:
     self.cams = [c.name for c in calibs]
     self.ego_t = []          # ego sample times (s) in the order given
     self.lanes_none = []     # (cam, lanes is None) per frame
+    self.cal_calls = []      # (operation, camera name, mode) of set_camera / remove_camera, in order
     FakeCore.instances.append(self)
+
+  def set_camera(self, calib, mode="refine"):
+    self.cal_calls.append(("set", calib.name, mode))
+    self.calibs = [c for c in self.calibs if c.name != calib.name] + [calib]
+    self.cams = [c.name for c in self.calibs]
+    return self.cams.index(calib.name)
+
+  def remove_camera(self, name):
+    if name not in self.cams:
+      raise ValueError("unknown camera")
+    self.cal_calls.append(("remove", name, None))
+    self.calibs = [c for c in self.calibs if c.name != name]
+    self.cams = [c.name for c in self.calibs]
 
   def step(self, t, meas, ego):
     self.calls.append((t, [(f.cam, f.t, len(f.detections)) for f in meas.frames], len(ego)))

@@ -139,6 +139,12 @@ class SceneCore:
     self.steps, self.outs, self.used = [], [], []
     self.ego_t = None
 
+  def set_camera(self, calib, mode="refine"):
+    return 0                  # the scene's own cameras are the core's: the daemon's calibration of the rig is not used here
+
+  def remove_camera(self, name):
+    pass
+
   def rel(self, t):
     return round((ns(t) - self.base_ns) * 1e-9, 9)
 
