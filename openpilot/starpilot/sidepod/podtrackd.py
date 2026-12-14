@@ -66,6 +66,7 @@ import numpy as np
 
 from openpilot.common.transformations.orientation import rot_from_euler
 from openpilot.starpilot.sidepod import calibration as calibration_module
+from openpilot.starpilot.sidepod import calsnap
 from openpilot.starpilot.sidepod import preferences as preferences_module
 from openpilot.starpilot.sidepod.track import CameraFrame, CommaLanes, EgoSample, Measurements, PodTracker, TrackerConfig
 from openpilot.starpilot.sidepod.track import compensate as comp_module
@@ -97,6 +98,11 @@ CLOCK_BOUND_NS = 10_000_000                             # per-frame path: a fram
 FRAME_AGE_MAX_NS = 150_000_000                          # per-frame path: older than this on arrival = refused (the out-of-sequence bound)
 GC_PERIOD_NS = 1_000_000_000                            # per-frame path: one young-generation collection per second, in the idle part
 WARMUP_S = 0.5
+CAL_STALE_NS = 1_500_000_000                            # podCalibration is 4 Hz: silent this long = the pod's calibration evidence is stale
+LINK_HOLD_S = 6.0                                       # an outage up to this long resumes without a warm-up (TAU_BESIDE: what the tracks remember)
+FREE_CONFIRM_S = 0.3                                    # after an outage longer than the stale gap `free` waits this long (N_CONFIRM cycles) for fresh frames
+LINK_REASONS = ("stale", "disconnected", "unsynced")    # unknown reasons that are an outage of the data, not a loss of the calibration
+MODE_NAMES = {"add": 1, "refine": 2, "reseat": 3, "remove": 4}
 DETECTOR_FAULT_MASK = 0x17                              # fault bits 0 cam0, 1 cam1, 2 ISP, 4 NPU / model
 CLASSES = {"car": 0, "largeVehicle": 1, "rider": 2, "pedestrian": 3, "parkedTwoWheeler": 4}
 SIDES = ("left", "right")
@@ -251,6 +257,7 @@ class Cycle:
   frames: list            # Pending
   comma: object = None
   t_rx_ns: int = 0        # the newest arrival stamp (boot clock) of its frames: the reference time of the output is this + T_PROC; 0 = no frame
+  cal: object = None      # the calibration snapshot in force when the cycle was formed (its frames are converted and stepped under it)
 
 
 @dataclass
@@ -270,6 +277,14 @@ class Counters:
   malformed: int = 0           # detections / lines / frames dropped for their shape
   incomplete_frames: int = 0   # frames whose detection part never arrived: no occupancy evidence, not given to the core
   ego_refused: int = 0         # carState / gyroscope samples whose converted time is implausible against the arrival
+  calib_seq: int = 0           # calibration changes applied to the core (add, refine, reseat, remove)
+  calib_time_ns: int = 0       # arrival of the calibration message (or file read) in force
+  reseat_count: int = 0
+  refine_count: int = 0
+  calib_rejected: int = 0      # calibrations the core refused (it is unchanged), and malformed podCalibration pods
+  calib_jump_unannounced: int = 0
+  calib_mode: int = 0          # the last change: 0 none, 1 add, 2 refine, 3 reseat, 4 remove
+  refused_calibration: int = 0 # per-frame path: frames older than the last calibration change (the replay log does not cross it)
 
 
 class PodTrackDaemon:
@@ -303,7 +318,13 @@ class PodTrackDaemon:
     self.mono_clock = mono_clock      # the clock cereal Python publishers stamp logMonoTime with
     self.mono_offset_ns = 0           # boot - mono; the main loop refreshes it every pass, tests set it
     self.gen = 0                      # bumped whenever the core is dropped: a result computed for an older one is discarded
-    self.cal_key = None               # effective (side, serial, calibration digest) set the core was built for
+    self.file_cals = {}               # side of the preferences -> (serial, PodCalibration of the file): lens and stored mounting
+    self.pcal = {}                    # serial -> calsnap.PodRec: the newest valid podCalibration pod
+    self.snap = calsnap.CalSnap(0, {}, {}, frozenset(), 0)   # the calibration the core should hold (immutable; replaced on a real change)
+    self.applied = {}                 # camera name -> CamSpec in the core
+    self.cal_floor_ns = 0             # per-frame path: frames at or before this time are refused (the replay log does not cross a calibration change)
+    self.hold_since = dict.fromkeys(SIDES)   # side -> when it became unknown by an outage of the data (None: it did not)
+    self.free_from = dict.fromkeys(SIDES, 0) # side -> `free` is withheld before this time (resume after an outage)
     self.cal_reject = {}              # side -> why a loaded calibration was refused
     self.faulted = False              # the last cycle raised: unknown / fault until a cycle succeeds
     self.worker = None                # the worker thread, when the main loop watches it
@@ -313,7 +334,6 @@ class PodTrackDaemon:
     self.cals = {}                   # side -> PodCalibration | None
     self.core = None
     self.core_name = "python"
-    self.core_cams = ()
     self.pending = {}                # (pod, cam, frameId) -> Pending, until its window closes
     self.cycles = deque()
     self.last_window = None          # newest closed window; None until the first accepted frame starts the grid
@@ -389,18 +409,47 @@ class PodTrackDaemon:
         serial, entry = item
         cal = None
       loaded[entry.side] = (serial, cal)
-    key = tuple(sorted((side, serial, cal.digest if cal else None) for side, (serial, cal) in loaded.items()))
+    with self.lock:       # a changed file is a calibration update like a podCalibration message: the one core is told the difference (POD_TRACKER_HANDOVER.md 2)
+      self.prefs, self.file_cals, self.cal_reject = prefs, loaded, rejected
+      self._rekey(self.clock())
+
+  def _rekey(self, now_ns):
+    """the effective side of each pod (a confirmed side of podcalibd wins over the preferences) and the calibration snapshot for it."""
+    cals = {}
+    for side, (serial, cal) in self.file_cals.items():
+      rec = self.pcal.get(serial)
+      cals[rec.side if rec is not None and rec.side_confirmed and rec.side in SIDES else side] = (serial, cal)
+    self.cals = cals if len(cals) == len(self.file_cals) else dict(self.file_cals)       # two pods claiming one side: the preferences decide
+    snap = calsnap.build(self.snap, self.cals, self.pcal, self.config.zone, now_ns)
+    if snap is not self.snap:
+      self.snap = snap
+      self.counters.calib_time_ns = int(now_ns)
+      for name, cur in list(self.applied.items()):      # what the worker is about to re-seat or remove must not publish a verdict from the old seat meanwhile
+        new = snap.cams.get(name)
+        if new is None or (new.usable and not cur.same(new) and calsnap.classify(cur, new)[0] == "reseat"):
+          self._side_reset(name)
+
+  def on_pod_calibration(self, msg, now_ns):
+    """podCalibration (4 Hz): each pod's record is validated alone; a malformed one is counted and ignored (the previous record, and with it the
+    cameras, stay).  Only the snapshot changes here: the core is touched by the worker, between two steps."""
+    pods = list(msg.podCalibration.pods)[:8]
     with self.lock:
-      self.prefs, self.cals, self.cal_reject = prefs, loaded, rejected
-      if key != self.cal_key:                # sides swapped, other file, other content: the core holds the old extrinsics
-        self.cal_key = key
-        self._drop_core(clear_input=True)
+      for p in pods:
+        rec = calsnap.parse_pod(p, now_ns, enum_name)
+        if rec is None:
+          self.counters.calib_rejected += 1
+          self.counters.malformed += 1
+          continue
+        self.pcal[rec.serial] = rec
+      self._rekey(now_ns)
 
   def _drop_core(self, clear_input):
-    """forget the core and everything that depended on it; the next cycle builds a new one and the sides warm up again.
+    """forget the core and everything that depended on it (a fault only: a calibration never does this); the next cycle builds a new one with
+    every camera added again and the sides warm up again.
     clear_input: also drop frames and cycles that were accepted under the old configuration."""
     self.gen += 1
-    self.core, self.core_cams, self.output = None, (), None
+    self.core, self.output, self.applied = None, None, {}
+    self.hold_since = dict.fromkeys(SIDES)
     self.ready_since = dict.fromkeys(SIDES)
     self.last_proc_ns = dict.fromkeys(SIDES)
     self.last_ok_ns = dict.fromkeys(SIDES)
@@ -646,6 +695,10 @@ class PodTrackDaemon:
     if cal is None or int(body.cam) not in cal.cameras:
       c.refused_uncalibrated += 1
       return None
+    spec = self.snap.cams.get(calibration_module.camera_name(side, int(body.cam)))
+    if spec is not None and not spec.usable:        # the pod's calibration is not trusted (status, side, mount band): its frames are not fed
+      c.refused_uncalibrated += 1
+      return None
     # the frame must come from the pod this side's calibration belongs to: the slot of the message maps to a serial through
     # podLinkState; polled preferences of podlinkd and of this daemon can differ for a moment, and an unmapped slot proves nothing
     if self.slots.get(int(body.pod)) != serial or cal.serial != serial:
@@ -656,6 +709,9 @@ class PodTrackDaemon:
     # loop drains before it closes windows), so a frame is used iff mid + latency <= end(w) + D (TIMING A.1, T-A2)
     w = mid // CYCLE_NS
     if self.per_frame:      # per-frame path: the only age test is the frame's age on arrival (the core refuses a closed bin itself)
+      if mid <= self.cal_floor_ns:      # the replay log does not cross a calibration change: an older frame is refused and counted
+        c.refused_calibration += 1
+        return None
       if mid - now_ns > CLOCK_BOUND_NS:
         c.refused_unsynced += 1
         self.last_sync_refusal_ns[side] = now_ns
@@ -768,7 +824,7 @@ class PodTrackDaemon:
       for w in range(self.last_window + 1, w_last + 1):
         keys = [k for k, pf in self.pending.items() if pf.mid_ns // W == w]
         frames = sorted((self.pending.pop(k) for k in keys), key=lambda p: (p.mid_ns, SIDES.index(p.side), p.cam))
-        self.cycles.append(Cycle(w, (w + 1) * W, frames, comma, max((p.first_ns for p in frames), default=0)))       # the cycle ends where its window ends
+        self.cycles.append(Cycle(w, (w + 1) * W, frames, comma, max((p.first_ns for p in frames), default=0), self.snap))       # the cycle ends where its window ends
       self.last_window = w_last
     while len(self.cycles) > MAX_BACKLOG:             # overload: the oldest cycle is dropped whole
       self._drop_oldest(self.cycles.popleft().frames)
@@ -777,18 +833,70 @@ class PodTrackDaemon:
 
   # ---------------------------------------------------------------- the core
   def _ensure_core(self):
-    names = self._calibrated_cameras()
-    if self.core is not None and names == self.core_cams:
+    """the ONE core of the process: created at the first need with no camera at all; its cameras come from `_sync_core` (POD_TRACKER_HANDOVER.md 2)."""
+    if self.core is not None:
       return True
-    if not names:
+    if not self._calibrated_cameras():
       return False
-    calibs = []
-    for side, (_, cal) in self.cals.items():
-      if cal is not None:
-        calibs += list(cal.calibs(side).values())
-    self.core, self.core_name = self.make_core(self.config, calibs, self._core_choice())
-    self.core_cams = names
+    self.core, self.core_name = self.make_core(self.config, [], self._core_choice())
+    self.applied = {}
     return True
+
+  def _side_reset(self, name):
+    """the data of this camera's side must arrive again under the new seat (hand-over 5.4): its warm-up restarts, nothing of the other side."""
+    side = "left" if name[0] == "l" else "right"
+    self.ready_since[side] = self.last_proc_ns[side] = self.last_ok_ns[side] = self.hold_since[side] = None
+    self.last_cam_ns.pop((side, int(name[1])), None)
+
+  def _sync_core(self, core, snap):
+    """worker thread, under the lock, between two steps: bring the core's cameras to `snap` with set_camera / remove_camera.  A camera whose pod
+    is not usable keeps what it has (its tracks coast, nothing is fed).  A refusal leaves the core unchanged and is counted; the
+    camera then is not fed (it is in no `applied` entry)."""
+    c, changed = self.counters, False
+    for name in [n for n in self.applied if n not in snap.cams]:       # the pod left, or its side changed: its names are gone
+      try:
+        core.remove_camera(name)
+      except ValueError:
+        c.calib_rejected += 1
+      del self.applied[name]
+      self._side_reset(name)
+      c.calib_mode, changed = MODE_NAMES["remove"], True
+      c.calib_seq += 1
+    for name, spec in snap.cams.items():
+      cur = self.applied.get(name)
+      if not spec.usable or (cur is not None and cur.same(spec)):
+        continue
+      if cur is not None and cur.seat == spec.seat and cur.lens == spec.lens and np.array_equal(cur.calib.T_cam_to_vehicle, spec.calib.T_cam_to_vehicle):
+        self.applied[name] = spec                                      # only the trusted range moved: the core stores it, nothing uses it there
+        continue
+      mode, unannounced = calsnap.classify(cur, spec)
+      if mode == "refine" and not self.config.plane_mode:         # a refinement needs the plane filter (design 3.2): else it is a re-seat
+        mode = "reseat"
+      try:
+        try:
+          core.set_camera(spec.calib, "refine" if mode == "refine" else "reseat")
+        except ValueError:
+          if mode != "refine":
+            raise
+          mode = "reseat"                                              # the core refuses a refinement of this kind (K, size): re-seat it
+          core.set_camera(spec.calib, "reseat")
+      except Exception:
+        c.calib_rejected += 1
+        continue
+      self.applied[name] = spec
+      c.calib_seq += 1
+      c.calib_mode, changed = MODE_NAMES[mode], True
+      if mode == "refine":
+        c.refine_count += 1
+      else:
+        if mode == "reseat":
+          c.reseat_count += 1
+          c.calib_jump_unannounced += 1 if unannounced else 0
+        self._side_reset(name)
+    if changed:
+      t_prev = getattr(core, "t_prev", None)
+      if self.per_frame and t_prev is not None:                         # the replay log must not cross a calibration change (flush, counted)
+        self.cal_floor_ns = max(self.cal_floor_ns, int(round(t_prev * 1e9)))
 
   def _core_choice(self):
     """per-frame mode: the native core when its library has the per-frame entry points, else the Python reference (core_choice overrides)."""
@@ -800,16 +908,18 @@ class PodTrackDaemon:
     except Exception:
       return "python"
 
-  def _measurements(self, cyc):
+  def _measurements(self, cyc, snap=None):
     """-> (Measurements, [Pending that went in]).  A frame is skipped (and counted) when its camera has no calibration, its
     detection part never arrived (no evidence about occupancy: it must not look like 'saw nothing'), or it cannot be converted.
     The lane part, when missing, is passed as None = 'no lane information from this camera' (the core reads [] as 'saw no lines')."""
     frames, used = [], []
     c = self.counters
+    cams = (snap or self.snap).cams
     for pf in cyc.frames:
       _, cal = self._pod_of(pf.side)
       model = None if cal is None else cal.cameras.get(pf.cam)
-      if model is None:
+      spec = cams.get(f"{pf.side[0]}{pf.cam}")
+      if model is None or spec is None or not spec.usable or f"{pf.side[0]}{pf.cam}" not in self.applied:     # not trusted / not in the core: not fed
         c.refused_uncalibrated += 1
         continue
       if pf.det is None:
@@ -866,7 +976,9 @@ class PodTrackDaemon:
             self.counters.dropped_cycles += 1        # nothing is calibrated: the cycle is lost, say so
           return True
         core = self.core
-        meas, used = self._measurements(cyc)
+        snap = cyc.cal or self.snap
+        self._sync_core(core, snap)
+        meas, used = self._measurements(cyc, snap)
       except Exception:
         self._fault()
         return True
@@ -968,6 +1080,10 @@ class PodTrackDaemon:
           self.counters.dropped_frames += 1
           return True
         core = self.core
+        self._sync_core(core, self.snap)
+        if pf.mid_ns <= self.cal_floor_ns:        # queued before a calibration change that came before it was processed: not replayable across it
+          self.counters.refused_calibration += 1
+          return True
         meas, used = self._measurements(Cycle(0, 0, [pf], None))
       except Exception:
         self._fault()
@@ -1050,6 +1166,7 @@ class PodTrackDaemon:
     core = self.core
     if core is not None and self.now_ns:
       try:
+        self._sync_core(core, self.snap)          # a calibration change that arrives while no frame is waiting (pod removed, side swapped)
         res = core.tick(self.now_ns * 1e-9)
       except Exception:
         self._fault()
@@ -1103,6 +1220,11 @@ class PodTrackDaemon:
       return "disconnected"
     if cal is None:
       return "uncalibrated"
+    if self.snap.side.get(side) is not None:          # the pod's calibration is not usable (status, confirmed side, mount band, field coverage of the zone)
+      return self.snap.side[side]
+    rec = self.pcal.get(serial)
+    if rec is not None and now_ns - rec.rx_ns > CAL_STALE_NS:     # podcalibd is silent: its statement of trust is stale (frames and cameras stay)
+      return "stale"
     if pod["state"] in (STATE_FAULT, STATE_UPDATE) or pod["fault"] & DETECTOR_FAULT_MASK:
       return "fault"
     if pod["sync_state"] not in VALID_SYNC or pod["bound"] > SYNC_BOUND_NS:
@@ -1164,6 +1286,9 @@ class PodTrackDaemon:
         if reason is None and (zo is None or zo.state == "unknown"):
           reason = "warmup"
         state = "unknown" if reason is not None else zo.state
+        if reason is None and state != "unknown":      # trust of the calibration (range) and of the data after an outage
+          reason = self._trust_gate(s, state, zo, out, now_ns)
+          state = "unknown" if reason is not None else state
         zone_out[s] = (state, reason, zo)
       for s in SIDES:
         state, reason, zo = zone_out[s]
@@ -1178,7 +1303,7 @@ class PodTrackDaemon:
         zone.sinceNs = int(self.zone_since[s][2])
         zone.verdictTimeNs = int(p.validTimeNs) if state != "unknown" else 0     # the time this verdict refers to
         cal = self._pod_of(s)[1]
-        zone.calibrationMeasured = bool(cal is not None and cal.measured)     # an unmeasured calibration is for inspection only
+        zone.calibrationMeasured = bool(cal is not None and cal.measured and self.snap.side.get(s) is None)     # unmeasured, or not `calibrated`: for inspection only
       if out is not None and fresh:
         self._fill_tracks(p, out)
       else:
@@ -1209,6 +1334,10 @@ class PodTrackDaemon:
       nb = [float(st.get(f"xpod_n_{b}", 0.0)) for b in range(5)]
       h.crossPodN = [int(v) for v in nb]
       h.crossPodMeanM = [float(st.get(f"xpod_r_{b}", 0.0)) / v if v > 0 else 0.0 for b, v in enumerate(nb)]
+      h.calibrationSeq, h.calibrationTimeNs, h.reseatCount = c.calib_seq, max(0, c.calib_time_ns), c.reseat_count
+      h.refineCount, h.calibRejected, h.calibJumpUnannounced = c.refine_count, c.calib_rejected, c.calib_jump_unannounced
+      h.lastCalibMode, h.refusedCalibration = c.calib_mode, c.refused_calibration
+      h.coverageFailMask = sum(1 << i for i, s in enumerate(SIDES) if s in self.snap.cov_fail)
       pm = list(self.proc_ms)
       h.cycleMs = float(pm[-1]) if pm else 0.0
       h.processMsP50 = float(np.percentile(pm, 50)) if pm else 0.0
@@ -1232,11 +1361,47 @@ class PodTrackDaemon:
     Called from tick() as well as build(), so the warm-up does not depend on how often podTracks is published."""
     reasons = {s: self.side_reason(s, now_ns) for s in SIDES}
     for s in SIDES:
-      if reasons[s] is not None:
+      r = reasons[s]
+      if r is not None:
+        if self.ready_since[s] is not None and r in LINK_REASONS:      # usable until now, the data stopped: an outage, the core and its tracks stay
+          self.hold_since[s] = now_ns
+        elif r not in LINK_REASONS:
+          self.hold_since[s] = None
         self.ready_since[s] = None
       elif self.ready_since[s] is None:
-        self.ready_since[s] = now_ns
+        h = self.hold_since[s]
+        if h is not None and now_ns - h <= LINK_HOLD_S * 1e9:          # back within the hold: no warm-up; `free` waits for FREE_CONFIRM_S of fresh frames
+          self.ready_since[s] = now_ns - int(WARMUP_S * 1e9)
+          self.free_from[s] = now_ns + int(FREE_CONFIRM_S * 1e9)
+        else:
+          self.ready_since[s] = now_ns
+        self.hold_since[s] = None
     return reasons
+
+  def _trust_gate(self, side, state, zo, out, now_ns):
+    """-> a reason when a verdict of a usable side may not be published: `free` right after an outage (not yet confirmed by fresh frames), `free`
+    when a camera's trusted range does not reach the whole part of the zone it covers, `occupied` when every occupying track lies beyond the range
+    of the camera that covers it.  Else None."""
+    if state == "free" and now_ns < self.free_from[side]:
+      return "warmup"
+    specs = [sp for sp in self.snap.cams.values() if sp.side == side and sp.usable]
+    if not any(sp.trusted is not None for sp in specs):
+      return None
+    if state == "free":
+      return "uncalibrated" if any(sp.trusted is not None and sp.reach_m > sp.trusted for sp in specs) else None
+    ids = set(zo.occupying_ids) if zo is not None else set()
+    near = [t for t in (out.tracks if out is not None else ()) if t.id in ids]
+    if near and all(self._beyond_range(t.x, t.y, specs) for t in near):
+      return "uncalibrated"
+    return None
+
+  @staticmethod
+  def _beyond_range(x, y, specs):
+    """a ground point farther from the camera that covers it (forward-role: ahead of it, else rear-role) than that camera's trusted range."""
+    for sp in specs:
+      if sp.forward == (x >= sp.xy[0]) and (sp.trusted is None or math.hypot(x - sp.xy[0], y - sp.xy[1]) <= sp.trusted):
+        return False
+    return True
 
   def _fill_tracks(self, p, out):
     tr = p.init("tracks", len(out.tracks))
@@ -1261,7 +1426,7 @@ class PodTrackDaemon:
       inconsistent = math.hypot(float(t.x) - px, float(t.y) - py) > max(2.0, 0.15 * math.hypot(px, py))     # point and rectangle states disagree
       withheld = bool(getattr(t, "rect_withheld", False))     # publish-time gate P: the track is published from its point state only
       o.flags = ((1 if t.state == "coasting" else 0) | (2 if t.cls == 4 else 0) | (4 if t.age <= 3 and t.state == "confirmed" else 0)
-                 | (8 if inconsistent or withheld else 0))
+                 | (8 if inconsistent or withheld else 0) | (16 if self._track_beyond(float(t.x), float(t.y)) else 0))
       mask = 0
       for name in t.seen_by:
         mask |= 1 << ((0 if name[0] == "l" else 1) * 2 + int(name[1]))
@@ -1269,6 +1434,11 @@ class PodTrackDaemon:
       o.lastMeasurementNs = int(self.last_seen.get(t.id, 0))
       comp = getattr(t, "comp", None)
       o.comp = [float(v) for v in comp] if comp is not None else []
+
+  def _track_beyond(self, x, y):
+    """flag bit 4: the track lies beyond the trusted range of the camera that covers it (published, and not counted by the zone)."""
+    specs = [sp for sp in self.snap.cams.values() if sp.side == ("left" if y >= 0 else "right") and sp.usable]
+    return any(sp.trusted is not None for sp in specs) and self._beyond_range(x, y, specs)
 
   def _fill_lanes(self, p, out):
     xs = np.arange(-20.0, 40.0 + 1e-6, 1.0)
@@ -1324,7 +1494,8 @@ class PodTrackDaemon:
 
 # ---------------------------------------------------------------- process entry
 HANDLERS = {"podDetections": "on_detections", "podLanes": "on_lanes", "podLinkState": "on_link_state", "podImu": "on_imu",
-            "carState": "on_car_state", "gyroscope": "on_gyro", "extrinsicsCalibration": "on_extrinsics", "modelV2": "on_model"}
+            "carState": "on_car_state", "gyroscope": "on_gyro", "extrinsicsCalibration": "on_extrinsics", "modelV2": "on_model",
+            "podCalibration": "on_pod_calibration"}
 
 
 def _worker(daemon, stop):

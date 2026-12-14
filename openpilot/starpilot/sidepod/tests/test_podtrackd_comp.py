@@ -174,8 +174,7 @@ def test_clamped_leads_are_counted_in_health_and_survive_a_core_rebuild():
   t, _ = run(d, seconds=3.0, latency_ms=200)
   n = int(d.build(t).podTracks.health.compClamped)
   assert n > 15 and n == d.clamped_total
-  d.core = None                                          # a rebuilt core restarts its own counter
-  d.core_cams = ()
+  d._drop_core(clear_input=False)                        # a rebuilt core restarts its own counter (what a fault does)
   t = feed_stream(d, t, t + 1_000 * MS, step_ns=MS, latency_ns=200 * MS)
   assert int(d.build(t).podTracks.health.compClamped) > n
 
