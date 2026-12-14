@@ -255,6 +255,13 @@ def removal(rows, T, notes):
   below = [r["id"] for r in lo if r["moved"]]
   T.add("removal unplug: no event for 0-0.6 deg of tilt", "none (10)", f"{len(below)} of {len(lo)} {below[:6]}", not below, "[D]", n_cases=len(lo))
   T.add("  removal unplug: 0.7-2.3 deg (reported)", "(either answer is right)", f"{sum(1 for r in mid if r['moved'])} of {len(mid)} raised", None, n_cases=len(mid))
+  lu = [r for r in good if "lu_msgs" in r and r.get("calibrated_before")]
+  if lu:
+    bad = [(r["id"], r["lu_not_recal"], r["lu_status_other"]) for r in lu if r["lu_not_recal"] or r["lu_range_max"] > 0 or r["lu_mount_changed"] or not r["lu_reached_calibrated"]]
+    T.add("removal, counted link-up without a moved event: status `recalibrating` in every message until `calibrated`, range 0, reason mountChanged absent", "all",
+          f"{len(lu) - len(bad)}/{len(lu)}; deviating {bad[:6]}", not bad, "[D]", n_cases=len(lu))
+  else:
+    T.add("removal, counted link-up without a moved event: status `recalibrating` in every message until `calibrated`", "all", "not recorded (rows of an older harness)", None, "[D]")
   det = [r for r in unp if r["moved"]]
   la = [r["latency_from_back"] for r in det if r["latency_from_back"] is not None]
   if det:
@@ -410,8 +417,8 @@ def people(rows, T, notes):
     zb = [(r["id"], r["z_max_after_s1"]) for r in op if r["z_max_after_s1"] is not None and r["z_max_after_s1"] > 3.0]
     T.add("people turned, where S1 opened: error <= 3 sigma on every axis at every sample after it", "all", f"{len(op) - len(zb)}/{len(op)} (S1 opened in {len(op)} of {len(tu)}); beyond {zb[:6]}", not zb, "[D]", n_cases=len(op))
     no = [r for r in tu if not r["s1_opened"]]
-    sl = [(r["id"], r["yaw_back_after_turn_s"]) for r in no if r["yaw_back_after_turn_s"] is None or r["yaw_back_after_turn_s"] > 300.0]
-    T.add("people turned, where S1 did not open: yaw back within 1.0 deg within 300 s of the turn (the slow rule of gentle)", "all", f"{len(no) - len(sl)}/{len(no)}; late {sl[:6]}", not sl, "[M]", n_cases=len(no))
+    # [4.5] ruling 4: the verdict row "S1 did not open: yaw back within 300 s" is DROPPED (no such case exists; the slow-turn row of `gentle` tests the rule); the count is printed
+    T.add("  people turned: runs where S1 did not open (count; the verdict row 'where S1 did not open: yaw back within 300 s' is DROPPED by revision 4.5)", "(info)", f"{len(no)} of {len(tu)} {[r['id'] for r in no][:6]}", None)
     T.add("  people turned: S1 phi where opened (reported)", "(info)", [r["s1_phi"] for r in op], None)
     T.add("  people turned: largest error / sigma after the turn; seconds beyond the sideways bar; yellow seconds (reported)", "(info)",
           f"z max {max((r['z_max_after_turn'] for r in tu), default=0):.2f}; beyond bar {sum(r['over_bar_s'] for r in tu):.1f} s; yellow {sum(r['disagree_s'] for r in tu):.1f} s", None)
@@ -539,8 +546,31 @@ def side(rows, T, notes):
   T.add("side: form 2 confirms >= 93 % within 120 s", ">= 93 %", f"{len(conf) / len(good) * 100:.1f} %", len(conf) / len(good) >= 0.93, "[M]")
 
 
+def pubrot(name, good, T):
+  """[4.5] the row "published rotation" of 10.1 for every set: between two consecutive messages that are both `calibrated` with equal `mountEvents`, `rpy` and every
+  `vehicleFromCamera` turn by at most 0.2 deg (+0.01 deg for float32) and `position` does not change; the first `calibrated` message after any other status
+  carries the estimate itself (residual 0).  Reported: seconds with a residual and seconds of them with a range below the range before the residual began"""
+  if not good:
+    return
+  if not all("pub_max_deg" in r for r in good):
+    T.add(f"published rotation ({name}): at most 0.2 deg per message, position unchanged", "0 violations", "not recorded (rows of an older harness)", None, "[D]")
+    return
+  mx = [r["pub_max_deg"] for r in good]
+  bad = [(r["id"], r["pub_max_deg"]) for r in good if r["pub_viol"] > 0 or r["pub_max_deg"] > 0.21 or r["pub_pos_max"] > 1e-9]
+  T.add(f"published rotation ({name}): between consecutive calibrated messages with equal mountEvents, at most 0.2 deg (+0.01), position unchanged", "0 violations",
+        f"{len(bad)} runs above {bad[:6]}; largest change per run: median {pct(mx, 50):.3f} / max {max(mx):.3f} deg; position {max(r['pub_pos_max'] for r in good):.3f} m", not bad, "[D]", n_cases=len(good))
+  fr = [(r["id"], r["pub_first_resid_deg"]) for r in good if r["pub_first_resid_deg"] > 1e-3]
+  T.add(f"published rotation ({name}): the first calibrated message after any other status carries the estimate itself", "residual 0",
+        f"{len(fr)} runs with a residual {fr[:6]}", not fr, "[D]", n_cases=sum(1 for r in good if r["pub_first_n"]))
+  rs = [r["resid_s"] for r in good]
+  rl = [r["resid_lower_s"] for r in good]
+  T.add(f"  published rotation ({name}): seconds per run with a residual; of them with a range below the range before (reported, no bar)", "(info)",
+        f"residual {pct(rs, 50):.1f} median / {max(rs):.1f} max s; range lower {pct(rl, 50):.1f} median / {max(rl):.1f} max s, by at most {max(r['resid_lower_max_m'] for r in good):.1f} m", None)
+
+
 def recal_info(name, good, T):
   """[4.4] whether the status reads `calibrating` after `calibrated` in ANY run (judged in clean; elsewhere reported: after a counted event it is by design)"""
+  pubrot(name, good, T)
   if name == "clean" or not good or not all("recal_s" in r for r in good):
     return
   rc = [(r["id"], r["recal_s"]) for r in good if r["recal_s"] > 0]
@@ -553,7 +583,7 @@ SECTIONS = (("clean", clean), ("imu", imu), ("m1", m1), ("removal", removal), ("
 
 
 def main():
-  md = ["# podcal revision 4.4: Monte-Carlo results", "", "Generated by `report.py` from `results/*.jsonl` (raw per-run rows in `results/*.csv`). "
+  md = ["# podcal revision 4.5: Monte-Carlo results", "", "Generated by `report.py` from `results/*.jsonl` (raw per-run rows in `results/*.csv`). "
         "Library under test: the tree at the commit that contains this file. Driver: `mc.py`. Every case is seeded (the seed is in the row). "
         "Tags (design 10.1): [D] derived by construction, [M] measured target, [R] replaced. A rule that finds no case is FAILED.", ""]
   for name, fn in SECTIONS:

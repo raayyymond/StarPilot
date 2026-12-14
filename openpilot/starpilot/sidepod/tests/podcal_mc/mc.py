@@ -20,6 +20,7 @@ import time
 
 import numpy as np
 
+from openpilot.starpilot.sidepod.podcal import rot
 from openpilot.starpilot.sidepod.podcal.facade import PodCalibrator
 from openpilot.starpilot.sidepod.tests import podcal_sim as ps
 
@@ -53,16 +54,79 @@ def disagree_s(res, serial="P0"):
   return round(0.25 * sum(1 for t, out in res.steps if any(r.name == "sourcesDisagree" for r in out[serial].reasons)), 2)
 
 
-def recal_s(res, serial="P0"):
-  """[4.4] seconds (4 Hz outputs) in which the status reads `calibrating` AFTER the first `calibrated` (6.4 a: once calibrated it is never `calibrating` again)"""
+def recal_s(res, serial="P0", t_end=None):
+  """[4.4] seconds (4 Hz outputs) in which the status reads `calibrating` AFTER the first `calibrated` (6.4 a: once calibrated it is never `calibrating` again).
+  [4.5] t_end: messages from this time on are left out (removal: the redo window that every removal run ends with)"""
   seen, n = False, 0
   for t, out in res.steps:
+    if t_end is not None and t >= t_end:
+      break
     st = out[serial].status.name
     if st == "calibrated":
       seen = True
     elif seen and st == "calibrating":
       n += 1
   return round(0.25 * n, 2)
+
+
+LIMIT_DEG = 0.2                                              # [4.5] the slew of the published rotation, per message
+
+
+def resid_deg(cal):
+  """[4.5] the residual between the estimate and the published rotation (deg): 0 while there is none"""
+  est = cal.est
+  if est is None or est.r_vb is None or getattr(cal, "r_pub", None) is None:
+    return 0.0
+  return math.degrees(rot.angle(est.r_vb @ cal.r_pub.T))
+
+
+class _ResidHook:
+  """[4.5] wraps the step hook of a drive: records the residual of every message (aligned with `res.steps`)"""
+
+  def __init__(self, cals, inner):
+    self.cals, self.inner, self.resid = cals, inner, []
+
+  def __call__(self, t, outs):
+    c = self.cals.get("P0")
+    self.resid.append(resid_deg(c) if c is not None else 0.0)
+    if self.inner:
+      self.inner(t, outs)
+
+
+def pub_rot(res, resid, serial="P0"):
+  """[4.5] the published rotation of one drive: the largest change between two consecutive messages that are both `calibrated` with equal `mountEvents`
+  (cameras and rpy; deg), the largest change of the position, whether the first `calibrated` message after any other status carries a residual, and the
+  seconds with a residual / the seconds of them in which the range is below the range of the last message before the residual began"""
+  worst, pos, viol, first_resid, n_first = 0.0, 0.0, 0, 0.0, 0
+  prev = None
+  res_s, low_s, low_max = 0, 0, 0.0
+  ref = None
+  for i, (t, out) in enumerate(res.steps):
+    p = out[serial]
+    cams = [np.array(c.vehicleFromCamera).reshape(3, 3) for c in p.cameras]
+    rr = max((c.trustedRangeM for c in p.cameras), default=0.0)
+    cur = (p.status.name, p.mountEvents, cams, rot.from_euler(*p.rpy), tuple(p.position), rr)
+    if prev is not None and prev[0] == "calibrated" and cur[0] == "calibrated" and prev[1] == cur[1]:
+      ch = max([math.degrees(rot.angle(a.T @ b)) for a, b in zip(prev[2], cur[2])] + [math.degrees(rot.angle(prev[3].T @ cur[3]))])
+      worst = max(worst, ch)
+      viol += int(ch > LIMIT_DEG + 0.01)
+      pos = max(pos, max(abs(a - b) for a, b in zip(prev[4], cur[4])))
+    if cur[0] == "calibrated" and (prev is None or prev[0] != "calibrated"):
+      n_first += 1
+      first_resid = max(first_resid, resid[i] if i < len(resid) else 0.0)
+    r_i = resid[i] if i < len(resid) else 0.0
+    if r_i > 1e-4:
+      res_s += 1
+      if ref is None:
+        ref = prev[5] if prev is not None else rr
+      if rr < ref - 1e-9:
+        low_s += 1
+        low_max = max(low_max, ref - rr)
+    else:
+      ref = None
+    prev = cur
+  return dict(pub_max_deg=round(worst, 4), pub_viol=viol, pub_pos_max=round(pos, 6), pub_first_resid_deg=round(first_resid, 4), pub_first_n=n_first,
+              resid_s=round(0.25 * res_s, 2), resid_lower_s=round(0.25 * low_s, 2), resid_lower_max_m=round(low_max, 2))
 
 
 def yellow_split(res, t_a, t_b, serial="P0"):
@@ -442,7 +506,22 @@ def removal_metrics(c, rem, scn, d_extra=None, lanes=True, redo=True):
   w = [(fa / BAR_FA, sd / BAR_SD) for t, p, e, at in rows if t_ref < t and (not redo or t < t_redo) for cm, (fa, sd) in zip(p.cameras, at) if cm.trustedRangeM > 0]
   d["range_worst_ratio_after"] = round(max((max(x) for x in w), default=0.0), 3)
   d["mount_events_end"] = rows[-1][1].mountEvents
-  d["recal_s"] = recal_s(res)                                # by design above 0 after a counted event; reported for completeness
+  d["recal_s"] = recal_s(res, t_end=t_redo if redo else None)      # [4.5] the redo window that every removal run ends with is left out
+  # [4.5] a counted link-up without a moved event: `recalibrating` in every message from the link-up until `calibrated`, range 0, no mountChanged
+  if kind != "cable_in" and not ev:
+    seg = []
+    for t, out in res.steps:
+      if t > t_back + 0.05 and (not redo or t < t_redo):
+        seg.append((t, out["P0"]))
+        if out["P0"].status.name == "calibrated":
+          break
+    pre = [x for x in seg if x[1].status.name != "calibrated"]
+    d["lu_msgs"] = len(pre)
+    d["lu_not_recal"] = sum(1 for t, p in pre if p.status.name != "recalibrating")
+    d["lu_status_other"] = sorted({p.status.name for t, p in pre if p.status.name != "recalibrating"})
+    d["lu_range_max"] = max((max(cm.trustedRangeM for cm in p.cameras) for t, p in pre), default=0.0)
+    d["lu_mount_changed"] = sum(1 for t, p in pre if "mountChanged" in [r.name for r in p.reasons])
+    d["lu_reached_calibrated"] = int(len(pre) < len(seg))
   if redo:
     after = [(t, p) for t, p, e, at in rows if t > rd.get("t", 1e9)]
     d["redo_moved"] = len(cal.moved_log) - rd.get("moved_before", 0)
@@ -679,13 +758,14 @@ def run_knock(c):
   cal = make_cal()
   probe = Probe(cal)
   detect_t, applied_t, base_n, closed_t, big_seen = {}, {}, {}, {}, {}
-  pend, bscat, bpc = {}, {}, {}
+  pend, bscat, bpc, resid_k = {}, {}, {}, {}
   tks = [k[0] for k in c["knocks"]]
 
   def hook(t, outs):
     probe(t, outs)
     key = round(t * 4)
     pend[key] = float(cal.fusion.pending_tilt)
+    resid_k[key] = resid_deg(cal)                               # [4.5] "pending" includes a slew residual above 0
     est = cal.est
     bscat[key] = float(est.b_scatter_deg) if est is not None else 0.0
     bpc[key] = int(cal.fusion.bp.count)
@@ -725,16 +805,17 @@ def run_knock(c):
     t_det = detect_t.get(tk, tk + 5.0)
     win = [r for r in rows if tk <= r[0] <= min(tk + 240.0, t_end)]                        # the window of the range and yellow rules
     pend_s = lambda t: pend.get(round(t * 4), 0.0)
+    pend_f = lambda t: pend_s(t) > 0.0 or resid_k.get(round(t * 4), 0.0) > 1e-4         # [4.5] pending: a tilt seen and not applied yet, or a slew residual
     # rule (3): error / sigma <= 3 on every axis at every sample from 0.75 s after the knock (yellow or not)
     zf = lambda p, e: max(abs(float(e[i])) / max(float(p.rpyStd[i]) * DEG, 1e-9) for i in range(3))
     z_all = max((zf(p, e) for t, p, e, at in rows if tk + 0.75 <= t <= min(tk + 120.0, t_end)), default=0.0)
     # rule (4): range
-    clear = [(t, rng_of(p)) for t, p, e, at in win if pend_s(t) == 0.0 and not open_(p) and t >= tk + 0.5]
-    pend_win = [rng_of(p) for t, p, e, at in win if pend_s(t) > 0.0]
+    clear = [(t, rng_of(p)) for t, p, e, at in win if not pend_f(t) and not open_(p) and t >= tk + 0.5]
+    pend_win = [rng_of(p) for t, p, e, at in win if pend_f(t)]
     drop_clear = r_before - min((r for _, r in clear), default=r_before)                    # (c): outside yellow and pending
     ylw = []                                                                                # (b): yellow and not pending
     for t, p, e, at in win:
-      if pend_s(t) == 0.0 and open_(p) and t >= tk + 0.5:
+      if not pend_f(t) and open_(p) and t >= tk + 0.5:
         r2 = budget.trusted_range(sig_b, dict(roll=0.0, pitch=0.0, yaw=(abs(float(e[2])) + 0.5) * D))
         ylw.append((t, rng_of(p), min(r_before, r2) - 0.5))
     ylw_short = max((lo - r for _, r, lo in ylw), default=-99.0)                           # > 0: the range was below the allowed floor by this much
@@ -749,7 +830,7 @@ def run_knock(c):
           k4 = round(t * 4)
           nn = bpc[k4]
           s_ = max(bscat.get(k4, 0.0), 0.3)
-          bound = math.hypot(math.hypot(0.5, s_ / math.sqrt(nn)), pend_s(t) / D) + 0.005
+          bound = math.hypot(math.hypot(math.hypot(0.5, s_ / math.sqrt(nn)), pend_s(t) / D), resid_k.get(k4, 0.0)) + 0.005       # [4.5] and the slew residual
           pit.append(float(p.rpyStd[1]) * DEG - bound)
     out["knocks"].append(dict(tk=round(tk, 1), tilt=round(m_tilt, 3), yaw=round(abs(d[2]), 3), t_applied=None if t_app is None else round(t_app, 2),
                               range_before=round(r_before, 2), drop_clear=round(drop_clear, 2), n_clear=len(clear), range_min_pending=round(min(pend_win, default=r_before), 2),
@@ -804,8 +885,26 @@ RUNNERS = dict(clean=run_clean, imu=run_imu, removal=run_removal, m1=run_m1, gen
 
 def work(c):
   t0 = time.time()
+  drives = []
+  orig_drive = ps.drive
+
+  def drive_probe(scn, calibrators, step_hook=None, **kw):
+    hook = _ResidHook(calibrators, step_hook)
+    res = orig_drive(scn, calibrators, step_hook=hook, **kw)
+    drives.append((res, hook.resid))
+    return res
   try:
-    d = RUNNERS[c["set"]](c)
+    ps.drive = drive_probe
+    try:
+      d = RUNNERS[c["set"]](c)
+    finally:
+      ps.drive = orig_drive
+    if drives:                                                  # [4.5] the published rotation of EVERY run of EVERY set (the worst of its drives)
+      pr = [pub_rot(r, rs) for r, rs in drives]
+      d.update(max(pr, key=lambda x: x["pub_max_deg"]))
+      d["pub_viol"] = sum(x["pub_viol"] for x in pr)
+      d["resid_s"] = round(sum(x["resid_s"] for x in pr), 2)
+      d["resid_lower_s"] = round(sum(x["resid_lower_s"] for x in pr), 2)
     d["cpu_s"] = round(time.time() - t0, 1)
     d["error"] = ""
   except Exception as e:                                       # a failing run is a result, not a crash of the batch
