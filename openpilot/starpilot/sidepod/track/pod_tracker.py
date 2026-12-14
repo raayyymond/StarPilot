@@ -41,6 +41,7 @@ from .views import CamView, make_fov_fn, make_vis_fn
 from .zone import SideZone
 
 MAX_CAMERAS = 8                    # PT_MAX_CAMERAS of the native core: set_camera refuses a ninth camera
+RECT_GATE_M, RECT_GATE_REL = 4.0, 0.3     # publish-time gate P: the association pre-gate of record (RectTrackerConfig.pre_m / pre_rel), not tuned
 
 
 class CameraSlotsFull(ValueError):
@@ -383,8 +384,19 @@ class PodTracker:
     for o in tr.outputs():
       t_ = byid[o['id']]
       r = getattr(t_, 'rect', None)
+      gate, withheld = None, False
+      if r is not None:
+        # S1' (publish-time gate P, docs/POD_TRACKER_LATENCY_ONE_STATE.md 6.1): a rectangle farther than max(RECT_GATE_M, RECT_GATE_REL x range)
+        # from its own track's point state is not published and not read by the zone; the track is published from its point state (class-size
+        # footprint) and flagged `rect_withheld`.  Nothing in the tracker is touched.
+        pk = t_.kf.x
+        gate = (float(math.hypot(r.x[0] - pk[0], r.x[1] - pk[1])), max(RECT_GATE_M, RECT_GATE_REL * float(math.hypot(pk[0], pk[1]))))
+        withheld = gate[0] > gate[1]
+        if withheld:
+          tr.stats['rect_withheld'] += 1
+      pub = r is not None and not withheld
       rec = dict(id=o['id'], cls=o['cls'], x=o['x'], yaw=o['yaw'], state=o['state'], age=o['age'], p_exist=o['p_exist'],
-                 rect=None if r is None else r.x.copy(), rect_P=None if r is None else r.P[:3, :3].copy(),
+                 rect=r.x.copy() if pub else None, rect_P=r.P[:3, :3].copy() if pub else None, rect_withheld=withheld, gate=gate,
                  P2=np.asarray(o['P'])[:2, :2].copy(), long=bool(getattr(t_, 'long', False)))
       outs.append(rec)
       s, has = rect_state(rec)
@@ -398,7 +410,7 @@ class PodTracker:
         id=o['id'], cls=o['cls'], class_probs={c: v / tot for c, v in votes.items()}, state=o['state'], p_exist=o['p_exist'],
         x=float(s[0]), y=float(s[1]), heading=float(s[2]), length=float(s[3]), width=float(s[4]), speed=speed, cov=cov,
         point=o['x'], point_cov=o['P'], nearest=tuple(float(v) for v in rect_gap(s[:2], s[2], s[4], s[3])[1]), has_rect=has,
-        long=rec['long'], in_view=o['in_view'], occluded=o['occluded'],
+        long=rec['long'], rect_withheld=withheld, in_view=o['in_view'], occluded=o['occluded'],
         seen_by=tuple(c for c, b in t_.boxes.items() if b[0] >= t_start - 1e-6), age=o['age'], hits=o['hits'], miss=o['miss'],
         n_meas=o['n_meas'], yaw=o['yaw']))
     alive = [(t_.id, t_.state, round(t_.p, 3), float(t_.kf.x[0]), float(t_.kf.x[1]), t_.cls) for t_ in tr.tracks]

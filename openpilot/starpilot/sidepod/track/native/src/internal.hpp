@@ -84,6 +84,7 @@ constexpr double REF_CYCLE_S = 0.1;
 constexpr double CYCLE_REF_S = 0.1;   // docs/POD_TRACKER_TIMING.md E.3: the cycle of the product
 constexpr double GAP_RESET_S = 2.0;   // a step this long after the previous cycle restarts the tracker
 constexpr double MERGE_HOLD_S = 0.030;   // duplicate-track merge: agreement without a break for this long (research: 3 batches)
+constexpr double RECT_GATE_M = 4.0, RECT_GATE_REL = 0.3;   // publish-time gate P: a rectangle farther than max(4 m, 0.3 x range) from its track's point state is not published
 constexpr double BOX_W = 0.5;   // image-box velocity smoothing: weight of the new value at every hit of the same camera (constant, docs/POD_TRACKER_TIMING.md B)
 
 // ================================================================================================ kalman.py
@@ -299,7 +300,7 @@ enum Stat {
   S_line_init, S_matched_kd_lt1, S_matched_kd_1_3, S_matched_kd_3_9, S_matched_kd_ge9, S_rect_reinit_kd, S_long_by_votes,
   S_long_by_extent, S_rect_reinit, S_rect_reinit_lt15m, S_rect_reinit_15_30m, S_rect_reinit_ge30m, S_rect_update_lt15m,
   S_rect_update_15_30m, S_rect_update_ge30m, S_slaved, S_rect_init, S_dup_new_merged, S_pregate_reject, S_kp_reject,
-  S_kp_fallback, S_acc_reject, S_kp_cost_used, S_merged, S_rect_start_refused, S_gap_cycles, S_gap_restarts, S_rect_tie, S_COUNT
+  S_kp_fallback, S_acc_reject, S_kp_cost_used, S_merged, S_rect_start_refused, S_gap_cycles, S_gap_restarts, S_rect_tie, S_rect_withheld, S_COUNT
 };
 extern const char* const STAT_NAMES[S_COUNT];
 

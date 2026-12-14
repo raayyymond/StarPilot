@@ -204,4 +204,20 @@ PT_API void pt_lane_station_names(char names[6][4]) {
   for (int i = 0; i < 6; i++) std::snprintf(names[i], 4, "%s", n[i]);
 }
 
+#ifdef PODTRACK_TEST_API
+// test hook (not part of the device build): move the rectangle centre of track `id` by (dx, dy) between two steps, i.e. plant a rectangle that
+// runs away from its own track (what the publish-time gate P exists for).  Returns 1 when the track exists and owns a rectangle, else 0.
+PT_API int pt_test_plant_rect(pt_tracker* tr, int id, double dx, double dy) {
+  if (!tr) return 0;
+  pt::RectTracker& rt = tr->core.tracker;
+  for (int i = 0; i < rt.nt; i++)
+    if (rt.tracks[i].id == id && rt.tracks[i].has_rect) {
+      rt.tracks[i].rect.x[0] += dx;
+      rt.tracks[i].rect.x[1] += dy;
+      return 1;
+    }
+  return 0;
+}
+#endif
+
 }  // extern "C"

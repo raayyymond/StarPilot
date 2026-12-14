@@ -31,9 +31,10 @@ extern "C" {
 #define PT_API
 #endif
 
-#define PT_ABI_VERSION 3   /* 2: pt_set_camera / pt_remove_camera, trusted_range_m, calib_seq / reseat_retired;
+#define PT_ABI_VERSION 4   /* 2: pt_set_camera / pt_remove_camera, trusted_range_m, calib_seq / reseat_retired;
                               3: pt_camera_calib.group (camera group = pod, duplicate-merge examination), pt_config.rect_consistency
-                                 (rectangle start gate + either-state zone probability); docs/POD_TRACKER_TIMING.md D, G */
+                                 (rectangle start gate + either-state zone probability); docs/POD_TRACKER_TIMING.md D, G
+                              4: pt_track_out.rect_withheld / gate_d / gate_thr (publish-time gate P); docs/POD_TRACKER_LATENCY_ONE_STATE.md S1' */
 
 /* ---- capacities (bounded containers; the Python reference has no hard caps, these are generous) ------------------- */
 #define PT_MAX_CAMERAS 8        /* calibrated cameras in one tracker */
@@ -224,9 +225,12 @@ typedef struct {               /* = TrackOut (+ the research-format record used 
   int has_yaw;
   double yaw;
   double t_update;             /* always 0.0, as in the reference */
-  int has_rect_state;          /* the track owns a rectangle filter */
+  int has_rect_state;          /* the PUBLISHED track has a rectangle (the track owns a rectangle filter and gate P did not withhold it) */
   double rect[7];
   double rect_P[9];            /* 3x3 */
+  int rect_withheld;           /* publish-time gate P (docs/POD_TRACKER_LATENCY_ONE_STATE.md 6.1): the track owns a rectangle farther than
+                                  gate_thr from its point state; it is published from the point state (has_rect = 0, has_rect_state = 0) */
+  double gate_d, gate_thr;     /* the two numbers of that decision: distance rectangle centre - point state, max(4 m, 0.3 x range); 0 without a rectangle filter */
 } pt_track_out;
 
 typedef struct {               /* every alive track (also tentative): the reference's debug['alive'] */

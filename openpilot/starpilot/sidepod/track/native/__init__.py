@@ -125,7 +125,7 @@ class TrackOutC(C.Structure):
               ('p_exist', D), ('x', D), ('y', D), ('heading', D), ('length', D), ('width', D), ('speed', D), ('cov', D * 9), ('point', D * 4),
               ('point_cov', D * 16), ('nearest', D * 2), ('has_rect', I), ('is_long', I), ('in_view', I), ('occluded', I), ('n_seen_by', I),
               ('seen_by', I * MAX_CAMERAS), ('age', I), ('hits', I), ('miss', I), ('n_meas', I), ('has_yaw', I), ('yaw', D), ('t_update', D),
-              ('has_rect_state', I), ('rect', D * 7), ('rect_P', D * 9)]
+              ('has_rect_state', I), ('rect', D * 7), ('rect_P', D * 9), ('rect_withheld', I), ('gate_d', D), ('gate_thr', D)]
 
 
 class AliveOutC(C.Structure):
@@ -154,8 +154,8 @@ class OutputC(C.Structure):
               ('edges', BoundaryOutC * 2), ('zones', ZoneOutC * 2), ('health', HealthOutC)]
 
 
-ABI_VERSION = 3       # PT_ABI_VERSION of podtrack.h this binding was written against (2: pt_set_camera / pt_remove_camera, trusted_range_m;
-                      # 3: camera group, rect_consistency)
+ABI_VERSION = 4       # PT_ABI_VERSION of podtrack.h this binding was written against (2: pt_set_camera / pt_remove_camera, trusted_range_m;
+                      # 3: camera group, rect_consistency; 4: pt_track_out.rect_withheld / gate_d / gate_thr, rect_consistency removed)
 # pt_sizeof(which) order, all ten exported by the library.  A library that answers -1 (an older build) for any is rejected as stale;
 # tests/test_track_native_abi.py checks header-vs-binding for all ten at compile time.
 PT_ERR_ARG, PT_ERR_FULL = -1, -4
@@ -447,13 +447,14 @@ class NativePodTracker:
       rect_P = np.array(o.rect_P).reshape(3, 3) if o.has_rect_state else None
       P4 = np.array(o.point_cov).reshape(4, 4)
       outs.append(dict(id=o.id, cls=o.cls, x=np.array(o.point), yaw=float(o.yaw) if o.has_yaw else None, state=state, age=o.age,
-                       p_exist=o.p_exist, rect=rect, rect_P=rect_P, P2=P4[:2, :2].copy(), long=bool(o.is_long)))
+                       p_exist=o.p_exist, rect=rect, rect_P=rect_P, rect_withheld=bool(o.rect_withheld),
+                       gate=(o.gate_d, o.gate_thr) if (o.has_rect_state or o.rect_withheld) else None, P2=P4[:2, :2].copy(), long=bool(o.is_long)))
       tracks.append(TrackOut(
         id=o.id, cls=o.cls, class_probs={o.class_ids[k]: o.class_probs[k] for k in range(o.n_class_probs)}, state=state, p_exist=o.p_exist,
         x=o.x, y=o.y, heading=o.heading, length=o.length, width=o.width, speed=o.speed, cov=np.array(o.cov).reshape(3, 3), point=np.array(o.point),
         point_cov=P4, nearest=(o.nearest[0], o.nearest[1]), has_rect=bool(o.has_rect), long=bool(o.is_long), in_view=bool(o.in_view),
         occluded=bool(o.occluded), seen_by=tuple(cam_names[o.seen_by[k]] for k in range(o.n_seen_by)), age=o.age, hits=o.hits, miss=o.miss,
-        n_meas=o.n_meas, yaw=float(o.yaw) if o.has_yaw else None))
+        n_meas=o.n_meas, yaw=float(o.yaw) if o.has_yaw else None, rect_withheld=bool(o.rect_withheld)))
     alive = [(a.id, STATE_NAMES[a.state], a.p_exist, a.x, a.y, a.cls) for a in (O.alive[i] for i in range(O.n_alive))]
     ns = O.n_stations
     xs = np.array(O.stations[:ns])

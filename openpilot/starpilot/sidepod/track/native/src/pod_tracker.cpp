@@ -483,8 +483,18 @@ void Core::build_output(double t, double t_start_local, const pt_measurements* m
     rec.state = trk.state;
     rec.age = trk.age;
     rec.p_exist = round3(trk.p);
-    rec.has_rect = trk.has_rect;
+    // publish-time gate P (PodTracker._output): a rectangle farther than max(4 m, 0.3 x range) from its own track's point state is withheld
+    double gate_d = 0.0, gate_thr = 0.0;
+    bool withheld = false;
     if (trk.has_rect) {
+      gate_d = std::hypot(trk.rect.x[0] - trk.kf.x[0], trk.rect.x[1] - trk.kf.x[1]);
+      gate_thr = std::max(RECT_GATE_M, RECT_GATE_REL * std::hypot(trk.kf.x[0], trk.kf.x[1]));
+      withheld = gate_d > gate_thr;
+      if (withheld) tr.stat_add(S_rect_withheld);
+    }
+    const bool pub = trk.has_rect && !withheld;
+    rec.has_rect = pub;
+    if (pub) {
       for (int k = 0; k < 7; k++) rec.rect[k] = trk.rect.x[k];
       for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) rec.rect_P[i * 3 + j] = trk.rect.P[i][j];
     }
@@ -508,7 +518,10 @@ void Core::build_output(double t, double t_start_local, const pt_measurements* m
     to.state = trk.state;
     to.p_exist = rec.p_exist;
     to.x = s[0]; to.y = s[1]; to.heading = s[2]; to.length = s[3]; to.width = s[4];
-    to.has_rect_state = trk.has_rect;
+    to.has_rect_state = pub;
+    to.rect_withheld = withheld;
+    to.gate_d = gate_d;
+    to.gate_thr = gate_thr;
     if (has) {
       to.speed = trk.rect.x[6];
       for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) to.cov[i * 3 + j] = trk.rect.P[i][j];
@@ -536,7 +549,7 @@ void Core::build_output(double t, double t_start_local, const pt_measurements* m
     to.has_yaw = trk.has_yaw;
     to.yaw = trk.yaw;
     to.t_update = 0.0;
-    if (trk.has_rect) {
+    if (pub) {
       for (int k = 0; k < 7; k++) to.rect[k] = trk.rect.x[k];
       for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) to.rect_P[i * 3 + j] = trk.rect.P[i][j];
     }

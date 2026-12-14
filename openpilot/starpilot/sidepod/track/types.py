@@ -173,6 +173,8 @@ class TrackOut:
   miss: int
   n_meas: int
   yaw: float | None          # heading of the last single-frame measurement, or None
+  rect_withheld: bool = False   # publish-time gate P: the track owns a rectangle that lies too far from its point state to be published; has_rect is False,
+                                # x / y / heading / size / speed / cov are those of the point state (docs/POD_TRACKER_LATENCY_ONE_STATE.md 6.1)
 
 
 @dataclass

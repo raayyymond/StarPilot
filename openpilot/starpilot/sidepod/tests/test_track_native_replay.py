@@ -101,14 +101,17 @@ def _flat(x):
 def test_native_vs_python_live():
   F = TP.load_fixture()
   py = dict(TP.replay(F))
+  from openpilot.starpilot.sidepod.tests.test_track_pubgate import Margins
   worst, worst_p2, n_tracks = 0.0, 0.0, 0
+  margins = Margins()
   for ci, no in native_replay(F):
     po = py[ci]
     assert [o['id'] for o in po.debug['outs']] == [o['id'] for o in no.debug['outs']], ci
     for a, b in zip(po.debug['outs'], no.debug['outs'], strict=True):
-      for k in ('cls', 'state', 'age', 'long'):
+      for k in ('cls', 'state', 'age', 'long', 'rect_withheld'):
         assert a[k] == b[k], (ci, a['id'], k)
       assert (a['rect'] is None) == (b['rect'] is None)
+      margins.add((ci, a['id']), a, b)
       for k in ('p_exist', 'yaw', 'x', 'P2', 'rect', 'rect_P'):
         x, y = _flat(np.nan if a[k] is None else a[k]), _flat(np.nan if b[k] is None else b[k])
         assert np.array_equal(np.isnan(x), np.isnan(y))
@@ -133,6 +136,8 @@ def test_native_vs_python_live():
       if k != 'pregate_reject':      # diagnostic counter: see the report, numerically singular rectangle covariances (numpy LinAlgError vs LU)
         assert po.health.stats[k] == no.health.stats[k], (ci, k)
   print(f'native vs python live: {len(py)} cycles, {n_tracks} published tracks, max relative float deviation {worst:.3g} (published point covariance P2: {worst_p2:.3g})')
+  print(margins.text())
+  margins.check()          # S1' T-P4: the publish-time gate decides identically in both cores, with a margin 100 x the between-core difference
   assert worst < 1e-6 and worst_p2 < 5e-6
 
 

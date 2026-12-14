@@ -988,8 +988,9 @@ class PodTrackDaemon:
       o.nearestX, o.nearestY = float(t.nearest[0]), float(t.nearest[1])
       px, py = float(t.point[0]), float(t.point[1])
       inconsistent = math.hypot(float(t.x) - px, float(t.y) - py) > max(2.0, 0.15 * math.hypot(px, py))     # point and rectangle states disagree
+      withheld = bool(getattr(t, "rect_withheld", False))     # publish-time gate P: the track is published from its point state only
       o.flags = ((1 if t.state == "coasting" else 0) | (2 if t.cls == 4 else 0) | (4 if t.age <= 3 and t.state == "confirmed" else 0)
-                 | (8 if inconsistent else 0))
+                 | (8 if inconsistent or withheld else 0))
       mask = 0
       for name in t.seen_by:
         mask |= 1 << ((0 if name[0] == "l" else 1) * 2 + int(name[1]))
