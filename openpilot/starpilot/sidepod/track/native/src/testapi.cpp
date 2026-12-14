@@ -180,6 +180,30 @@ TAPI int pt_test_published_cov(const double* in, double* out) {
   return 0;
 }
 
+// K2 (RectTracker::tie): in(86): kf.x5 kf.P5x5 rect.x7 rect.P7x7 | out(87): ok kf.x5 kf.P5x5 rect.x7 rect.P7x7 (the state after the tie; unchanged when ok = 0)
+TAPI int pt_test_tie(const double* in, double* out) {
+  pt_config cfg;
+  pt_config_default(&cfg);
+  RectTracker rt;
+  rt.init(&cfg.params, &cfg.rect);
+  Track trk;
+  std::memset(static_cast<void*>(&trk), 0, sizeof trk);
+  for (int i = 0; i < 5; i++) trk.kf.x[i] = in[i];
+  for (int i = 0; i < 5; i++) for (int j = 0; j < 5; j++) trk.kf.P[i][j] = in[5 + i * 5 + j];
+  for (int i = 0; i < 7; i++) trk.rect.x[i] = in[30 + i];
+  for (int i = 0; i < 7; i++) for (int j = 0; j < 7; j++) trk.rect.P[i][j] = in[37 + i * 7 + j];
+  trk.has_rect = true;
+  trk.state = ST_COAST;
+  const double before = rt.stat_val[S_rect_tie];
+  rt.tie(trk);
+  out[0] = rt.stat_val[S_rect_tie] > before ? 1.0 : 0.0;
+  for (int i = 0; i < 5; i++) out[1 + i] = trk.kf.x[i];
+  for (int i = 0; i < 5; i++) for (int j = 0; j < 5; j++) out[6 + i * 5 + j] = trk.kf.P[i][j];
+  for (int i = 0; i < 7; i++) out[31 + i] = trk.rect.x[i];
+  for (int i = 0; i < 7; i++) for (int j = 0; j < 7; j++) out[38 + i * 7 + j] = trk.rect.P[i][j];
+  return 0;
+}
+
 // linear algebra call sites.  op 0 eigh(n=2|6): in n, A(n*n) -> out ev(n) V(n*n)   op 1 cholesky3: A9 -> ok L9
 // op 2 inv: n A -> ok X(n*n)    op 3 solve: n A(n*n) b(n) -> ok x(n)
 TAPI int pt_test_linalg(int op, int n, const double* A, const double* b, double* out) {

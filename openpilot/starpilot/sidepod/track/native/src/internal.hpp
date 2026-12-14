@@ -285,6 +285,7 @@ struct Track {
   BoxRec boxes[MAXC];
   bool has_rect;
   RectKF rect;
+  bool tied;     // K2: the two filters were tied at the first miss of this coast (cleared when the track is not coasting)
   bool is_long;
   int long_ext_n;
   int cls() const { return votes.argmax(); }
@@ -298,7 +299,7 @@ enum Stat {
   S_line_init, S_matched_kd_lt1, S_matched_kd_1_3, S_matched_kd_3_9, S_matched_kd_ge9, S_rect_reinit_kd, S_long_by_votes,
   S_long_by_extent, S_rect_reinit, S_rect_reinit_lt15m, S_rect_reinit_15_30m, S_rect_reinit_ge30m, S_rect_update_lt15m,
   S_rect_update_15_30m, S_rect_update_ge30m, S_slaved, S_rect_init, S_dup_new_merged, S_pregate_reject, S_kp_reject,
-  S_kp_fallback, S_acc_reject, S_kp_cost_used, S_merged, S_rect_start_refused, S_gap_cycles, S_gap_restarts, S_COUNT
+  S_kp_fallback, S_acc_reject, S_kp_cost_used, S_merged, S_rect_start_refused, S_gap_cycles, S_gap_restarts, S_rect_tie, S_COUNT
 };
 extern const char* const STAT_NAMES[S_COUNT];
 
@@ -371,7 +372,12 @@ struct RectTracker {
   void distinct_add(int a, int b);
   double v0(double psi) const;
   void new_rect(Track& trk, const double s6[6], const double P6[6][6], double v0_);
+  void tie(Track& trk);   // K2
 };
+
+// K2 (docs/POD_TRACKER_LATENCY_ONE_STATE.md 7): covariance-intersection fusion of the point filter (x, y, vx, vy; 4x4 block) with the rectangle
+// filter's view of itself; false (nothing written) when a matrix is singular or the result is not finite.  Port of rect_tracker.tie_fuse.
+bool tie_fuse(const KF& kf, const RectKF& r, double xc[4], double Pc[4][4]);
 
 double box_iou(const double a[4], const double b[4]);
 

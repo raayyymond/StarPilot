@@ -295,8 +295,84 @@ void RectTracker::init_track(Track& trk, int tid, const Meas& m) {
   for (int a = 0; a < 2; a++)
     for (int b = 0; b < 2; b++) trk.R_last[a][b] = m.Rv[a][b];
   trk.has_rect = false;
+  trk.tied = false;
   trk.is_long = false;
   trk.long_ext_n = 0;
+}
+
+// ---------------------------------------------------------------------------------------------- K2: the tie at the first miss
+// rect_tracker.rect_view / tie_fuse / RectTracker._tie.  Notation as there: a, A = the point filter, b, B = the rectangle's view of itself.
+bool tie_fuse(const KF& kf, const RectKF& r, double xc[4], double Pc[4][4]) {
+  const double c = std::cos(r.x[2]), s = std::sin(r.x[2]);
+  Mat<4, 4> A, B;
+  double a[4], b[4];
+  for (int i = 0; i < 4; i++) {
+    a[i] = kf.x[i];
+    for (int j = 0; j < 4; j++) A.a[i][j] = kf.P[i][j];
+  }
+  b[0] = r.x[0]; b[1] = r.x[1]; b[2] = r.x[6] * c; b[3] = r.x[6] * s;
+  B = zeros<4, 4>();
+  const double slack = 0.05 * 0.05;
+  B.a[0][0] = r.P[0][0] + slack; B.a[0][1] = r.P[0][1]; B.a[1][0] = r.P[1][0]; B.a[1][1] = r.P[1][1] + slack;
+  Mat<2, 2> Rm, D, M, Rt;
+  Rm.a[0][0] = c; Rm.a[0][1] = -s; Rm.a[1][0] = s; Rm.a[1][1] = c;
+  D = zeros<2, 2>();
+  D.a[0][0] = r.P[6][6] + 0.25;
+  D.a[1][1] = r.x[6] * r.x[6] * r.P[2][2] + 0.25;
+  Rt = tr(Rm);
+  M = mm(mm(Rm, D), Rt);
+  for (int i = 0; i < 2; i++)
+    for (int j = 0; j < 2; j++) B.a[2 + i][2 + j] = M.a[i][j];
+  const double ta = A.a[0][0] + A.a[1][1], tb = B.a[0][0] + B.a[1][1];
+  const double w = (ta + tb > 0) ? tb / (ta + tb) : 0.5;
+  Mat<4, 4> Ai, Bi, Wa, Wb, Pi, Pf;
+  if (!inv(A, Ai) || !inv(B, Bi)) return false;
+  Wa = Ai * w;
+  Wb = Bi * (1.0 - w);
+  Pi = Wa + Wb;
+  if (!inv(Pi, Pf)) return false;
+  double ya[4], yb[4], z[4], x[4];
+  mv(Wa, a, ya);
+  mv(Wb, b, yb);
+  for (int i = 0; i < 4; i++) z[i] = ya[i] + yb[i];
+  mv(Pf, z, x);
+  for (int i = 0; i < 4; i++) {
+    if (!std::isfinite(x[i])) return false;
+    xc[i] = x[i];
+    for (int j = 0; j < 4; j++) {
+      if (!std::isfinite(Pf.a[i][j])) return false;
+      Pc[i][j] = Pf.a[i][j];
+    }
+  }
+  return true;
+}
+
+void RectTracker::tie(Track& trk) {
+  double xc[4], Pc[4][4];
+  if (!tie_fuse(trk.kf, trk.rect, xc, Pc)) return;
+  RectKF& r = trk.rect;
+  KF& kf = trk.kf;
+  const double u[2] = {std::cos(r.x[2]), std::sin(r.x[2])};
+  const double v = u[0] * xc[2] + u[1] * xc[3];
+  r.x[0] = xc[0]; r.x[1] = xc[1]; r.x[6] = v;
+  for (int k : {0, 1, 6})
+    for (int j = 0; j < 7; j++) { r.P[k][j] = 0.0; r.P[j][k] = 0.0; }
+  for (int i = 0; i < 2; i++)
+    for (int j = 0; j < 2; j++) r.P[i][j] = Pc[i][j];
+  double q = 0.0;      // u^T Pc[2:, 2:] u
+  for (int i = 0; i < 2; i++) {
+    double t1 = 0.0;
+    for (int j = 0; j < 2; j++) t1 += u[j] * Pc[2 + j][2 + i];
+    q += t1 * u[i];
+  }
+  r.P[6][6] = std::max(q, 1e-4);
+  kf.x[0] = xc[0]; kf.x[1] = xc[1];
+  kf.x[2] = v * u[0]; kf.x[3] = v * u[1];
+  for (int k = 0; k < 4; k++)
+    for (int j = 0; j < 5; j++) { kf.P[k][j] = 0.0; kf.P[j][k] = 0.0; }
+  for (int i = 0; i < 4; i++)
+    for (int j = 0; j < 4; j++) kf.P[i][j] = Pc[i][j];
+  stat_add(S_rect_tie);
 }
 
 // ---------------------------------------------------------------------------------------------- merging
@@ -447,6 +523,16 @@ void RectTracker::end_frame(double dt_frame, double t_frame_start) {
     if (fa && fb) distinct[w++] = distinct[k];
   }
   distinct.resize(w);
+  // K2: a coasting track with a rectangle that has not been tied yet is tied now (RectTracker.end_frame)
+  for (int i = 0; i < nt; i++) {
+    Track& trk = tracks[i];
+    if (trk.state != ST_COAST) {
+      trk.tied = false;
+    } else if (!trk.tied && trk.has_rect) {
+      tie(trk);
+      trk.tied = true;
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------------------------- published covariance

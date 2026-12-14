@@ -51,6 +51,39 @@ class RectTrackerConfig:
   rect: RectKFConfig = field(default_factory=RectKFConfig)
 
 
+def rect_view(r):
+  """the rectangle filter `r` as a point-filter-like estimate: (a (4,), A (4,4)) = (x, y, v cos psi, v sin psi) and its covariance.  The position block
+  gets the 0.05 m model slack of the 'slave' option, the velocity block is the speed variance along the heading plus 0.25, and the heading variance
+  times v^2 across it plus 0.25 (the same view the research code writes into the point filter when the rectangle is slaved)."""
+  c, s = math.cos(r.x[2]), math.sin(r.x[2])
+  a = np.array([r.x[0], r.x[1], r.x[6] * c, r.x[6] * s])
+  A = np.zeros((4, 4))
+  A[:2, :2] = r.P[:2, :2] + 0.05 ** 2 * np.eye(2)
+  Rm = np.array([[c, -s], [s, c]])
+  A[2:, 2:] = Rm @ np.diag([r.P[6, 6] + 0.25, r.x[6] ** 2 * r.P[2, 2] + 0.25]) @ Rm.T
+  return a, A
+
+
+def tie_fuse(pt_x, pt_P, r):
+  """K2 (docs/POD_TRACKER_LATENCY_ONE_STATE.md 7): covariance-intersection fusion of the point filter's (x, y, vx, vy) with its 4x4 covariance and the
+  rectangle's view of itself (`rect_view`).  Weight of the point view w = tr(B_pos) / (tr(A_pos) + tr(B_pos)) (A: point, B: rectangle; the more certain
+  position gets the larger weight; 0.5 when both traces vanish); P = (w A^-1 + (1 - w) B^-1)^-1, x = P (w A^-1 a + (1 - w) B^-1 b).
+  -> (x (4,), P (4,4)) or None when a matrix is singular or the result is not finite (nothing is changed then)."""
+  a, A = np.asarray(pt_x, float)[:4].copy(), np.asarray(pt_P, float)[:4, :4].copy()
+  b, B = rect_view(r)
+  ta, tb = A[0, 0] + A[1, 1], B[0, 0] + B[1, 1]
+  w = tb / (ta + tb) if ta + tb > 0 else 0.5
+  try:
+    Ai, Bi = np.linalg.inv(A), np.linalg.inv(B)
+    Pc = np.linalg.inv(w * Ai + (1.0 - w) * Bi)
+  except np.linalg.LinAlgError:
+    return None
+  xc = Pc @ (w * Ai @ a + (1.0 - w) * Bi @ b)
+  if not (np.all(np.isfinite(xc)) and np.all(np.isfinite(Pc))):
+    return None
+  return xc, Pc
+
+
 class RectTracker(Tracker):
   """track/tracker.py + a RectKF per vehicle track fed by the detection the tracker associated."""
   geom = None
@@ -76,6 +109,44 @@ class RectTracker(Tracker):
     C = self.cfg
     zv = np.asarray(m['zv'], float)
     return float(np.hypot(*(np.asarray(f['s'][:2], float) - zv))) <= max(C.pre_m, C.pre_rel * float(np.hypot(*zv)))
+
+  def end_frame(self, dt_frame, t_frame_start):
+    super().end_frame(dt_frame, t_frame_start)
+    for tr in self.tracks:
+      if tr.state != COASTING:
+        tr.tied = False
+      elif not getattr(tr, 'tied', False):
+        r = getattr(tr, 'rect', None)
+        if r is not None:
+          self._tie(tr, r)
+          tr.tied = True
+
+  def _tie(self, tr, r):
+    """K2: at the first cycle in which a track with a rectangle is not detected, position and velocity of BOTH filters are set to their fused value
+    (`tie_fuse`) and they coast as one; the next detection updates each in its own way.  The rectangle gets (x, y) and the speed s = u . v_fused
+    along its heading u, with the fused position block and the speed variance u^T P_vv u (floor 1e-4); the point filter gets (x, y) and the velocity
+    s u (NOT v_fused: the rectangle can only move along its heading, the component across it would pull the two apart again), with the fused 4x4
+    block.  Covariances between (x, y, speed) and the heading / size / height of the rectangle, and between the point's (x, y, vx, vy) and its plane
+    bias term, are set to zero.  Heading, size and height of the rectangle and the bias of the point are not touched."""
+    kf = tr.kf
+    f = tie_fuse(kf.x, kf.P, r)
+    if f is None:
+      return
+    xc, Pc = f
+    u = np.array([math.cos(r.x[2]), math.sin(r.x[2])])
+    v = float(u @ xc[2:4])
+    r.x[0], r.x[1], r.x[6] = xc[0], xc[1], v
+    for i in (0, 1, 6):
+      r.P[i, :] = 0.0
+      r.P[:, i] = 0.0
+    r.P[:2, :2] = Pc[:2, :2]
+    r.P[6, 6] = max(float(u @ Pc[2:, 2:] @ u), 1e-4)
+    kf.x[:2] = xc[:2]
+    kf.x[2:4] = v * u
+    kf.P[:4, :] = 0.0
+    kf.P[:, :4] = 0.0
+    kf.P[:4, :4] = Pc
+    self.stats['rect_tie'] += 1
 
   def _merge(self, cam=None):
     n = len(self.tracks)
