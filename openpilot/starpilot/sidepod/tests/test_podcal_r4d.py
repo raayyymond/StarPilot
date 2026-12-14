@@ -391,3 +391,67 @@ def test_TB8_an_A1_step_with_a_roll_part_of_2_deg_is_a_roll_sigma_not_a_bias(bg_
   assert est.b_active and est.g_active and est.sources_disagree
   assert np.allclose(est.bias, 0.0)
   assert [c.trustedRangeM for c in p.cameras] == [7.5, 7.5]                # red: 5.5 m
+
+
+# ================================================================== revision 4.4, package R4e E3: 6.4 (a) is held once the pod is calibrated
+def _bad_a2(cal, deg=40.0, n=5):
+  """n closed A2 blocks whose heading in V lies `deg` from A1's (sigma 20 deg: weak blocks of a stop-and-go road)"""
+  cal.a2_recent.clear()
+  for _ in range(n):
+    cal.a2_recent.append(cal.r_vw.T @ rot.from_euler(0.0, 0.0, cal.psi_a1 + deg * D))
+
+
+def _heading_events(p):
+  from openpilot.starpilot.sidepod.podcal.msg import Req
+  r = next(x for x in p.requirements if x.kind == Req.headingEvents)
+  return r.have, r.need
+
+
+def test_TA5_five_weak_A2_blocks_after_calibrated_do_not_bring_calibrating_back(bg_state):
+  cal, t = _bg_copy(bg_state)
+  assert cal.step(t + 0.25).status == Status.calibrated
+  _bad_a2(cal)
+  p = cal.step(t + 0.5)
+  assert p.status == Status.calibrated and _heading_events(p) == (1, 1)                  # red: calibrating, 0 / 1
+  assert [c.trustedRangeM for c in p.cameras] == [8.0, 8.0]                              # red: 0
+  assert cal.a_held
+
+
+def test_TA6_the_same_blocks_before_the_first_calibrated_are_not_confirmed(bg_state):
+  cal, t = _bg_copy(bg_state)
+  cal.a_held = False                                       # a pod that has not been calibrated yet holds nothing
+  _bad_a2(cal)
+  p = cal.step(t + 0.25)
+  assert p.status != Status.calibrated and _heading_events(p) == (0, 1) and not cal.a_held
+
+
+def test_TA7_after_a_counted_link_up_the_hold_is_gone_and_a_is_judged_afresh(bg_state):
+  cal, t = _bg_copy(bg_state)
+  cal.step(t + 0.25)
+  assert cal.a_held
+  cal.down_t, cal.down_standstill = t - 10.0, True         # an outage with the car standing: the link-up counts
+  cal.connect(t + 1.0)
+  assert not cal.a_held and not cal.a2_recent
+  cal.psi_a1 = 0.0                                         # (a1 heading learned afresh; A2 blocks 40 deg away)
+  cal.a2_recent.clear()
+  cal.a2_recent.append(cal.r_vw.T @ rot.from_euler(0.0, 0.0, 40.0 * D))
+  assert _heading_events(cal.step(t + 1.5))[0] == 0
+
+
+def test_TA7b_a_redo_and_a_side_flip_clear_the_hold_too(bg_state):
+  cal, t = _bg_copy(bg_state)
+  cal.step(t + 0.25)
+  assert cal.a_held
+  cal.redo("g1")
+  assert not cal.a_held
+  cal2, t = _bg_copy(bg_state)
+  cal2.step(t + 0.25)
+  cal2._flip(0.0)
+  assert not cal2.a_held
+
+
+def test_TA8_clean_111_for_600_s_never_leaves_calibrated():
+  """a guard (not red after E0, where the body-rate spikes that fed it are gone): the stop-and-go run whose weak blocks took the status back at 481 s"""
+  from openpilot.starpilot.sidepod.tests.podcal_mc import mc
+  r = mc.run_clean(next(c for c in mc.cases("clean") if c["id"] == "clean-111"))
+  assert r["t_cal"] is not None and r["recal_s"] == 0.0 and r["range_back_to_zero"] == 0 and r["status_end"] == "calibrated", r

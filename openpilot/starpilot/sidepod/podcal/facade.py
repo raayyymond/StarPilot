@@ -119,6 +119,7 @@ class PodCalibrator:
     self.a2_recent = deque(maxlen=5)                # [4.2] rotations of the last 5 CLOSED A2 blocks (6.4 a is judged on their medoid)
     self.vision_block_bad = False                   # [4.2] the latest block that counts for (b) lies more than 12 deg from the expected direction
     self.a_agree = False
+    self.a_held = False                             # [4.4 E3] 6.4 (a) is held once the pod is `calibrated`: set in the step that reads `calibrated`, cleared with a2_recent
     self.pair_deltas = deque(maxlen=50)             # (delta_az, delta_el) of the pair blocks: the lane model's range bias, in the stats
     self.bands = {r: mount.BandState() for r in self.acc}
     self.steer = {r: mount.WindowSteer() for r in self.acc}
@@ -204,6 +205,7 @@ class PodCalibrator:
     for a in self.coarse.values():
       a.reset()
     self.a2_recent.clear()
+    self.a_held = False
     self.vision_block_bad = False
     for s_ in self.steer.values():
       s_.reset()
@@ -976,6 +978,7 @@ class PodCalibrator:
       invalid.add(Reason.roleMismatch)
     # [4.2] 6.4 (a) is judged on the MEDOID of the last 5 closed A2 blocks (the ring's first block is accepted unseen and defines its centre)
     a_agree = self.psi_a1 is not None and len(self.a2_recent) >= 1 and abs(wrap(self.psi_a1 - self._a2_medoid())) <= HEADING_AGREE_DEG * D
+    a_agree = a_agree or self.a_held                      # [4.4 E3] (a) is a gross check of the gyro chain against the accelerometer chain: judged until `calibrated`, then held
     self.a_agree = a_agree
     self.side_confirmed = sd.confirmation(detected, a_agree, self.check.passed, self.lever.passed, self.fresh_blocks, self.lines_seen_since_link,
                                           est.vision_disagrees or self.vision_block_bad, contradicted, bad) and not invalid
@@ -1060,6 +1063,7 @@ class PodCalibrator:
       status = Status.uncalibrated
     elif self.side_confirmed and core_ok and est.source == "a1":
       status = Status.calibrated
+      self.a_held = True
       self.recal = self.mount_changed = False
       self.redo_pending = False
     elif self.recal:
