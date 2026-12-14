@@ -156,11 +156,11 @@ def test_proc_process_config_has_no_pod_process():
     if isinstance(node, ast.Call) and getattr(node.func, "id", "") in ("PythonProcess", "NativeProcess"):
       dump = ast.dump(node)
       assert "sidepod" not in dump.lower() and "pod_log_root" not in dump, f"pod process in process_config.py: line {node.lineno}"
-  assert "podlogd" not in text and "podlinkd" not in text and "podtrackd" not in text
+  assert "podlogd" not in text and "podlinkd" not in text and "podtrackd" not in text and "podcalibd" not in text
 
 
 ENTRY_POINTS = ("starpilot/sidepod/podlog/podlogd.py", "starpilot/sidepod/supervisor.py", "starpilot/sidepod/podinspect/cli.py",
-                "starpilot/sidepod/entry_podtrackd.py")
+                "starpilot/sidepod/entry_podtrackd.py", "starpilot/sidepod/entry_podcalibd.py")
 
 
 @pytest.mark.parametrize("entry", ENTRY_POINTS)

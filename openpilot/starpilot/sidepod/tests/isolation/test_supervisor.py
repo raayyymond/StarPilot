@@ -118,7 +118,8 @@ def test_a_killed_manager_leaves_no_pod_process_within_two_seconds(sandbox):
   t0 = time.monotonic()
   timeline = []
   while time.monotonic() - t0 < 10 and pod_pids():
-    timeline.append((round(time.monotonic() - t0, 1), sorted(c.split()[-1] for c in pod_pids().values())))
+    # a dying process (zombie, mid-exit) has an EMPTY cmdline: it is listed as such, not an IndexError of this timeline
+    timeline.append((round(time.monotonic() - t0, 1), sorted((c.split() or ["<exiting>"])[-1] for c in pod_pids().values())))
     time.sleep(0.25)
   print("TIMELINE", timeline)
   assert not pod_pids(), timeline
@@ -126,7 +127,8 @@ def test_a_killed_manager_leaves_no_pod_process_within_two_seconds(sandbox):
 
 
 @pytest.mark.parametrize("module", ["openpilot.starpilot.sidepod.supervisor", "openpilot.starpilot.sidepod.podlog.podlogd",
-                                    "openpilot.starpilot.sidepod.entry_podtrackd", "openpilot.starpilot.sidepod.podinspect"])
+                                    "openpilot.starpilot.sidepod.entry_podtrackd", "openpilot.starpilot.sidepod.entry_podcalibd",
+                                    "openpilot.starpilot.sidepod.podinspect"])
 def test_every_entry_point_refuses_to_start_without_the_marker(module):
   env = {k: v for k, v in os.environ.items() if k != pod_isolation.POD_ENV}
   r = subprocess.run([sys.executable, "-m", module], env=env, cwd=BASEDIR, capture_output=True, text=True, timeout=60)

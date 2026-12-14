@@ -387,39 +387,43 @@ class Fusion:
         roll = math.hypot(FLOOR["roll_fused"], scatter)                          # 1.0 deg floor once G is in
       est.g_active = True
     rss = [roll, pitch, yaw]                                 # [4.3 D2] the same sigmas without the measured steps below (2.2 rule (2): steps add straight)
-    bias = np.zeros(3)
+    bias = np.zeros(3)                                       # [4.4 E2] a YAW entry only: the roll and pitch parts of a step are sigmas (root-summed) below
+    step_rss = [0.0, 0.0, 0.0]                               # [4.4 E2] ring steps on the tilt axes (deg): root-summed into the range's sigmas, not part of the ceiling
     # ---- ring disagreement of the sources used here, and the applied-tilt inflation
     # DPR4B: the step of a disagreeing ring inflates each axis by ITS part of the step (design 7.3: "the axes that source observes"), not
     # every axis by the whole angle: a knock's yaw step must not inflate pitch, which dominates the fore-aft budget
     if a1_ok and self.a1.disagree > 0:
       sv = np.abs(r_vw @ self.a1_step_w) / D                # roll, pitch, yaw parts in V, deg
       roll = math.hypot(roll, sv[0])
-      bias[0] += sv[0]
+      step_rss[0] = math.hypot(step_rss[0], sv[0])          # [4.4 E2] a ring step on a tilt axis is not a mount step (A3 applies those): a sigma
       est.sources_disagree = True
       if not est.b_pitch:
         pitch = math.hypot(pitch, sv[1])
-        bias[1] += sv[1]
+        step_rss[1] = math.hypot(step_rss[1], sv[1])
       if not est.b_active:
         yaw = math.hypot(yaw, sv[2])
-        bias[2] += sv[2]
-    if (est.b_active or est.b_pitch) and self.bp.disagree > 0:
+        bias[2] += sv[2]                                    # the yaw step of the source that serves the yaw: straight (2.2 rule (2))
+    if est.b_active and self.bp.disagree > 0:               # [4.4 E2] the ring of B counts only while B serves the yaw (was: or while B serves the pitch)
       st_az, st_el = self.bp_step / D
       pitch = math.hypot(pitch, st_el)
-      bias[1] += st_el
-      if est.b_active:
-        yaw = math.hypot(yaw, st_az)
-        bias[2] += st_az
+      step_rss[1] = math.hypot(step_rss[1], st_el)
+      yaw = math.hypot(yaw, st_az)
+      bias[2] += st_az
       est.sources_disagree = True
     if src == "prelim" and self.a2.disagree > 0:
       yaw = math.hypot(yaw, self.a2.disagree / D)
       bias[2] += self.a2.disagree / D
       est.sources_disagree = True
     kn = self.kn["b"] if est.b_active else self.kn["a1"]    # the source that drives the yaw
+    rss_kn = list(rss)
     if kn > 0:
       yaw = math.hypot(yaw, kn / D)                          # an allowance for what was NOT measured: root-summed (2.2 rule (3))
-      rss[2] = math.hypot(rss[2], kn / D)
+      rss_kn[2] = math.hypot(rss[2], kn / D)
     settled = np.array([roll, pitch, yaw])                  # without the transient of a tilt that is seen but not applied yet
-    settled_rss, bias_settled = np.array(rss), bias.copy()
+    # [4.4 E2] the ceiling is judged on the sigmas with the knock allowance and WITHOUT ring steps and the pending tilt; the published range root-sums the tilt-axis
+    # steps, and a measured yaw step REPLACES the knock allowance (the same turn is not counted twice); `est.sigma` keeps both
+    settled_rss, bias_settled = np.array(rss_kn), np.zeros(3)
+    rss = [math.hypot(rss[0], step_rss[0]), math.hypot(rss[1], step_rss[1]), rss[2] if bias[2] > 0 else rss_kn[2]]
     if self.pending_tilt > 0:
       pt = self.pending_tilt / D
       roll, pitch, yaw = math.hypot(roll, pt), math.hypot(pitch, pt), math.hypot(yaw, pt)   # a knock that tilts usually also turns

@@ -98,7 +98,7 @@ def summarize(w: World, res: Result):
         elif which == "procLog":
           res.proc_names |= {p.name for p in e.procLog.procs}
           res.proc_leaks += [f"pid={p.pid} ppid={p.ppid} state={chr(p.state)} name={p.name} cmd={list(p.cmdline)[:3]}" for p in e.procLog.procs
-                             if re.search(r"podlogd|podtrackd|podlinkd|supervisor", p.name + " ".join(p.cmdline))]
+                             if re.search(r"podlogd|podtrackd|podcalibd|podlinkd|supervisor", p.name + " ".join(p.cmdline))]
         elif which in ("logMessage", "errorLogMessage") and name == "rlog.zst":
           res.log_texts.append((which, str(getattr(e, which))))
   res.crash_names = sorted(p.name for p in (stock / "crash").glob("*")) if (stock / "crash").exists() else []
@@ -376,7 +376,7 @@ def canary_lines(res: Result) -> int:
 # ---------------------------------------------------------------------------------------------------------------------- C-NOPOD
 def test_c_nopod(w_nopod):
   assert not w_nopod.pod_root_files, "no pod: nothing under the pod root"
-  left = [p for p in w_nopod.processes_after if re.search(r"sidepod\.supervisor|podlinkd|podlogd|podtrackd", p)]
+  left = [p for p in w_nopod.processes_after if re.search(r"sidepod\.supervisor|podlinkd|podlogd|podtrackd|podcalibd", p)]
   assert not left, left
   journal_in = w_nopod.journal
   boot = "".join(w_nopod.boot_texts)

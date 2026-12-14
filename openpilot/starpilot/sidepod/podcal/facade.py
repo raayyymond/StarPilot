@@ -41,7 +41,6 @@ HANDLING_MAX_SPEED = 2.0             # m/s: M3 runs while the car moves at walki
 S1_OPEN_DEG, S1_QUIET_DPS, S1_QUIET_S, S1_HOLD_S, S1_AFTER_M3_S = 1.0, 0.3, 1.0, 2.5, 10.0   # S1 (design 7.3): never an event, nothing on screen
 S1_REST_SPEED, S1_REST_S, S1_COMMA_DPS, S1_WINDOW_S = 0.3, 1.0, 1.0, 2.0
 COARSE_MIN_SPEED, COARSE_CURV, COARSE_CHI_DEG, COARSE_SUBS, VISION_AGREE_DEG = 2.0, 0.005, 5.0, 5, 12.0   # the coarse lane block of 6.4 (b)
-SIDE_BIN_YAW_DPS = 10.0              # [4.3 D8] while the side is undecided, 0.5 s bins turning faster than this stay out of the decision block (6.2)
 PEER_SAME_DEG = 0.3                  # both pods show the same tilt change: the comma moved
 HEADING_AGREE_DEG = 20.0             # A1 against A2 for sideConfirmed
 COMMA_LANE_MAX_AGE_S = 0.5
@@ -119,6 +118,7 @@ class PodCalibrator:
     self.a2_recent = deque(maxlen=5)                # [4.2] rotations of the last 5 CLOSED A2 blocks (6.4 a is judged on their medoid)
     self.vision_block_bad = False                   # [4.2] the latest block that counts for (b) lies more than 12 deg from the expected direction
     self.a_agree = False
+    self.a_held = False                             # [4.4 E3] 6.4 (a) is held once the pod is `calibrated`: set in the step that reads `calibrated`, cleared with a2_recent
     self.pair_deltas = deque(maxlen=50)             # (delta_az, delta_el) of the pair blocks: the lane model's range bias, in the stats
     self.bands = {r: mount.BandState() for r in self.acc}
     self.steer = {r: mount.WindowSteer() for r in self.acc}
@@ -204,6 +204,7 @@ class PodCalibrator:
     for a in self.coarse.values():
       a.reset()
     self.a2_recent.clear()
+    self.a_held = False
     self.vision_block_bad = False
     for s_ in self.steer.values():
       s_.reset()
@@ -572,8 +573,7 @@ class PodCalibrator:
           self.dec_centre = None
           if len(self.rest) >= 3 and t - self.rest_t < 2.0:
             self.dec_centre = (np.mean([r[0] for r in self.rest], 0), np.mean([r[1] for r in self.rest], 0))
-        if abs(float((self.r_vw @ hb.w_w)[2])) <= SIDE_BIN_YAW_DPS * D:        # [4.3 D8] a bin taken in a sharp turn spoils the fit's sigma (6.2)
-          self.dec_block.add(hb)
+        self.dec_block.add(hb)                               # [4.4 E4] no gate on the yaw rate (6.2)
       fd = self.dec_block.fit(self.r_vw, lever, self.gravity.vectors(), centre=self.dec_centre)
       if fd is not None:
         self.last_fit = fd
@@ -976,6 +976,7 @@ class PodCalibrator:
       invalid.add(Reason.roleMismatch)
     # [4.2] 6.4 (a) is judged on the MEDOID of the last 5 closed A2 blocks (the ring's first block is accepted unseen and defines its centre)
     a_agree = self.psi_a1 is not None and len(self.a2_recent) >= 1 and abs(wrap(self.psi_a1 - self._a2_medoid())) <= HEADING_AGREE_DEG * D
+    a_agree = a_agree or self.a_held                      # [4.4 E3] (a) is a gross check of the gyro chain against the accelerometer chain: judged until `calibrated`, then held
     self.a_agree = a_agree
     self.side_confirmed = sd.confirmation(detected, a_agree, self.check.passed, self.lever.passed, self.fresh_blocks, self.lines_seen_since_link,
                                           est.vision_disagrees or self.vision_block_bad, contradicted, bad) and not invalid
@@ -1060,6 +1061,7 @@ class PodCalibrator:
       status = Status.uncalibrated
     elif self.side_confirmed and core_ok and est.source == "a1":
       status = Status.calibrated
+      self.a_held = True
       self.recal = self.mount_changed = False
       self.redo_pending = False
     elif self.recal:

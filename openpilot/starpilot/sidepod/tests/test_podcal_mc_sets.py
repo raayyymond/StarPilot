@@ -40,3 +40,69 @@ def test_the_side_set_splits_straight_and_turning_pull_aways():
   T2 = report.Table()
   report.side(none_turning, T2, [])
   assert [r for r in T2.rows if "turning" in r[0]][0][3] == "FAILED (no case)"
+
+
+# ---- revision 4.4, package R4e E1: harness corrections
+def _clean_rows():
+  import json
+  import os
+  with open(os.path.join(os.path.dirname(report.__file__), "results", "clean.jsonl")) as f:           # stored rows (any harness version): the shapes the rules read
+    return [json.loads(x) for x in f if x.strip()]
+
+
+def test_the_people_runs_last_640_s():
+  assert {c["dur"] for c in mc.cases("people")} == {640}
+
+
+def test_the_nodm_runs_are_judged_only_in_pairs_and_their_absolute_rows_have_no_verdict():
+  T = report.Table()
+  report.clean(_clean_rows(), T, [])
+  nodm_rows = [r for r in T.rows if "(nodm)" in r[0] and ("time to calibrated" in r[0] or "3 pair blocks" in r[0])]
+  assert len(nodm_rows) == 4 and all(r[3] == "n/a" for r in nodm_rows)
+  pair = [r for r in T.rows if "against its twin" in r[0]][0]
+  assert pair[3] == "PASS" and "20 cases" in pair[2]                          # the twin is read from the case list when the row has no 
+
+
+def test_clean_yellow_is_at_most_60_s_in_at_most_5_runs():
+  def judge(secs):
+    rows = [dict(r, disagree_s=0.0) for r in _clean_rows()]
+    for i, x in enumerate(secs):
+      rows[i]["disagree_s"] = x
+    T = report.Table()
+    report.clean(rows, T, [])
+    return [r for r in T.rows if "yellow" in r[0]][0][3]
+  assert judge([12.0] * 5) == "PASS" and judge([12.0] * 6) == "FAIL" and judge([61.0]) == "FAIL" and judge([60.0]) == "PASS"
+
+
+def _knock_rows(drops, ylw=0.0):
+  rows = []
+  for i in range(20):
+    ks = [dict(tk=100.0 + 200 * j, tilt=1.0, yaw=1.0, t_applied=2.5, range_before=8.0, drop_clear=drops[2 * i + j], n_clear=100, range_min_pending=6.0, ylw_short_m=-99.0,
+               n_ylw_nopend=0, z_all=1.5, t_detected=0.5, pairs_before=5, pitch_excess=-0.005, n_pitch=50, t_closed=30.0, dis_s=ylw, dis_moving_s=ylw, dis_standing_s=0.0,
+               dis_last=None) for j in range(2)]
+    rows.append(dict(id=f"knock-{i:03d}", set="knock", profile="town", moved=0, knocks=ks, status_bad_samples=0, range_zero_samples=0))
+  return rows
+
+
+def test_the_knock_range_rule_is_36_of_40_within_0_5_m_and_never_1_5_m_below():
+  def row(drops, item):
+    T = report.Table()
+    report.knock(_knock_rows(drops), T, [])
+    return [r for r in T.rows if item in r[0]][0][3]
+  ok = [0.0] * 40
+  assert row(ok, "in at least 36 of 40") == "PASS"
+  assert row([0.7] * 4 + [0.0] * 36, "in at least 36 of 40") == "PASS"
+  assert row([0.7] * 5 + [0.0] * 35, "in at least 36 of 40") == "FAIL"
+  assert row([1.6] + [0.0] * 39, "never more than 1.5 m") == "FAIL" and row([1.5] + [0.0] * 39, "never more than 1.5 m") == "PASS"
+
+
+def test_the_knock_yellow_bars_are_240_s_summed_and_120_s_after_any_one():
+  def row(ylw, item):
+    T = report.Table()
+    rows = _knock_rows([0.0] * 40)
+    for r in rows[:len(ylw)]:
+      r["knocks"][0]["dis_s"] = ylw[rows.index(r)]
+    report.knock(rows, T, [])
+    return [r for r in T.rows if item in r[0]][0][3]
+  assert row([100.0, 100.0, 40.0], "summed over the 40 knocks") == "PASS" and row([100.0, 100.0, 41.0], "summed over the 40 knocks") == "FAIL"
+  assert row([120.0], "after any one knock") == "PASS" and row([120.5], "after any one knock") == "FAIL"

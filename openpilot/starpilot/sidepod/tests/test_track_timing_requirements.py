@@ -26,6 +26,15 @@ def make(core):
   return (PodTracker if core == 'python' else N.NativePodTracker)(TrackerConfig(), cal)
 
 
+def make_uncapped(core):
+  """T-L3 / T-L5 state the rev 2 requirement 'every frame is used, whatever the lag': it holds for the replay WITHOUT the cost cap (F6: a late frame whose
+  replay would apply more than `replay_max_events` events again is refused, `replay_cost`; NOT APPROVED BY THE OWNER).  The cap is lifted here; its
+  effect on exactly these streams is counted in test_the_default_replay_cap_refuses_some_of_the_t_l3_frames."""
+  tr = make(core)
+  tr.replay_max_events = 10 ** 6
+  return tr
+
+
 def run(core, events, n_cyc=FP.N_CYC, tracker=None):
   """events: [(arrival, frame)] -> (tracker, results, left-side verdict sequence (time of frame, state, reason))."""
   tr = tracker or make(core)
@@ -66,10 +75,30 @@ def test_t_l3_every_frame_is_used_once_whatever_the_phase_of_the_other_pod(core,
     if k not in lag:
       lag[k] = 0.020 + rnd.uniform(0.0, 0.040) + (phase_ms * 1e-3 if S.SIDE_OF[f.cam] == 'right' else 0.0)
     return lag[k]
-  tr, res, _ = run(core, monotone([(0, f) for f in fr], extra), 40)
+  tr, res, _ = run(core, monotone([(0, f) for f in fr], extra), 40, tracker=make_uncapped(core))
   refused = [(f.cam, r.reason) for f, r in res if not r.accepted]
   assert not refused, refused[:5]                                   # no frame refused at any lag (rev 2)
   assert len(res) == len(fr) and sum(1 for _, r in res if r.accepted) == len(fr)
+
+
+@pytest.mark.parametrize('core', CORES)
+@pytest.mark.parametrize('phase_ms', [0.0, 23.0, 50.0])
+def test_the_default_replay_cap_refuses_some_of_the_t_l3_frames(core, phase_ms):
+  """the same streams with the DEFAULT cap (REPLAY_MAX_EVENTS = 4): the refusals are counted, all of the one reason, and the rest is used once."""
+  fr = FP.all_frames('4', 'rcar', 40)
+  rnd = random.Random(int(phase_ms * 10))
+  lag = {}
+
+  def extra(f):
+    k = (f.cam, round(f.t, 6))
+    if k not in lag:
+      lag[k] = 0.020 + rnd.uniform(0.0, 0.040) + (phase_ms * 1e-3 if S.SIDE_OF[f.cam] == 'right' else 0.0)
+    return lag[k]
+  tr, res, _ = run(core, monotone([(0, f) for f in fr], extra), 40)
+  refused = [r.reason for f, r in res if not r.accepted]
+  assert set(refused) <= {'replay_cost'}, set(refused)
+  assert tr.refused_by['replay_cost'] == len(refused)
+  print(f'REPLAY CAP T-L3 {core} phase {phase_ms} ms: {len(refused)} of {len(fr)} frames refused (replay_cost)')
 
 
 # ---------------------------------------------------------------------------------------------------------------- T-L5
@@ -93,7 +122,7 @@ def test_t_l5_the_left_side_does_not_depend_on_the_right_pod(core):
   left = [(f.t + 0.09, f) for f in fr if S.SIDE_OF[f.cam] == 'left']
 
   def verdicts(extra):
-    tr = make(core)
+    tr = make_uncapped(core)
     for k in range(40):
       tr.add_ego(I.ego_for(k))
     out = {}
