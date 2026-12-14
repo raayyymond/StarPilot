@@ -49,11 +49,12 @@ def cal_message(pods):
   return msg.podCalibration
 
 
-def tracks_message(left="free", right="free", stale_mask=0, measured=True, left_reason="none", right_reason="none"):
+def tracks_message(left="free", right="free", stale_mask=0, measured=True, left_reason="none", right_reason="none", range_covers=True):
   msg = messaging.new_message("podTracks")
   t = msg.podTracks
   for zone, state, reason in ((t.left, left, left_reason), (t.right, right, right_reason)):
     zone.state, zone.reason, zone.calibrationMeasured = state, reason, measured
+    zone.rangeCoversZone = range_covers
     zone.sinceNs = NOW - 10 * S
   t.health.staleCameraMask = stale_mask
   return t
@@ -137,6 +138,8 @@ ROWS = [
   ("18 uncalibrated", lambda: left_case(status="uncalibrated", progress=0), YELLOW, 18, 0, None, False),
   ("18 calibrating", lambda: left_case(status="calibrating", progress=42), YELLOW, 18, 42, None, False),
   ("18 redo", lambda: left_case(cal_extra={"reasons": ["redoRequested"]}, status="recalibrating", progress=60), YELLOW, 18, 60, None, False),
+  ("20 range building, occupied", lambda: left_case(tracks=tracks_message(left="occupied", range_covers=False)), YELLOW, 20, None, "range building", False),
+  ("20 range building, free", lambda: left_case(tracks=tracks_message(left="free", range_covers=False)), YELLOW, 20, None, "range building", False),
   ("19 working", lambda: left_case(), GREEN, 19, None, None, False),
 ]
 
@@ -253,7 +256,7 @@ def test_every_requirement_kind_has_a_label():
 
 
 def test_every_line_fits_28_characters_on_both_sides():
-  lines = [r[5] for r in ROWS if r[5]] + [line for _, line in D.INVALID_LINES] + ["fault 0x3ff", "range reduced"]
+  lines = [r[5] for r in ROWS if r[5]] + [line for _, line in D.INVALID_LINES] + ["fault 0x3ff", "range reduced", D.RANGE_BUILDING_TEXT]
   for side in D.SIDES:
     for text in lines:
       status = D.PodSideStatus(side, RED, 7, None, text, text == D.MOVED_TEXT, False)
@@ -304,7 +307,8 @@ CAL_CASES = [{"status": "calibrated", "progress": 100}, {"status": "calibrating"
              {"status": "invalid", "progress": 0, "reasons": ["tiltedDown"]}, {"status": "calibrated", "progress": 100, "sideConfirmed": False},
              {"status": "calibrated", "progress": 100, "reasons": ["heightSuspect"]},
              {"status": "calibrated", "progress": 100, "cameras": [{"role": 0, "physical": 0, "trustedRangeM": 0.0}]}]
-TRACKS_CASES = [dict(), dict(left="unknown", left_reason="warmup"), dict(left="occupied"), dict(stale_mask=1), dict(measured=False), False]
+TRACKS_CASES = [dict(), dict(left="unknown", left_reason="warmup"), dict(left="occupied"), dict(stale_mask=1), dict(measured=False),
+               dict(range_covers=False), dict(left="occupied", range_covers=False), False]
 AGE_CASES = [(0, 0, 0), (0, 2 * S, 0), (0, 0, 2 * S), (4 * S, 0, 0), (0, 5 * S, 5 * S)]
 
 
@@ -322,6 +326,7 @@ def test_hard_rule_sweep():
       if status.colour == GREEN and status.percent is None:
         assert zone_fresh and zone_state in ("free", "occupied") and la <= D.LINK_MAX_AGE_NS and ca <= D.FRESH_MAX_AGE_NS
         assert status.zone_valid and status.row == 19
+        assert tracks.left.rangeCoversZone, "green only while the trusted range covers the zone (owner 2026-12-15)"
       if status.colour in (RED, GRAY):
         assert status.percent is None
       if status.percent is not None:
@@ -396,3 +401,16 @@ def test_read_sm_handles_missing_and_dead_services():
   link, cal, tracks = D.read_sm(Sm(), NOW)
   assert link == Observed("podLinkState", 5) and cal is None and tracks is None
   assert D.read_sm(object(), NOW) == (None, None, None)
+
+
+def test_green_needs_the_range_to_cover_the_zone_and_yellow_says_so_on_the_larger_screens():
+  """owner 2026-12-15: going from yellow to green means this side can check lane-change clearance now"""
+  for state in ("free", "occupied"):
+    short = one(left_case(tracks=tracks_message(left=state, range_covers=False)))
+    assert (short.colour, short.row, short.percent, short.text) == (YELLOW, 20, None, "range building")
+    assert D.present(short, "compact").line is None and "range building" in D.present(short, "large").line
+    assert one(left_case(tracks=tracks_message(left=state))).colour == GREEN
+  # nothing else changes: an unknown zone and a calibrating pod keep their rows, the other side its own colour
+  assert one(left_case(tracks=tracks_message(left="unknown", left_reason="warmup", range_covers=False))).row == 13
+  assert one(left_case(status="calibrating", progress=40, tracks=tracks_message(range_covers=False))).row == 18
+  assert one(left_case(tracks=tracks_message(range_covers=False)), "right").row == 20 and one(left_case(), "right").row == 19

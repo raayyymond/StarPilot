@@ -127,6 +127,17 @@ def test_moved_draws_exactly_one_pod_moved_on_the_larger_view_and_none_on_the_co
     assert "Pod moved" not in words(draw(rl, "moved", t, "large"))
 
 
+def test_range_building_is_yellow_on_both_profiles_with_the_words_only_on_the_larger_view(rl, monkeypatch):
+  """owner 2026-12-15: green only while the trusted range covers the zone; a calibrated side with a verdict but a short range stays yellow"""
+  monkeypatch.setitem(pods.SCENES, "range_building", lambda t: replace(pods.working(t), range_covers=False))
+  fonts = draw(rl, "range_building", 3.0, "large")
+  assert icon_colours(rl) == ["yellow", "yellow"] and words(fonts) == ["POD L: range building", "POD R: range building"]
+  fonts = draw(rl, "range_building", 3.0, "compact")
+  assert icon_colours(rl) == ["yellow", "yellow"] and fonts.drawn == []
+  fonts = draw(rl, "working", 3.0, "large")
+  assert icon_colours(rl) == ["green", "green"] and fonts.drawn == []
+
+
 def test_redo_and_faults_never_say_pod_moved(rl):
   for name in ("redo", "fault", "degraded", "mixed"):
     assert "Pod moved" not in words(draw(rl, name, 3.0, "large"))

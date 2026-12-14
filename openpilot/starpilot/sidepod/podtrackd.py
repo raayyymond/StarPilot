@@ -1332,6 +1332,8 @@ class PodTrackDaemon:
         zone.verdictTimeNs = int(p.validTimeNs) if state != "unknown" else 0     # the time this verdict refers to
         cal = self._pod_of(s)[1]
         zone.calibrationMeasured = bool(cal is not None and cal.measured and self.snap.side.get(s) is None)     # unmeasured, or not : for inspection only
+      for s in SIDES:
+        (p.left if s == "left" else p.right).rangeCoversZone = bool(self.snap.side.get(s) is None and self._range_covers(s))
       fill = out if fresh else None            # filled after the lock is released (they read `out` only: immutable, the worker stores a new one)
       last_seen = dict(self.last_seen)
       h = p.health
@@ -1439,12 +1441,18 @@ class PodTrackDaemon:
     if not any(sp.trusted is not None for sp in specs):
       return None
     if state == "free":
-      return "uncalibrated" if any(sp.trusted is not None and sp.reach_m > sp.trusted for sp in specs) else None
+      return None if self._range_covers(side) else "uncalibrated"
     ids = set(zo.occupying_ids) if zo is not None else set()
     near = [t for t in (out.tracks if out is not None else ()) if t.id in ids]
     if near and all(self._beyond_range(t.x, t.y, specs) for t in near):
       return "uncalibrated"
     return None
+
+  def _range_covers(self, side):
+    """the ONE range condition of a side: every usable camera has no range limit or a trusted range that reaches the whole part of the zone it
+    covers.  `free` needs it (`_trust_gate`) and it is published as `zone.rangeCoversZone` (the pod icon is green only while it holds)."""
+    specs = [sp for sp in self.snap.cams.values() if sp.side == side and sp.usable]
+    return bool(specs) and not any(sp.trusted is not None and sp.reach_m > sp.trusted for sp in specs)
 
   @staticmethod
   def _beyond_range(x, y, specs):

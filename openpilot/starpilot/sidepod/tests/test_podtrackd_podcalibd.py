@@ -22,9 +22,10 @@ SERIAL = "LSER"
 
 def scenario(kind):
   pods = (ps.PodSpec(SERIAL, "left", dev_deg=(1.0, 2.0, 3.0)),)
-  if kind == "clean":
-    return ps.Scenario(profile="town", duration_s=150.0, seed=3, pods=pods)
-  return ps.Scenario(profile="town", duration_s=200.0, seed=3, pods=pods, inject=ps.Inject(removals=(ps.Removal(100.0, "cable_in", dev_deg=(0.0, 1.0, 2.5)),)))
+  if kind.startswith("clean"):
+    return ps.Scenario(profile="town", duration_s=300.0 if kind == "clean_long" else 150.0, seed=3, pods=pods)
+  return ps.Scenario(profile="town", duration_s=340.0 if kind == "reseat_long" else 200.0, seed=3, pods=pods,
+                     inject=ps.Inject(removals=(ps.Removal(100.0, "cable_in", dev_deg=(0.0, 1.0, 2.5)),)))
 
 
 @functools.lru_cache(maxsize=None)
@@ -62,7 +63,7 @@ def run(kind):
         d.core._h4_logged = True
       d._sync_core(d.core, d.snap)
     p = m.podCalibration.pods[0]
-    rec.append((n, str(p.status), int(p.mountEvents), len(calls), d.snap.side.get("left"), sorted(k for k in d.applied if k[0] == "l")))
+    rec.append((n, str(p.status), int(p.mountEvents), len(calls), d.snap.side.get("left"), sorted(k for k in d.applied if k[0] == "l"), d._range_covers("left"), {k: round(sp.trusted or 0.0, 2) for k, sp in d.snap.cams.items() if k[0] == "l"}, {k: round(sp.reach_m, 2) for k, sp in d.snap.cams.items() if k[0] == "l"}))
   return d, calls, rec
 
 
@@ -136,3 +137,24 @@ def test_a_reseat_of_the_pod_is_a_reseat_of_both_cameras_announced_by_the_mount_
   first_call_after = rec[back - 1][3]
   assert calls[first_call_after:first_call_after + 2] == [("l0", "reseat"), ("l1", "reseat")]
   print(f"re-seat: both cameras re-seated at the first calibrated message after the mount event; the side read unknown for {back - ev} messages (4 Hz)")
+
+
+def test_how_long_the_side_stays_yellow_after_a_cold_start_and_after_a_reseat():
+  """measured on podcalibd's real range: the time from the first `calibrated` message (the pod trusted) until the trusted range of both cameras reaches
+  the whole zone (`_range_covers`: green may show from then on)"""
+  out = {}
+  for kind in ("clean_long", "reseat_long"):
+    d, calls, rec = run(kind)
+    cal = [i for i, r in enumerate(rec) if r[1] == "calibrated"]
+    ev = next((i for i, r in enumerate(rec) if r[2] == 1), None)
+    starts = {"cold start": cal[0]}
+    if ev is not None:
+      starts["after re-seat"] = next(i for i in cal if i > ev)
+    for what, i in starts.items():
+      j = next((k for k in range(i, len(rec)) if rec[k][6]), None)
+      out[(kind, what)] = (rec[i][0] / 1e9, None if j is None else (rec[j][0] - rec[i][0]) / 1e9, rec[i][7], rec[i][8], rec[-1][7], (rec[-1][0] - rec[i][0]) / 1e9)
+  for (kind, what), (t, dur, r0, reach, rend, span) in out.items():
+    print(f"{what} ({kind}): calibrated at {t:.1f} s, trusted range {r0}, zone needs {reach}; "
+          + (f"covers after {dur:.0f} s" if dur is not None else f"NOT covered within the {span:.0f} s left of the drive (range then {rend})"))
+  cold = out[("clean_long", "cold start")]
+  assert cold[1] is None or cold[1] > 0

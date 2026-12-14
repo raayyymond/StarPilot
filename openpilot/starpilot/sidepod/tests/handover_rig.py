@@ -125,11 +125,12 @@ class Session:
       m = d.build(t)
       p = m.podTracks
       self.rec.append(dict(t=t, tracks={int(x.id): (float(x.x), float(x.y)) for x in p.tracks}, left=U.zone(m, "left"), right=U.zone(m, "right"),
-                           flags={int(x.id): int(x.flags) for x in p.tracks}, health=p.health))
+                           flags={int(x.id): int(x.flags) for x in p.tracks}, health=p.health, tracks_msg=p,
+                           cover=(bool(p.left.rangeCoversZone), bool(p.right.rangeCoversZone))))
       self.next_pub = podtrackd.next_publish_ns(t, d.publish_phase_ns)
 
   def run(self, t_from, seconds, **kw):
-    self.t = U.feed_stream(self.d, t_from, t_from + int(seconds * 1e9), step_ns=5 * MS, dets=self.dets, on_tick=self.tick, **kw)
+    self.t = U.feed_stream(self.d, t_from, t_from + int(seconds * 1e9), step_ns=5 * MS, dets=lambda c, m: self.dets(c, m), on_tick=self.tick, **kw)      # self.dets may be replaced by an event
     return self.t
 
   def between(self, t0, t1):
