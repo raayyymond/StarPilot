@@ -34,7 +34,7 @@ ROLL_SOURCES_DISAGREE_DEG = 3.0 * math.hypot(1.5, 1.25)       # |roll_A1 - roll_
 A1_AGREE_DEG = 3.0                                           # the first two mini-blocks must agree within this
 VISION_DISAGREE_DEG = 12.0
 NEED = {"a1": 2, "a2": 1, "b": 3}
-KEEP = {"a1": 60, "a2": 20, "b": 50}
+KEEP = {"a1": 15, "a2": 20, "b": 50}              # [4.3 D7] the A1 ring keeps 15 mini-blocks (5 minutes), was 60 (20 minutes)
 KNOCK_CLEAR = {"a1": 2, "b": 3}                  # fresh agreeing blocks that end the yaw inflation after an applied tilt
 KNOCK_RECENTRE_DEG = 0.5                         # an applied tilt this large (a knock, not a bump) is followed by a yaw that the old ring does not know:
 #                                                  the rings are RE-CENTRED on the fresh blocks (the old ones are only a fallback until then)
@@ -147,6 +147,10 @@ class Estimate:
   roll_disagree: bool = False        # A1 and G differ by more than 3 sigma
   sources_disagree: bool = False     # a source used in this estimate disagrees with its ring (inflated sigma) or A1 with G
   sigma_settled: np.ndarray = None   # sigma without the pending-tilt transient (what the range ceiling is judged against)
+  sigma_rss: np.ndarray = None       # [4.3 D2] sigma WITHOUT the measured steps: what the range root-sums (rad)
+  bias: np.ndarray = None            # [4.3 D2] the measured, uncorrected steps per axis (roll, pitch, yaw, rad): ring-disagreement steps and the pending tilt
+  sigma_settled_rss: np.ndarray = None
+  bias_settled: np.ndarray = None    # the same without the pending tilt (the ceiling)
   a1_scatter_deg: float = 0.0
   b_scatter_deg: float = 0.0
 
@@ -265,10 +269,17 @@ class Fusion:
     if r0 is not None:                                     # the road direction in B changes with the pod: d_B' = R'^T R d_B
       m = r0.T @ q_w.T @ r0
       self.bp.items = [(m @ d, chi) for d, chi in self.bp.items]
-    for ring in (self.a1, self.a2, self.bp):
-      ring.pending, ring.cand, ring.disagree = [], [], 0.0
     ang = rot.angle(q_w)
     big = ang >= KNOCK_RECENTRE_DEG * D
+    if big:
+      for ring in (self.a1, self.a2, self.bp):
+        ring.pending, ring.cand, ring.disagree = [], [], 0.0
+    else:                                                  # [4.3 D3, P3] a small tilt turns the disagreement evidence like the ring
+      for ring in (self.a1, self.a2):
+        ring.pending, ring.cand = [q_w @ r for r in ring.pending], [q_w @ r for r in ring.cand]
+      if r0 is not None:
+        self.bp.pending = [(m @ d, chi) for d, chi in self.bp.pending]
+        self.bp.cand = [(m @ d, chi) for d, chi in self.bp.cand]
     for kind in ("a1", "b"):
       if kind == "b" and not self.bp.count:
         continue                                           # no lane pair yet: there is nothing in B's ring that the knock made wrong
@@ -375,38 +386,56 @@ class Fusion:
         scatter = math.sqrt(max(roll * roll - FLOOR["roll_a1"] ** 2, 0.0))        # the evidence term of A1's roll sigma
         roll = math.hypot(FLOOR["roll_fused"], scatter)                          # 1.0 deg floor once G is in
       est.g_active = True
+    rss = [roll, pitch, yaw]                                 # [4.3 D2] the same sigmas without the measured steps below (2.2 rule (2): steps add straight)
+    bias = np.zeros(3)
     # ---- ring disagreement of the sources used here, and the applied-tilt inflation
     # DPR4B: the step of a disagreeing ring inflates each axis by ITS part of the step (design 7.3: "the axes that source observes"), not
     # every axis by the whole angle: a knock's yaw step must not inflate pitch, which dominates the fore-aft budget
     if a1_ok and self.a1.disagree > 0:
       sv = np.abs(r_vw @ self.a1_step_w) / D                # roll, pitch, yaw parts in V, deg
       roll = math.hypot(roll, sv[0])
+      bias[0] += sv[0]
       est.sources_disagree = True
       if not est.b_pitch:
         pitch = math.hypot(pitch, sv[1])
+        bias[1] += sv[1]
       if not est.b_active:
         yaw = math.hypot(yaw, sv[2])
+        bias[2] += sv[2]
     if (est.b_active or est.b_pitch) and self.bp.disagree > 0:
       st_az, st_el = self.bp_step / D
       pitch = math.hypot(pitch, st_el)
+      bias[1] += st_el
       if est.b_active:
         yaw = math.hypot(yaw, st_az)
+        bias[2] += st_az
       est.sources_disagree = True
     if src == "prelim" and self.a2.disagree > 0:
       yaw = math.hypot(yaw, self.a2.disagree / D)
+      bias[2] += self.a2.disagree / D
       est.sources_disagree = True
     kn = self.kn["b"] if est.b_active else self.kn["a1"]    # the source that drives the yaw
     if kn > 0:
-      yaw = math.hypot(yaw, kn / D)
+      yaw = math.hypot(yaw, kn / D)                          # an allowance for what was NOT measured: root-summed (2.2 rule (3))
+      rss[2] = math.hypot(rss[2], kn / D)
     settled = np.array([roll, pitch, yaw])                  # without the transient of a tilt that is seen but not applied yet
+    settled_rss, bias_settled = np.array(rss), bias.copy()
     if self.pending_tilt > 0:
       pt = self.pending_tilt / D
       roll, pitch, yaw = math.hypot(roll, pt), math.hypot(pitch, pt), math.hypot(yaw, pt)   # a knock that tilts usually also turns
+      # [4.3 D2] the 7.3 table (i) (B and G: 7.5 / 6.5 / 5.0 / 3.5 m at p = 0.5 / 1 / 2 / 3 deg) is root-summed on all three axes; read as a straight bias on
+      # the two tilt axes it gives 5.5 / 4.5 / 1.5 / 0.5 m.  The numbers of the table win over the sentence of D2 (listed as a mismatch)
+      rss[0], rss[1], rss[2] = math.hypot(rss[0], pt), math.hypot(rss[1], pt), math.hypot(rss[2], pt)
     if self.s1_phi > 0:
       sp = self.s1_phi / D
       roll, pitch, yaw = math.hypot(roll, sp), math.hypot(pitch, sp), math.hypot(yaw, sp)
+      rss = [math.hypot(x, sp) for x in rss]
     if self.design_lens:
       pitch, yaw = max(pitch, FLOOR["design_lens"]), max(yaw, FLOOR["design_lens"])
+      rss[1], rss[2] = max(rss[1], FLOOR["design_lens"]), max(rss[2], FLOOR["design_lens"])
+      settled_rss[1], settled_rss[2] = max(settled_rss[1], FLOOR["design_lens"]), max(settled_rss[2], FLOOR["design_lens"])
     est.r_vb, est.sigma = r_vb, np.array([roll, pitch, yaw]) * D
     est.sigma_settled = settled * D if not self.design_lens else np.maximum(settled * D, FLOOR["design_lens"] * D)
+    est.sigma_rss, est.bias = np.array(rss) * D, bias * D
+    est.sigma_settled_rss, est.bias_settled = settled_rss * D, bias_settled * D
     return est

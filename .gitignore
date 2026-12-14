@@ -73,6 +73,8 @@ openpilot/selfdrive/pandad/tests/test_aol_protocol
 openpilot/selfdrive/pandad/tests/test_aol_wire
 openpilot/selfdrive/pandad/tests/test_panda_usb
 openpilot/cereal/services.h
+# SIDEPOD: device-built (scons), never committed: openpilot/starpilot/sidepod/BUILD.md
+openpilot/starpilot/sidepod/podlinkd/podlinkd
 openpilot/cereal/gen
 openpilot/selfdrive/ui/translations/tmp
 openpilot/selfdrive/car/tests/cars_dump

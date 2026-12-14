@@ -12,6 +12,7 @@ import sys
 import time
 
 from openpilot.common import pod_isolation
+from openpilot.starpilot.sidepod import isolation_guard
 
 TICK_S = 0.5
 LINK_TRANSPORT_ENV = "SIDEPOD_LINK_TRANSPORT"      # test hook: podlinkd `--transport` (no pod on a PC); unset on a device
@@ -89,6 +90,12 @@ def main():
   for sig in (signal.SIGTERM, signal.SIGINT):
     signal.signal(sig, on_signal)
   reap_orphans()
+  if reasons := isolation_guard.problems():          # build guard: stock binaries older than the isolation code -> no pod process (BUILD.md)
+    isolation_guard.refuse(reasons)
+    parent = os.getppid()
+    while not stop and os.getppid() == parent:       # idle, not exit: the manager would respawn this process every 5 s and the line would repeat
+      time.sleep(TICK_S)
+    return
   params, procs, parent = Params(), table(), os.getppid()
   try:
     while not stop and os.getppid() == parent:

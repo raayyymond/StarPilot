@@ -41,7 +41,7 @@ HANDLING_MAX_SPEED = 2.0             # m/s: M3 runs while the car moves at walki
 S1_OPEN_DEG, S1_QUIET_DPS, S1_QUIET_S, S1_HOLD_S, S1_AFTER_M3_S = 1.0, 0.3, 1.0, 2.5, 10.0   # S1 (design 7.3): never an event, nothing on screen
 S1_REST_SPEED, S1_REST_S, S1_COMMA_DPS, S1_WINDOW_S = 0.3, 1.0, 1.0, 2.0
 COARSE_MIN_SPEED, COARSE_CURV, COARSE_CHI_DEG, COARSE_SUBS, VISION_AGREE_DEG = 2.0, 0.005, 5.0, 5, 12.0   # the coarse lane block of 6.4 (b)
-HANDLING_SAME_S = 10.0               # M3 triggers within this long of the previous one are the SAME event (one handling is one event)
+SIDE_BIN_YAW_DPS = 10.0              # [4.3 D8] while the side is undecided, 0.5 s bins turning faster than this stay out of the decision block (6.2)
 PEER_SAME_DEG = 0.3                  # both pods show the same tilt change: the comma moved
 HEADING_AGREE_DEG = 20.0             # A1 against A2 for sideConfirmed
 COMMA_LANE_MAX_AGE_S = 0.5
@@ -97,6 +97,10 @@ class PodCalibrator:
     self.s1_max_deg = 0.0                          # the largest 2 s window sum seen at rest
     self.handling_max_deg = 0.0                    # largest 2 s integral of the pod-over-comma rotation seen (published as handlingMaxDeg)
     self.m3_last_t = -1e9
+    self.m3_episode = False                        # [4.3 D9] a handling episode is open: the car has not exceeded 2.0 m/s since the last M3 trigger
+    self.m1_reading_deg = None                     # [4.3] the gravity change read at the last counted link-up (None: none / skipped); published as m1ReadingDeg
+    self.turn_log = []                             # [4.3] turns applied by S2 or the direction step, [(t, yaw deg, kind)]: empty while neither is built (published as turnsApplied)
+    self.rest_turn_max = 0.0                       # [4.3] S2's largest reading over its threshold (published as restTurnMax)
     self._full_reset()
 
   # ================================================================== state
@@ -175,6 +179,7 @@ class PodCalibrator:
       self._count("shortOutage")
       return
     had = self._estimate().r_wb is not None and self.tilt.ref is not None
+    self.m1_reading_deg = None                         # this link-up has not been read yet
     self.down_t, self.down_standstill = None, False
     self.connected = True
     self.link_pending = bool(had)                     # the first gravity reading after this link-up is compared with the stored reference
@@ -497,8 +502,10 @@ class PodCalibrator:
   def _handling(self, b):
     """M3 (design 7.3): while the car moves at 2.0 m/s or less the pod's gyro, integrated against the comma's, turns by more than 5 deg within
     2 s: the pod is being handled (a door slam is a shock of under 0.5 deg).  Rotation-invariant: only the excess of the pod's rate NORM over
-    the comma's counts.  One handling is one event: a trigger within 10 s of the previous one drops what was learned in between without a
-    new event"""
+    the comma's counts.  One handling is one event [4.3 D9]: a trigger while the car has not exceeded 2.0 m/s since the previous one (a wash that
+    creeps, a hand on the pod for a minute) drops what was learned in between without a new event"""
+    if self.v > HANDLING_MAX_SPEED:
+      self.m3_episode = False                           # the car has driven off: the next handling is a new event
     if not self.connected or self.v > HANDLING_MAX_SPEED:
       self.handling.clear()
       return
@@ -510,7 +517,7 @@ class PodCalibrator:
       self.handling_max_deg = max(self.handling_max_deg, tot / D)
     if tot > HANDLING_MOVED_DEG * D:
       self.handling.clear()
-      if b.t - self.m3_last_t <= HANDLING_SAME_S:
+      if self.m3_episode:
         self.m3_last_t = b.t
         mevents = self.fusion.mount_events
         self._relearn(False)                              # the same handling: what was learned meanwhile is dropped, nothing is counted
@@ -519,6 +526,7 @@ class PodCalibrator:
         self.est_dirty = True
         return
       self.m3_last_t = b.t
+      self.m3_episode = True
       self._moved(b.t, "M3")
 
   def _lever(self):
@@ -564,7 +572,8 @@ class PodCalibrator:
           self.dec_centre = None
           if len(self.rest) >= 3 and t - self.rest_t < 2.0:
             self.dec_centre = (np.mean([r[0] for r in self.rest], 0), np.mean([r[1] for r in self.rest], 0))
-        self.dec_block.add(hb)
+        if abs(float((self.r_vw @ hb.w_w)[2])) <= SIDE_BIN_YAW_DPS * D:        # [4.3 D8] a bin taken in a sharp turn spoils the fit's sigma (6.2)
+          self.dec_block.add(hb)
       fd = self.dec_block.fit(self.r_vw, lever, self.gravity.vectors(), centre=self.dec_centre)
       if fd is not None:
         self.last_fit = fd
@@ -638,6 +647,7 @@ class PodCalibrator:
     if self.link_pending:                              # M1 (design 7.3, 4.2): the gravity change at REST after a counted link-up, above 1.5 deg
       if self.rest_bins >= TiltTracker.WINDOW:         # the window was taken with the car at rest (noise 0.1 deg; driving reads up to 1.78 deg with no change)
         self.link_pending = False
+        self.m1_reading_deg = float(ang)
         if ang > LINK_TILT_MOVED_DEG:
           self.tilt_log_max = max(self.tilt_log_max, ang)
           self._moved(t, "M1tilt")
@@ -1068,11 +1078,14 @@ class PodCalibrator:
 
     # ---- trusted range: min(computed, ceiling) while calibrated and confirmed, else 0 (design 2.2)
     sig = dict(roll=float(est.sigma[0]), pitch=float(est.sigma[1]), yaw=float(est.sigma[2]), height=pos_std[2], x=pos_std[0], y=pos_std[1])
-    base_range = budget.trusted_range(sig) if (est.r_vb is not None and side is not None) else 0.0
+    sig_r = dict(sig, roll=float(est.sigma_rss[0]), pitch=float(est.sigma_rss[1]), yaw=float(est.sigma_rss[2])) if est.sigma_rss is not None else sig
+    bias = dict(roll=float(est.bias[0]), pitch=float(est.bias[1]), yaw=float(est.bias[2])) if est.bias is not None else None
+    base_range = budget.trusted_range(sig_r, bias) if (est.r_vb is not None and side is not None) else 0.0
     # the ceiling (a rise limiter) is judged against the sigma WITHOUT the transient of a tilt that is seen and not applied yet: the dip of the
     # published range between detection and application is allowed (design 7.3), a slow recovery after it is not
-    sig_s = dict(sig, roll=float(est.sigma_settled[0]), pitch=float(est.sigma_settled[1]), yaw=float(est.sigma_settled[2])) if est.sigma_settled is not None else sig
-    ceil_range = budget.trusted_range(sig_s) if (est.r_vb is not None and side is not None) else 0.0
+    sig_s = dict(sig, roll=float(est.sigma_settled_rss[0]), pitch=float(est.sigma_settled_rss[1]), yaw=float(est.sigma_settled_rss[2])) if est.sigma_settled_rss is not None else sig
+    bias_s = dict(roll=float(est.bias_settled[0]), pitch=float(est.bias_settled[1]), yaw=float(est.bias_settled[2])) if est.bias_settled is not None else None
+    ceil_range = budget.trusted_range(sig_s, bias_s) if (est.r_vb is not None and side is not None) else 0.0
     has_attitude = est.source == "a1" and side is not None
     # no attitude evidence, or the side unknown (the nominal mount of the wrong side is 180 deg off): the honest sigma is "anything"
     sigma_pub = est.sigma if (est.r_vb is not None and side is not None) else np.full(3, math.pi)
@@ -1102,7 +1115,8 @@ class PodCalibrator:
     return Pod(self.serial, self.slot, self.connected, status, progress, sorted(reasons), side or "unknown", side_source, self.side_confirmed,
                tuple(float(x) for x in rpy), tuple(float(x) for x in sigma_pub), tuple(float(x) for x in pos), tuple(float(x) for x in pos_std),
                pos_src, int(self.factory_crc), self.factory_source or "", out_cams, reqs, waiting, self.fusion.mount_events,
-               int(round(self.status_since * 1e9)), refinement, float(self.tilt_log_max), float(self.handling_max_deg), int(self.stats.get("disturbances", 0)))
+               int(round(self.status_since * 1e9)), refinement, float(self.tilt_log_max), float(self.handling_max_deg), int(self.stats.get("disturbances", 0)),
+               float("nan") if self.m1_reading_deg is None else float(self.m1_reading_deg), len(self.turn_log), float(self.rest_turn_max))
 
   def _a2_medoid(self):
     """the yaw (rad, in V) of the closed A2 block with the smallest summed distance to the others: an outlier first block cannot be the centre"""

@@ -13,6 +13,8 @@ import pytest
 from openpilot.common import pod_isolation
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params
+from openpilot.starpilot.sidepod import isolation_guard
+from openpilot.starpilot.sidepod.tests.isolation.stockroot import make_stock_root
 
 HELPERS = Path(__file__).parent / "helpers"
 PREFS = {"version": 1, "enabled": True, "mode": "active", "video": "record", "codec": "h265", "ml": True, "imu": True, "linkBudgetKbps": 120000,
@@ -52,6 +54,7 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.setenv("POD_LOG_ROOT", str(tmp_path / "podlog"))
     monkeypatch.setenv("SIDEPOD_LINK_TRANSPORT", f"unix:{tmp_path}/pod0")
     monkeypatch.delenv(pod_isolation.POD_ENV, raising=False)
+    monkeypatch.setenv(isolation_guard.ROOT_ENV, make_stock_root(tmp_path / "stock"))   # the build guard: the work tree's device binaries are stale by design
     params = Params()
     params.put_bool("IsOffroad", True)             # offroad: podtrackd (tracking) does not run, podlinkd / podlogd do
     yield tmp_path, params

@@ -537,6 +537,9 @@ void RectTracker::end_frame(double dt_frame, double t_frame_start, bool has_bin,
     if (trk.state != ST_COAST) {
       trk.tied = false;
     } else if (!trk.tied && trk.has_rect) {
+#ifdef PODTRACK_TEST_API
+      if (test_no_tie) continue;      // test hook: the code of before K2 (old-fixture proof)
+#endif
       tie(trk);
       trk.tied = true;
     }

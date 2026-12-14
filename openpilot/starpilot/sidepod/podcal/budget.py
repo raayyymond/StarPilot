@@ -32,14 +32,29 @@ def position_error(d, sigma):
   return (math.sqrt(sum(c[0] ** 2 for c in comps) + sigma["x"] ** 2), math.sqrt(sum(c[1] ** 2 for c in comps) + sigma["y"] ** 2))
 
 
-def trusted_range(sigma, bar_fa=BAR_FOREAFT_M, bar_side=BAR_SIDEWAYS_M):
-  """largest d (0.5 m steps, at most 15 m) with the position error inside the bar; 0 when even 0.5 m is outside; non-finite sigma -> 0"""
-  if not all(math.isfinite(v) and v >= 0 for v in sigma.values()):
+def bias_error(d, bias):
+  """(fore-aft m, sideways m) of MEASURED, uncorrected steps (design 2.2 rule (2), R4d D2): the single-error rows of 2.1 for each axis, added STRAIGHT
+  (sum of the absolute values).  bias = dict roll, pitch, yaw (rad); missing / None = no step"""
+  fa = sd = 0.0
+  for axis, make in (("roll", rot.rot_x), ("pitch", rot.rot_y), ("yaw", rot.rot_z)):
+    v = (bias or {}).get(axis, 0.0)
+    if v:
+      f, s = _ground_error(d, rotation=make(abs(v)))
+      fa, sd = fa + abs(f), sd + abs(s)
+  return fa, sd
+
+
+def trusted_range(sigma, bias=None, bar_fa=BAR_FOREAFT_M, bar_side=BAR_SIDEWAYS_M):
+  """largest d (0.5 m steps, at most 15 m) with the position error inside the bar; 0 when even 0.5 m is outside; non-finite sigma -> 0.
+  `sigma` is root-summed (independent errors); `bias` (measured, uncorrected steps per axis) is added straight onto the root sum (2.2 rule (2))"""
+  if not all(math.isfinite(v) and v >= 0 for v in sigma.values()) or not all(math.isfinite(v) for v in (bias or {}).values()):
     return 0.0
   best = 0.0
   for i in range(1, int(RANGE_MAX_M / RANGE_STEP_M) + 1):
     d = i * RANGE_STEP_M
     fa, sd = position_error(d, sigma)
+    bf, bs = bias_error(d, bias)
+    fa, sd = fa + bf, sd + bs
     if fa > bar_fa or sd > bar_side:
       break
     best = d

@@ -21,6 +21,7 @@ from openpilot.common.hardware.hw import Paths
 from openpilot.common.params import Params
 from openpilot.common.prefix import OpenpilotPrefix
 from openpilot.starpilot.sidepod.tests.isolation import hostbin
+from openpilot.starpilot.sidepod.tests.isolation.stockroot import make_stock_root
 from openpilot.starpilot.sidepod.tests.isolation.tokens import SERIALS, STOCK_CANARY, USB_PRODUCT, USB_VENDOR, VALUE_MARK
 
 HELPERS = Path(__file__).parent / "helpers"
@@ -191,6 +192,8 @@ class World:
     names = self._manager_process_names()
     env = {"BLOCK": ",".join(n for n in names if n not in KEEP), "PARAMS_ROOT": os.environ["PARAMS_ROOT"]}
     self.bins = hostbin.loggerd_binaries(("loggerd", "bootlog"))
+    # the supervisor's build guard looks at the stock binaries: the world's are the cached host builds, not the device files of the work tree
+    env["SIDEPOD_STOCK_ROOT"] = make_stock_root(self.tmp / "stockroot", link={"system/loggerd/loggerd": self.bins["loggerd"], "system/loggerd/bootlog": self.bins["bootlog"]})
     if self.pods:
       self._build_pod_binaries()
     self.make_params()

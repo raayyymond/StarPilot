@@ -2255,6 +2255,9 @@ struct PodCalibration @0x94fc195041b90f22 {
     tiltMaxDeg @22 :Float32;             # largest A3 tilt change this drive
     handlingMaxDeg @23 :Float32;         # [4.2] largest M3 integral (pod against comma, 2 s) this drive; no handling: under 2.5
     disturbances @24 :UInt16;            # [4.2] S1 openings (a pod that turned by itself at rest): never events, nothing on screen
+    m1ReadingDeg @25 :Float32;           # [4.3] gravity change read at the last counted link-up (NaN: none / skipped)
+    turnsApplied @26 :UInt16;            # [4.3] turns applied by S2 or the direction step (never events)
+    restTurnMax @27 :Float32;            # [4.3] largest S2 reading this drive divided by its threshold (no turn: under 0.7)
   }
 
   struct Camera {

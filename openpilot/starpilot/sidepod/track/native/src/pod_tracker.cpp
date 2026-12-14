@@ -500,7 +500,10 @@ void Core::build_output(double t, double t_start_local, const char* unk_left, co
       gate_d = std::hypot(trk.rect.x[0] - trk.kf.x[0], trk.rect.x[1] - trk.kf.x[1]);
       gate_thr = std::max(RECT_GATE_M, RECT_GATE_REL * std::hypot(trk.kf.x[0], trk.kf.x[1]));
       withheld = gate_d > gate_thr;
-      if (withheld && mode == 0) tr.stat_add(S_rect_withheld);
+#ifdef PODTRACK_TEST_API
+      if (test_no_gate) withheld = false;      // test hook (pt_test_switch): P off
+#endif
+      if (withheld && mode == 0) tr.stat_add(S_rect_withheld);   // the per-frame records (mode != 0) are not counted
     }
     const bool pub = trk.has_rect && !withheld;
     rec.has_rect = pub;

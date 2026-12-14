@@ -1,17 +1,20 @@
 """Replay parity of the extracted tracker against the research pipeline.
 
 Three fixture files with the SAME inputs (three PandaSet validation sequences 042, 089, 119, 80 cycles of 5 cameras each):
-  `track_parity_t.npz`         outputs of the research tracker PATCHED with the time-additive noise (docs/POD_TRACKER_NOISE.md, twin
-                               `npu/results/bevtrack_noise` mode r2: rectangle-start guard + elapsed-time process noise); the regression
-                               reference of BOTH cores at 1e-6 relative, every discrete value identical;
+  `track_parity_t.npz`         outputs of the research tracker PATCHED like the product (twin mode r5 = r3 + K2, the tie of a coasting track, + P, the
+                               publish-time gate: docs/POD_TRACKER_LATENCY_ONE_STATE.md; r3 = rectangle-start guard + elapsed-time process noise,
+                               docs/POD_TRACKER_NOISE.md, constant box weight); the regression reference of BOTH cores at 1e-6 relative, every
+                               discrete value identical;
   `track_parity.npz`           outputs of the fixed core BEFORE the noise change (frame-count noise), kept as the record of what changed:
                                the noise model is different by design, so it is replayed and MEASURED (`native_golden/measure_vs_fixture.py`),
                                never compared at 1e-6;
   `track_parity_research.npz`  outputs of the original research tracker (frame-count noise, no rectangle-start guard), the same.
 The fixtures hold the inputs the package consumes (detections, lane pieces, per-image extrinsics, gravity, emulated IMU noise, emulated comma report,
-ego poses).  Regenerate `track_parity_t.npz` with `npu/results/bevtrack_noise/dump_reference_t.py` (NOISE_MODE=r2, see its README.md).
+ego poses).  Regenerate `track_parity_t.npz` with `dump_reference_t.py` of the twin (NOISE_MODE=r5, see tests/reports/k2p_rescore.md).
 """
 # ruff: noqa: C408  (dict(...) calls kept as in the research code)
+import contextlib
+import math
 from pathlib import Path
 
 import numpy as np
@@ -70,6 +73,20 @@ def ego_samples(F, si, t_from, t_to):
   m = (t > t_from) & (t <= t_to)
   return [EgoSample(float(F['pose_t'][a + i]), pose=(float(F['pose_x'][a + i]), float(F['pose_y'][a + i]), float(F['pose_yaw'][a + i])))
           for i in np.nonzero(m)[0]]
+
+
+@contextlib.contextmanager
+def k2p_off():
+  """the behaviour of BEFORE packages S2 / S1' in the Python core: no tie of a coasting track, no publish-time gate.  The old-fixture proof ("nothing but
+  the noise model changed") runs under it; the native counterpart is pt_test_switch."""
+  from openpilot.starpilot.sidepod.track import pod_tracker, rect_tracker
+  saved = rect_tracker.RectTracker._tie, pod_tracker.RECT_GATE_M
+  rect_tracker.RectTracker._tie = lambda self, tr, r: None
+  pod_tracker.RECT_GATE_M = math.inf
+  try:
+    yield
+  finally:
+    rect_tracker.RectTracker._tie, pod_tracker.RECT_GATE_M = saved
 
 
 def replay(F, config=None, cycles=None, per_cycle=None):
@@ -174,8 +191,10 @@ OLD_BOUNDS = {'p_exist': 1e-6, 'x,y point (m)': 5e-3, 'v point (m/s)': 5e-3, 'P2
 
 
 def check_old_fixture(which):
+  """the OLD fixture is the outputs of before the noise change: the cores reproduce them with K2 (tie) and P (publish-time gate) switched off, the two
+  packages that change the behaviour on purpose (test hooks: k2p_off / pt_test_switch)."""
   from openpilot.starpilot.sidepod.tests.native_golden import measure_vs_fixture as MV
-  disc, dev = MV.run(str(OLD_FIXTURE), which)
+  disc, dev = MV.run(str(OLD_FIXTURE), which, k2p_off=True)
   assert not disc, disc[:10]
   for k, bound in OLD_BOUNDS.items():
     assert max(dev[k], default=0.0) <= bound, (k, max(dev[k]), bound)
@@ -185,7 +204,7 @@ def check_old_fixture(which):
 def test_replay_old_fixture():
   """the Python core against the outputs of BEFORE the noise change, all 210 cycles (docs/POD_TRACKER_TIMING.md B): 0 discrete differences
   (ids, classes, states, ages, long, has-rectangle, zone raw_on / hold, lane-zone mode and decision, known stations) and the float bounds
-  of OLD_BOUNDS.  The proof that nothing but the intended noise model changed; it holds with the rectangle-consistency flag OFF."""
+  of OLD_BOUNDS.  The proof that nothing but the intended noise model changed; it holds with K2 and P switched off (they change the behaviour on purpose)."""
   check_old_fixture('python')
 
 
