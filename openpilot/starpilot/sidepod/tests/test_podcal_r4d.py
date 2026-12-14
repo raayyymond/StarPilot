@@ -261,3 +261,133 @@ def test_T2b_a_candidate_followed_by_10_accepted_sub_blocks_is_no_candidate():
   cam, subs = run(road, 14, cam=cam)                                                    # the taper is over: straight road again
   assert sum(1 for s in subs if not s.reason) >= 10
   assert not cam.step_candidate                                                         # red: latched for ever
+
+
+# ================================================================== revision 4.4, package R4e E2: the range rules in Fusion.estimate
+def _bg_copy(bg_state, tight=False, **kw):
+  """a copy of the calibrated B-and-G state.  tight=True: A1's blocks all at their centre and no knock allowance, i.e. the SIG_BG sigmas of 2.2 (roll 1.0, pitch 0.5,
+  yaw 0.6 deg) that the numbers of T-B4 and T-B5 are stated for (the drive's own A1 scatter of 1.7 deg makes the roll sigma 1.09 deg and the same step 6.5 m)"""
+  import copy
+  cal0, t = bg_state
+  cal = copy.deepcopy(cal0)
+  if tight:
+    c = cal.fusion._r_wb0()[0]
+    cal.fusion.a1.items = [c.copy() for _ in cal.fusion.a1.items]
+    cal.fusion.kn = {"a1": 0.0, "b": 0.0}
+  for k, v in kw.items():
+    setattr(cal.fusion, k, v)
+  cal.est_dirty = True
+  return cal, t
+
+
+def _b_step(cal, az=2.0, el=0.3):
+  cal.fusion.bp.disagree = max(az, el) * D
+  cal.fusion.bp_step = np.array([az * D, el * D])                          # (azimuth, elevation) step of the pair blocks
+
+
+# [R4e E2 mismatch for the designer] the design gives 7.0 m (red 5.5 m) for T-B4 / T-B5 "from the B-and-G state" (the sigmas of 2.2: roll 1.0, pitch 0.5, yaw 0.6 deg).
+# The library's own B-and-G state has a roll sigma of 1.03 deg at best (A1's scatter is at least 1.0 deg; 15 blocks: hypot(1.0, 1.0 / sqrt(15))) and the same
+# step publishes 6.5 m (red: 5.5 m).  The designed number is kept and marked strict-xfail; the rule it tests is asserted in the `_rule` tests next to it.
+_TB_MISMATCH = pytest.mark.xfail(strict=True, reason="[R4e E2] designed 7.0 m needs roll 1.0 deg; the library's B-and-G state has 1.03 deg and publishes 6.5 m")
+
+
+@_TB_MISMATCH
+def test_TB4_a_B_pair_step_is_a_yaw_bias_only_and_the_elevation_part_is_a_sigma(bg_state):
+  base, t = _bg_copy(bg_state, tight=True)
+  est0 = base._estimate()
+  cal, t = _bg_copy(bg_state, tight=True)
+  _b_step(cal, 2.0, 0.3)
+  p = cal.step(t + 0.25)
+  est = cal._estimate()
+  assert est.b_active and Reason.sourcesDisagree in p.reasons
+  assert est.bias[0] == 0.0 and est.bias[1] == 0.0 and est.bias[2] / D == pytest.approx(2.0)
+  assert est.sigma_rss[1] == pytest.approx(math.hypot(est0.sigma_rss[1], 0.3 * D))
+  assert [c.trustedRangeM for c in p.cameras] == [7.0, 7.0]                # red: 5.5 m (the elevation part was added straight as well)
+
+
+@_TB_MISMATCH
+def test_TB5_a_measured_yaw_step_replaces_the_knock_allowance_in_the_range_but_the_published_sigma_keeps_both(bg_state):
+  base, t = _bg_copy(bg_state, tight=True)
+  est0 = base._estimate()
+  cal, t = _bg_copy(bg_state, tight=True, kn={"a1": 0.0, "b": 2.0 * D})
+  _b_step(cal, 2.0, 0.3)
+  p = cal.step(t + 0.25)
+  est = cal._estimate()
+  assert est.bias[2] / D == pytest.approx(2.0)
+  assert est.sigma_rss[2] == pytest.approx(est0.sigma_rss[2])              # the allowance is not counted twice on top of a measured step
+  assert est.sigma[2] == pytest.approx(math.sqrt(est0.sigma[2] ** 2 + (2.0 * D) ** 2 + (2.0 * D) ** 2))      # hypot(sigma, 2.0, 2.0)
+  assert [c.trustedRangeM for c in p.cameras] == [7.0, 7.0]                # red: 5.5 m
+
+
+def test_TB4_rule_a_B_pair_step_is_a_yaw_bias_only_and_the_elevation_part_is_a_sigma(bg_state):
+  base, t = _bg_copy(bg_state, tight=True)
+  est0 = base._estimate()
+  cal, t = _bg_copy(bg_state, tight=True)
+  _b_step(cal, 2.0, 0.3)
+  p = cal.step(t + 0.25)
+  est = cal._estimate()
+  assert est.b_active and Reason.sourcesDisagree in p.reasons
+  assert est.bias[0] == 0.0 and est.bias[1] == 0.0 and est.bias[2] / D == pytest.approx(2.0)
+  assert est.sigma_rss[1] == pytest.approx(math.hypot(est0.sigma_rss[1], 0.3 * D))
+  sig = dict(roll=est.sigma_rss[0], pitch=est.sigma_rss[1], yaw=est.sigma_rss[2], height=p.positionStd[2], x=p.positionStd[0], y=p.positionStd[1])
+  assert p.cameras[0].trustedRangeM == budget.trusted_range(sig, dict(yaw=est.bias[2]))             # the range is rule (2) of 2.2 on the estimate
+  assert budget.trusted_range(dict(SIG_BG, pitch=math.hypot(0.5, 0.3) * D), dict(yaw=2.0 * D)) == 7.0       # the designed 7.0 m, on the sigmas of 2.2
+
+
+def test_TB5_rule_the_range_does_not_count_the_knock_allowance_on_top_of_a_measured_yaw_step(bg_state):
+  base, t = _bg_copy(bg_state, tight=True)
+  est0 = base._estimate()
+  cal, t = _bg_copy(bg_state, tight=True, kn={"a1": 0.0, "b": 2.0 * D})
+  _b_step(cal, 2.0, 0.3)
+  p = cal.step(t + 0.25)
+  est = cal._estimate()
+  assert est.bias[2] / D == pytest.approx(2.0)
+  assert est.sigma_rss[2] == pytest.approx(est0.sigma_rss[2])              # red: the allowance was root-summed into the range's yaw sigma as well
+  assert est.sigma[2] == pytest.approx(math.sqrt(est0.sigma[2] ** 2 + (2.0 * D) ** 2 + (2.0 * D) ** 2))      # the published sigma keeps both: hypot(sigma, 2.0, 2.0)
+  cal2, t = _bg_copy(bg_state, tight=True)
+  _b_step(cal2, 2.0, 0.3)
+  assert cal2.step(t + 0.25).cameras[0].trustedRangeM == p.cameras[0].trustedRangeM            # the allowance changes nothing in the range
+
+
+def test_TB6_B_disagreement_is_not_evaluated_while_B_does_not_serve_the_yaw(bg_state):
+  base, t = _bg_copy(bg_state, kn_big={"a1": False, "b": True})
+  base._estimate()
+  est0 = base._estimate()
+  assert not est0.b_active and est0.b_pitch                                # B serves the pitch only: its yaw is stale after a knock
+  cal, t = _bg_copy(bg_state, kn_big={"a1": False, "b": True})
+  _b_step(cal, 2.0, 0.3)
+  p = cal.step(t + 0.25)
+  est = cal._estimate()
+  assert not est.sources_disagree and Reason.sourcesDisagree not in p.reasons             # red: flagged
+  assert np.allclose(est.bias, 0.0)
+  assert est.sigma[1] == pytest.approx(est0.sigma[1]) and est.sigma_rss[1] == pytest.approx(est0.sigma_rss[1])      # red: pitch inflated by the elevation step
+
+
+def test_TB7_a_B_disagreement_held_for_30_s_and_closed_by_a_recentre_is_back_at_its_value_in_the_first_message_after(bg_state):
+  cal, t = _bg_copy(bg_state)
+  before = cal.step(t + 0.25)
+  assert [c.trustedRangeM for c in before.cameras] == [8.0, 8.0]
+  for k in range(2, 122):                                                  # 30 s of messages with the step open
+    _b_step(cal, 2.0, 0.0)
+    cal.est_dirty = True
+    cal.last_pod_imu_t = t + 0.25 * k                                      # the IMU feed is alive (the test feeds no samples)
+    p = cal.step(t + 0.25 * k)
+    assert [c.trustedRangeM for c in p.cameras] == [7.0, 7.0]
+  cal.fusion.bp.disagree = 0.0                                             # the re-centre closes it
+  cal.fusion.bp_step = np.zeros(2)
+  cal.est_dirty = True
+  cal.last_pod_imu_t = t + 0.25 * 122
+  p = cal.step(t + 0.25 * 122)
+  assert Reason.sourcesDisagree not in p.reasons
+  assert [c.trustedRangeM for c in p.cameras] == [8.0, 8.0]                # red: the ceiling had followed the step down and climbs back at 0.05 m/s
+
+
+def test_TB8_an_A1_step_with_a_roll_part_of_2_deg_is_a_roll_sigma_not_a_bias(bg_state):
+  cal, t = _bg_copy(bg_state)
+  cal.fusion.a1.disagree = 2.0 * D
+  cal.fusion.a1_step_w = cal.r_vw.T @ np.array([2.0 * D, 0.0, 0.0])
+  p = cal.step(t + 0.25)
+  est = cal._estimate()
+  assert est.b_active and est.g_active and est.sources_disagree
+  assert np.allclose(est.bias, 0.0)
+  assert [c.trustedRangeM for c in p.cameras] == [7.5, 7.5]                # red: 5.5 m
