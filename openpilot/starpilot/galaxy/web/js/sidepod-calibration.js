@@ -19,7 +19,7 @@ export const MOVED_TEXT = "Pod moved"
 const css = document.createElement("style")
 css.textContent = `.spc-pod{border-top:1px solid rgba(128,128,128,.25);padding:10px 0}.spc-pod:first-of-type{border-top:0}
 .spc-head{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.spc-dot{width:12px;height:12px;border-radius:50%;display:inline-block;flex:none}
-.spc-bar{height:8px;border-radius:4px;background:rgba(128,128,128,.25);overflow:hidden;margin:2px 0 6px}.spc-bar>i{display:block;height:100%;background:#167f40}
+.spc-bar{height:8px;border-radius:4px;background:rgba(128,128,128,.25);overflow:hidden;margin:2px 0 6px}.spc-bar>i{display:block;height:100%;background:#167f40}.spc-cal>i{background:#ffb800}
 .spc-req{display:grid;grid-template-columns:minmax(140px,1fr) 2fr auto;gap:8px;align-items:center;font-size:.9em}
 .spc-fault{color:#c92231}.spc-hint{color:#a87a00}.spc-id{font-size:.85em;opacity:.75}`
 document.head.appendChild(css)
@@ -124,11 +124,11 @@ export const SidePodCalibrationCard = {
     <p v-if="model.enabled && !model.live && model.panels.length" class="gx-note">Showing the saved state; live status appears while driving.</p>
     <div v-for="p in model.panels" :key="p.key" class="spc-pod">
       <div class="spc-head"><span class="spc-dot" :style="{background: p.colour}" :title="p.colourName"></span><strong>{{ p.title }}</strong>
-        <span class="gx-note">{{ p.status }}<span v-if="p.percent !== null"> {{ p.percent }} %</span></span>
+        <span class="gx-note">{{ p.status }}{{ p.percent !== null ? " " + p.percent + " %" : "" }}</span>
         <span v-if="p.moved" class="gx-note">{{ ${JSON.stringify(MOVED_TEXT)} }}</span>
         <span v-if="p.identifier" class="spc-id">{{ p.identifier }}</span>
         <button class="gx-btn" type="button" style="margin-left:auto" :disabled="p.redoDisabled" @click="ask(p.key)">{{ p.redoLabel }}</button></div>
-      <div v-if="p.percent !== null" class="spc-bar" role="progressbar" :aria-valuenow="p.percent" aria-valuemin="0" aria-valuemax="100"><i :style="{width: p.percent + '%'}"></i></div>
+      <div v-if="p.percent !== null" class="spc-bar spc-cal" role="progressbar" :aria-valuenow="p.percent" aria-valuemin="0" aria-valuemax="100"><i :style="{width: p.percent + '%'}"></i></div>
       <div v-for="b in p.bars" :key="b.kind" class="spc-req"><span>{{ b.label }}</span>
         <div class="spc-bar"><i :style="{width: b.percent + '%'}"></i></div><span>{{ b.have }} / {{ b.need }}</span></div>
       <p v-if="p.refinement !== null && p.refinement < 100" class="gx-note">Refining {{ p.refinement }} %</p>
