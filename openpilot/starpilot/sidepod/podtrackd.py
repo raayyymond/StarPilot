@@ -271,6 +271,8 @@ class PodTrackDaemon:
     self.latency_ms = deque(maxlen=2000)   # arrival -> verdict of every processed frame (ms)
     self.refused_core = {}            # reason -> count of the core's own refusals
     self.last_gc_ns = 0
+    self.done_frames = {}             # key -> (side, cam, mid_ns) of the frames given to the core (their late lane parts are attached)
+    self.late_lanes = []              # (key, podLanes body) that arrived after their detections were processed
     # timing (TIMING A.2-A.5): the budget is fixed for the life of the process
     self.budget_ns = latency_budget_ns() if latency_budget_ms is None else \
       latency_budget_ns({LATENCY_BUDGET_ENV: str(latency_budget_ms)})
@@ -677,6 +679,9 @@ class PodTrackDaemon:
       if got is None:
         return
       side, key, mid = got
+      if self.per_frame and kind == "lane" and key in self.done_frames:     # its detections were processed already: the lane part follows them
+        self.late_lanes.append((key, body))
+        return
       pf = self.pending.get(key)
       if pf is None:
         pf = self.pending[key] = Pending(key, side, int(body.cam), mid, now_ns)
@@ -755,9 +760,19 @@ class PodTrackDaemon:
     for side, (_, cal) in self.cals.items():
       if cal is not None:
         calibs += list(cal.calibs(side).values())
-    self.core, self.core_name = self.make_core(self.config, calibs, "python" if self.per_frame else self.core_choice)
+    self.core, self.core_name = self.make_core(self.config, calibs, self._core_choice())
     self.core_cams = names
     return True
+
+  def _core_choice(self):
+    """per-frame mode: the native core when its library has the per-frame entry points, else the Python reference (core_choice overrides)."""
+    if not self.per_frame or self.core_choice:
+      return self.core_choice
+    try:
+      from openpilot.starpilot.sidepod.track.native import NativePodTracker
+      return "native" if NativePodTracker.has_timing() else "python"
+    except Exception:
+      return "python"
 
   def _measurements(self, cyc):
     """-> (Measurements, [Pending that went in]).  A frame is skipped (and counted) when its camera has no calibration, its
@@ -885,6 +900,7 @@ class PodTrackDaemon:
 
   def _process_frame(self):
     with self.lock:
+      self._attach_late_lanes()
       if not self.frame_q:
         self._idle()
         return False
@@ -927,6 +943,9 @@ class PodTrackDaemon:
             self.last_sync_refusal_ns[pf.side] = pf.first_ns          # clockFault: the side reads unsynced until a good frame follows
           continue
         self.counters.used += 1
+        self.done_frames[pf.key] = (pf.side, pf.cam, pf.mid_ns)
+        if len(self.done_frames) > 64:
+          del self.done_frames[next(iter(self.done_frames))]
         self.last_ok_ns[pf.side] = pf.mid_ns
         prev = self.last_proc_ns[pf.side]
         self.last_proc_ns[pf.side] = pf.mid_ns if prev is None else max(prev, pf.mid_ns)
@@ -935,6 +954,31 @@ class PodTrackDaemon:
         self.publish_now = self.publish_now or bool(r.changed)
       self._after_core(core)
     return True
+
+  def _attach_late_lanes(self):
+    """the lane parts that came after their detections: attached to the frame while its bin is open (the slow path uses them; a verdict never
+    waits for them)."""
+    late, self.late_lanes = self.late_lanes, []
+    for key, body in late:
+      info = self.done_frames.get(key)
+      core = self.core
+      if info is None or core is None or not hasattr(core, "attach_lanes"):
+        continue
+      side, cam, mid = info
+      _, cal = self._pod_of(side)
+      model = None if cal is None else cal.cameras.get(cam)
+      if model is None:
+        continue
+      try:
+        lines = []
+        for ln in body.lines:
+          kind = {"lane": 0, "roadEdge": 1}.get(enum_name(ln.kind))
+          if kind is None:
+            raise ValueError("unknown line kind")
+          lines += model.convert_line(kind, ln.score, list(ln.xs), list(ln.ys))
+        core.attach_lanes(f"{side[0]}{cam}", mid * 1e-9, lines)
+      except Exception:
+        self.counters.malformed += 1
 
   def _after_core(self, core):
     """the core's clock moved: the published time and the counters that depend on it."""
