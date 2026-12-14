@@ -81,7 +81,6 @@ def test_A1_first_two_blocks_must_agree_within_3_deg():
   assert f.add_a1(rot.from_euler(0, 6.5 * D, 0), R_VW) == "ok" and f.a1.count == 2               # the later pair agrees: it is the evidence
 
 
-@pytest.mark.xfail(strict=True, reason="[R4d D7] the A1 ring keeps 15 mini-blocks: roll sigma with G reads 1.108 deg against this test's bound 1.1 (20 blocks at scatter 1.0); rev 4.3 states no new number for it: listed as a mismatch for the designer")
 def test_F5_roll_sigma_1_5_without_G_and_1_0_with():
   f = fu.Fusion()
   blocks(f, 20, 1.0, seed=3)
@@ -89,7 +88,9 @@ def test_F5_roll_sigma_1_5_without_G_and_1_0_with():
   assert 1.5 <= est.sigma[0] / D < 1.6 and not est.g_active
   g_b = est.r_vb.T @ np.array([0.0, 0.0, 1.0])                                    # the pod's gravity agrees with A1
   est_g = f.estimate(R_VW, g_b=g_b)
-  assert est_g.g_active and 1.0 <= est_g.sigma[0] / D < 1.1 and not est_g.sources_disagree
+  # [4.4 E5] the ring keeps 15 blocks (R4d D7): the roll sigma with G is hypot(1.0, scatter / sqrt(n)) = 1.108 deg at this test's scatter of 1.85 deg; "< 1.1" was for 20 blocks
+  assert est_g.g_active and est_g.sigma[0] / D == pytest.approx(math.hypot(1.0, est.a1_scatter_deg / math.sqrt(f.a1.count)), abs=1e-3) and est_g.sigma[0] / D < 1.2
+  assert not est_g.sources_disagree
   g_bad = rot.rot_x(8 * D).T @ g_b                                                # 8 deg apart: beyond 5.9
   est_bad = f.estimate(R_VW, g_b=g_bad)
   assert est_bad.roll_disagree and est_bad.sources_disagree and est_bad.sigma[0] / D > 7.5

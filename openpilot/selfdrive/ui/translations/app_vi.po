@@ -23515,3 +23515,7 @@ msgstr "Bộ nhớ và tài khoản"
 
 msgid "End to End"
 msgstr "Đầu cuối toàn trình"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Pod moved"
+msgstr "Pod đã di chuyển"

@@ -23515,3 +23515,7 @@ msgstr "ストレージとアカウント"
 
 msgid "End to End"
 msgstr "エンドツーエンド"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Pod moved"
+msgstr "ポッドが動きました"

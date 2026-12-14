@@ -93,6 +93,9 @@ MODE_WIDTH = 320
 FOLLOW_WIDTH = 440
 GAP_BARS = ((38, 9), (30, 9), (22, 9))         # the gap icon's bars, nearest first (bottom up): (width, height)
 GAP_BAR_STEP = 14                              # bar pitch
+POD_ICON, POD_TEXT, POD_LINE = 56, ANGLE_SIZE, 36   # side-pod icon, its percentage and its debug line, logical px at 1080 rows
+POD_GAP = 8                                           # icon to number, line to icon
+POD_PALETTE = {'gray': (140, 140, 140), 'green': (64, 220, 120), 'yellow': (255, 184, 0), 'red': (255, 72, 72)}
 PERSONALITIES = ('AGGRESSIVE', 'STANDARD', 'RELAXED')   # log.LongitudinalPersonality by raw value
 
 BACKGROUND = (0, 0, 0)                                       # birds_eye_renderer's solid background
@@ -111,6 +114,25 @@ WHEEL_IDLE = (84, 90, 104)                                   # the badge while l
 EXPERIMENTAL = (255, 155, 63)                                # the comma's experimental-mode orange
 TRAFFIC = (96, 190, 255)
 DIMMED = 110                                                 # alpha of the mode chip's text while not enabled
+
+
+@dataclass(frozen=True)
+class PodGeometry:
+  icon: float     # one half of the pair, a square
+  text: float
+  line: float
+  gap: float
+  centre: float   # the pair's horizontal centre: the middle of the view, clear of the speed readout and the clock
+  top: float      # the pair's top edge: the readout's top margin
+  room: float     # widest a debug line may be
+
+
+def pod_geometry(width: float, height: float) -> PodGeometry:
+  """Both side pods as one pair of icons along the top edge, in the middle of the view between the speed readout (left)
+  and the clock (right)."""
+  k = height / 1080
+  x, _, w, _ = view_rect(width, height)
+  return PodGeometry(POD_ICON * k, POD_TEXT * k, POD_LINE * k, POD_GAP * k, x + w / 2, SIGNAL_MARGIN * k, w / 3)
 
 
 def _finite(value, default=None):
@@ -489,9 +511,12 @@ def torque_feedback(sm, car_params):
 
 class BirdsEyeHud:
   def __init__(self, rl, text, source, *, feedback=torque_feedback, clock=time.monotonic, icon_path=TURN_SIGNAL_ICON,
-               wall_clock=time.time, wheel_path=WHEEL_ICON):
-    """source() -> (SubMaster, CarParams or None). clock() -> seconds, for the turn-signal pulse."""
+               wall_clock=time.time, wheel_path=WHEEL_ICON, pods=None):
+    """source() -> (SubMaster, CarParams or None). clock() -> seconds, for the turn-signal pulse.
+    pods(sm, now_ns) -> the two side-pod statuses of starpilot.sidepod.calibration_display, or () while the feature is off;
+    None (the default) draws no side-pod element at all."""
     self.rl, self.text, self.source = rl, text, source
+    self._pods = pods
     self._feedback = feedback
     self._clock = clock
     self._wall_clock = wall_clock
@@ -552,6 +577,8 @@ class BirdsEyeHud:
     self._draw_readout(sm, width, height, geometry.strip)
     self._draw_status(sm, width, height)
     self._draw_clock(width, height)
+    if self._pods is not None:
+      self._draw_pods(sm, width, height, now_ns)
 
   def _glass_rim(self, rect, roundness, segments=8) -> None:
     """The bright hairline rim that makes a filled rounded rectangle read as glass."""
@@ -848,6 +875,39 @@ class BirdsEyeHud:
       w, _ = self.text.measure(text, size)
       self._clock_draw, self._clock_key = (text, size, round(width - margin - w), round(margin)), key
     self.text.draw(*self._clock_draw, self.rl.Color(*ACTUAL, 255))
+
+  # --- side pods ---
+  def _draw_pods(self, sm, width, height, now_ns) -> None:
+    """The two pods as one pair of icons at the top centre, each pod's percentage beside it while it calibrates (the left
+    pod's to the left, the right pod's to the right) and under it the debug lines of yellow or red icons, one row each.
+    Every value comes from calibration_display.present."""
+    from openpilot.starpilot.sidepod import calibration_display
+    from openpilot.starpilot.ui import pod_icon
+    from openpilot.system.ui.lib.multilang import tr_display as tr
+    sides = self._pods(sm, now_ns)
+    if not sides:
+      return
+    rl, g = self.rl, pod_geometry(width, height)
+    shown = {s.side: s for s in (calibration_display.present(status, 'starport') for status in sides)}
+    pair = pod_icon.pair_width(g.icon)
+    x = g.centre - pair / 2
+    pod_icon.draw_pair(rl, x, g.top, g.icon, *((shown[side].colour, shown[side].mark) for side in ('left', 'right')), POD_PALETTE)
+    for side in ('left', 'right'):
+      one = shown[side]
+      if one.number is not None:
+        text = f'{one.number}%'
+        w, h = self.text.measure(text, g.text)
+        self.text.draw(text, g.text, round(x - g.gap - w if side == 'left' else x + pair + g.gap), round(g.top + (g.icon - h) / 2),
+                       rl.Color(*ACTUAL, 255))
+    y = g.top + g.icon + g.gap
+    for side in ('left', 'right'):
+      line = shown[side].line
+      if line is None:
+        continue
+      line = tr(line) if line == calibration_display.MOVED_TEXT else line
+      size, w, h = self._fitted(line, g.line, g.room)
+      self.text.draw(line, size, round(g.centre - w / 2), round(y), rl.Color(*ACTUAL, 255))
+      y += h + g.gap
 
   def _draw_arrow(self, icon, x, y, w, h, flip, alpha) -> None:
     rl = self.rl

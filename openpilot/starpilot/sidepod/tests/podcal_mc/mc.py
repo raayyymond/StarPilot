@@ -1,4 +1,4 @@
-"""Monte-Carlo acceptance of design 10.1 (revision 4.3, package R4d D1; sets of R4c kept, new sets creep / wash / people).  Not part of CI.
+"""Monte-Carlo acceptance of design 10.1 (revision 4.4, package R4e E1; sets of R4d kept, rules revised).  Not part of CI.
 
     python -m openpilot.starpilot.sidepod.tests.podcal_mc.mc run SET [--workers 6] [--limit N]
     python -m openpilot.starpilot.sidepod.tests.podcal_mc.mc report            # writes RESULTS.md and the per-run CSVs
@@ -51,6 +51,31 @@ def lib(cal):
 def disagree_s(res, serial="P0"):
   """seconds (4 Hz outputs) with the reason `sourcesDisagree` (the yellow "range reduced" state)"""
   return round(0.25 * sum(1 for t, out in res.steps if any(r.name == "sourcesDisagree" for r in out[serial].reasons)), 2)
+
+
+def recal_s(res, serial="P0"):
+  """[4.4] seconds (4 Hz outputs) in which the status reads `calibrating` AFTER the first `calibrated` (6.4 a: once calibrated it is never `calibrating` again)"""
+  seen, n = False, 0
+  for t, out in res.steps:
+    st = out[serial].status.name
+    if st == "calibrated":
+      seen = True
+    elif seen and st == "calibrating":
+      n += 1
+  return round(0.25 * n, 2)
+
+
+def yellow_split(res, t_a, t_b, serial="P0"):
+  """[4.4] seconds with reason `sourcesDisagree` in [t_a, t_b], split by the true speed of the car: (moving, standing)"""
+  mov = std = 0.0
+  w = res.world
+  for t, out in res.steps:
+    if t_a <= t <= t_b and any(r.name == "sourcesDisagree" for r in out[serial].reasons):
+      if abs(float(w.v[min(int(t * ps.BASE_HZ), w.n - 1)])) > 0.3:
+        mov += 0.25
+      else:
+        std += 0.25
+  return round(mov, 2), round(std, 2)
 
 
 def rand_dev(rng, lim=4.0):
@@ -171,7 +196,7 @@ def cases(name):
         sg = 1.0 if rng.random() < 0.5 else -1.0
         t0 = float(rng.uniform(230, 280))
         out.append(dict(id=f"people-{variant}-{i:03d}", set="people", variant=variant, profile=("town", "straight")[k % 2], seed=110000 + i, side=SIDES[int(rng.integers(2))],
-                        dev=rand_dev(rng), t0=t0, t_turn=t0 + 12.0 + 15.0 + float(rng.uniform(0, 3.0)), rdev=[0.0, 0.0, 2.5 * sg], dur=420))
+                        dev=rand_dev(rng), t0=t0, t_turn=t0 + 12.0 + 15.0 + float(rng.uniform(0, 3.0)), rdev=[0.0, 0.0, 2.5 * sg], dur=640))
         i += 1
   elif name == "signerr":
     i = 0
@@ -316,6 +341,7 @@ def clean_metrics(c, res, cal, probe, rows):
   d["handling_max_deg"] = round(float(getattr(cal, "handling_max_deg", 0.0)), 3)
   d.update(lib(cal))
   d["disagree_s"] = disagree_s(res)
+  d["recal_s"] = recal_s(res)
   d["height_true_m"] = round(0.90 + res.world.pos_err[2], 3)                # the drawn true height of the pod (prior 0.90 m): the q tail is explained by it (design 3.5)
 
   # lane test
@@ -342,6 +368,7 @@ def run_clean(c):
   rows = ps.trace(res, "P0", stride=4)
   out = clean_metrics(c, res, cal, probe, rows)
   out["nodm"] = bool(c.get("nodm"))                       # the report separates the 20 `nodm` runs from the 120
+  out["same_as"] = c.get("same_as")                       # [4.4] the twin with `deviceMotion` (the pair rule of 10.1)
   return out
 
 
@@ -359,7 +386,7 @@ def run_imu(c):
               short_outages=cal.stats.get("shortOutage", 0), t_cal=first(rows, lambda p: p.status.name == "calibrated"),
               mount_changed_seen=int(any("mountChanged" in [r.name for r in p.reasons] for t, p, e, at in rows)),
               disturbances=len(getattr(cal, "disturbance_log", [])), s1_max_deg=round(float(getattr(cal, "s1_max_deg", 0.0)), 3),
-              handling_max_deg=round(float(getattr(cal, "handling_max_deg", 0.0)), 3), **lib(cal))
+              handling_max_deg=round(float(getattr(cal, "handling_max_deg", 0.0)), 3), recal_s=recal_s(res), **lib(cal))
 
 
 def removal_metrics(c, rem, scn, d_extra=None, lanes=True, redo=True):
@@ -415,6 +442,7 @@ def removal_metrics(c, rem, scn, d_extra=None, lanes=True, redo=True):
   w = [(fa / BAR_FA, sd / BAR_SD) for t, p, e, at in rows if t_ref < t and (not redo or t < t_redo) for cm, (fa, sd) in zip(p.cameras, at) if cm.trustedRangeM > 0]
   d["range_worst_ratio_after"] = round(max((max(x) for x in w), default=0.0), 3)
   d["mount_events_end"] = rows[-1][1].mountEvents
+  d["recal_s"] = recal_s(res)                                # by design above 0 after a counted event; reported for completeness
   if redo:
     after = [(t, p) for t, p, e, at in rows if t > rd.get("t", 1e9)]
     d["redo_moved"] = len(cal.moved_log) - rd.get("moved_before", 0)
@@ -438,9 +466,15 @@ def run_removal(c):
 def run_m1(c):
   """IMU and link only; one counted link-up per run, outage 5-30 s beginning at a real stop (the car stands 25 s before it)"""
   var = c["variant"]
-  rem = ps.Removal(c["t0"], "unplug", dur_s=c["rdur"], dev_deg=tuple(c["rdev"]), stand_after_s=(-3.0 if var == "b" else 6.0))
-  d = removal_metrics(c, rem, scenario(c, ps.Inject(removals=(rem,))), d_extra=dict(variant=var, tilt_true=c["tilt_true"]), lanes=False, redo=False)
-  return d
+  attempt = 0
+  while True:                                                # [4.4] a case not `calibrated` 7 s before its outage has no stored reference for M1 to read: redrawn
+    cc = dict(c, seed=c["seed"] + 1000 * attempt)            # (seed + 1000, up to 3 times, as `creep` does; the attempt is in the row)
+    rem = ps.Removal(cc["t0"], "unplug", dur_s=cc["rdur"], dev_deg=tuple(cc["rdev"]), stand_after_s=(-3.0 if var == "b" else 6.0))
+    d = removal_metrics(cc, rem, scenario(cc, ps.Inject(removals=(rem,))), d_extra=dict(variant=var, tilt_true=cc["tilt_true"], attempt=attempt),
+                        lanes=False, redo=False)
+    if d["calibrated_before"] or attempt >= 3:
+      return d
+    attempt += 1
 
 
 def run_gentle(c):
@@ -485,7 +519,7 @@ def run_gentle(c):
               z_max_after=round(max((z for _, z in zs), default=0.0), 3), z_over3_until=round(max(zbad) - a1, 1) if zbad else None,
               yaw_e_before=round(e_before, 3), yaw_e_max_after=round(e_max, 3), yaw_back_within_1deg_s=None if back is None else round(back, 1),
               fa_max_m=round(fa, 3), sd_max_m=round(sd, 3), worst_ratio=round(max(fa / BAR_FA, sd / BAR_SD), 3),
-              disturbances_total=len(getattr(cal, "disturbance_log", [])), status_end=rows[-1][1].status.name)
+              disturbances_total=len(getattr(cal, "disturbance_log", [])), recal_s=recal_s(res), status_end=rows[-1][1].status.name)
 
 
 def _calibrated_with_pairs(cal, need_pairs):
@@ -538,7 +572,8 @@ def run_creep(c):
               status_bad_samples=sum(1 for t, p, e, at in after if p.status.name != "calibrated"), range_zero_samples=sum(1 for t, p, e, at in after if max(cm.trustedRangeM for cm in p.cameras) == 0.0),
               yaw_e_before=round(e_before, 3), yaw_back_within_1deg_s=_yaw_back(rows, a1, e_before), dirstep_err_deg=[round(abs(abs(x[1]) - yaw_true), 3) for x in dsteps],
               z_max_after=round(max(zs, default=0.0), 3), z_over3_s=round(0.25 * sum(1 for z in zs if z > 3.0), 2), sd_before_m=round(sd_before, 3),
-              over_bar_s=round(over_bar_s, 2), disagree_s=disagree_s(res), disturbances=len(getattr(cal, "disturbance_log", [])), status_end=rows[-1][1].status.name)
+              over_bar_s=round(over_bar_s, 2), disagree_s=disagree_s(res), disturbances=len(getattr(cal, "disturbance_log", [])), recal_s=recal_s(res),
+              status_end=rows[-1][1].status.name)
 
 
 def run_wash(c):
@@ -569,11 +604,15 @@ def run_wash(c):
               m3=int(any(k == "M3" for _, k in ev)), mount_events_end=rows[-1][1].mountEvents, **L,
               max_range_before_fresh=round(worst_before_fresh, 2), t_fresh=None if (t_fresh is None or t_ref is None) else round(t_fresh - t_ref, 1),
               z_max_60_after=round(max(zs, default=0.0), 3), n_range_samples_after=len(zs), t_drive_off_to_calibrated=t_cal2,
-              handling_max_deg=round(float(getattr(cal, "handling_max_deg", 0.0)), 3), status_end=rows[-1][1].status.name, wrong_confirmed=int(any(p.sideConfirmed and p.side != c["side"] for t, p, e, at in rows)))
+              handling_max_deg=round(float(getattr(cal, "handling_max_deg", 0.0)), 3), recal_s=recal_s(res), status_end=rows[-1][1].status.name,
+              wrong_confirmed=int(any(p.sideConfirmed and p.side != c["side"] for t, p, e, at in rows)))
 
 
 def run_people(c):
-  """[4.3] at a stop of 75 s three people get in (the body rolls and pitches, the pod rigid); `turned`: the pod turns 2.5 deg in 3 s meanwhile"""
+  """[4.4] at a stop of 75 s three people get in (the body rolls and pitches, the pod rigid); `turned`: the pod turns 2.5 deg in 3 s meanwhile.
+  Measured per run: whether S1 opened and its phi; the time from DRIVING OFF (the first output above 1 m/s after the stop) until the yaw error is back
+  within 1.0 deg of its value before the turn; the largest error / sigma on any axis after the turn (and after S1 opened); the seconds beyond the
+  sideways bar; yellow seconds"""
   inj = ps.Inject(people=(ps.People(c["t0"]),), creeps=(ps.Creep(c["t_turn"], 3.0, tuple(c["rdev"])),) if c["variant"] == "turned" else ())
   scn = scenario(c, inj)
   cal = make_cal()
@@ -581,14 +620,35 @@ def run_people(c):
   res = ps.drive(scn, {"P0": cal}, step_hook=probe)
   rows = ps.trace(res, "P0", stride=1)
   L = lib(cal)
-  t_end = c["t_turn"] + 3.0
-  turns = [x for x in L["turn_log"] if x[0] >= c["t0"]]
-  applied = sum(abs(x[1]) for x in turns)
-  e_after = [abs(float(e[2])) for t, p, e, at in rows if t > t_end + 40.0 and t < t_end + 120.0]
+  t_turn, t_end = c["t_turn"], c["t_turn"] + 3.0
+  w = res.world
+  vat = lambda t: abs(float(w.v[min(int(t * ps.BASE_HZ), w.n - 1)]))
+  t_off = next((t for t, p, e, at in rows if t >= t_end and vat(t) > 1.0), None)           # driving off after the stop
+  med = lambda sel: float(np.median(sel)) if sel else 0.0
+  e_stop = med([float(e[2]) for t, p, e, at in rows if c["t0"] - 20.0 <= t < c["t0"] - 0.5])           # the yaw error before the stop
+  e_turn = med([float(e[2]) for t, p, e, at in rows if t_turn - 10.0 <= t < t_turn - 0.5])           # ... and before the turn
+  yaw_back_off = None if t_off is None else next((round(t - t_off, 1) for t, p, e, at in rows if t >= t_off and abs(float(e[2]) - e_turn) <= 1.0), None)
+  yaw_back_turn = next((round(t - t_end, 1) for t, p, e, at in rows if t > t_end and abs(float(e[2]) - e_turn) <= 1.0), None)
+  log = [(t, phi) for t, phi in getattr(cal, "disturbance_log", []) if t_turn - 1.0 <= t <= t_end + 8.0]
+  t_s1 = log[0][0] if log else None
+  zf = lambda p, e: max(abs(float(e[i])) / max(float(p.rpyStd[i]) * DEG, 1e-9) for i in range(3))
+  z_turn = max((zf(p, e) for t, p, e, at in rows if t > t_turn), default=0.0)
+  z_s1 = max((zf(p, e) for t, p, e, at in rows if t_s1 is not None and t >= t_s1), default=0.0) if t_s1 is not None else None
+  over_bar_s = 0.25 * sum(1 for t, p, e, at in rows if t > t_turn and any(a[1] > BAR_SD and cm.trustedRangeM > 0 for a, cm in zip(at, p.cameras)))
   return dict(id=c["id"], set="people", variant=c["variant"], profile=c["profile"], moved=len(cal.moved_log), moved_kinds=",".join(k for _, k in cal.moved_log), **L,
-              disturbances=len(getattr(cal, "disturbance_log", [])), s2_lag_s=None if not turns else round(turns[0][0] - t_end, 2), s2_applied_yaw=round(applied, 3),
-              s2_err_deg=round(abs(applied - 2.5), 3) if turns else None, yaw_err_late_deg=round(float(np.median(e_after)), 3) if e_after else None,
-              status_end=rows[-1][1].status.name, calibrated_before=int(any(p.status.name == "calibrated" for t, p, e, at in rows if t < c["t0"])))
+              disturbances=len(getattr(cal, "disturbance_log", [])), s1_opened=int(bool(log)), s1_phi=round(max((phi for _, phi in log), default=0.0), 3),
+              t_drive_off=None if t_off is None else round(t_off, 1), yaw_e_before_stop=round(e_stop, 3), yaw_e_before_turn=round(e_turn, 3),
+              yaw_end_dev_deg=round(abs(float(rows[-1][2][2]) - e_stop), 3), yaw_back_after_drive_off_s=yaw_back_off, yaw_back_after_turn_s=yaw_back_turn,
+              z_max_after_turn=round(z_turn, 3), z_max_after_s1=None if z_s1 is None else round(z_s1, 3), over_bar_s=round(over_bar_s, 2),
+              disagree_s=disagree_s(res), recal_s=recal_s(res), status_end=rows[-1][1].status.name,
+              calibrated_before=int(any(p.status.name == "calibrated" for t, p, e, at in rows if t < c["t0"])))
+
+
+def signerr_lever(c):
+  """[4.4] the TRUE lever arm x part (pod x minus comma x, m) of a signerr case: a function of the seed (the report uses it for rows of an older harness)"""
+  scn = scenario(c, ps.Inject(shared_sign_error=c["chain"] == "comma", pod_sign_error=c["chain"] == "pod"))
+  w = ps.World(scn)
+  return float(w.pod_position(scn.pods[0])[0] - w.comma_pos[0])
 
 
 def run_signerr(c):
@@ -598,6 +658,7 @@ def run_signerr(c):
   res = ps.drive(scn, {"P0": cal})
   rows = ps.trace(res, "P0", stride=4)
   w = res.world
+  lever_x = float(w.pod_position(scn.pods[0])[0] - w.comma_pos[0])         # [4.4] the TRUE lever arm's x part (the 120 s rule is judged where it is at least 0.6 m)
   t_move = float(w.t[int(np.argmax(np.abs(w.v) > 0.5))])
   t_contra = first(rows, lambda p: "sideContradicted" in [r.name for r in p.reasons])
   p_end = rows[-1][1]
@@ -605,23 +666,29 @@ def run_signerr(c):
               calibrated_ever=int(any(p.status.name == "calibrated" for t, p, e, at in rows)), t_move=round(t_move, 1), t_contra=t_contra,
               contra_after_move=None if t_contra is None else round(t_contra - t_move, 1), status_end=p_end.status.name, side_end=p_end.side,
               reasons_end="|".join(r.name for r in p_end.reasons), max_range=round(max(cm.trustedRangeM for t, p, e, at in rows for cm in p.cameras), 2),
-              moved=len(cal.moved_log))
+              moved=len(cal.moved_log), lever_x_m=round(lever_x, 3))
 
 
 def run_knock(c):
-  """design 10.1 [4.2]: tilt applied within 5.0 s; error / sigma <= 3 from the first detection on; with the pending change at zero the range is never
-  more than 0.5 m below the range before the knock; the pitch sigma after the application is not above the one before when B had 3 pairs; the
-  ring replacement is closed by count (the TIME is reported)"""
+  """design 10.1 [4.4], rules (1)-(7) of the knock row: no event / calibrated / range never zero; tilt applied within 5.0 s; error / sigma <= 3 from 0.75 s
+  after the knock, yellow or not; the range outside the pending 5 s (yellow: against rule (2) of 2.2 for the true yaw error + 0.5 deg; not yellow: against the
+  range before); yellow seconds (split moving / standing); B keeps the pitch (the scatter term read from the library); the ring replacement closed by count"""
+  from openpilot.starpilot.sidepod.podcal import budget
   inj = ps.Inject(knocks=tuple((k[0], tuple(k[1])) for k in c["knocks"]))
   scn = scenario(c, inj)
   cal = make_cal()
   probe = Probe(cal)
-  detect_t, applied_t, base_n, closed_t, pend, big_seen = {}, {}, {}, {}, {}, {}
+  detect_t, applied_t, base_n, closed_t, big_seen = {}, {}, {}, {}, {}
+  pend, bscat, bpc = {}, {}, {}
   tks = [k[0] for k in c["knocks"]]
 
   def hook(t, outs):
     probe(t, outs)
-    pend[round(t * 4)] = float(cal.fusion.pending_tilt)
+    key = round(t * 4)
+    pend[key] = float(cal.fusion.pending_tilt)
+    est = cal.est
+    bscat[key] = float(est.b_scatter_deg) if est is not None else 0.0
+    bpc[key] = int(cal.fusion.bp.count)
     big = bool(any(getattr(cal.fusion, "kn_big", {}).values()))
     for k in tks:
       if t < k:
@@ -637,42 +704,59 @@ def run_knock(c):
 
   res = ps.drive(scn, {"P0": cal}, step_hook=hook)
   rows = ps.trace(res, "P0", stride=1)
+  w = res.world
   out = dict(id=c["id"], set="knock", profile=c["profile"], moved=len(cal.moved_log), tilt_max=round(cal.tilt_log_max, 3), knocks=[], **lib(cal))
+  t_first = c["knocks"][0][0]
+  after_all = [r for r in rows if r[0] >= t_first - 5.0]
+  out["status_bad_samples"] = sum(1 for t, p, e, at in after_all if p.status.name != "calibrated")           # rule (1)
+  out["range_zero_samples"] = sum(1 for t, p, e, at in after_all if max(cm.trustedRangeM for cm in p.cameras) == 0.0)
+  out["recal_s"] = recal_s(res)
+  open_ = lambda p: any(r.name == "sourcesDisagree" for r in p.reasons)                    # yellow: a ring disagreement is open (a measured step)
+  rng_of = lambda p: max(cm.trustedRangeM for cm in p.cameras)
   for n, (tk, d) in enumerate(c["knocks"]):
     t_end = c["knocks"][n + 1][0] - 1.0 if n + 1 < len(c["knocks"]) else tk + 240.0
     m_tilt = math.hypot(d[0], d[1])
     before = [r for r in rows if r[0] < tk - 0.5][-1]
-    r_before = max(cm.trustedRangeM for cm in before[1].cameras)
+    pb = before[1]
+    r_before = rng_of(pb)
+    sig_b = dict(roll=float(pb.rpyStd[0]), pitch=float(pb.rpyStd[1]), yaw=float(pb.rpyStd[2]), height=float(pb.positionStd[2]), x=float(pb.positionStd[0]),
+                 y=float(pb.positionStd[1]))                                               # the sigmas BEFORE the knock (rule (4b))
     t_app = applied_t[tk] - tk if tk in applied_t else None
     t_det = detect_t.get(tk, tk + 5.0)
-    after = [r for r in rows if t_det <= r[0] <= min(tk + 120.0, t_end)]
-    open_ = lambda p: any(r.name == "sourcesDisagree" for r in p.reasons)                    # a ring disagreement is open: a measured step (rule (2) of 2.2)
-    zs = [max(abs(float(e[i])) / max(float(p.rpyStd[i]) * DEG, 1e-9) for i in range(3)) for t, p, e, at in rows
-          if tk + 0.75 <= t <= min(tk + 120.0, t_end) and not open_(p)]                       # [4.3] from 0.75 s after the knock, outside an open disagreement
-    z1 = [all(abs(float(e[i])) <= float(p.rpyStd[i]) * DEG for i in range(3)) for t, p, e, at in after]
-    settled = [(t, p) for t, p, e, at in rows if t_det <= t <= min(tk + 120.0, t_end) and pend.get(round(t * 4), 0.0) == 0.0 and not open_(p)]
-    dis = [(t, p) for t, p, e, at in rows if tk <= t <= min(tk + 240.0, t_end) and open_(p)]
-    dis_min = min((max(cm.trustedRangeM for cm in p.cameras) for t, p in dis), default=None)
-    pitch_after_apply = [(t, float(p.rpyStd[1]) * DEG, pend.get(round(t * 4), 0.0) / D) for t, p, e, at in rows
-                         if applied_t.get(tk) is not None and t >= applied_t[tk] and t <= min(tk + 120.0, t_end) and not open_(p)]
-    first0 = next((s for t, s, pd in pitch_after_apply if pd == 0.0), None)
-    pitch_over = max((s - math.hypot(0.5, pd) for t, s, pd in pitch_after_apply), default=-1.0)
-    lo = min((max(cm.trustedRangeM for cm in p.cameras) for t, p in settled), default=r_before)
-    btw = [max(cm.trustedRangeM for cm in p.cameras) for t, p, e, at in rows if tk <= t < (applied_t.get(tk, tk + 5.0))]
-    pitch_before = float(before[1].rpyStd[1]) * DEG
-    pitch_after = max((float(p.rpyStd[1]) * DEG for t, p in settled if t >= applied_t.get(tk, tk) + 1.0), default=pitch_before)
+    win = [r for r in rows if tk <= r[0] <= min(tk + 240.0, t_end)]                        # the window of the range and yellow rules
+    pend_s = lambda t: pend.get(round(t * 4), 0.0)
+    # rule (3): error / sigma <= 3 on every axis at every sample from 0.75 s after the knock (yellow or not)
+    zf = lambda p, e: max(abs(float(e[i])) / max(float(p.rpyStd[i]) * DEG, 1e-9) for i in range(3))
+    z_all = max((zf(p, e) for t, p, e, at in rows if tk + 0.75 <= t <= min(tk + 120.0, t_end)), default=0.0)
+    # rule (4): range
+    clear = [(t, rng_of(p)) for t, p, e, at in win if pend_s(t) == 0.0 and not open_(p) and t >= tk + 0.5]
+    pend_win = [rng_of(p) for t, p, e, at in win if pend_s(t) > 0.0]
+    drop_clear = r_before - min((r for _, r in clear), default=r_before)                    # (c): outside yellow and pending
+    ylw = []                                                                                # (b): yellow and not pending
+    for t, p, e, at in win:
+      if pend_s(t) == 0.0 and open_(p) and t >= tk + 0.5:
+        r2 = budget.trusted_range(sig_b, dict(roll=0.0, pitch=0.0, yaw=(abs(float(e[2])) + 0.5) * D))
+        ylw.append((t, rng_of(p), min(r_before, r2) - 0.5))
+    ylw_short = max((lo - r for _, r, lo in ylw), default=-99.0)                           # > 0: the range was below the allowed floor by this much
+    ylw_s = round(0.25 * sum(1 for t, p, e, at in win if open_(p)), 2)                      # rule (5): yellow seconds after this knock
+    mv, sd_ = yellow_split(res, tk, min(tk + 240.0, t_end))
+    dis_last = max((t for t, p, e, at in win if open_(p)), default=None)
+    # rule (6): B keeps the pitch: with 3 or more pairs in B's ring, at every sample after the application that is not yellow
+    pit = []
+    if applied_t.get(tk) is not None:
+      for t, p, e, at in rows:
+        if applied_t[tk] <= t <= min(tk + 120.0, t_end) and not open_(p) and bpc.get(round(t * 4), 0) >= 3:
+          k4 = round(t * 4)
+          nn = bpc[k4]
+          s_ = max(bscat.get(k4, 0.0), 0.3)
+          bound = math.hypot(math.hypot(0.5, s_ / math.sqrt(nn)), pend_s(t) / D) + 0.005
+          pit.append(float(p.rpyStd[1]) * DEG - bound)
     out["knocks"].append(dict(tk=round(tk, 1), tilt=round(m_tilt, 3), yaw=round(abs(d[2]), 3), t_applied=None if t_app is None else round(t_app, 2),
-                              range_before=round(r_before, 2), range_min_settled=round(lo, 2), drop=round(r_before - lo, 2),
-                              range_min_between=round(min(btw, default=r_before), 2), z_max_after=round(max(zs, default=0.0), 3),
-                              share_within_1sigma=round(float(np.mean(z1)), 3) if z1 else None, t_detected=round(t_det - tk, 2),
-                              pairs_before=int(probe.pairs_at.get(int(before[0]), 0)), pitch_sig_before=round(pitch_before, 3),
-                              pitch_sig_after=round(pitch_after, 3), t_closed=round(closed_t[tk] - tk, 1) if tk in closed_t else None,
-                              pitch_first0=None if first0 is None else round(first0, 3), pitch_over=round(pitch_over, 3), z_all=round(max(
-                                  (max(abs(float(e[i])) / max(float(p.rpyStd[i]) * DEG, 1e-9) for i in range(3)) for t, p, e, at in rows
-                                   if tk + 0.75 <= t <= min(tk + 120.0, t_end)), default=0.0), 3),
-                              dis_s=round(0.25 * len(dis), 2), dis_range_min=None if dis_min is None else round(dis_min, 2),
-                              dis_last=None if not dis else round(dis[-1][0] - tk, 1),
-                              status_after=after[0][1].status.name if after else None))
+                              range_before=round(r_before, 2), drop_clear=round(drop_clear, 2), n_clear=len(clear), range_min_pending=round(min(pend_win, default=r_before), 2),
+                              ylw_short_m=round(ylw_short, 2), n_ylw_nopend=len(ylw), z_all=round(z_all, 3), t_detected=round(t_det - tk, 2),
+                              pairs_before=int(probe.pairs_at.get(int(before[0]), 0)), pitch_excess=round(max(pit), 3) if pit else None, n_pitch=len(pit),
+                              t_closed=round(closed_t[tk] - tk, 1) if tk in closed_t else None, dis_s=ylw_s, dis_moving_s=mv, dis_standing_s=sd_,
+                              dis_last=None if dis_last is None else round(dis_last - tk, 1)))
   return out
 
 

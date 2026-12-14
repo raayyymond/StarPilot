@@ -189,7 +189,9 @@ def birds_eye_dependencies():
   def birds_eye_hud(text, source):
     """The acceleration bar and torque arc over the birds-eye view (imported only when built)."""
     from openpilot.starpilot.system.starport.birds_eye_hud import BirdsEyeHud
-    return BirdsEyeHud(rl, text, source)
+    from openpilot.starpilot.sidepod.calibration_display import LiveSource
+    pods = LiveSource(ui_state.params)
+    return BirdsEyeHud(rl, text, source, pods=lambda sm, now_ns: pods.sides(sm, now_ns))
 
   def now_playing_widget(fonts):
     """The camera composition's now-playing card, drawn by itself."""
@@ -846,6 +848,17 @@ class ProjectionOnroad:
       self.native.rl.unload_texture(self._standby_logo)
       self._standby_logo = None
 
+  def _pod_sides(self, now_ns):
+    """Side-pod status for the camera composition ('full' stream): () while the feature is off."""
+    ui = self.native.ui_state
+    if getattr(ui, 'params', None) is None or getattr(ui, 'sm', None) is None:
+      return ()
+    source = getattr(self, '_pod_source', None)
+    if source is None:
+      from openpilot.starpilot.sidepod.calibration_display import LiveSource
+      source = self._pod_source = LiveSource(ui.params)
+    return source.sides(ui.sm, now_ns)
+
   def render(self):
     ui = self.native.ui_state
     self.camera_stream = None
@@ -870,6 +883,9 @@ class ProjectionOnroad:
       # Touch hit-tests read viewport_width; the view draws at the car canvas width (1920 for a 1280x720 head unit).
       if state.viewport_width != self.width:
         state = replace(state, viewport_width=self.width)
+      pods = self._pod_sides(now_ns)
+      if pods:
+        state = replace(state, pod_sides=pods)
       state = self._with_certificate_notice(self._with_reconnect_notice(state, now_ns), now_ns)
       state = self._with_bookmark_notice(state, now_ns)
       self._state = self._with_mode_notice(state, now_ns)

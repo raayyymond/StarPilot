@@ -23886,3 +23886,7 @@ msgstr "{}{} 份报告 · {}{} 已存储"
 msgid "✓ SUBSCRIBED"
 msgstr "✓ 已订阅"
 
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Pod moved"
+msgstr "吊舱已移动"

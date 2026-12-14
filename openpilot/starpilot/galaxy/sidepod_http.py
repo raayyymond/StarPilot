@@ -8,7 +8,10 @@ A request does the same bounded work whatever the disk holds: `routes?health=1` 
 """
 import re
 import threading
+import time
 from urllib.parse import parse_qs, urlsplit
+
+from openpilot.starpilot.sidepod import calibration_display as display
 
 from openpilot.starpilot.sidepod.podinspect import commands as C
 from openpilot.starpilot.sidepod.podinspect.store import ALLOW_PATHS, InspectError
@@ -24,6 +27,81 @@ STATUS = {'route_not_found': 404, 'no_logs': 404, 'no_frames': 404, 'no_video': 
 
 class BadRequest(Exception):
   pass
+
+
+# --- calibration card (design 4): the live status document and the redo request --------------------------------------
+RESET_KEY = 'SidePodCalibrationReset'
+SERIAL = re.compile(r'[A-Za-z0-9_-]{1,32}\Z')
+_LIVE = None
+_LIVE_LOCK = threading.Lock()
+
+
+class _Live:
+  """The Galaxy process's own view of the three pod services and the saved preference. READS pod messages only."""
+
+  def __init__(self):
+    from openpilot.common.params import Params
+    import cereal.messaging as messaging
+    self.params = Params()
+    self.sm = messaging.SubMaster(['podLinkState', 'podCalibration', 'podTracks'])
+    self.source = display.LiveSource(self.params)
+
+
+def live():
+  global _LIVE
+  with _LIVE_LOCK:
+    if _LIVE is None:
+      _LIVE = _Live()
+    return _LIVE
+
+
+def calibration_document(now_ns=None):
+  """The document `calibration_display.document` builds for the 3X rows, from the live messages; `enabled` false while the feature is off."""
+  now_ns = time.monotonic_ns() if now_ns is None else now_ns
+  source = live()
+  with _LIVE_LOCK:
+    source.sm.update(0)
+    link, calibration, tracks = display.read_sm(source.sm, now_ns)
+    enabled = source.source.enabled(now_ns)
+  return display.document(enabled, link, calibration, tracks, now_ns)
+
+
+def new_generation():
+  return f'{time.time_ns() // 1_000_000:x}'
+
+
+def request_redo(pod, now_ns=None):
+  """Write `<generation>:<serial or all>` to the reset key. -> (status, body)."""
+  if type(pod) is not str or not (pod == 'all' or SERIAL.fullmatch(pod)):
+    return 400, {'error': 'Invalid pod', 'code': 'bad_request'}
+  document = calibration_document(now_ns)
+  if not document['enabled']:
+    return 409, {'error': 'Side pods are turned off', 'code': 'disabled'}
+  if pod != 'all' and document['live'] and pod not in {p['serial'] for p in document['pods']}:
+    return 404, {'error': 'That pod is not connected', 'code': 'unknown_pod'}
+  generation = new_generation()
+  try:
+    live().params.put(RESET_KEY, f'{generation}:{pod}')
+  except (OSError, KeyError, TypeError, ValueError):
+    return 503, {'error': 'The request could not be saved', 'code': 'unavailable'}
+  return 200, {'generation': generation, 'live': document['live']}
+
+
+def post(handler, path, payload):
+  """POST /api/sidepod/calibration/redo with {"pod": "<serial>" | "all"}; the caller has parsed the JSON body."""
+  if not handler.direct_local():
+    handler.json(403, {'error': 'Side pods require a local Galaxy connection', 'code': 'local_only'})
+    return
+  if not handler.require_session():
+    return
+  if path != PREFIX + 'calibration/redo' or type(payload) is not dict or set(payload) != {'pod'}:
+    handler.json(400, {'error': 'Invalid request', 'code': 'bad_request'})
+    return
+  try:
+    status, body = request_redo(payload['pod'])
+  except Exception:   # noqa: BLE001 - no pod service must not take the server's thread down
+    status, body = 503, {'error': 'The request could not be saved', 'code': 'unavailable'}
+  handler.json(status, body)
 
 
 def _arg(q, name, kind=str, default=None, minimum=None, maximum=None):
@@ -90,6 +168,12 @@ def get(handler, path):
     handler.json(403, {'error': 'Side pods require a local Galaxy connection', 'code': 'local_only'})
     return
   if not handler.require_session():
+    return
+  if path == PREFIX + 'calibration':
+    try:
+      handler.json(200, calibration_document())
+    except Exception:   # noqa: BLE001
+      handler.json(503, {'error': 'The side-pod status is not available', 'code': 'unavailable'})
     return
   query = parse_qs(urlsplit(handler.path).query, keep_blank_values=False)
   try:

@@ -9,9 +9,10 @@ from openpilot.starpilot.system.starport.display_profile import screen_geometry
 from openpilot.starpilot.ui.onroad_customization import (CEM_GAUGE_WIDGET, CLOCK_WIDGET, JETLINK_WIDGET, MODE_WIDGET, SIGNAL_OPACITY, SIGNAL_WIDGET,
                                                          SIGNAL_SCALE_RANGE, SIGNAL_SIZES, UNIDEN_WIDGET, UNIDEN_DISPLAY_FIELDS, scaled_size, uniden_display,
                                                          STOPPED_TIMER_WIDGET, WEATHER_WIDGET, CEM_GAUGE_FRAME, CEM_GAUGE_INSET, MAP_MIN_SIZE, NAV_CARD_SIZE,
-                                                         SPEED_ALIGNMENTS, customization_metadata, signal_size, valid_signal_scale, valid_uniden_display,
+                                                         SPEED_ALIGNMENTS, POD_WIDGET, customization_metadata, signal_size, valid_signal_scale, valid_uniden_display,
                                                          validate_map_box, validate_widget_order)
 from openpilot.starpilot.ui.onroad_stopped_timer import timer_size
+from openpilot.starpilot.ui.pod_icon import widget_size as pod_widget_size
 from openpilot.starpilot.ui.onroad_torque_geometry import maximum_footprint
 from openpilot.starpilot.ui.onroad_customization import (SPEED_LAYOUT_V7, migrate_speed_layout, migrate_large_sign_layout,
                                                         migrate_confirmation_layout)
@@ -51,7 +52,7 @@ BIRDS_EYE_MIN_SIZE = (240, 240)
 BIRDS_EYE_OPACITY = (20, 100, 90)
 BIRDS_EYE_DISPLAYS = ('overlay', 'full')
 BOX_WIDGETS = (NAV_MAP, BIRDS_EYE)
-PROJECTION_WIDGETS = (NAV_CARD, NAV_MAP, *DISPLAY_WIDGETS, STOPPED_TIMER_WIDGET, NOW_PLAYING_WIDGET, JETLINK_WIDGET, SIGNAL_WIDGET, UNIDEN_WIDGET, CAR_EXIT,
+PROJECTION_WIDGETS = (NAV_CARD, NAV_MAP, *DISPLAY_WIDGETS, STOPPED_TIMER_WIDGET, POD_WIDGET, NOW_PLAYING_WIDGET, JETLINK_WIDGET, SIGNAL_WIDGET, UNIDEN_WIDGET, CAR_EXIT,
                       'following_distance', BIRDS_EYE)
 
 
@@ -105,6 +106,8 @@ def layout_metadata_for_viewport(viewport):
   widgets['torque_bar']['default'].update(x=x, y=y)
   timer_w, _ = timer_size('large')
   widgets[STOPPED_TIMER_WIDGET]['default'].update(x=(width - timer_w) / 2, y=520)
+  pod_w, _ = pod_widget_size('large')
+  widgets[POD_WIDGET]['default'].update(x=(width - pod_w) / 2, y=30)
   card_w, card_h = NAV_CARD_SIZE
   card_x, card_bottom = 1230 + width - 1860, 355 + card_h + 15
   widgets[NAV_CARD]['default'].update(x=card_x)

@@ -1,0 +1,253 @@
+"""Side-pod widget of the comma four and the comma 3X on-road views: every sim scene, both profiles, by recorded draw calls."""
+import copy
+from dataclasses import replace
+from types import SimpleNamespace as NS
+
+import pytest
+
+from openpilot.starpilot.sidepod import calibration_display as D
+from openpilot.starpilot.ui import onroad_pod_calibration as widget
+from openpilot.starpilot.ui import pod_icon
+from openpilot.starpilot.ui.onroad_customization import (DEFAULT_WIDGET_ORDER, OPTIONAL_WIDGETS, PROFILES, default_document, placement,
+                                                         validate_document)
+from openpilot.starpilot.ui.onroad_state import OnroadState, SpeedLimitObservation
+from openpilot.tools.simhil import pods
+
+SCENES = sorted(pods.SCENES)
+TIMES = {"calibrating_done": (3.0, 6.0, 9.0), "moved": (3.0, 8.0, 16.0), "zone_unknown": (3.0, 9.0), "stale": (3.0, 6.5, 13.0)}
+
+
+def sides_of(name, t):
+  scene = pods.SCENES[name](t)
+  messages = pods.messages_at(name, t)
+  stamp = max((m.logMonoTime for m in messages.values()), default=1)
+  observed = {k: D.Observed(getattr(m, k), m.logMonoTime) for k, m in messages.items()}
+  return D.sides(scene.enabled, observed.get("podLinkState"), observed.get("podCalibration"), observed.get("podTracks"), stamp)
+
+
+class Rl:
+  """Records what the icon and the widget draw; stands in for raylib."""
+
+  def __init__(self):
+    self.calls = []
+
+  Color = staticmethod(lambda r, g, b, a=255: (r, g, b, a))
+  Vector2 = staticmethod(lambda x, y: (x, y))
+  Rectangle = staticmethod(lambda x, y, w, h: (x, y, w, h))
+
+  def __getattr__(self, name):
+    if not name.startswith("draw_"):
+      raise AttributeError(name)
+    return lambda *args: self.calls.append((name, args))
+
+
+class Fonts:
+  def __init__(self):
+    self.drawn = []
+
+  def measure(self, text, role, size, **_):
+    return NS(width=0.55 * size * len(text), height=size)
+
+  def draw(self, text, role, size, x, y, color=None, **_):
+    if color != widget.SHADOW_COLOR:               # the shadow is the same text drawn first; not a second string
+      self.drawn.append((text, size, x, y, color))
+
+
+def state_for(name, t, profile):
+  document = default_document()
+  return OnroadState(False, True, 0, None, SpeedLimitObservation(), customization=document, pod_sides=sides_of(name, t))
+
+
+@pytest.fixture
+def rl(monkeypatch):
+  recorder = Rl()
+  monkeypatch.setattr(widget, "rl", recorder)
+  return recorder
+
+
+def draw(rl, name, t, profile):
+  fonts = Fonts()
+  rl.calls.clear()
+  widget.render_pod_calibration(fonts, state_for(name, t, profile), profile)
+  return fonts
+
+
+def words(fonts):
+  return [text for text, *_ in fonts.drawn]
+
+
+def icon_colours(rl):
+  """The fill colour of each icon body (the first rounded rectangle drawn per icon), as names."""
+  names = {pod_icon.color(Rl(), name, palette=palette): name for name in pod_icon.COLORS for palette in (None, pod_icon.ROAD_PALETTE)}
+  return [names[args[3]] for call, args in rl.calls if call == "draw_rectangle_rounded"]
+
+
+@pytest.mark.parametrize("name", SCENES)
+def test_compact_draws_no_word_in_any_scene(rl, name):
+  for t in TIMES.get(name, (3.0,)):
+    fonts = draw(rl, name, t, "compact")
+    for text in words(fonts):
+      assert text.endswith("%") and text[:-1].isdigit(), (name, t, text)
+
+
+@pytest.mark.parametrize("name", SCENES)
+def test_feature_off_or_no_pods_draws_nothing_extra(rl, name):
+  state = replace(state_for(name, 3.0, "large"), pod_sides=())
+  fonts = Fonts()
+  widget.render_pod_calibration(fonts, state, "large")
+  assert rl.calls == [] and fonts.drawn == []
+  assert (name == "off") == (sides_of(name, 3.0) == ())
+
+
+def test_working_is_two_green_icons_alone_in_both_profiles(rl):
+  for profile in ("large", "compact"):
+    fonts = draw(rl, "working", 3.0, profile)
+    assert icon_colours(rl) == ["green", "green"] and fonts.drawn == []
+
+
+def test_calibrating_shows_numbers_and_they_go_when_calibrated(rl):
+  fonts = draw(rl, "calibrating_done", 3.0, "large")
+  assert words(fonts) == ["59%", "91%"]
+  fonts = draw(rl, "calibrating_done", 9.0, "large")
+  assert fonts.drawn == [] and icon_colours(rl) == ["green", "green"]
+  fonts = draw(rl, "calibrating_done", 6.0, "compact")                 # right is calibrated and green alone, left still calibrates (yellow, number)
+  assert len(fonts.drawn) == 1 and icon_colours(rl) == ["yellow", "green"]
+
+
+def test_moved_draws_exactly_one_pod_moved_on_the_larger_view_and_none_on_the_comma_four(rl):
+  fonts = draw(rl, "moved", 8.0, "large")
+  assert words(fonts).count("Pod moved") == 1
+  assert icon_colours(rl) == ["yellow", "green"]
+  left = next(d for d in fonts.drawn if d[0] == "Pod moved")
+  centre = placement(state_for("moved", 8.0, "large").customization, "large", widget.POD_WIDGET)["x"] + pod_icon.widget_size("large")[0] / 2
+  assert left[2] < centre < left[2] + 0.6 * left[1] * len("Pod moved")                 # centred under the pair
+  fonts = draw(rl, "moved", 8.0, "compact")
+  assert all(w.endswith("%") for w in words(fonts)) and icon_colours(rl) == ["yellow", "green"]
+  for t in (3.0, 16.0):
+    assert "Pod moved" not in words(draw(rl, "moved", t, "large"))
+
+
+def test_redo_and_faults_never_say_pod_moved(rl):
+  for name in ("redo", "fault", "degraded", "mixed"):
+    assert "Pod moved" not in words(draw(rl, name, 3.0, "large"))
+
+
+def test_lines_on_the_large_view_and_their_places(rl):
+  fonts = draw(rl, "degraded", 3.0, "large")
+  assert words(fonts) == ["POD L: range reduced", "POD R: cam rear down"]
+  assert icon_colours(rl) == ["yellow", "yellow"]
+  (_, lsize, lx, ly, _), (_, rsize, rx, ry, _) = fonts.drawn
+  position = placement(default_document(), "large", widget.POD_WIDGET)
+  size = pod_icon.ICON_SIZES["large"]
+  centre = position["x"] + pod_icon.widget_size("large")[0] / 2
+  assert position["y"] + size < ly < ry                                  # under the pair, the left pod's line first
+  assert lx + 0.55 * lsize * len("POD L: range reduced") / 2 == pytest.approx(centre, abs=lsize)
+  assert rx + 0.55 * rsize * len("POD R: cam rear down") / 2 == pytest.approx(centre, abs=rsize)
+
+
+def test_the_pair_is_one_glyph_at_the_top_centre_with_numbers_beside_it(rl):
+  for profile in ("large", "compact"):
+    fonts = draw(rl, "calibrating_done", 3.0, profile)
+    position = placement(default_document(), profile, widget.POD_WIDGET)
+    width, height = pod_icon.widget_size(profile)
+    size = pod_icon.ICON_SIZES[profile]
+    pair_x = position["x"] + (width - pod_icon.pair_width(size)) / 2
+    bodies = sorted(args[0][0] for call, args in rl.calls if call == "draw_rectangle_rounded" and args[1] == 0.3)
+    assert len(bodies) == 2 and bodies[1] - bodies[0] == pytest.approx(size * (1 + pod_icon.PAIR_GAP - 2 / 24))   # side by side, one glyph (the bodies are mirrored)
+    assert position["y"] <= 30 and position["y"] + height <= 240 * (1 if profile == "compact" else 4.5)
+    (_, nsize, lx, _, _), (_, _, rx, _, _) = fonts.drawn                                                  # left pod's number first
+    assert lx < pair_x and rx > pair_x + pod_icon.pair_width(size)
+
+
+def test_fault_lines_and_no_numbers(rl):
+  fonts = draw(rl, "fault", 3.0, "large")
+  assert words(fonts) == ["POD L: side contradicted", "POD R: no factory record"]
+  assert icon_colours(rl) == ["red", "red"]
+  assert all(not w.endswith("%") for w in words(fonts))
+
+
+def test_gray_icons_carry_the_slash_and_no_text(rl):
+  fonts = draw(rl, "gray", 3.0, "large")
+  assert fonts.drawn == [] and icon_colours(rl) == ["gray", "gray"]
+  slashes = [args for call, args in rl.calls if call == "draw_line_ex" and args[3] == (255, 255, 255, 255)]
+  assert len(slashes) >= 2
+
+
+def test_each_colour_has_its_own_mark():
+  """Hue is not needed: gray, yellow and red icons differ in shape from green and from each other."""
+  signatures = {}
+  for colour, mark in (("gray", "slash"), ("green", ""), ("yellow", "!"), ("red", "x")):
+    recorder = Rl()
+    pod_icon.draw_icon(recorder, 0, 0, 64, "left", colour, mark)
+    # shape only: the calls with every colour channel dropped
+    signatures[colour] = [(call, tuple(a for a in args if not isinstance(a, tuple) or len(a) != 4)) for call, args in recorder.calls]
+  assert len({repr(v) for v in signatures.values()}) == 4
+  assert len(signatures["green"]) < min(len(signatures[c]) for c in ("gray", "yellow", "red"))
+
+
+def test_left_and_right_icons_mirror(rl):
+  left, right = Rl(), Rl()
+  pod_icon.draw_icon(left, 0, 0, 24, "left", "green", "")
+  pod_icon.draw_icon(right, 0, 0, 24, "right", "green", "")
+  lines_l = [args[0][0] for call, args in left.calls if call == "draw_line_ex"]
+  lines_r = [args[0][0] for call, args in right.calls if call == "draw_line_ex"]
+  assert [round(24 - x, 6) for x in lines_l] == [round(x, 6) for x in lines_r]
+
+
+def test_widget_is_movable_and_switchable(rl):
+  state = state_for("working", 3.0, "compact")
+  state.customization["layouts"]["compact"][widget.POD_WIDGET]["x"] += 20
+  draw_state = lambda: (rl.calls.clear(), widget.render_pod_calibration(Fonts(), state, "compact"))   # noqa: E731
+  draw_state()
+  first = min(args[0][0] for call, args in rl.calls if call == "draw_rectangle_rounded")
+  box = PROFILES["compact"]["widgets"][widget.POD_WIDGET]["default"]["x"] + 20
+  assert box <= first <= box + pod_icon.widget_size("compact")[0]
+  state.customization["layouts"]["compact"][widget.POD_WIDGET]["enabled"] = False
+  draw_state()
+  assert rl.calls == []
+
+
+def test_older_saved_layouts_gain_the_widget_and_stay_valid():
+  assert widget.POD_WIDGET in OPTIONAL_WIDGETS
+  for profile in ("large", "compact"):
+    assert widget.POD_WIDGET in DEFAULT_WIDGET_ORDER[profile] and widget.POD_WIDGET in PROFILES[profile]["widgets"]
+  document = default_document()
+  older = copy.deepcopy(document)
+  for profile in older["layouts"]:
+    del older["layouts"][profile][widget.POD_WIDGET]
+  restored = validate_document(older)
+  for profile in ("large", "compact"):
+    assert restored["layouts"][profile][widget.POD_WIDGET]["enabled"] is True
+
+
+def test_default_boxes_are_inside_the_road_area_and_clear_of_each_other():
+  for profile, (rx, ry, rw, rh) in {"large": (30, 30, 1800, 1020), "compact": (0, 0, 476, 240)}.items():
+    p = default_document()["layouts"][profile][widget.POD_WIDGET]
+    w, h = pod_icon.widget_size(profile)
+    assert rx <= p["x"] and p["x"] + w <= rx + rw and ry <= p["y"] and p["y"] + h <= ry + rh
+
+
+def test_update_pod_sides_reads_the_preference_and_the_services(tmp_path):
+  from openpilot.common.params import Params
+  from openpilot.starpilot.ui.runtime_snapshot import RuntimeSnapshotAdapter
+  from openpilot.starpilot.ui.shell import ShellMode
+  from openpilot.starpilot.ui.tests.test_runtime_snapshot import NOW, ui_fake
+  ui = ui_fake()
+  ui.params = Params(str(tmp_path))
+  adapter = RuntimeSnapshotAdapter(ui)
+  session = NS(adapter=adapter)
+  snapshot = adapter.build(ShellMode.ONROAD, now_ns=NOW)
+  assert snapshot.onroad.pod_sides == ()
+  # feature off (no saved preference): the snapshot is returned untouched even with live pod messages
+  for name, message in pods.messages_at("working", 3.0).items():
+    ui.sm.put(name, getattr(message, name))
+  assert widget.update_pod_sides(session, snapshot, onroad=True, now_ns=NOW) is snapshot
+  ui.params.put("SidePodPreferences", pods.preference_value(pods.SCENES["working"](0)), block=True)
+  session = NS(adapter=adapter)                 # a new source: the saved preference is cached for a second
+  result = widget.update_pod_sides(session, snapshot, onroad=True, now_ns=NOW)
+  assert [s.colour for s in result.onroad.pod_sides] == ["green", "green"] and all(s.zone_valid for s in result.onroad.pod_sides)
+  assert widget.update_pod_sides(session, snapshot, onroad=False, now_ns=NOW) is snapshot
+  # the services go stale: yellow, never green
+  ui.sm.logMonoTime["podTracks"] = NOW - 2_000_000_000
+  stale = widget.update_pod_sides(session, snapshot, onroad=True, now_ns=NOW)
+  assert [s.colour for s in stale.onroad.pod_sides] == ["yellow", "yellow"]

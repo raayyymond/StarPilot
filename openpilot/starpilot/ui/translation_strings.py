@@ -197,4 +197,5 @@ MESSAGES = (
   tr_noop("ALL TIME"),
   tr_noop("PAST WEEK"),
   tr_noop("DISTANCE THIS WEEK"),
+  tr_noop("Pod moved"),
 )

@@ -41,6 +41,7 @@ export function sceneHidesWidget(scene, profile, id, layout = {}, widgets = {}, 
   if (layout?.[id]?.enabled && typeof sprites[id]?.visible === "boolean") return !sprites[id].visible
   const { lateral, longitudinal } = previewScene(scene)
   if (id === "stopped_timer") return scene !== "stopped"
+  if (id === "pod_calibration") return true   // shown only in the general editor: it appears only when side pods are enabled
   if (id === "cem_gauge") return !scene.startsWith("cem_")
   if (id === "torque_bar" || profile === "compact" && id === "steering_wheel") return !lateral
   if (profile === "compact" && id === "max_speed") return !longitudinal

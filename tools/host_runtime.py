@@ -51,7 +51,7 @@ Shared commands wait while another shared command is running; Cabana is separate
 """
 SIMUI_HELP = """Usage: ./simui [jobs] [--c4|--c3] [--scenario straight|s_curve|lane_change|lead_stop|merge] [--seed N]
                [--speed M/S] [--duration S] [--headless [--frames N] [--out DIR]] [--seconds S]
-               [--record out.mp4] [--gpu]
+               [--record out.mp4] [--gpu] [--pods NAME [--pods-at S] [--pods-hold]] [--params-root DIR]
 Publishes a synthetic drive into a private session and opens the real native UI.
 See docs/how-to/wsl-software-rendering.md."""
 COMMANDS = {'c3', 'c4', 'onroad', 'simui', 'replay', 'cabana', 'jotpluggler', 'plotjuggler', 'galaxy', 'python', 'pytest', 'shell', 'sync', 'aapreview'}

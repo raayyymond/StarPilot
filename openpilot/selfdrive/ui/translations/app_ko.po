@@ -23515,3 +23515,7 @@ msgstr "저장 공간 및 계정"
 
 msgid "End to End"
 msgstr "엔드투엔드"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Pod moved"
+msgstr "포드가 이동됨"

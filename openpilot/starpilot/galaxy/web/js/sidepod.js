@@ -4,6 +4,7 @@
 import { requestJson } from "./startup.js"
 import { GxNotice } from "./notice.js"
 import { GxState } from "./state.js"
+import { SidePodCalibrationCard } from "./sidepod-calibration.js"
 
 const API = "./api/sidepod/"
 const CAMS = ["lf", "lr", "rf", "rr"]
@@ -26,7 +27,7 @@ const rounded = (x, n = 1) => x == null ? "-" : Number(x).toFixed(n)
 
 export const SidePodPage = {
   name: "SidePodPage",
-  components: { GxNotice, GxState },
+  components: { GxNotice, GxState, SidePodCalibrationCard },
   props: { mode: { type: String, required: true }, unauthorized: { type: Function, required: true } },
   data: () => ({ routes: null, error: "", route: "", summary: null, streams: null, sync: null, t: 0, info: null, kind: "detections",
     overlay: { dets: true, lanes: true }, notes: {}, busy: false, top: null, cams: CAMS, cursor: 0 }),
@@ -231,6 +232,7 @@ export const SidePodPage = {
   template: `<div class="gx-view">
     <header class="gx-settings__header gx-page-header"><div><h2>Side pods</h2></div></header>
     <p class="gx-note">Recorded pod data: link health, time sync, latency, camera frames and tracks. Local connection only.</p>
+    <SidePodCalibrationCard :unauthorized="unauthorized" />
     <GxNotice v-if="error" tone="danger">{{ error }}</GxNotice>
     <section class="gx-card"><h3 class="gx-section__title">Routes</h3>
       <GxState v-if="!routes && !error" loading>Looking for recordings…</GxState>
