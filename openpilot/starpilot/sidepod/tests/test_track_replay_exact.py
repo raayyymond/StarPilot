@@ -47,6 +47,7 @@ def in_time_order(events):
 
 def run_events(core, events, n_cyc=N_CYC, use_now=True):
   tr = R.make(core)
+  tr.replay_max_events = 10 ** 6      # these tests are about the EXACTNESS of a replay of any length: the cost cap (replay_max_events, default 4) is off here
   for k in range(n_cyc):
     tr.add_ego(I.ego_for(k))
   res = []
@@ -102,6 +103,7 @@ def test_late_frame_that_starts_a_track(core):
   fr = frames(20, '4')
   ev = with_ticks(R.monotone([(0, f) for f in fr], lambda f: 0.02 + (0.08 if f.cam == 'L1' else 0.0)))
   tr = R.make(core)
+  tr.replay_max_events = 10 ** 6      # exactness of any replay length: the cost cap (default 4 events) is off here
   for k in range(20):
     tr.add_ego(I.ego_for(k))
   seen, born_late = {}, 0
