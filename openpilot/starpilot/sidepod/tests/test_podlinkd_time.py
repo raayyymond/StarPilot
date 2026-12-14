@@ -1,7 +1,7 @@
 """podlinkd time conversion against the simulator's truth: offset and drift, asymmetry, clock step, pod restart, sync.bins."""
 import time
 
-from openpilot.starpilot.sidepod.tests.test_podlinkd_util import make_bench, podlinkd_bin, fakepod_bin, prefs_doc, conversion_errors, host_boot_minus_raw_ppb, host_boot_minus_raw_ns, step_timeline, HostRate, TF_CLOCK_MODEL_VIOLATED  # noqa: F401
+from openpilot.starpilot.sidepod.tests.test_podlinkd_util import make_bench, podlinkd_bin, fakepod_bin, prefs_doc, conversion_errors, host_boot_minus_raw_ppb, host_boot_minus_raw_ns, step_timeline, held_messages, HostRate, TF_CLOCK_MODEL_VIOLATED  # noqa: F401
 
 HOUR_NS = 3600 * 10**9
 
@@ -64,7 +64,7 @@ def test_forward_clock_step_is_detected_and_never_published_converted_wrongly(ma
   assert b.pod_state("PA").sync.stepCount >= 1
   assert t_detect is not None and t_detect < 0.25, t_detect                    # detected at the first message after the step
   assert t_resume is not None and 55.0 <= t_resume - t_detect <= 70.0, (t_detect, t_resume)   # not earlier than ~60 s, not much later
-  held = [m for t, m in evs if t_detect <= t < t_resume]
+  held = held_messages(evs)                                                    # by position: one drained batch shares one receive time
   assert len(held) > 500 and all(not m.timesConverted and m.syncBoundNs == 2**64 - 1 for m in held)   # nothing converted meanwhile
   assert all(m.timeFlags & TF_CLOCK_MODEL_VIOLATED for m in held)             # and every one says why
   errs = conversion_errors(b, pod.truth, 0, "podFrame", ("sof",), n0)
