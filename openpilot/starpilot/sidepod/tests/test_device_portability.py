@@ -43,16 +43,45 @@ def test_product_orphan_reaping_needs_no_namespace_or_children_file():
     assert word not in body, word
 
 
-def test_pid_namespace_probe_skips_with_a_reason_when_unshare_fails(monkeypatch):
+def test_pid_namespace_probe_skips_on_the_device_and_fails_on_a_pc_when_unshare_fails(monkeypatch):
   import subprocess
 
   import pytest
 
+  from openpilot.starpilot.sidepod.tests import strict
   from openpilot.starpilot.sidepod.tests.isolation import pidns
   monkeypatch.setattr(pidns.subprocess, 'run', lambda *a, **k: subprocess.CompletedProcess(a, 1, '', 'unshare: unshare failed: Invalid argument'))
   pidns.unprivileged_pid_namespace.cache_clear()
   try:
+    monkeypatch.setattr(strict, 'ON_DEVICE', True)
     with pytest.raises(pytest.skip.Exception, match='Invalid argument'):
+      pidns.require_pid_namespaces()
+    monkeypatch.setattr(strict, 'ON_DEVICE', False)
+    with pytest.raises(pytest.fail.Exception, match='Invalid argument'):
       pidns.require_pid_namespaces()
   finally:
     pidns.unprivileged_pid_namespace.cache_clear()
+
+
+def test_a_missing_tool_skips_only_on_the_device(monkeypatch):
+  """strict mode (review minor 3): on a PC a skip for a missing tool would hide a broken PC run, so it is a failure; the skip reason carries the tag"""
+  import pytest
+
+  from openpilot.starpilot.sidepod.tests import strict
+  monkeypatch.setattr(strict, 'ON_DEVICE', True)
+  with pytest.raises(pytest.skip.Exception, match=r'\[device tool gap\] no tool'):
+    strict.skip_missing_tool('no tool')
+  monkeypatch.setattr(strict, 'ON_DEVICE', False)
+  with pytest.raises(pytest.fail.Exception, match='no tool'):
+    strict.skip_missing_tool('no tool')
+
+
+def test_on_a_pc_the_tool_skips_of_this_tree_cannot_happen():
+  """every device-tool skip goes through strict.skip_missing_tool / the tool_gap marker (no pytest.importorskip("av"), no bare skip for unshare or the test
+  API): so on a PC (no /AGNOS) a missing tool fails the run, and there are zero such skips"""
+  bad = []
+  for p in _py(TESTS):
+    for i, ln in enumerate(p.read_text().splitlines(), 1):
+      if re.search(r"""importorskip\(\s*["'](av|unshare)["']""", ln):
+        bad.append(f'{p.relative_to(TESTS)}:{i}')
+  assert not bad, f'use strict.skip_missing_tool for a tool the device lacks: {bad}'

@@ -10,4 +10,14 @@ Which markers a "device set" would exclude is the owner's decision (cfix report,
 
 def pytest_configure(config):
   config.addinivalue_line("markers", "python_reference: compares against, or replays, the Python reference tracker core (slow on the device)")
+  config.addinivalue_line("markers", "tool_gap(missing, reason): needs a tool the device lacks: skips on the device, FAILS on a PC (tests/strict.py)")
   config.addinivalue_line("markers", "montecarlo: seeded simulated drives or statistical simulation (slow on the device)")
+
+
+def pytest_runtest_setup(item):
+  from openpilot.starpilot.sidepod.tests.strict import skip_missing_tool
+  for marker in item.iter_markers("tool_gap"):
+    missing, reason = marker.args
+    if missing:
+      skip_missing_tool(reason)
+

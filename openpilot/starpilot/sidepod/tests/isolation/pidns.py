@@ -8,7 +8,6 @@ marker): only these tests do.
 import functools
 import subprocess
 
-import pytest
 
 UNSHARE = ["unshare", "--user", "--map-root-user", "--pid", "--fork", "--mount-proc"]
 
@@ -30,4 +29,5 @@ def unprivileged_pid_namespace() -> str | None:
 def require_pid_namespaces():
   reason = unprivileged_pid_namespace()
   if reason:
-    pytest.skip(f"needs unprivileged PID namespaces: {reason}")
+    from openpilot.starpilot.sidepod.tests.strict import skip_missing_tool
+    skip_missing_tool(f"needs unprivileged PID namespaces: {reason}")

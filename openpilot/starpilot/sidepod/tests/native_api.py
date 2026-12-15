@@ -1,9 +1,10 @@
 """One skip helper for tests that call the test API of libpodtrack.so (`pt_test_*`, compiled only with PODTRACK_TEST_API).
 
-The device build (arch comma_arm64) never has that API (track/native/SConscript), so a test that needs a `pt_test_*` symbol must skip, with this reason,
-and must not fail with AttributeError.  Use `needs_test_api('pt_test_x')` as a decorator or `require_test_api('pt_test_x')` inside a test body.
+The device build (arch comma_arm64) never has that API (track/native/SConscript), so a test that needs a `pt_test_*` symbol must skip there, with this
+reason, and must not fail with AttributeError. On a PC the API is always built: a missing symbol is a FAILURE there (tests/strict.py).
+Use `needs_test_api('pt_test_x')` as a decorator or `require_test_api('pt_test_x')` inside a test body.
 """
-import pytest
+from openpilot.starpilot.sidepod.tests.strict import skip_missing_tool, tool_gap
 
 
 def _lib():
@@ -24,9 +25,9 @@ def _reason(symbols):
 
 
 def needs_test_api(*symbols):
-  return pytest.mark.skipif(not has_test_api(*symbols), reason=_reason(symbols))
+  return tool_gap(not has_test_api(*symbols), _reason(symbols))
 
 
 def require_test_api(*symbols):
   if not has_test_api(*symbols):
-    pytest.skip(_reason(symbols))
+    skip_missing_tool(_reason(symbols))
