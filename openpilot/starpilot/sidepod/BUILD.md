@@ -110,3 +110,20 @@ NOT shown, because there is no aarch64 toolchain and no device:
 - Running the guard on a real `AGNOS` `/proc` and the 11 s / 29 s grant overshoot are device-only (see UPLOADS.md D1-D16).
 - The `world` tests (`tests/isolation/run_world.sh`) are timing sensitive: on a loaded shared machine (load average 12) a few of them (procLog row comparison, ancestry sampler,
   canaries) fail on one run and pass on the next; the failures seen did not repeat in isolation.
+
+## Tool gaps of the device (comma 4, found by running the build and the tests on it, 2026-12-14)
+
+The device is aarch64 with clang only and a trimmed image. What is missing, and what the tree does about it (`tests/test_device_portability.py` keeps the
+test code honest about the first three; the device round proves the rest):
+
+| Missing on the comma 4 | What it broke | Handling |
+|---|---|---|
+| `g++` (only `clang++`; `c++` may be absent) | tests that compiled helper binaries with a literal `g++` (`tests/isolation/hostbin.py`: `test_scrub`, part of `test_world`) | every test compiles through `tests/cxx.py:cxx_command()` (`$CXX`, else `c++`, `g++`, `clang++`); a scan test fails on a hard-coded compiler name |
+| PyAV (`av`; `pyproject.toml` excludes it on aarch64) | the inspector's video decode and the fake-route video encoder of `test_inspect_engine`, `test_inspect_http`, `test_inspect_podlog` | the inspector is a PC tool; nothing on the comma imports `av` (scan test); fixtures that need video skip with a reason (`make_fake_route`: `importorskip("av")`) |
+| unprivileged PID namespaces (`unshare --user --map-root-user --pid --fork --mount-proc`: "Invalid argument") | the world tests and `test_reap_orphans...` run inside one (`run_world.sh`) | `tests/isolation/pidns.py` probes once and the tests skip with the reason; the product's `supervisor.reap_orphans` uses `/proc/<pid>/stat` and the marker only (scan test); the mutation gate (`mutations.py`) needs namespaces and is a PC tool |
+| `perf` | no profile of the tracker / podlinkd on the device | measure with `time.process_time`, `/proc/<pid>/stat` and the daemons' own counters (the `bench_*` scripts do); sampling profiles are a PC job |
+| `/proc/<pid>/task/<tid>/children` (kernel built without `CONFIG_PROC_CHILDREN`) | `tests/isolation/test_registry.py` reads it to list a process's children | open item (not in the `cfix` branch): read children by scanning `/proc/*/stat` parents instead |
+| `PODTRACK_TEST_API` in `libpodtrack.so` (not a missing tool: the device build omits it on purpose, `track/native/SConscript`) | tests calling `pt_test_*` symbols raised AttributeError | `tests/native_api.py` skips them with a reason; a scan test fails on an unguarded `pt_test_*` call |
+
+Speed: the Python reference tracker core takes 5-8 s per cycle on the device, so files that run it long hit a per-file time cap. Markers `python_reference` and
+`montecarlo` (tests/conftest.py) let a run select or deselect those files; nothing is deselected by default.
