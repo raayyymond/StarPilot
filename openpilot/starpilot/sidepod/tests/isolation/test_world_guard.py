@@ -34,14 +34,45 @@ def test_a_modified_tracked_file_makes_the_world_refuse_and_names_the_path(repo)
     world.assert_clean_tree(repo)
 
 
-def test_a_modified_stock_file_or_build_product_without_a_pod_word_does_not_trip_it_and_an_untracked_file_does_not_count(repo):
-  (repo / "stock.py").write_text("a = 2\n")                       # the build of ./dev rewrites tracked products like this before every run
+def test_a_dirty_tracked_build_product_is_allowed_and_an_untracked_file_does_not_count(repo):
+  for name in ("libx.so", "libx.so.1.2", "libx.a", "x.o"):
+    (repo / name).write_text("bin\n")
+  git(repo, "add", "-A")
+  git(repo, "commit", "-q", "-m", "products")
+  for name in ("libx.so", "libx.so.1.2", "libx.a", "x.o"):
+    (repo / name).write_text("rebuilt\n")                       # the host build of ./dev overwrites the committed device libraries like this
   (repo / "new_untracked.txt").write_text("x\n")
-  assert world.dirty_tracked_files(repo) == ["stock.py"]
-  world.assert_clean_tree(repo)                                  # no pod word in the path: nothing the boot-log scan could flag
-  (repo / "sidepod" / "podlinkd.cc").write_text("// edited\n")
-  with pytest.raises(world.DirtyTree, match=r"sidepod/podlinkd\.cc"):
+  assert sorted(world.dirty_tracked_files(repo)) == ["libx.a", "libx.so", "libx.so.1.2", "x.o"]
+  world.assert_clean_tree(repo)
+
+
+def test_a_dirty_stock_sink_file_without_a_pod_word_in_its_path_is_refused(repo):
+  (repo / "stock.py").write_text("a = 2\n")                       # stands for system/loggerd/uploader.py, athenad.py, swaglog, log.capnp, services.py ...
+  with pytest.raises(world.DirtyTree, match=r"stock\.py"):
     world.assert_clean_tree(repo)
+
+
+def test_a_dirty_pod_named_file_is_refused_even_next_to_dirty_build_products(repo):
+  (repo / "libx.so").write_text("bin\n")
+  git(repo, "add", "-A")
+  git(repo, "commit", "-q", "-m", "so")
+  (repo / "libx.so").write_text("rebuilt\n")
+  (repo / "sidepod" / "podlinkd.cc").write_text("// edited\n")
+  with pytest.raises(world.DirtyTree, match=r"sidepod/podlinkd\.cc") as e:
+    world.assert_clean_tree(repo)
+  assert "libx.so" not in str(e.value)
+
+
+def test_a_file_whose_name_only_resembles_a_build_product_is_refused(repo):
+  (repo / "notes.so.txt").write_text("x\n")
+  (repo / "also.sox").write_text("x\n")
+  git(repo, "add", "notes.so.txt", "also.sox")
+  git(repo, "commit", "-q", "-m", "n")
+  (repo / "notes.so.txt").write_text("y\n")
+  (repo / "also.sox").write_text("y\n")
+  with pytest.raises(world.DirtyTree, match=r"notes\.so\.txt"):
+    world.assert_clean_tree(repo)
+  assert not world.is_build_product("cereal/log.capnp") and not world.is_build_product("system/loggerd/loggerd.cc")
 
 
 def test_only_the_mutation_gate_may_run_a_world_on_a_dirty_tree(repo, monkeypatch):

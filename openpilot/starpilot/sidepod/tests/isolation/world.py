@@ -29,7 +29,12 @@ class DirtyTree(AssertionError):
     pass
 
 
-POD_WORD = re.compile(r"pod|pppilot", re.I)       # a path with one of these in it is what the boot-log scan flags (sidepod, podlinkd, podcalibd, pppilot ...)
+# Tracked BUILD PRODUCTS that the host build of `./dev` overwrites in the runtime copy (the committed device .so / .a / .o files): the only dirty paths accepted.
+BUILD_PRODUCT = re.compile(r"\.(so(\.\d+)*|a|o)$")
+
+
+def is_build_product(path: str) -> bool:
+    return BUILD_PRODUCT.search(path) is not None
 
 
 def dirty_tracked_files(repo=BASEDIR) -> list[str]:
@@ -44,14 +49,15 @@ def assert_clean_tree(repo=BASEDIR) -> None:
     """The world runs the stock manager in the REAL work tree (cwd = BASEDIR), and the manager's start (`get_build_metadata` -> `common/version.py is_dirty`)
     runs `git update-index --refresh`, which prints `<path>: needs update` for every tracked file that was edited and not committed; that text goes to the
     manager's terminal, the launch log and the boot log, which is an UPLOADED channel.  So with an uncommitted edit of a file whose path carries a pod word
-    ("sidepod", "podlinkd", ...) every world fails the boot-log scan for a reason that is the work tree's, not the code's: refused here, with the paths.
-    (On a device the tree is clean and nothing is printed; on a developer's dirty tree the paths of the edited files, stock or ours, are printed: a path is
-    not pod data, accepted.)  `SIDEPOD_WORLD_DIRTY_OK=1` is set by the mutation gate, which edits tracked files on purpose, one at a time."""
+    every world fails the boot-log scan for a reason that is the work tree's, not the code's; and an uncommitted edit of any other file means the world
+    certifies code that is not committed.  Both are refused here, with the paths.  `SIDEPOD_WORLD_DIRTY_OK=1` is set by the mutation gate, which edits tracked files on purpose, one at a time."""
     if os.environ.get("SIDEPOD_WORLD_DIRTY_OK") == "1":
         return
-    # Only a path that names the pod matters: the build of `./dev` itself rewrites tracked build products (.so, .a: msgq_repo/..., acados) before the world
-    # starts, and their paths carry no pod word, so they would print nothing the boot-log scan could flag.
-    dirty = [p for p in dirty_tracked_files(repo) if POD_WORD.search(p)]
+    # Every dirty tracked file is refused except a tracked build product (.so, .so.*, .a, .o): `./dev` runs the world in a runtime COPY whose index is the
+    # source HEAD and whose committed device libraries the host build overwrites, so those paths are always dirty there and are not the code under test.
+    # Any other dirty file (above all the stock upload and log sinks the proof is about: uploader.py, athenad.py, loggerd, swaglog, log.capnp,
+    # services.py), pod-named or not, means the world would certify code that is not committed.
+    dirty = [p for p in dirty_tracked_files(repo) if not is_build_product(p)]
     if dirty:
         shown = "\n  ".join(dirty[:12]) + (f"\n  ... and {len(dirty) - 12} more" if len(dirty) > 12 else "")
         raise DirtyTree(f"the work tree has {len(dirty)} uncommitted tracked file(s); the manager of the world would print their paths into the boot log:\n  {shown}\n"
