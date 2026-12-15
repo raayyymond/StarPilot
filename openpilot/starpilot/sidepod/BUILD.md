@@ -110,3 +110,19 @@ NOT shown, because there is no aarch64 toolchain and no device:
 - Running the guard on a real `AGNOS` `/proc` and the 11 s / 29 s grant overshoot are device-only (see UPLOADS.md D1-D16).
 - The `world` tests (`tests/isolation/run_world.sh`) are timing sensitive: on a loaded shared machine (load average 12) a few of them (procLog row comparison, ancestry sampler,
   canaries) fail on one run and pass on the next; the failures seen did not repeat in isolation.
+
+## The prebuilt release (package R8)
+
+`sidepod` stays the source-build branch. A generated, squashed branch `sidepod-release` (or `sidepod-staging`) carries the compiled products, `prebuilt`, the
+receipt `prebuilt.json`, `sidepod_release.json` and the firmware slot `openpilot/starpilot/sidepod/firmware/`.
+
+| Item | Rule |
+|---|---|
+| Build | on the bench comma, from a tag: `tools/release/build_sidepod_release.sh --tag sidepod-vX.Y.Z --out <empty dir> [--firmware-dir D] [--panda-cert F]`; any machine: add `--dry` (skips scons, mapd staging, vendor checks, device facts; a dry output is never publishable) |
+| Release switch | `sidepod_release.json` (`sidepod/release.py: is_release()`), NOT `prebuilt` (`starpilot_build_flow.sh:45` also creates it on development builds). It records the release tag, source commit, build id, build facts, the pinned (placeholder until R1/R6) pod application and pod OS versions and the sha256 of the products and of `pod_versions.json` |
+| Development switches | read only through `release.dev_env()` / `dev_environ()`; ignored whenever the file is present (valid or not). The allow-list with classes is `tools/release/sidepod_release_policy.json`; `tests/isolation/test_release_content.py` plants every item and requires the gate to fail |
+| Message-library products | `libmsgq.a`, `libvisionipc.a`, `_ipc.so`, `_visionipc.so` are untracked on `sidepod` (stale-build hazard, see above) and rebuilt by the release build; the release ships the two `.so`, never the `.a` (`build_release.sh:70`) |
+| Firmware slot | `firmware/pod_versions.json` (placeholder until `--firmware-dir` supplies `podapp.pab`, `podos.json`, ...); the gate checks the bundle against its manifest and the receipt covers every file |
+| Install | users install from the OWNER'S FORK URL: `starpilot/software/update_sources.py` rewrites only the official StarPilot origins (tested in `test_release_content.py`); the stock updater is not changed |
+| Not done by the builder | pushing (it prints the command), anything on the Aura or the pod |
+

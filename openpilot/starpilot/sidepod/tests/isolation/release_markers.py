@@ -30,4 +30,10 @@ UNTRACKED_ON_THIS_BRANCH = [
   "openpilot/common/libparams_c.so",
   "openpilot/cereal/libcereal.a",
   "openpilot/cereal/libsocketmaster.a",
+  # the four message-library products of the device round (R8): the release build rebuilds them; it ships the two .so, never the .a
+  "msgq_repo/libmsgq.a",
+  "msgq_repo/libvisionipc.a",
+  "msgq_repo/msgq/_ipc.so",
+  "msgq_repo/msgq/visionipc/_visionipc.so",
+  "sidepod_release.json",
 ]
