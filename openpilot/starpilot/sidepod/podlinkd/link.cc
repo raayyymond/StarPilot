@@ -167,6 +167,7 @@ std::unique_ptr<pl::Transport> PodLink::open_transport() {
 
 void PodLink::thread_main() {
     while (!stop_) {
+        sample_map();   // a map reading older than any stamp the transport's receive thread takes once it is open (see run_session)
         std::unique_ptr<pl::Transport> t = open_transport();
         if (!t) {
             if (down_since_ == 0) down_since_ = clk_.now_ns();
