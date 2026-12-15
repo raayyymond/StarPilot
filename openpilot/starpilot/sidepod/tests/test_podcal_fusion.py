@@ -114,18 +114,34 @@ def steady_t(profile, seed, start=240.0, dur=700):
 
 
 def test_F2_a_1_5_deg_knock_is_applied_within_3_s_and_is_never_an_event():
+  """[4.6 G1] the ESTIMATE is applied within 3.2 s; the PUBLISHED rotation follows at 0.2 deg per message (1.5 deg: 1.9 s later, 5.35 s after the knock); and the
+  published error stays within 3 published sigmas at every message from 0.75 s after the knock.  The slew is not bypassed"""
   tk = steady_t("town", 12)
-  cal, res = run_sim(ps.Inject(knocks=((tk, (0.0, 1.5, 1.5)),)), 12, tk + 200)
+  inj = ps.Inject(knocks=((tk, (0.0, 1.5, 1.5)),))
+  scn = ps.Scenario(profile="town", duration_s=tk + 200, seed=12, inject=inj, pods=(ps.PodSpec("P0", "left", dev_deg=(1.0, -2.0, 3.0)),))
+  cal = PodCalibrator("P0")
+  est_r = []
+  res = ps.drive(scn, {"P0": cal}, step_hook=lambda t, out: est_r.append((t, None if cal.est is None else cal.est.r_vb)))
   assert cal.moved_log == []
   assert all(Reason.mountChanged not in out["P0"].reasons for _, out in res.steps)
-  before = err_at(res, tk - 4.0)
-  after = err_at(res, tk + 3.2)
+  sp = res.specs[0]
+  rows = ps.trace(res, "P0", stride=1)
+  at = lambda t: min(rows, key=lambda r: abs(r[0] - t))
+  before = at(tk - 4.0)
   assert abs(before[2][1]) < 1.0
-  assert abs(after[2][1]) < 0.75, (before[2], after[2])                   # the tilt part (1.5 deg of pitch) is corrected 3 s after the knock
+  # (a) the estimate, read through the step hook, against the truth
+  te, r_est = min(((t, r) for t, r in est_r if r is not None), key=lambda x: abs(x[0] - (tk + 3.2)))
+  e_est = ps.attitude_error_deg(rot.to_euler(r_est), res.world.r_vb(sp, te))
+  assert abs(e_est[1]) < 0.75, e_est                                       # the tilt part (1.5 deg of pitch) is applied 3.2 s after the knock
+  # (b) the published rotation 1.5 / 0.8 + 0.25 s later
+  after = at(tk + 3.2 + 1.5 / 0.8 + 0.25)
+  assert abs(after[2][1]) < 0.75, (before[2], after[2])
   assert after[1].status == Status.calibrated and all(out["P0"].status != Status.invalid for t, out in res.steps if t > tk + 2)
-  sig = np.degrees(after[1].rpyStd)
-  assert sig[2] >= 1.5 * 0.9                                              # the yaw sigma carries the applied tilt until fresh blocks agree
-  late = err_at(res, tk + 90.0)                                           # ring re-centred within 90 s
+  assert np.degrees(at(tk + 3.2)[1].rpyStd)[2] >= 1.5 * 0.9               # the yaw sigma carries the applied tilt until fresh blocks agree
+  # (c) the published error is within 3 published sigmas on every axis at every message from 0.75 s after the knock to the end
+  worst = max(max(abs(r[2][i]) / max(np.degrees(r[1].rpyStd)[i], 1e-9) for i in range(3)) for r in rows if r[0] >= tk + 0.75)
+  assert worst <= 3.0, worst
+  late = at(tk + 90.0)                                                    # ring re-centred within 90 s
   assert cal.fusion.kn["a1"] == 0.0 and abs(late[2][2]) < 3 * np.degrees(late[1].rpyStd)[2], (late[2], late[1].rpyStd)
 
 

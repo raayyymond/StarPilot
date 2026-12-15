@@ -33,7 +33,7 @@ from .store import PodRecord
 
 D = math.pi / 180.0
 TILT_APPLY_DEG, TILT_MOVED_DEG, TILT_HOLD_S = 0.2, 3.0, 2.0     # applied above 0.2 deg held 2 s; M2: above 3.0 deg held 2 s
-TILT_RETRACK_DEG = 1.0               # an applied tilt change above this re-creates the tracker without leaving `calibrated`
+SLEW_DEG = 0.2                       # [4.5 F1] the published rotation turns at most this much per message while `calibrated` with no mount event (7.3)
 LINK_TILT_MOVED_DEG = 1.5            # M1: gravity change at rest against the stored reference after a counted link-up
 LINK_GAP_S = 3.0                     # M1: a link outage longer than this, or one that contained a standstill
 HANDLING_MOVED_DEG, HANDLING_WINDOW_S, BIN_S = 5.0, 2.0, 0.1       # M3
@@ -118,6 +118,8 @@ class PodCalibrator:
     self.a2_recent = deque(maxlen=5)                # [4.2] rotations of the last 5 CLOSED A2 blocks (6.4 a is judged on their medoid)
     self.vision_block_bad = False                   # [4.2] the latest block that counts for (b) lies more than 12 deg from the expected direction
     self.a_agree = False
+    self.range_noresid = {}
+    self.r_pub, self.prev_out = None, None          # [4.5 F1] the published rotation and (status, mountEvents) of the previous message
     self.a_held = False                             # [4.4 E3] 6.4 (a) is held once the pod is `calibrated`: set in the step that reads `calibrated`, cleared with a2_recent
     self.pair_deltas = deque(maxlen=50)             # (delta_az, delta_el) of the pair blocks: the lane model's range bias, in the stats
     self.bands = {r: mount.BandState() for r in self.acc}
@@ -205,6 +207,7 @@ class PodCalibrator:
       a.reset()
     self.a2_recent.clear()
     self.a_held = False
+    self.r_pub, self.prev_out = None, None
     self.vision_block_bad = False
     for s_ in self.steer.values():
       s_.reset()
@@ -704,8 +707,6 @@ class PodCalibrator:
     if big:                                             # M2
       self.tilt_big_since = None
       self._moved(t, "M2")
-    elif self.tilt_max > TILT_RETRACK_DEG:              # applied above 1.0 deg: the tracker is re-created, the status stays
-      self._count("tiltRetrack")
     est = self._estimate()
     if est.r_wb is not None and self.tilt.ref is not None:
       self.tilt.rebase(est.r_wb)
@@ -1057,8 +1058,8 @@ class PodCalibrator:
     # ---- status
     if invalid or MOUNT_INVALID in bands:
       status = Status.invalid
-    elif not self.connected or (detected is None and counts["a1"] == 0 and counts["a2"] == 0 and est.r_wb is None) or self.not_mounted:
-      status = Status.uncalibrated
+    elif not self.connected or self.not_mounted or (detected is None and counts["a1"] == 0 and counts["a2"] == 0 and est.r_wb is None and not self.recal):
+      status = Status.uncalibrated                        # [4.6 G2] a re-plugged (or restored) pod with no evidence yet reads `recalibrating`: self.recal is set at the link-up
     elif self.side_confirmed and core_ok and est.source == "a1":
       status = Status.calibrated
       self.a_held = True
@@ -1078,11 +1079,34 @@ class PodCalibrator:
     # progress is the minimum over the status rows; 100 <=> calibrated, in every state (a full set of rows with the pod invalid is 99)
     progress = 100 if status == Status.calibrated else min(99, int(min(min(r.have, r.need) / r.need for r in reqs if r.group == 0) * 100))
 
+    # ---- [4.5 F1] the published rotation: slewed while `calibrated` with no mount event, else the estimate itself
+    r_est = est.r_vb
+    mev_out = self.fusion.mount_events
+    if r_est is None:
+      self.r_pub = None
+    elif status == Status.calibrated and self.prev_out == (Status.calibrated, mev_out) and self.r_pub is not None:
+      delta = r_est @ self.r_pub.T                        # the residual, in V
+      a = rot.angle(delta)
+      if a <= SLEW_DEG * D:
+        self.r_pub = r_est
+      else:
+        self.r_pub = rot.from_rotvec(rot.to_rotvec(delta) * (SLEW_DEG * D / a)) @ self.r_pub
+    else:
+      self.r_pub = r_est
+    self.prev_out = (status, mev_out)
+    resid = np.abs(rot.to_rotvec(r_est @ self.r_pub.T)) if r_est is not None else np.zeros(3)      # roll, pitch, yaw parts in V
+    sigma_est = np.hypot(est.sigma, resid) if r_est is not None else est.sigma
+    sigma_rss_est = np.hypot(est.sigma_rss, resid) if (r_est is not None and est.sigma_rss is not None) else est.sigma_rss
+    sigma_rss_nr = est.sigma_rss if est.sigma_rss is not None else est.sigma      # the same without the residual (the unslewed library's value; harness only)
+
     # ---- trusted range: min(computed, ceiling) while calibrated and confirmed, else 0 (design 2.2)
-    sig = dict(roll=float(est.sigma[0]), pitch=float(est.sigma[1]), yaw=float(est.sigma[2]), height=pos_std[2], x=pos_std[0], y=pos_std[1])
-    sig_r = dict(sig, roll=float(est.sigma_rss[0]), pitch=float(est.sigma_rss[1]), yaw=float(est.sigma_rss[2])) if est.sigma_rss is not None else sig
+    sig = dict(roll=float(sigma_est[0]), pitch=float(sigma_est[1]), yaw=float(sigma_est[2]), height=pos_std[2], x=pos_std[0], y=pos_std[1])
+    sig_r = dict(sig, roll=float(sigma_rss_est[0]), pitch=float(sigma_rss_est[1]), yaw=float(sigma_rss_est[2])) if sigma_rss_est is not None else sig
     bias = dict(roll=float(est.bias[0]), pitch=float(est.bias[1]), yaw=float(est.bias[2])) if est.bias is not None else None
     base_range = budget.trusted_range(sig_r, bias) if (est.r_vb is not None and side is not None) else 0.0
+    sig_nr = dict(sig, roll=float(est.sigma[0]), pitch=float(est.sigma[1]), yaw=float(est.sigma[2]))                # [4.6 G3] without the slew residual
+    sig_nr = dict(sig_nr, roll=float(sigma_rss_nr[0]), pitch=float(sigma_rss_nr[1]), yaw=float(sigma_rss_nr[2]))
+    base_range_nr = budget.trusted_range(sig_nr, bias) if (est.r_vb is not None and side is not None) else 0.0
     # the ceiling (a rise limiter) is judged against the sigma WITHOUT the transient of a tilt that is seen and not applied yet: the dip of the
     # published range between detection and application is allowed (design 7.3), a slow recovery after it is not
     sig_s = dict(sig, roll=float(est.sigma_settled_rss[0]), pitch=float(est.sigma_settled_rss[1]), yaw=float(est.sigma_settled_rss[2])) if est.sigma_settled_rss is not None else sig
@@ -1090,28 +1114,31 @@ class PodCalibrator:
     ceil_range = budget.trusted_range(sig_s, bias_s) if (est.r_vb is not None and side is not None) else 0.0
     has_attitude = est.source == "a1" and side is not None
     # no attitude evidence, or the side unknown (the nominal mount of the wrong side is 180 deg off): the honest sigma is "anything"
-    sigma_pub = est.sigma if (est.r_vb is not None and side is not None) else np.full(3, math.pi)
+    sigma_pub = sigma_est if (est.r_vb is not None and side is not None) else np.full(3, math.pi)
     if detected != self.range_side:                      # a side change restarts the ceiling; the first decision only arms it
       if self.range_side is not None and detected is not None:
         for lim in self.limiter.values():
           lim.restart()
       self.range_side = detected
     out_cams = []
+    self.range_noresid = {}                              # [4.6 G3] per camera role: the range this message would carry without the slew residual (not in the message)
     for role, phys, band, dx, dy, ddy in cams:
       comp, comp_c = base_range, ceil_range
+      comp_nr = base_range_nr
       if band == MOUNT_REDUCED:
-        comp, comp_c = min(comp, mount.REDUCED_RANGE_CAP_M), min(comp_c, mount.REDUCED_RANGE_CAP_M)
+        comp, comp_c, comp_nr = min(comp, mount.REDUCED_RANGE_CAP_M), min(comp_c, mount.REDUCED_RANGE_CAP_M), min(comp_nr, mount.REDUCED_RANGE_CAP_M)
       if self.height_suspect:
-        comp, comp_c = min(comp, SUSPECT_RANGE_CAP_M), min(comp_c, SUSPECT_RANGE_CAP_M)
+        comp, comp_c, comp_nr = min(comp, SUSPECT_RANGE_CAP_M), min(comp_c, SUSPECT_RANGE_CAP_M), min(comp_nr, SUSPECT_RANGE_CAP_M)
       ceiling = self.limiter[role].update(t, comp_c if has_attitude else None, armed=detected is not None)
       open_ = (status == Status.calibrated and self.side_confirmed and self.connected and self.factory_source is not None
                and not imu_dead and self.synced and not self.comma_moved and band != MOUNT_INVALID)
       rng = min(ceiling, comp) if open_ else 0.0
-      r_vc = (est.r_vb @ frames.body_from_camera(phys)) if est.r_vb is not None else np.eye(3)
+      self.range_noresid[role] = min(ceiling, comp_nr) if open_ else 0.0
+      r_vc = (self.r_pub @ frames.body_from_camera(phys)) if self.r_pub is not None else np.eye(3)
       acc = self.acc[role]
       out_cams.append(Camera(role, phys, tuple(float(x) for x in r_vc.ravel()), tuple(float(sigma_pub[i]) for i in range(3)), float(rng),
                              band, dx, dy, ddy, acc.used, acc.rejected))
-    rpy = rot.to_euler(est.r_vb) if est.r_vb is not None else (0.0, 0.0, 0.0)
+    rpy = rot.to_euler(self.r_pub) if self.r_pub is not None else (0.0, 0.0, 0.0)
     if not reasons and status == Status.calibrating:
       reasons.add(Reason.none)
     return Pod(self.serial, self.slot, self.connected, status, progress, sorted(reasons), side or "unknown", side_source, self.side_confirmed,
