@@ -235,6 +235,7 @@ bool PodLink::run_session(pl::Transport& t) {
     (void)t;
     s_.reset(new Session());
     Session& s = *s_;
+    sample_map();   // the map must hold a reading older than the session's first stamp (t_connect), or that stamp is never convertible
     const int64_t now = clk_.now_ns();
     s.t_connect = s.last_rt_in = now;
     s.settings_ver = ~0ull;
