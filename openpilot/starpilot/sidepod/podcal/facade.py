@@ -1057,8 +1057,8 @@ class PodCalibrator:
     # ---- status
     if invalid or MOUNT_INVALID in bands:
       status = Status.invalid
-    elif not self.connected or (detected is None and counts["a1"] == 0 and counts["a2"] == 0 and est.r_wb is None) or self.not_mounted:
-      status = Status.uncalibrated
+    elif not self.connected or self.not_mounted or (detected is None and counts["a1"] == 0 and counts["a2"] == 0 and est.r_wb is None and not self.recal):
+      status = Status.uncalibrated                        # [4.6 G2] a re-plugged (or restored) pod with no evidence yet reads `recalibrating`: self.recal is set at the link-up
     elif self.side_confirmed and core_ok and est.source == "a1":
       status = Status.calibrated
       self.a_held = True
