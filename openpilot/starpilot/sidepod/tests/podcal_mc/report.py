@@ -614,9 +614,10 @@ def paired_md():
       continue
     cs, cm, diff_cf = [], [], []
     for i in ids:
-      sa, sb = a[i]["rng_series"], b[i]["rng_series"]
-      n = min(len(sa), len(sb))
-      d = [(ord(sb[k]) - ord(sa[k])) * 0.5 for k in range(n)]
+      pa, pb = a[i]["rng_series"].split("|"), b[i]["rng_series"].split("|")          # one piece per drive of the run
+      d = []
+      for sa, sb in zip(pa, pb):
+        d += [(ord(sb[k]) - ord(sa[k])) * 0.5 for k in range(min(len(sa), len(sb)))]
       cs.append(0.25 * sum(1 for x in d if x > 0))
       cm.append(max([x for x in d if x > 0], default=0.0))
       diff_cf.append(abs(cs[-1] - a[i].get("slew_cost_s", cs[-1])))
@@ -629,7 +630,7 @@ def paired_md():
           "Method: every run listed was driven twice with the same seed, once with the slew (`results/`) and once with it switched off (`MC_NOSLEW=1`, `results/noslew/`; the "
           "estimate, the rings and the events do not depend on the slew, so the unslewed run is the library as it was before revision 4.5).  Cost of the slew alone = per run the "
           "seconds in which the published range of the slewed run is lower than the range of the unslewed run in the same message (4 Hz), and the largest such difference.  "
-          "The last column counts the runs in which the library's own counterfactual (the range of the same message without the residual) differs from the paired result by more than one message.", "",
+          "The per-message ranges of the paired runs are kept at a resolution of 0.5 m (the published range moves in 0.05 m/s steps while the ceiling rises), so a difference below 0.25 m is not seen in the paired result; the library counterfactual is exact, and therefore a little higher (a few messages per run).  The last column counts the runs in which the library's own counterfactual (the range of the same message without the residual) differs from the paired result by more than one message.", "",
           "| set | paired runs | cost seconds per run: median / p90 / max | runs affected | largest difference per affected run: median / max (m) | runs with 1.0 m or more | runs where the counterfactual differs |",
           "|---|---|---|---|---|---|---|"] + out + [""]
 

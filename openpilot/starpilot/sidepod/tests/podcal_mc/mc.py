@@ -917,6 +917,7 @@ def work(c):
     if drives:                                                  # [4.5] the published rotation of EVERY run of EVERY set (the worst of its drives)
       pr = [pub_rot(r, rs, nr) for r, rs, nr in drives]
       d.update(max(pr, key=lambda x: x["pub_max_deg"]))
+      d["rng_series"] = "|".join(x["rng_series"] for x in pr)      # one piece per drive of the run (creep and m1 drive more than once), in order
       d["pub_viol"] = sum(x["pub_viol"] for x in pr)
       d["resid_s"] = round(sum(x["resid_s"] for x in pr), 2)
       d["resid_lower_s"] = round(sum(x["resid_lower_s"] for x in pr), 2)
