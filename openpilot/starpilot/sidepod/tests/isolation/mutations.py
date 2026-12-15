@@ -148,9 +148,9 @@ MUTATIONS = [
     [("common/pod_isolation.py", "  if decision is None:\n    decision = comm.lower() in native_names() or (ppid > 1 and _depth < 8 and pid_is_pod(ppid, \"\", _depth + 1))\n",
       "  if decision is None:\n    decision = False\n")],
     [RG + "::test_an_empty_live_environment_is_judged_by_parent_chain_or_name"], design="check 3 item 2"),
-  M("X19", "proclogd lists the supervisor row in about a quarter of its samples (a transient row: the 90 % rule of the persistent compare never sees it)",
+  M("X19", "proclogd lists the supervisor row in every 5th sighting (deterministic: about a fifth of its samples) (a transient row: the 90 % rule of the persistent compare never sees it)",
     [("system/proclogd.py", "procs = [r for r in _procs() if not pod_isolation.pid_is_pod(r['pid'])]",
-      "procs = [r for r in _procs() if not pod_isolation.pid_is_pod(r['pid']) or (__import__('random').random() < 0.3 and 'supervisor' in str(r['cmdline']))]")],
+      "procs = [r for r in _procs() if not pod_isolation.pid_is_pod(r['pid']) or ('supervisor' in str(r['cmdline']) and next(globals().setdefault('_x19', __import__('itertools').count())) % 5 == 0)]")],
     [WD + "::test_w_diff_no_procLog_row_is_the_supervisor_or_descends_from_it"], world=True, design="check 3 item 5a"),
   M("X20", "scrub: a port session needs the id pair (a pod recognised by its strings only keeps its block)",
     [("common/pod_isolation.h", "      for (size_t k = start; k <= last && !pod; k++) pod = tok[k] && detail::names_port(low[k], port);\n", "      pod = detail::has_pod_id_pair(low[i]);\n")],
@@ -205,6 +205,10 @@ MUTATIONS = [
     [("starpilot/sidepod/tests/isolation/world.py", "      self._start_fakepods()\n      self._wait_pods_linked()\n", "      self._wait_pods_linked()\n"),
      ("starpilot/sidepod/tests/isolation/world.py", "    manager = self.popen([sys.executable, str(self.helpers_dir() / \"manager_driver.py\")]", "    if self.pods:\n      self._start_fakepods()\n    manager = self.popen([sys.executable, str(self.helpers_dir() / \"manager_driver.py\")]")],
     [WD + "::test_w_scan_both_pods_linked_through_podlinkd"], world=True, design="debug-lfr: world-fix"),
+  M("XW2", "proclogd drops the logmessaged row from ONE steady sample (the strict check: a stock daemon is in EVERY sample before the shutdown)",
+    [("system/proclogd.py", "procs = [r for r in _procs() if not pod_isolation.pid_is_pod(r['pid'])]",
+      "procs = [r for r in _procs() if not pod_isolation.pid_is_pod(r['pid']) and not ('logmessaged' in str(r['cmdline']) and next(globals().setdefault('_xw2', __import__('itertools').count())) == 3)]")],
+    [WD + "::test_w_diff_the_stock_procLog_rows_are_the_same_with_and_without_a_pod"], world=True, design="debug-proclog"),
 ]
 
 
