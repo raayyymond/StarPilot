@@ -93,9 +93,6 @@ double p_overlap(const OutRec& o, double x0, double x1, double y0, double y1, do
   double s[5];
   bool has;
   rect_state(o, s, has);
-  double dx = std::max(std::max(x0 - s[0], 0.0), s[0] - x1);
-  double dy = std::max(std::max(y0 - s[1], 0.0), s[1] - y1);
-  if (std::hypot(dx, dy) > 8.0) return 0.0;
   double P[3][3];
   for (int i = 0; i < 3; i++)
     for (int j = 0; j < 3; j++) P[i][j] = 0.0;
@@ -106,12 +103,30 @@ double p_overlap(const OutRec& o, double x0, double x1, double y0, double y1, do
     for (int i = 0; i < 2; i++)
       for (int j = 0; j < 2; j++) P[i][j] = (o.P2[i * 2 + j] * scale) * scale;
   }
-  // An INVALID covariance (not finite, indefinite beyond the floor below, or a position variance above 200^2 m^2) is no
-  // evidence that the zone is empty: a track whose centre is within the 8 m reach counts as overlapping with probability 1.
   bool finite = true;
   for (int i = 0; i < 3; i++)
     for (int j = 0; j < 3; j++) finite = finite && std::isfinite(P[i][j]);
-  if (!(finite && std::max(P[0][0], P[1][1]) <= (200.0 * 200.0) * scale * scale)) return 1.0;
+  const bool valid_cov = finite && std::max(P[0][0], P[1][1]) <= (200.0 * 200.0) * scale * scale;
+  // quick reject: the footprint cannot reach the zone.  A fixed reach of the track's CENTRE (8 m) rejected a long vehicle whose front was inside the
+  // zone (a 16.5 m semi, centre 8.1 m away): the bound is the footprint's own half diagonal plus the farthest sampled offset of the centre.  An invalid
+  // covariance has no such bound: its reach is the old 8 m or the half diagonal.
+  double dx = std::max(std::max(x0 - s[0], 0.0), s[0] - x1);
+  double dy = std::max(std::max(y0 - s[1], 0.0), s[1] - y1);
+  double reach = 0.5 * std::hypot(s[3], s[4]);
+  if (valid_cov) {
+    static const double z_max = [] {
+      double m = 0.0;
+      for (int zi = 0; zi < 48; zi++) m = std::max(m, std::sqrt(Z_TABLE[zi][0] * Z_TABLE[zi][0] + Z_TABLE[zi][1] * Z_TABLE[zi][1] + Z_TABLE[zi][2] * Z_TABLE[zi][2]));
+      return m;
+    }();
+    reach += z_max * std::sqrt(std::max(P[0][0] + 0.1 * 0.1, 0.0) + std::max(P[1][1] + 0.1 * 0.1, 0.0)) + 1e-9;
+  } else {
+    reach = std::max(reach, 8.0);
+  }
+  if (std::hypot(dx, dy) > reach) return 0.0;
+  // An INVALID covariance (not finite, indefinite beyond the floor below, or a position variance above 200^2 m^2) is no
+  // evidence that the zone is empty: a track within the reach above counts as overlapping with probability 1.
+  if (!valid_cov) return 1.0;
   const double r1 = radians(1.0);
   P[0][0] += 0.1 * 0.1;
   P[1][1] += 0.1 * 0.1;
