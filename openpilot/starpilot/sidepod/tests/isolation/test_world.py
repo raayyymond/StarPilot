@@ -34,6 +34,7 @@ class Result:
   crash_names: list = field(default_factory=list)
   boot_names: list = field(default_factory=list)
   pod_root_files: list = field(default_factory=list)
+  pod_serials: list = field(default_factory=list)    # serials in <pod root>/known_serials: written by podlogd from the podLinkState messages that NAMED a pod (= linked)
   pod_crash_files: list = field(default_factory=list)
   sdk: dict = field(default_factory=dict)
   boot_texts: list = field(default_factory=list)
@@ -110,6 +111,8 @@ def summarize(w: World, res: Result):
         res.boot_texts += [bytes(c.value).decode(errors="replace") for c in e.boot.pstore.entries]
   pod = Path(w.pod_root)
   res.pod_root_files = sorted(str(p.relative_to(pod)) for p in pod.rglob("*") if p.is_file()) if pod.exists() else []
+  ks = pod / "known_serials"
+  res.pod_serials = ks.read_text().split() if ks.exists() else []
   res.pod_crash_files = [f for f in res.pod_root_files if f.startswith("crash/")]
   res.sdk = dict(w.sdk_records)
   res.processes_after = w.ps_snapshot.splitlines()
@@ -283,6 +286,12 @@ def test_w_scan_the_factory_record_flowed_through_the_pod_stack_and_stayed_in_th
   assert FACTORY_MAGIC.encode() in w_pods.pod_log_text
   leaks = [k for k, v in w_pods.items.items() if FACTORY_JIG.lower().encode() in v.lower() or FACTORY_MAGIC.encode() in v]
   assert not leaks, f"the factory record is in an uploadable item: {leaks[:5]}"
+
+
+def test_w_scan_both_pods_linked_through_podlinkd(w_pods):
+  """Positive control for the LINK itself: podlogd saw a podLinkState message that lists each fake pod (a pod is listed only while linked), so the
+  pod-side tests did not run against dead fake pods (they were once killed by the supervisor's reap at its start and nothing noticed)."""
+  assert sorted(w_pods.pod_serials) == sorted(SERIALS), f"podLinkState named {w_pods.pod_serials}, expected both {list(SERIALS)}: a pod never linked"
 
 
 def test_w_scan_scanner_self_test(w_pods):
