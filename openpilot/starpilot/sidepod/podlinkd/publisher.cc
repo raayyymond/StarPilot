@@ -333,6 +333,9 @@ int64_t Publisher::link_state(Scratch& s, const PodSnapshot* snaps, int n, int64
                 o.setConfigBadOffset(p.config_bad_offset);
                 o.setProtocolMismatch(p.proto_mismatch);
                 o.setDaemonProtoVersion(p.daemon_proto);
+                o.setFactoryState(static_cast<cereal::PodLinkState::Pod::FactoryState>(p.factory_state));
+                o.setFactoryCrc(p.factory_crc);
+                if (p.factory_state == 3 || p.factory_state == 4) o.setFactoryRecord(kj::arrayPtr(p.factory_record, PL_FACTORY_RECORD_SIZE));   // only a record that verified
                 {
                     auto ec = o.initEffectiveConfig();
                     ec.setValid(p.have_effective);

@@ -218,7 +218,8 @@ class World:
       for i, serial in enumerate(SERIALS):
         # fakepod stands for the pod HARDWARE, which is not a process of the comma: it carries the marker so the sandbox's own procLog (the host's /proc)
         # does not list it
-        self.popen(["stdbuf", "-oL", str(self.fakepod), "--socket", f"{self.tmp}/pod{i}", "--serial", serial, "--truth-file", str(self.tmp / f"truth{i}")],
+        self.popen(["stdbuf", "-oL", str(self.fakepod), "--socket", f"{self.tmp}/pod{i}", "--serial", serial, "--truth-file", str(self.tmp / f"truth{i}"),
+                    "--factory", "valid"],                    # the pod serves its factory record in HELLO: it flows through podlinkd into podLinkState
                    out=self.tmp / f"fakepod{i}.out", stdin=subprocess.PIPE, env={"SIDEPOD_PROC": "1"})
       # Re-check 3, item 5c: a datagram sent before podlogd has bound the pod log socket is lost (sendto, MSG_DONTWAIT, no listener), so on a
       # loaded machine (podlogd started late) the canaries' lines never reached the pod log. Start them only once the socket exists.

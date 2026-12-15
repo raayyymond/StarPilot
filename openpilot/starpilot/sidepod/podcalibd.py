@@ -36,6 +36,7 @@ import time
 import numpy as np
 
 from openpilot.starpilot.sidepod.podcal import car as car_mod
+from openpilot.starpilot.sidepod.podcal import factory as fac
 from openpilot.starpilot.sidepod.podcal import msg as pm
 from openpilot.starpilot.sidepod.podcal import store as store_mod
 from openpilot.starpilot.sidepod.podcal.facade import PodCalibrator
@@ -101,15 +102,29 @@ def _floats(seq, n=None):
   return v
 
 
-def factory_from_link(p):
-  """(jigId or None, crc) of the factory record the pod's HELLO carried, from its `PodLinkState.Pod`.  The schema has no such field yet (the
-  link owners surface `PL_TLV_FACTORY`; the interim names `factoryJigId` / `factoryCrc` are an unapproved choice): without them there is no
-  record, which is the design's `noFactoryRecord` (range 0)."""
+def factory_claims_record(p):
+  """True when the link state says the pod holds a usable record (`factoryState` open / sealed): used to count the ones that then do not verify"""
   try:
-    jig, crc = str(p.factoryJigId), int(p.factoryCrc)
+    return enum_name(p.factoryState) in ("open", "sealed")
   except Exception:
+    return False
+
+
+def factory_from_link(p):
+  """(source or None, crc) of the factory record of one pod, from its `PodLinkState.Pod` (`factoryState`, `factoryRecord`, `factoryCrc`).
+  source = the jig id of a real record, "design" for a stub record (source 2 / 3), None = no usable record: `noFactoryRecord`, range 0 (POD_FACTORY_CAL.md 3.7:
+  the comma does not fall back to design intrinsics on its own).  podlinkd has checked the record; it is checked again here, against the same serial, because
+  this is the one input that decides whether a zone may read free: state open / sealed, 288 bytes, magic, version, crc, serial, and the published crc must
+  be the record's.  A podlinkd without the fields (the attributes do not exist, or the capnp defaults read `unknown`) is no record."""
+  try:
+    if enum_name(p.factoryState) not in ("open", "sealed"):
+      return None, 0
+    rec = fac.parse(bytes(p.factoryRecord), serial=str(p.serial))
+    if int(p.factoryCrc) != rec.crc:
+      return None, 0
+  except Exception:                                  # FactoryError, a missing attribute, a wrong type: all the same, no record
     return None, 0
-  return (jig or None), crc
+  return fac.source_label(rec), rec.crc
 
 
 # ======================================================================================== message conversion
@@ -241,6 +256,7 @@ class PodCalibDaemon:
     self.pods = {}                         # serial -> _Pod
     self.slots = {}                        # slot -> serial
     self.factory_by_serial = {}            # serial -> (source | None, crc) in force
+    self.factory_refused = set()           # serials whose link state claims a record that did not verify (counted once per episode)
     self.start_ns = now_ns if now_ns is not None else clock_ns()
     self.car_key, self.fingerprint, self.wheelbase = None, "", 2.7
     self.comma_ready, self.rpy_calib = False, None
@@ -607,6 +623,7 @@ class PodCalibDaemon:
         self.count("unknownEnum:link")
       seen.add(serial)
       factory = self.factory_of(lp)
+      self._note_factory(serial, lp, factory)
       p = self.pods.get(serial)
       if p is None:
         if len(self.pods) >= MAX_PODS:
@@ -628,6 +645,15 @@ class PodCalibDaemon:
       if serial not in seen and p.connected:
         p.connected = False
         self._one(p, now_ns, lambda q: q.cal.disconnect(now_ns / 1e9), "link")
+
+  def _note_factory(self, serial, lp, factory):
+    """count (once per episode, not at every 2 Hz message) a pod whose link state claims a record that did not verify here"""
+    if factory[0] is None and factory_claims_record(lp):
+      if serial not in self.factory_refused:
+        self.factory_refused.add(serial)
+        self.count("factoryRecordInvalid")
+    else:
+      self.factory_refused.discard(serial)
 
   def _link_pod(self, p, lp, factory, sync, now_ns):
     t = now_ns / 1e9

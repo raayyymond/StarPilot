@@ -6,6 +6,7 @@
 //   fakepod --socket PREFIX [--serial S] [--session-id N] [--offset-ns N] [--drift-ppm P] [--delay-us N] [--jitter-us N]
 //           [--down-delay-us N] [--beat-us A --beat-ms T] [--seconds S] [--truth-file F] [--step-at-ms T --step-ns N]
 //           [--corrupt-ppm N] [--features HEX] [--det-count N] [--lane-lines N] [--lane-pts N] [--once]
+//           [--factory none|empty|valid|design|corrupt|other|badcrc|badver]
 //
 // By default the pod behaves like a real one: when the host goes away it listens again (a new ENABLE) until
 // killed; --once exits instead. Runtime faults are read from stdin, one command per line:
@@ -40,6 +41,7 @@
 #include "../sync.hpp"
 #include "../transport_unix.hpp"
 #include "../txq.hpp"
+#include "factory_golden.hpp"
 
 using namespace pl;
 
@@ -47,6 +49,7 @@ namespace {
 
 struct Options {
     std::string socket, truth_file, serial = "FAKE0001";
+    std::string factory = "none";   // HELLO factory content, see Pod::fill_factory
     uint32_t session_id = 0xFA4E0001u;
     int64_t offset_ns = 5000ll * 1000000000ll;
     double drift_ppm = 30;
@@ -120,6 +123,36 @@ struct Pod {
         s.side.emplace_back(type, std::vector<uint8_t>(b, b + n));
     }
 
+    // What the HELLO says about the factory record (--factory NAME, or the stdin command "factory NAME"; read at every HELLO, so a
+    // reconnect or restart picks the new value up):
+    //   none     an old pod: neither TLV (the default)        empty    state NONE, no record
+    //   valid    OPEN, a valid record (source jig) of this serial     design   the same with source 2 (design stub)
+    //   corrupt  state CORRUPT, no record                      other    OPEN and a record whose crc is right but whose serial is another unit's
+    //   badcrc   OPEN and a record with one flipped bit (a pod that lies)    badver   OPEN and a record of version 2 (valid crc)
+    static std::vector<uint8_t> factory_record(const std::string& serial, uint8_t source, int version = 1) {
+        std::vector<uint8_t> r = pl_test::record_for(serial, source);
+        if (version != 1) { memcpy(r.data() + 4, &version, 2); pl_test::refresh_crc(&r); }
+        return r;
+    }
+    void fill_factory(HelloInfo* h) {
+        const std::string m = factory_mode();
+        if (m == "none") return;
+        h->has_factory_state = true;
+        pl_tlv_factory_state& st = h->factory_state;
+        if (m == "empty") return;
+        if (m == "corrupt") { st.state = PL_FACTORY_CORRUPT; return; }
+        std::vector<uint8_t> r = factory_record(opt.serial, m == "design" ? 2 : 1, m == "badver" ? 2 : 1);
+        if (m == "other") r = factory_record("SOMEONE-ELSE-" + opt.serial, 1);
+        if (m == "badcrc") r[100] ^= 0x10;
+        st.state = PL_FACTORY_OPEN; st.copies = 1; st.record_version = 1;
+        memcpy(&st.record_crc, r.data() + 284, 4);
+        h->has_factory = true;
+        memcpy(h->factory, r.data(), 288);
+    }
+    std::string factory_mode() { std::lock_guard<std::mutex> lk(fmu); return fmode; }
+    std::mutex fmu;
+    std::string fmode = "none";
+
     void send_hello(Session& s) {
         HelloInfo h;
         h.role = PL_ROLE_POD;
@@ -140,6 +173,7 @@ struct Pod {
             h.sensors[i].width = 1920; h.sensors[i].height = 1080; h.sensors[i].fps = 20; h.sensors[i].line_time_ns = 14800;
             h.sensors[i].sof_to_row0_ns = 1500; h.sensors[i].rows_per_output_row_q8 = 512; strcpy(h.sensors[i].name, "fake");
         }
+        fill_factory(&h);
         h.n_models = 2;
         h.models[0].kind = 0; h.models[0].in_w = 832; h.models[0].in_h = 480; strcpy(h.models[0].name, "det.fake");
         h.models[1].kind = 1; h.models[1].in_w = 512; h.models[1].in_h = 320; strcpy(h.models[1].name, "lane.fake");
@@ -528,6 +562,14 @@ struct Pod {
         const int n = sscanf(line.c_str(), "%31s %lli %lli %lli", cmd, &a, &b, &c);
         if (n < 1) return;
         const std::string k = cmd;
+        if (k == "factory") {   // factory MODE: what the next HELLO says (see fill_factory); then "disconnect" / "restart" to have it sent
+            char mode[32] = {};
+            if (sscanf(line.c_str(), "%*s %31s", mode) != 1) { fprintf(stderr, "fakepod: factory needs a mode\n"); return; }
+            std::lock_guard<std::mutex> lk(fmu);
+            fmode = mode;
+            say("ok factory");
+            return;
+        }
         Session* s = ss;
         if (k == "delay" && n >= 2) { base_delay_ns = a * 1000; base_jitter_ns = n >= 3 ? b * 1000 : 0; }
         else if (k == "down" && n >= 2) down_extra_ns = a * 1000;
@@ -557,6 +599,7 @@ bool parse_args(int argc, char** argv, Options* o) {
         };
         std::string v;
         if (val("--socket", &o->socket) || val("--truth-file", &o->truth_file) || val("--serial", &o->serial)) continue;
+        if (val("--factory", &o->factory)) continue;
         if (val("--session-id", &v)) { o->session_id = static_cast<uint32_t>(strtoul(v.c_str(), nullptr, 0)); continue; }
         if (val("--proto-version", &v)) { o->proto_version = static_cast<unsigned>(strtoul(v.c_str(), nullptr, 0)); continue; }
         if (val("--features", &v)) { o->features = static_cast<uint32_t>(strtoul(v.c_str(), nullptr, 16)); continue; }
@@ -594,6 +637,7 @@ int main(int argc, char** argv) {
     const int64_t origin = pod.base.now_ns();
     pod.clk.reset(new SkewClock(pod.base, origin + pod.opt.offset_ns, pod.opt.drift_ppm));
     pod.session_id = pod.opt.session_id;
+    pod.fmode = pod.opt.factory;
     pod.base_delay_ns = pod.opt.delay_us * 1000;
     pod.base_jitter_ns = pod.opt.jitter_us * 1000;
     pod.down_extra_ns = pod.opt.down_delay_us * 1000;

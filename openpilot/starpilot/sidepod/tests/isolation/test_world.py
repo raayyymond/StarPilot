@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from openpilot.starpilot.sidepod.tests.isolation import scan
-from openpilot.starpilot.sidepod.tests.isolation.tokens import FORBIDDEN, SERIALS, STOCK_CANARY
+from openpilot.starpilot.sidepod.tests.isolation.tokens import FACTORY_JIG, FACTORY_MAGIC, FORBIDDEN, SERIALS, STOCK_CANARY
 from openpilot.starpilot.sidepod.tests.isolation.world import World
 from openpilot.tools.lib.logreader import LogReader
 
@@ -276,12 +276,21 @@ def test_w_scan_the_pod_stack_really_ran(w_pods):
   assert w_pods.pod_root_files, "nothing under the pod root: the pod stack did not run"
 
 
+def test_w_scan_the_factory_record_flowed_through_the_pod_stack_and_stayed_in_the_pod_tree(w_pods):
+  """Positive control for the factory record (POD_FACTORY_CAL.md 3.7): both pods served one in HELLO, podlinkd published it in podLinkState and podlogd kept it
+  in the pod's own log, so the pod tree holds its jig id and its header; the uploadable set holds neither (the same scan as above, shown for these two tokens)."""
+  assert FACTORY_JIG.encode() in w_pods.pod_log_text, "the record never reached the pod log: the world does not exercise the new data path"
+  assert FACTORY_MAGIC.encode() in w_pods.pod_log_text
+  leaks = [k for k, v in w_pods.items.items() if FACTORY_JIG.lower().encode() in v.lower() or FACTORY_MAGIC.encode() in v]
+  assert not leaks, f"the factory record is in an uploadable item: {leaks[:5]}"
+
+
 def test_w_scan_scanner_self_test(w_pods):
   """One pod token planted in each kind of file must fail the scan at that place."""
   for loc in (next(k for k in w_pods.items if k.endswith("rlog.zst")), next(k for k in w_pods.items if k.endswith("qlog.zst")),
               next(k for k in w_pods.items if "boot/" in k), next(k for k in w_pods.items if k.startswith("swaglog/")), next(k for k in w_pods.items if k.startswith("athena/")),
               next((k for k in w_pods.items if "crash/" in k), "sdk")):
-    for tok in (SERIALS[0], "podlinkd", "idVendor=2207", "SidePodPreferences"):
+    for tok in (SERIALS[0], "podlinkd", "idVendor=2207", "SidePodPreferences", FACTORY_JIG, FACTORY_MAGIC):
       planted = dict(w_pods.items)
       planted[loc] = planted[loc] + tok.encode()
       assert (loc, next(t for t, _ in FORBIDDEN if t.lower() in tok.lower() or tok.lower() in t.lower())) in scan.find_tokens(planted) or \

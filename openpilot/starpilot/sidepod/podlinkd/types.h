@@ -130,6 +130,12 @@ struct PodSnapshot {
     uint16_t config_status = 0, config_bad_offset = 0;
     bool have_effective = false;     // CONFIG_STATE carried the pl_config the pod runs
     pl_config effective = {};
+    // Factory record, as podlinkd checked it at the pod's last HELLO (PodLinkState.Pod.factoryState / factoryRecord / factoryCrc).
+    // `factory_state` is the schema enum: 0 unknown, 1 unsupported, 2 none, 3 open, 4 sealed, 5 corrupt, 6 rejected, 7 wrongSerial.
+    // The record bytes are kept only for open / sealed (they verified); every other state leaves them zero and factory_crc 0.
+    uint8_t factory_state = 0;
+    uint32_t factory_crc = 0;
+    uint8_t factory_record[PL_FACTORY_RECORD_SIZE] = {};
     bool proto_mismatch = false;     // the pod speaks another protocol version: not configured, needs an update (or the comma does)
     uint8_t daemon_proto = PL_PROTO_VERSION;
     RecStatus rec;

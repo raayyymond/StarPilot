@@ -1693,6 +1693,23 @@ struct PodLinkState @0x84af66a5a77e60f1 {
     recording @30 :Recording;
     protocolMismatch @31 :Bool;          # the pod's protocol version is not the one podlinkd speaks: it is left in STANDBY, update needed
     daemonProtoVersion @32 :UInt8;       # protocol version podlinkd speaks (compare with protoVersion)
+    # The pod's factory record (POD_FACTORY_CAL.md 3.1 / 3.7), as podlinkd read it from the pod's HELLO and checked it (magic, version,
+    # size, crc32, and the pod's own serial). Same 2 Hz as the rest of this message. The record is NEVER published unless it verified.
+    factoryState @33 :FactoryState;
+    factoryRecord @34 :Data;             # the 288-byte record, verbatim: only when factoryState is open or sealed, else empty
+    factoryCrc @35 :UInt32;              # the record's own crc32 (0 unless factoryRecord is set)
+
+    # What the comma knows about the factory record of this pod; only `open` and `sealed` carry a record.
+    enum FactoryState {
+      unknown @0;                        # no HELLO of this session seen yet, or a podlinkd that does not know the field
+      unsupported @1;                    # the pod's HELLO has no factory state TLV: an older pod build
+      none @2;                           # the pod holds no record
+      open @3;                           # a valid record, not sealed
+      sealed @4;                         # a valid record, sealed
+      corrupt @5;                        # the pod says its store is not empty and holds no valid copy
+      rejected @6;                       # a record arrived but failed the comma's check (size, magic, version, crc) or contradicts the state TLV
+      wrongSerial @7;                    # the record is intact but belongs to another unit than the serial in this HELLO
+    }
 
     # The pl_config the pod reported in its last CONFIG_STATE (valid false until one arrived this session).
     struct EffectiveConfig {

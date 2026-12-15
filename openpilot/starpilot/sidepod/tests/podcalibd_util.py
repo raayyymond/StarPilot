@@ -54,7 +54,9 @@ def _real(name):
 
 
 def link_msg(pods, real=False):
-  """pods: [dict(serial, slot=0, connected=True, up=0, applied=None | 0 | 1 | 2 (valid effective side), sync='locked', bound=1000, state='active')]"""
+  """pods: [dict(serial, slot=0, connected=True, up=0, applied=None | 0 | 1 | 2 (valid effective side), sync='locked', bound=1000, state='active',
+  factory=(factoryState name, factoryRecord bytes, factoryCrc))].  A pod without `factory` carries no factory fields: a plain object lacks the
+  attributes and a capnp message reads the defaults, which is what an old podlinkd's message looks like."""
   if real:
     m = _real("podLinkState")
     lst = m.podLinkState.init("pods", len(pods))
@@ -63,12 +65,16 @@ def link_msg(pods, real=False):
       o.state, o.sync.state, o.sync.boundNs = p.get("state", "active"), p.get("sync", "locked"), p.get("bound", 1000)
       if p.get("applied") is not None:
         o.effectiveConfig.valid, o.effectiveConfig.side = True, p["applied"]
+      if p.get("factory") is not None:
+        o.factoryState, o.factoryRecord, o.factoryCrc = p["factory"]
     return m
   lst = []
   for p in pods:
     lst.append(NS(serial=p["serial"], slot=p.get("slot", 0), connected=p.get("connected", True), linkUpCount=p.get("up", 0), state=p.get("state", "active"),
                   sync=NS(state=p.get("sync", "locked"), boundNs=p.get("bound", 1000)),
                   effectiveConfig=NS(valid=p.get("applied") is not None, side=p.get("applied") or 0)))
+    if p.get("factory") is not None:
+      lst[-1].factoryState, lst[-1].factoryRecord, lst[-1].factoryCrc = p["factory"]
   return NS(podLinkState=NS(pods=lst))
 
 
@@ -187,12 +193,14 @@ class Feeder:
     self.up = dict.fromkeys(serials, 0)
     self.connected = dict.fromkeys(serials, True)
     self.applied = dict.fromkeys(serials)
+    self.factory = {}                                   # serial -> (factoryState, factoryRecord, factoryCrc) in the link state, absent = none published
     self.d.ingest(self.d.on_extrinsics, extrinsics_msg((0.0, 0.0, 0.0), real=real), self.t)
     self.d.ingest(self.d.on_car_params, car_params_msg(real=real), self.t)
     self.link()
 
   def link(self):
-    pods = [dict(serial=s, slot=i, connected=self.connected[s], up=self.up[s], applied=self.applied[s]) for i, s in enumerate(self.serials)]
+    pods = [dict(serial=s, slot=i, connected=self.connected[s], up=self.up[s], applied=self.applied[s], factory=self.factory.get(s))
+            for i, s in enumerate(self.serials)]
     self.d.ingest(self.d.on_link_state, link_msg(pods, self.real), self.t)
 
   def run(self, secs, v=0.0, pod_imu=True, comma_imu=True, car=None, pod_w=None, comma_w=None, step=True):
@@ -314,9 +322,9 @@ def _q(t):
   return ns_of(t) / 1e9
 
 
-def replay_direct(log, serials):
+def replay_direct(log, serials, factory_source="design", factory_crc=0):
   """the log fed straight to fresh calibrators (times quantised exactly as the daemon quantises them) -> [(t, {serial: Pod})] at every step"""
-  cals = {s: PodCalibrator(s, slot=i) for i, s in enumerate(serials)}
+  cals = {s: PodCalibrator(s, slot=i, factory_source=factory_source, factory_crc=factory_crc) for i, s in enumerate(serials)}
   steps = []
   first = cals[serials[0]]
   for ev in log:
@@ -358,11 +366,13 @@ def replay_direct(log, serials):
   return steps
 
 
-def replay_daemon(log, serials, daemon=None, real=False, on_step=None):
+def replay_daemon(log, serials, daemon=None, real=False, on_step=None, factory=None):
   """the same log as messages into the daemon -> [(t, {serial: Pod})] at every step.  Comma IMU as an accelerometer and a gyroscope message,
   carState with its gear, modelV2 from the lane offsets, link state with the connected flags and the applied sides."""
   d = daemon or new_daemon(t0=0)
   state = {s: dict(serial=s, slot=i, connected=True, up=0, applied=None) for i, s in enumerate(serials)}
+  for s_, f in (factory or {}).items():                 # serial -> (factoryState, factoryRecord, factoryCrc) as podlinkd publishes it
+    state[s_]["factory"] = f
   steps = []
 
   def link(n):
