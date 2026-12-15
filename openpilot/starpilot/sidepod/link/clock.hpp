@@ -153,15 +153,21 @@ class RealClock : public Clock {
 //     says offs_boot lies in [BOOT - MONO_after - 1, BOOT - MONO_before + 1]; the epoch's interval is the intersection
 //     of all its readings (4 at the start of the epoch, then one per 100 ms), so it only narrows.
 //       e_off = half the width of the interval.
-//  e_map = e_ring + e_off.
-// A suspend (or a wall-clock step) is seen as a jump of REALTIME - MONO above 1 ms, which every reading checks
-// (r0, MONO, r1, REALTIME, r2). A reading that sees no jump VERIFIES the epoch through its r1; a reading that sees one
-// starts a new epoch at r2 (its offset is read again at once), and the old epoch is kept as the previous one (its stamps
-// still convert with its own offset). A stamp between the old epoch's last verified time and the new epoch's start
-// cannot be placed on either side of the suspend (RAW does not count the time asleep) and is NOT convertible (counted in
-// ambiguous()); never converted with a stale offset. A reading of the offset that contradicts the epoch's interval
-// (impossible unless offs_boot changed without a jump of REALTIME - MONO) drops both epochs and starts a new one
-// (counted in conflicts()). A jump of MONO - RAW above 1 ms (also impossible on Linux) empties the ring.
+//       Without a suspend the truth lies in [lo, hi] (error <= e_off). With suspends too short to be seen (below), the
+//       truth moves within the epoch by S <= 10 us, and every reading k held the truth T_k of its own time, so
+//       lo >= min T - L and hi <= max T + L (L = the widest reading used): the midpoint is within S + L of any truth.
+//  e_map = e_ring + 10 us + L (>= e_ring + e_off, which it replaces).
+// A suspend (or a wall-clock step) is seen as a jump of REALTIME - MONO above 10 us, which every reading checks
+// (r0, MONO, r1, REALTIME, r2; a check whose r2 - r0 is 4 us or more is dropped, so that the read noise of REALTIME - MONO
+// stays under 8 us). A reading that sees no jump VERIFIES the epoch through its r1; a reading that sees one starts a new
+// epoch at r2 (its offset is read again at once), and the old epoch is kept as the previous one (its stamps still
+// convert with its own offset). A stamp between the old epoch's last verified time and the new epoch's start cannot be
+// placed on either side of the suspend (RAW does not count the time asleep) and is NOT convertible (counted once per
+// stamp in ambiguous()); never converted with a stale offset by more than the residual: a suspend (or an aborted one)
+// whose time asleep is 10 us or less moves offs_boot without a jump the test can see; stamps then convert with an
+// offset up to 10 us old until the next offset reading (<= 100 ms) contradicts the interval, which drops both epochs
+// and starts a new one (counted in conflicts()). That residual can exist at any time, so it is ALWAYS in the bound
+// (assumption: no wall-clock step under 10 us; steps come from `date -s`). A jump of MONO - RAW above 1 ms (impossible on Linux) empties the ring.
 // to_boot() converts only stamps the epoch has verified (t <= the last verified time); convert(), the consumer's
 // conversion, first takes a reading on demand when the stamp is newer than that (so to_boot() never extrapolates past a
 // suspend check). Not thread-safe: sample() and to_boot() / convert() belong to the one service thread.
@@ -171,7 +177,8 @@ class BootMap {
     static constexpr int64_t kKeepNs = 4000000000ll;
     static constexpr int64_t kMaxBracketNs = 2000;          // RAW, MONO, RAW: a wider reading is dropped
     static constexpr int64_t kJumpNs = 1000000;             // MONO - RAW jump that empties the ring
-    static constexpr int64_t kWallJumpNs = 1000000;         // REALTIME - MONO jump: suspend (or wall-clock step) -> new epoch
+    static constexpr int64_t kWallJumpNs = 10000;           // REALTIME - MONO jump: suspend (or wall-clock step) -> new epoch
+    static constexpr int64_t kMaxCheckNs = 4000;            // RAW .. RAW of a whole check (r2 - r0): a wider check is dropped
     static constexpr int64_t kMaxExtrapolateNs = 2000000;   // a stamp this far past the newest ring entry, at the most
     static constexpr int64_t kMinSpacingNs = 500000;        // ring entries at least this far apart (on-demand readings verify only)
     static constexpr int64_t kOffsetEveryNs = 100000000;    // one BOOT - MONO reading (a system call) per 100 ms
@@ -207,7 +214,9 @@ class BootMap {
     // than the last verified time of the epoch (a suspend between the last reading and now is then seen first).
     bool convert(int64_t t_link, int64_t* boot_ns, int64_t* e_map_ns) {
         for (int i = 0; i < kTries && (n_ == 0 || !cur_.have_off || t_link > cur_.end); i++) sample();
-        return to_boot(t_link, boot_ns, e_map_ns);
+        if (to_boot(t_link, boot_ns, e_map_ns)) return true;
+        if (prev_.started && t_link > prev_.end && t_link < cur_.start) note_ambiguous(t_link);
+        return false;
     }
     // Convert a link-clock stamp to CLOCK_BOOTTIME; *e_map_ns = the error bound of the conversion (ns). False if the
     // stamp cannot be converted (see above). Does not read the clocks (see convert()).
@@ -217,14 +226,15 @@ class BootMap {
         int64_t mono = 0, er = 0;
         if (!mono_of(t_link, &mono, &er)) return false;
         *boot_ns = mono + ep->lo + (ep->hi - ep->lo) / 2;
-        *e_map_ns = er + (ep->hi - ep->lo + 1) / 2;
+        *e_map_ns = er + kWallJumpNs + ep->max_len;   // e_off widened by the residual of an unseen short suspend (above)
         return true;
     }
     size_t size() const { return n_; }
     uint32_t dropped() const { return dropped_; }           // ring readings dropped (bracket too wide)
+    uint32_t check_dropped() const { return check_dropped_; }   // whole checks dropped (r2 - r0 too wide)
     uint32_t jumps() const { return jumps_; }               // REALTIME - MONO jumps: new epochs after the first
     uint32_t ring_resets() const { return ring_resets_; }   // MONO - RAW jumps (ring emptied)
-    uint32_t ambiguous() const { return ambiguous_; }       // stamps refused because they fell between two epochs
+    uint32_t ambiguous() const { return ambiguous_; }       // distinct stamps convert() refused: between two epochs
     uint32_t conflicts() const { return conflicts_; }       // offset readings that contradicted the epoch
     uint32_t off_dropped() const { return off_dropped_; }   // offset readings not used (bracket too wide)
     // Half the width of the current epoch's BOOT - MONO interval (e_off), or -1 when it is not known.
@@ -239,6 +249,7 @@ class BootMap {
         int64_t wm = 0;                       // REALTIME - MONO of the epoch
         int64_t lo = 0, hi = 0;               // BOOT - MONO lies in [lo, hi]
         int64_t last_off = 0;
+        int64_t max_len = 0;                  // the widest offset reading used (its hi - lo)
     };
     static int64_t iabs(int64_t x) { return x < 0 ? -x : x; }
     const Entry& at(size_t i) const { return ring_[(head_ + i) % kRing]; }
@@ -246,6 +257,7 @@ class BootMap {
         c->r0 = raw_->now_ns(); c->m = mono_->now_ns(); c->r1 = raw_->now_ns();
         c->w = real_->now_ns(); c->r2 = raw_->now_ns();
         if (c->r1 - c->r0 >= kMaxBracketNs || c->r1 < c->r0 || c->r2 < c->r1) { dropped_++; return false; }
+        if (c->r2 - c->r0 >= kMaxCheckNs) { check_dropped_++; return false; }   // REALTIME - MONO too noisy for a 10 us test
         c->wm = c->w - c->m;
         return true;
     }
@@ -271,10 +283,11 @@ class BootMap {
         const int64_t m0 = mono_->now_ns(), b = boot_->now_ns(), m1 = mono_->now_ns();
         if (m1 < m0 || m1 - m0 > kMaxOffBracketNs) { off_dropped_++; return 0; }
         const int64_t lo = b - m1 - 1, hi = b - m0 + 1;
-        if (!cur_.have_off) { cur_.lo = lo; cur_.hi = hi; cur_.have_off = true; return 1; }
+        if (!cur_.have_off) { cur_.lo = lo; cur_.hi = hi; cur_.max_len = hi - lo; cur_.have_off = true; return 1; }
         const int64_t nlo = std::max(lo, cur_.lo), nhi = std::min(hi, cur_.hi);
         if (nlo > nhi) return -1;
         cur_.lo = nlo; cur_.hi = nhi;
+        cur_.max_len = std::max(cur_.max_len, hi - lo);
         return 1;
     }
     void push(const Check& c) {
@@ -293,8 +306,12 @@ class BootMap {
     const Epoch* epoch_for(int64_t t) const {
         if (cur_.started && cur_.have_off && t >= cur_.start && t <= cur_.end) return &cur_;
         if (prev_.started && prev_.have_off && t >= prev_.start && t <= prev_.end) return &prev_;
-        if (prev_.started && t > prev_.end && t < cur_.start) ambiguous_++;
         return nullptr;
+    }
+    void note_ambiguous(int64_t t) {
+        for (int64_t x : amb_seen_) if (x == t) return;
+        amb_seen_[amb_next_++ % 8] = t;
+        ambiguous_++;
     }
     bool mono_of(int64_t t_link, int64_t* mono, int64_t* err) const {
         if (n_ == 0) return false;
@@ -328,8 +345,10 @@ class BootMap {
     Entry ring_[kRing];
     size_t head_ = 0, n_ = 0;
     Epoch cur_, prev_;
-    uint32_t dropped_ = 0, jumps_ = 0, ring_resets_ = 0, conflicts_ = 0, off_dropped_ = 0;
-    mutable uint32_t ambiguous_ = 0;
+    uint32_t dropped_ = 0, check_dropped_ = 0, jumps_ = 0, ring_resets_ = 0, conflicts_ = 0, off_dropped_ = 0;
+    uint32_t ambiguous_ = 0;
+    int64_t amb_seen_[8] = {};                // the last refused stamps: a stamp refused again (a consumer retrying) counts once
+    unsigned amb_next_ = 0;
 };
 
 // Pod-side clock health (design 5.1, fault bit 9). The pod keeps CLOCK_MONOTONIC and must never discipline it. The

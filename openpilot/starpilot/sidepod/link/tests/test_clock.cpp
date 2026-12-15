@@ -78,7 +78,7 @@ TEST(bootmap_follows_a_slewed_clock_within_its_stated_error) {
            static_cast<long long>(worst_e), exceeded);
     CHECK(checked > 20000);
     CHECK_EQ(exceeded, 0);
-    CHECK(worst_e <= 1500);                           // design: bracket / 2 + 0.25 us + e_off
+    CHECK(worst_e <= BootMap::kWallJumpNs + 1500);    // design: bracket / 2 + 0.25 us + 10 us + the widest offset reading
     CHECK_EQ(map.e_off(), 1);                         // instantaneous fake reads: the interval is the +-1 ns rounding
     int64_t got, e;
     CHECK(!map.to_boot(k.raw.now_ns() - 4500 * kMs, &got, &e));   // older than the ring: not convertible
@@ -114,7 +114,9 @@ TEST(bootmap_a_suspend_starts_a_new_epoch_and_stamps_across_it_are_refused_not_s
     CHECK(!m.convert(post, &g, &e));                   // the on-demand reading sees the jump: refused, not converted with the old offset
     CHECK_EQ(m.jumps(), 1u);
     CHECK(!m.convert(pre, &g, &e));
-    CHECK(m.ambiguous() >= 2u);
+    CHECK_EQ(m.ambiguous(), 2u);                       // two stamps
+    for (int i = 0; i < 5; i++) { CHECK(!m.convert(pre, &g, &e)); CHECK(!m.convert(post, &g, &e)); }
+    CHECK_EQ(m.ambiguous(), 2u);                       // a consumer retrying them (every snapshot) does not count again
     CHECK(m.convert(old_stamp, &g, &e));               // the previous epoch still converts its own stamps, with its own offset
     CHECK(std::llabs(g - old_truth) <= e);
     k.raw.advance(kMs);
@@ -122,6 +124,71 @@ TEST(bootmap_a_suspend_starts_a_new_epoch_and_stamps_across_it_are_refused_not_s
     CHECK(m.convert(fresh, &g, &e));                   // after the new epoch's start: the new offset
     CHECK(std::llabs(g - (k.mono_at(fresh) + k.offs_boot)) <= e);
     CHECK_EQ(m.ring_resets(), 0u);                     // RAW -> MONO is continuous across a suspend
+}
+
+// Review finding: a suspend under 1 ms (an aborted suspend, a short s2idle) moved BOOT - MONO without tripping a 1 ms
+// REALTIME - MONO test, so stamps converted with the old offset up to ~1 ms off. The test is now 10 us.
+TEST(bootmap_a_short_suspend_of_50us_is_seen) {
+    FakeKernel k;
+    BootMap m(k.raw, k.mono, k.real, k.boot);
+    for (int i = 0; i < 100; i++) { k.raw.advance(kMs); m.sample(); }
+    int64_t g, e;
+    k.raw.advance(300 * kUs);
+    const int64_t pre = k.raw.now_ns();
+    k.suspend(50 * kUs);
+    k.raw.advance(300 * kUs);
+    const int64_t post = k.raw.now_ns();
+    CHECK(!m.convert(post, &g, &e));                   // seen: refused, not converted 50 us off
+    CHECK(!m.convert(pre, &g, &e));
+    CHECK_EQ(m.jumps(), 1u);
+    k.raw.advance(kMs);
+    CHECK(m.convert(k.raw.now_ns(), &g, &e));
+    CHECK(std::llabs(g - k.boot_now()) <= e);
+}
+
+// The residual: a suspend of 10 us or less is not seen; the bound carries it (+ 10 us), so the stamp is still inside.
+TEST(bootmap_a_suspend_too_short_to_see_stays_inside_the_bound) {
+    for (int64_t asleep : {1 * kUs, 5 * kUs, 9 * kUs}) {
+        FakeKernel k;
+        BootMap m(k.raw, k.mono, k.real, k.boot);
+        for (int i = 0; i < 100; i++) { k.raw.advance(kMs); m.sample(); }
+        int64_t g, e;
+        k.raw.advance(300 * kUs);
+        const int64_t pre = k.raw.now_ns();
+        const int64_t pre_truth = k.boot_now();
+        k.suspend(asleep);
+        int conv = 0;
+        for (int i = 0; i < 150; i++) {                // stamps for 150 ms after it, across the next offset reading
+            k.raw.advance(kMs);
+            const int64_t t = k.raw.now_ns() - 200 * kUs, truth = k.mono_at(t) + k.offs_boot;
+            m.sample();
+            if (!m.convert(t, &g, &e)) continue;      // refused (the offset reading saw the move: a conflict): fine
+            conv++;
+            CHECK(std::llabs(g - truth) <= e);
+        }
+        CHECK(conv > 140);
+        if (m.convert(pre, &g, &e)) CHECK(std::llabs(g - pre_truth) <= e);
+        CHECK(e < BootMap::kWallJumpNs + 2 * kUs);
+    }
+}
+
+// A check (RAW, MONO, RAW, REALTIME, RAW) stretched to 4 us or more by a preemption between its reads is dropped: its
+// REALTIME - MONO is no longer a clean 10 us test.
+TEST(bootmap_drops_a_stretched_check) {
+    FakeKernel k;
+    struct PreemptedReal : Clock {
+        FakeKernel& k;
+        bool slow = false;
+        explicit PreemptedReal(FakeKernel& x) : k(x) {}
+        int64_t now_ns() const override { if (slow) k.raw.advance(5 * kUs); return k.real.now_ns(); }
+    } real(k);
+    BootMap m(k.raw, k.mono, real, k.boot);
+    for (int i = 0; i < 10; i++) { k.raw.advance(kMs); CHECK(m.sample()); }
+    real.slow = true;
+    k.raw.advance(kMs);
+    CHECK(!m.sample());
+    CHECK_EQ(m.check_dropped(), 1u);
+    CHECK_EQ(m.dropped(), 0u);
 }
 
 TEST(bootmap_a_wall_clock_step_costs_only_the_stamps_since_the_last_reading) {
@@ -146,7 +213,7 @@ TEST(bootmap_an_offset_that_moves_without_a_jump_is_a_conflict_not_a_silent_erro
     FakeKernel k;
     BootMap m(k.raw, k.mono, k.real, k.boot);
     for (int i = 0; i < 100; i++) { k.raw.advance(kMs); m.sample(); }
-    k.offs_boot += 7 * kUs;                            // impossible on Linux: offs_boot moves while REALTIME - MONO does not
+    k.offs_boot += 7 * kUs;                            // offs_boot moves while REALTIME - MONO does not (a suspend under the 10 us test)
     for (int i = 0; i < 120 && m.conflicts() == 0; i++) { k.raw.advance(kMs); m.sample(); }
     CHECK_EQ(m.conflicts(), 1u);                       // seen at the next offset reading (<= 100 ms)
     int64_t g, e;
