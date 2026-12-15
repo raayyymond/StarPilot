@@ -93,6 +93,7 @@ struct Pod {
         uint8_t state = PL_STATE_STANDBY;
         uint32_t applied_seq = 0, last_seq = 0, fault_bits = 0, host_session = 0;
         bool have_seq = false, have_host = false;
+        std::atomic<int64_t> last_hello_ns{0};   // the pod HELLO rule: a repeated HELLO of the same host session is answered at most every 200 ms; unpaired: one per second
         std::atomic<uint8_t> force_key{0};
         std::mutex sidemu;
         std::deque<std::pair<uint16_t, std::vector<uint8_t>>> side;
@@ -180,6 +181,7 @@ struct Pod {
         uint8_t buf[1024];
         const size_t n = build_hello(buf, sizeof buf, h);
         rt_push(s, PL_MSG_HELLO, buf, n);
+        s.last_hello_ns = base.now_ns();
     }
 
     void send_config_state(Session& s, const CfgCheck& r) {
@@ -208,14 +210,16 @@ struct Pod {
             switch (f.h.msg_type) {
                 case PL_MSG_HELLO: {
                     HelloInfo hi;
+                    bool answer = true;   // the pod rule: a HELLO of a NEW host session at once, a repeated one only when our last HELLO is older than 200 ms
                     if (parse_hello(f.payload, f.h.payload_len, &hi)) {
                         std::lock_guard<std::mutex> lk(s.mu);
+                        answer = !s.have_host || hi.session_id != s.host_session || base.now_ns() - s.last_hello_ns.load() > 200000000ll;
                         if (!s.have_host || hi.session_id != s.host_session) {  // a new host session: drop the applied config
                             s.have_host = true; s.host_session = hi.session_id;
                             s.cfg = config_default(); s.state = PL_STATE_STANDBY; s.have_seq = false; s.applied_seq = 0;
                         }
                     }
-                    send_hello(s);
+                    if (answer) send_hello(s);
                     break;
                 }
                 case PL_MSG_LOOPBACK_REQ: rt_push(s, PL_MSG_LOOPBACK_RSP, f.payload, f.h.payload_len); break;
@@ -537,6 +541,9 @@ struct Pod {
                 s.tp->faults().delay_ns = base_delay_ns.load() + extra;
                 down_extra_ns = opt.down_delay_us * 1000 + extra;
             }
+            bool unpaired;
+            { std::lock_guard<std::mutex> lk(s.mu); unpaired = !s.have_host; }
+            if (unpaired && base.now_ns() - s.last_hello_ns.load() >= 1000000000ll) send_hello(s);   // unpaired: one HELLO at least every second
             apply_faults(s);
         }
         s.stop = true;
