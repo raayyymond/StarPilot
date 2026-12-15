@@ -30,7 +30,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SRC_ROOT = HERE.parents[1]
 POLICY_FILE = HERE / "sidepod_release_policy.json"
-HELPERS = ("dev_env", "dev_environ")
+HELPERS = ("dev_env", "dev_environ", "dev_getenv")
 ENV_LIKE = ("env", "environ", "environment")
 CXX_EXT = (".cc", ".cpp", ".h", ".hpp", ".hh")
 
@@ -96,12 +96,22 @@ class Read:
     return f"{self.rel}:{self.line}"
 
 
-def _is_environ(n):
-  return (isinstance(n, ast.Attribute) and n.attr == "environ" and isinstance(n.value, ast.Name) and n.value.id == "os") or (isinstance(n, ast.Name) and n.id == "environ")
-
-
 def _callee(n):
   return n.id if isinstance(n, ast.Name) else n.attr if isinstance(n, ast.Attribute) else None
+
+
+def _is_true_environ(n, aliases=()):
+  """os.environ, a bare `environ`, getattr(os, "environ"), or a name assigned from one of them."""
+  if isinstance(n, ast.Attribute):
+    return n.attr == "environ" and isinstance(n.value, ast.Name) and n.value.id == "os"
+  if isinstance(n, ast.Name):
+    return n.id == "environ" or n.id in aliases
+  return (isinstance(n, ast.Call) and _callee(n.func) == "getattr" and len(n.args) == 2 and isinstance(n.args[0], ast.Name) and n.args[0].id == "os"
+          and isinstance(n.args[1], ast.Constant) and n.args[1].value == "environ")
+
+
+def _has_dev_environ(expr):
+  return any(isinstance(c, ast.Call) and _callee(c.func) == "dev_environ" for c in ast.walk(expr))
 
 
 def py_constants(trees):
@@ -118,12 +128,30 @@ def py_constants(trees):
 
 
 def scan_python(rel, tree, consts, prefix_re):
+  """Every read of the process environment in one module.  kind: helper (dev_env), raw (os.environ[...] / .get / os.getenv / a mapping named env), whole (the
+  environment used as a whole: copy, dict(), **, passed on), literal (a quoted name with a policy prefix).  A raw read is `gated` per READ: its receiver
+  holds a `dev_environ()` result."""
   reads = []
-  helper_scopes = set()
-  for node in ast.walk(tree):
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-      if any(isinstance(c, ast.Call) and _callee(c.func) in HELPERS for c in ast.walk(node)):
-        helper_scopes.add(node)
+  parents = {c: p for p in ast.walk(tree) for c in ast.iter_child_nodes(p)}
+  aliases = {(al.asname or al.name) for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module == "os" for al in n.names if al.name == "environ"}
+  for _ in range(2):
+    for n in ast.walk(tree):
+      if isinstance(n, ast.Assign) and _is_true_environ(n.value, aliases):
+        aliases |= {t.id for t in n.targets if isinstance(t, ast.Name)}
+
+  def functions(node):
+    while node in parents:
+      node = parents[node]
+      if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        yield node
+
+  dev_names = {}
+  for n in ast.walk(tree):
+    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+      dev_names[n] = {t.id for a in ast.walk(n) if isinstance(a, ast.Assign) and _has_dev_environ(a.value) for t in a.targets if isinstance(t, ast.Name)}
+
+  def gated(recv, node):
+    return _has_dev_environ(recv) or (isinstance(recv, ast.Name) and any(recv.id in dev_names.get(f, ()) for f in functions(node)))
 
   def names_of(arg):
     if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
@@ -131,61 +159,79 @@ def scan_python(rel, tree, consts, prefix_re):
     ident = _callee(arg) if isinstance(arg, (ast.Name, ast.Attribute)) else None
     return set(consts.get(ident, ())) if ident else set()
 
-  def add(arg, node, kind, scopes):
+  def add(arg, node, kind, is_gated=False):
     names = names_of(arg)
-    if not names:
-      reads.append(Read("<unresolved>", rel, node.lineno, kind))
-    for n in names:
-      reads.append(Read(n, rel, node.lineno, kind, gated=any(s in helper_scopes for s in scopes)))
+    for n in names or {"<unresolved>"}:
+      reads.append(Read(n, rel, node.lineno, kind, gated=is_gated))
 
-  def visit(node, scopes):
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-      scopes = scopes + [node]
+  def env_like(recv):
+    return _is_true_environ(recv, aliases) or (isinstance(recv, ast.Name) and recv.id in ENV_LIKE)
+
+  for node in ast.walk(tree):
+    if any(isinstance(f, ast.FunctionDef) and f.name in HELPERS for f in functions(node)):
+      continue                                          # the implementation of a helper reads the environment by definition
+    p = parents.get(node)
     if isinstance(node, ast.Call) and node.args:
       f = node.func
       if _callee(f) == "dev_env":
-        add(node.args[0], node, "helper", scopes)
+        add(node.args[0], node, "helper")
       elif isinstance(f, ast.Attribute):
-        if (_is_environ(f.value) and f.attr in ("get", "pop", "setdefault")) or (f.attr == "getenv" and isinstance(f.value, ast.Name) and f.value.id == "os") \
-           or (f.attr == "get" and isinstance(f.value, ast.Name) and f.value.id in ENV_LIKE):
-          add(node.args[0], node, "raw", scopes)
+        if f.attr in ("get", "pop", "setdefault") and (env_like(f.value) or _has_dev_environ(f.value)):
+          add(node.args[0], node, "raw", gated(f.value, node))
+        elif f.attr == "getenv" and isinstance(f.value, ast.Name) and f.value.id == "os":
+          add(node.args[0], node, "raw")
       elif isinstance(f, ast.Name) and f.id == "getenv":
-        add(node.args[0], node, "raw", scopes)
-    elif isinstance(node, ast.Subscript) and _is_environ(node.value):
-      add(node.slice, node, "raw", scopes)
-    elif isinstance(node, ast.Compare) and any(isinstance(o, ast.In) for o in node.ops) and any(_is_environ(c) for c in node.comparators):
-      add(node.left, node, "raw", scopes)
+        add(node.args[0], node, "raw")
+    elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load) and (_is_true_environ(node.value, aliases) or _has_dev_environ(node.value)):
+      add(node.slice, node, "raw", gated(node.value, node))
+    elif isinstance(node, ast.Compare) and any(isinstance(o, (ast.In, ast.NotIn)) for o in node.ops) and any(_is_true_environ(c, aliases) for c in node.comparators):
+      add(node.left, node, "raw")
     elif isinstance(node, ast.Constant) and isinstance(node.value, str) and prefix_re.match(node.value):
       reads.append(Read(node.value, rel, node.lineno, "literal"))
-    for child in ast.iter_child_nodes(node):
-      visit(child, scopes)
-
-  visit(tree, [])
+    if isinstance(node, (ast.Attribute, ast.Name, ast.Call)) and isinstance(getattr(node, "ctx", ast.Load()), ast.Load) and _is_true_environ(node, aliases):
+      ok = ((isinstance(p, ast.Attribute) and p.attr in ("get", "pop", "setdefault") and isinstance(parents.get(p), ast.Call) and parents[p].func is p)
+            or (isinstance(p, ast.Subscript) and p.value is node) or (isinstance(p, ast.Compare) and node in p.comparators)
+            or (isinstance(p, (ast.Assign, ast.AnnAssign)) and p.value is node)
+            or (isinstance(node, ast.Name) and isinstance(p, ast.Attribute) and p.value is node and p.attr == "environ"))
+      if not ok:
+        reads.append(Read("<whole>", rel, node.lineno, "whole"))
   return reads
+
+
+CXX_READ = re.compile(r'(?<![\w])(dev_getenv|getenv)\s*\(\s*("[^"]*"|[\w:.]+)\s*[,)]')
+PYX_READ = re.compile(r'(?:os\.)?environ\s*(?:\.get|\.pop|\.setdefault)?\s*[\(\[]\s*("[^"]*"|\'[^\']*\'|[\w.]+)|(?<![\w])getenv\s*\(\s*("[^"]*"|\'[^\']*\'|[\w.]+)')
 
 
 def scan_text(rel, text, policy, prefix_re):
-  """C++ getenv calls and shell $NAME reads; quoted names with a policy prefix in either."""
+  """C++ getenv / dev_getenv calls, Cython environ reads, shell $NAME reads; quoted names with a policy prefix in all of them."""
   reads = []
-  rx = re.compile(r"getenv\s*\(\s*([^)]*?)\s*\)")
-  for m in rx.finditer(text):
-    arg, line = m.group(1), text.count("\n", 0, m.start()) + 1
-    lit = re.fullmatch(r'"([^"]*)"', arg)
-    name = lit.group(1) if lit else policy["cxx_symbols"].get(arg)
-    reads.append(Read(name or "<unresolved>", rel, line, "cxx"))
-  for m in re.finditer(r'"([A-Z][A-Z0-9_]*)"', text):
+  line = lambda m: text.count("\n", 0, m.start()) + 1       # noqa: E731
+  if rel.endswith(".pyx"):
+    for m in PYX_READ.finditer(text):
+      arg = m.group(1) or m.group(2)
+      lit = re.fullmatch(r"""["']([^"']*)["']""", arg)
+      reads.append(Read(lit.group(1) if lit else "<unresolved>", rel, line(m), "raw"))
+  else:
+    for m in CXX_READ.finditer(text):
+      lit = re.fullmatch(r'"([^"]*)"', m.group(2))
+      name = lit.group(1) if lit else policy["cxx_symbols"].get(m.group(2))
+      reads.append(Read(name or "<unresolved>", rel, line(m), "helper" if m.group(1) == "dev_getenv" else "cxx"))
+  for m in re.finditer(r'["\']([A-Z][A-Z0-9_]*)["\']', text):
     if prefix_re.match(m.group(1)):
-      reads.append(Read(m.group(1), rel, text.count("\n", 0, m.start()) + 1, "literal"))
+      reads.append(Read(m.group(1), rel, line(m), "literal"))
   for m in re.finditer(r"\$\{?([A-Z][A-Z0-9_]*)", text) if rel.endswith((".sh", "Makefile")) else []:
     if prefix_re.match(m.group(1)):
-      reads.append(Read(m.group(1), rel, text.count("\n", 0, m.start()) + 1, "shell"))
+      reads.append(Read(m.group(1), rel, line(m), "shell"))
   return reads
 
 
-def scan_env(root, policy, include_tests=False):
+def scan_env(root, policy, include_tests=False, files=None, extra=()):
+  """All reads under the sidepod folder (`files`: only these; default every file, tests only if include_tests) and in `extra` (files outside it that our
+  branch adds or changes: only reads of names the policy knows or with a policy prefix count there)."""
   prefix_re = re.compile("^(?:" + "|".join(re.escape(p) for p in policy["name_prefixes"]) + ")[A-Z0-9_]*$")
   trees, texts = {}, {}
-  for rel in sidepod_files(root, policy, include_tests):
+  inside = list(files) if files is not None else list(sidepod_files(root, policy, include_tests))
+  for rel in inside + [e for e in extra if e not in inside]:
     p = Path(root) / rel
     if p.is_symlink() or not p.is_file():
       continue
@@ -193,7 +239,7 @@ def scan_env(root, policy, include_tests=False):
     try:
       if name.endswith(".py") or name in ("SConscript", "SConstruct"):
         trees[rel] = ast.parse(p.read_text(), filename=rel)
-      elif name.endswith(CXX_EXT + (".sh",)) or name == "Makefile":
+      elif name.endswith(CXX_EXT + (".sh", ".pyx")) or name == "Makefile":
         texts[rel] = p.read_text(errors="replace")
     except (SyntaxError, ValueError):
       trees[rel] = ast.Module(body=[], type_ignores=[])
@@ -203,18 +249,32 @@ def scan_env(root, policy, include_tests=False):
     reads += scan_python(rel, tree, consts, prefix_re)
   for rel, text in texts.items():
     reads += scan_text(rel, text, policy, prefix_re)
-  return reads
+  prefix_or_known = lambda n: n in policy["env"] or prefix_re.match(n)       # noqa: E731
+  outside = set(extra) - set(inside)
+  return [r for r in reads if r.rel not in outside or (r.kind != "whole" and prefix_or_known(r.name))]
 
 
-def check_env(root, policy, release_tree):
-  """Problems of the environment-variable allow-list. `release_tree`: every file present is scanned (tests only where a policy entry allows them); a source tree is
-  scanned without its tests, which never ship."""
+def shipped_files(root, policy):
+  """the files under the sidepod folder that a release keeps"""
+  return [r for r in sidepod_files(root, policy, include_tests=True) if not forbidden_path_problems([r], policy)]
+
+
+def check_env(root, policy, release_tree, files=None, extra=()):
+  """Problems of the environment-variable allow-list.  `release_tree`: every file present is scanned (tests only where a policy entry allows them); a source
+  tree is scanned without its tests, which never ship; `files` restricts the scan (see `shipped_files`); `extra`: files outside the sidepod folder that our
+  branch adds or changes (derived from `git diff <fork base>` by the builder).  WHAT IT CATCHES: the direct read forms (os.environ[...] / .get / os.getenv /
+  getenv / a mapping named env, an alias of os.environ, getattr(os, "environ"), the whole environment used as a value, Cython reads) in reviewed code, and every quoted
+  name with a policy prefix.  It is a review aid and a regression net for honest code, not a defence against code written to hide a read."""
   problems = []
   env = policy["env"]
-  for r in scan_env(root, policy, include_tests=release_tree):
+  for r in scan_env(root, policy, include_tests=release_tree, files=files, extra=extra):
     if r.name in policy["non_env_tokens"]:
       continue
     in_tests = "tests" in r.rel.split("/")
+    if r.kind == "whole":
+      if r.rel not in policy["whole_environ_allowed"] and not (in_tests and not release_tree):
+        problems.append(f"ENV-WHOLE: {r.where()}")
+      continue
     if r.name == "<unresolved>":
       if r.kind != "literal" and not (in_tests and not release_tree):
         problems.append(f"ENV-UNRESOLVED: {r.where()}")
@@ -225,10 +285,9 @@ def check_env(root, policy, release_tree):
     elif entry["class"] == "development-only":
       if r.kind in ("cxx", "shell") or (r.kind == "raw" and not r.gated):
         problems.append(f"ENV-UNGATED:{r.name} {r.where()}")
-    elif entry["class"] == "test-only":
-      allowed = matches(r.rel, entry.get("allowed_in", []))
-      if not allowed and not (in_tests and not release_tree):
-        problems.append(f"ENV-TEST-ONLY:{r.name} {r.where()}")
+    elif entry["class"] in ("test-only", "build-only"):
+      if not matches(r.rel, entry.get("allowed_in", [])) and not (in_tests and not release_tree and entry["class"] == "test-only"):
+        problems.append(f"ENV-{entry['class'].upper()}:{r.name} {r.where()}")
   return problems
 
 
@@ -285,6 +344,24 @@ def experimental_problems(root, policy):
 
 
 # ---------------------------------------------------------------- products, release record, receipt
+def elf_problem(path):
+  head = Path(path).read_bytes()[:20]
+  if head[:4] != b"\x7fELF":
+    return "is not an ELF file"
+  if head[4] != 2 or head[5] != 1 or int.from_bytes(head[18:20], "little") != 0xB7:
+    return "is not an aarch64 ELF object"
+  return None
+
+
+def arch_problems(root, policy):
+  """every compiled file the release ships must be an aarch64 ELF object"""
+  out = []
+  for rel in policy["required_binaries"] + policy["optional_binaries"] + policy["message_library_products"]["shipped"]:
+    if (Path(root) / rel).is_file() and (why := elf_problem(Path(root) / rel)):
+      out.append(f"PRODUCT:{rel} {why}")
+  return out
+
+
 def product_problems(root, policy, device):
   root, p, out = Path(root), policy["message_library_products"], []
   for rel in p["removed"]:
@@ -295,8 +372,6 @@ def product_problems(root, policy, device):
     if not f.is_file():
       if device:
         out.append(f"PRODUCT:{rel} missing")
-    elif device and f.read_bytes()[:20] != b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03\x00\xb7\x00":
-      out.append(f"PRODUCT:{rel} is not an aarch64 shared object")
   for rel in all_files(root):
     if rel.endswith(".a"):
       out.append(f"PRODUCT:{rel} is a static library")
@@ -380,15 +455,17 @@ def receipt_problems(root):
   return out
 
 
-def check_tree(root, policy=None, device=False, publish=False, with_receipt=False, release_tree=True):
+def check_tree(root, policy=None, device=False, publish=False, with_receipt=False, release_tree=True, extra=()):
   """All problems of a release tree. `device`: the compiled products must be there (False = dry run)."""
   policy = policy or load_policy()
   files = list(all_files(root))
-  problems = check_env(root, policy, release_tree)
+  problems = check_env(root, policy, release_tree, extra=extra)
   problems += forbidden_path_problems(files, policy)
   problems += binary_problems(root, policy)
   problems += experimental_problems(root, policy)
   problems += product_problems(root, policy, device)
+  if device:
+    problems += arch_problems(root, policy)
   problems += release_problems(root, policy, device, publish)
   if with_receipt:
     problems += receipt_problems(root)

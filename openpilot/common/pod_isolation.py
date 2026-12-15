@@ -42,10 +42,19 @@ def pod_log_ipc() -> str:
   return POD_LOG_IPC_BASE + os.environ.get("OPENPILOT_PREFIX", "")
 
 
+RELEASE_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "sidepod_release.json")
+
+
+def dev_env(name: str, default: str = "") -> str:
+  """A development-only variable: ignored whenever `sidepod_release.json` is present (same rule as starpilot/sidepod/release.py, repeated here because stock
+  files import only this module). Whether the file is valid is not asked: a tampered release must not turn into a development build."""
+  return default if os.path.lexists(RELEASE_FILE) else os.environ.get(name, default)
+
+
 def pod_root() -> str:
-  """POD_LOG_ROOT, else `<comma home>/media/0/podlog` on a PC and `/data/media/0/podlog` on the device. Never inside the stock log root."""
-  if os.environ.get("POD_LOG_ROOT"):
-    return os.environ["POD_LOG_ROOT"]
+  """POD_LOG_ROOT (development only), else `<comma home>/media/0/podlog` on a PC and `/data/media/0/podlog` on the device. Never inside the stock log root."""
+  if dev_env("POD_LOG_ROOT"):
+    return dev_env("POD_LOG_ROOT")
   if os.path.isfile("/AGNOS"):
     return "/data/media/0/podlog"
   return os.path.join(os.path.expanduser("~"), ".comma" + os.environ.get("OPENPILOT_PREFIX", ""), "media", "0", "podlog")

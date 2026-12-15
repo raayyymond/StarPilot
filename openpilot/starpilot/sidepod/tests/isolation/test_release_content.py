@@ -53,11 +53,16 @@ def test_the_built_dry_tree_passes_the_gate(tree):
 
 # (code, file) of every read that is still raw because the file belongs to another branch in flight (sidepod-zone: podtrackd.py, track/)
 PENDING = [("ENV-UNGATED:PODTRACKD_CORE", "podtrackd.py"), ("ENV-UNGATED:PODTRACKD_PER_FRAME", "podtrackd.py"), ("ENV-UNGATED:PODTRACKD_COMP", "podtrackd.py"),
-           ("ENV-UNGATED:PODTRACK_LIB", "track/native/__init__.py")]
+           ("ENV-UNGATED:PODTRACK_LIB", "track/native/__init__.py"),
+           ("ENV-WHOLE", "podtrackd.py")]
+
+
+REAL_EXTRA = ["openpilot/common/pod_isolation.py", "openpilot/system/loggerd/bootlog.cc", "SConstruct"]      # files outside the sidepod folder that our branch changes
 
 
 def real_problems():
-  return gate.check_env(rig.REPO, POLICY, release_tree=False)
+  """what a release of the real tree would contain: every sidepod file that is not stripped, plus the changed files outside the folder"""
+  return gate.check_env(rig.REPO, POLICY, release_tree=True, files=gate.shipped_files(rig.REPO, POLICY), extra=REAL_EXTRA)
 
 
 def test_the_real_tree_has_no_unclassified_variable_and_only_the_known_pending_reads():
@@ -76,7 +81,7 @@ def test_the_policy_names_every_variable_of_the_design():
   for name in ("SIDEPOD_PROC", "SIDEPOD_STOCK_ROOT", "SIDEPOD_LINK_TRANSPORT", "PODTRACKD_CORE", "PODTRACKD_PER_FRAME", "PODTRACKD_COMP", "PODTRACKD_LATENCY_BUDGET_MS"):
     assert name in ENV
   assert ENV["SIDEPOD_PROC"]["class"] == "ships"
-  assert {e["class"] for e in ENV.values()} <= {"ships", "development-only", "test-only"}
+  assert {e["class"] for e in ENV.values()} <= {"ships", "development-only", "test-only", "build-only"}
 
 
 # ---------------------------------------------------------------- the scanner
@@ -219,11 +224,18 @@ def test_experimental_message_types_in_a_shipped_source_are_red(tree):
 
 
 # ---------------------------------------------------------------- the four message-library products
-@pytest.mark.parametrize("rel", rig.STALE)
-def test_a_message_library_product_tracked_in_the_source_stops_the_build(tmp_path, rel):
-  """the four products of the device round are untracked on `sidepod` (release_markers.UNTRACKED_ON_THIS_BRANCH); a tracked one is a stale-build hazard"""
+@pytest.mark.parametrize("rel", rig.STALE_SO)
+def test_a_stale_shared_object_tracked_in_the_source_stops_the_build(tmp_path, rel):
+  """our two stale `.so` are untracked on `sidepod` (release_markers.UNTRACKED_ON_THIS_BRANCH); a tracked one is a stale-build hazard"""
   src = make_source(tmp_path / "src", extra={rel: "stale"})
   assert rig.build(src, tmp_path / "out") == 1
+
+
+@pytest.mark.parametrize("rel", rig.STALE_A)
+def test_the_forks_static_libraries_may_stay_tracked_and_are_not_shipped(tmp_path, rel):
+  src = make_source(tmp_path / "src", extra={rel: "fork's file"})
+  assert rig.build(src, tmp_path / "out") == 0
+  assert not (tmp_path / "out" / rel).exists()
 
 
 def test_no_message_library_product_is_in_a_dry_tree(world):
@@ -239,10 +251,8 @@ def test_a_planted_static_library_is_red(tree, rel):
 
 def device_like(tree_):
   """add the products a device build leaves, record them in the release file"""
-  for rel in POLICY["required_binaries"]:
-    write(tree_, rel, b"\x7fELF binary " + rel.encode())
-  for rel in POLICY["message_library_products"]["shipped"]:
-    write(tree_, rel, b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + b"\x03\x00\xb7\x00 so")
+  for rel in POLICY["required_binaries"] + POLICY["message_library_products"]["shipped"]:
+    write(tree_, rel, rig.ELF + rel.encode())
   f = tree_ / release.RELEASE_FILE
   d = json.loads(f.read_text())
   for rel in POLICY["required_binaries"] + POLICY["message_library_products"]["shipped"]:
@@ -261,7 +271,7 @@ def test_a_dry_tree_fails_the_device_gate_and_a_device_like_tree_passes(tree):
 @pytest.mark.parametrize("rel", POLICY["message_library_products"]["shipped"])
 def test_a_missing_or_foreign_shared_object_is_red(tree, rel):
   device_like(tree)
-  (tree / rel).write_bytes(b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + b"\x03\x00\x3e\x00 x86")
+  (tree / rel).write_bytes(rig.ELF_X86)
   assert any("not an aarch64" in p for p in check(tree, device=True))
   (tree / rel).unlink()
   assert any("missing" in p for p in check(tree, device=True))
@@ -377,7 +387,7 @@ def test_the_sidepod_additions_are_inside_the_receipts_protected_inventory(tree)
 def test_the_branch_is_one_squashed_commit_of_a_history_of_three(world):
   assert git(world["src"], "rev-list", "--count", "sidepod-v0.0.1") == "3"
   assert git(world["out"], "rev-list", "--count", "HEAD") == "1"
-  assert git(world["out"], "branch", "--show-current") == "sidepod-release"
+  assert git(world["out"], "branch", "--show-current") == "sidepod-staging"
   msg = git(world["out"], "log", "-1", "--format=%B")
   assert git(world["src"], "rev-parse", "sidepod-v0.0.1^{commit}") in msg and "test-build" in msg
   assert git(world["out"], "status", "--porcelain") == ""
@@ -391,7 +401,7 @@ def test_the_builder_never_adds_a_remote_or_pushes(world):
 
 def test_branch_kind_guard_refuses_the_source_branch_and_odd_names(tmp_path):
   src = make_source(tmp_path / "src")
-  for branch in ("sidepod", "main", "sidepod-release2", "release"):
+  for branch in ("sidepod", "main", "sidepod-release2", "release", "sidepod-release"):      # the last: a dry build never takes the published name
     assert rig.build(src, tmp_path / f"o_{branch}", "--branch", branch) == 1
     assert not (tmp_path / f"o_{branch}").exists()
 
@@ -474,3 +484,161 @@ def test_update_sources_leaves_the_forks_own_origin_alone():
   assert us.update_source(fork, lambda x: f"probe:{x}") == (fork, "probe:origin", False)
   for official in ("https://github.com/StarPilotHQ/StarPilot.git", "https://github.com/firestar5683/starpilot"):
     assert us.official_origin(official) is not None                # these are rewritten: a release must be installed from the fork's URL (BUILD.md)
+
+
+# ---------------------------------------------------------------- review fixes: the real tree, whole-environment evasions, per-read gating, files outside the folder
+def test_the_real_tree_release_scan_has_nothing_unclassified_and_only_the_pending_reads():
+  """MAJOR 1: the scan of what a release of the real tree ships (device-release test group included), not of the source minus tests"""
+  unknown = [p for p in real_problems() if not any(p.startswith(c) and f in p for c, f in PENDING)]
+  assert unknown == []
+
+
+@pytest.mark.slow
+def test_a_full_dry_build_of_the_real_tree_passes_the_gate(tmp_path):
+  """MAJOR 1: the real branch, built by the real builder in a scratch clone (the zone follow-ups applied, as they will be), gate green."""
+  if ".host_runtime" in rig.REPO.parts or not (rig.REPO / ".git").exists():
+    pytest.skip("needs the checkout's own git repository (not the ./dev synced copy)")
+  head = git(rig.REPO, "rev-parse", "HEAD")
+  scratch = tmp_path / "scratch"
+  subprocess.run(["git", "clone", "-q", "--shared", str(rig.REPO), str(scratch)], check=True)
+  git(scratch, "checkout", "-q", "--detach", head)
+  load("apply_sidepod_followups").apply(scratch)
+  git(scratch, "add", "-u")
+  subprocess.run(["git", "-C", str(scratch), "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "followups"], check=True)
+  git(scratch, "tag", "sidepod-v0.0.1")
+  base = "origin/dev"                                             # the fork base of the real branch (policy fork_base_ref): ~4800 changed files are scanned
+  b = load("build_sidepod_release")
+  assert b.main(["--dry", "--source", str(scratch), "--tag", "sidepod-v0.0.1", "--out", str(tmp_path / "out"), "--build-id", "real-dry", "--fork-base", base]) == 0
+  assert gate.check_tree(tmp_path / "out", with_receipt=True) == []
+
+
+def test_the_followup_script_is_idempotent_and_makes_the_two_files_pass(tmp_path):
+  for rel in ("openpilot/starpilot/sidepod/podtrackd.py", "openpilot/starpilot/sidepod/track/native/__init__.py"):
+    write(tmp_path, rel, (rig.REPO / rel).read_bytes())
+  f = load("apply_sidepod_followups")
+  f.apply(tmp_path)
+  once = {p: (tmp_path / p).read_bytes() for p in f.EDITS}
+  f.apply(tmp_path)
+  assert {p: (tmp_path / p).read_bytes() for p in f.EDITS} == once
+  assert gate.check_env(tmp_path, POLICY, release_tree=False) == []
+
+
+EVASIONS = {
+  "alias": 'import os\nE = os.environ\nx = E.get("PODTRACKD_CORE")\n',
+  "getattr": 'import os\nx = getattr(os, "environ").get("PODTRACKD_CORE")\n',
+  "copy": 'import os\nx = os.environ.copy().get("PODTRACKD_CORE")\n',
+  "dict": 'import os\nx = dict(os.environ)["PODTRACKD_CORE"]\n',
+  "star": 'import os\nx = {**os.environ}\n',
+  "from-import": 'from os import environ as E\nx = E.get("PODTRACKD_CORE")\n',
+  "per-function": 'import os\nfrom openpilot.starpilot.sidepod.release import dev_env\ndef f():\n  a = dev_env("PODTRACKD_COMP")\n  return os.environ.get("PODTRACKD_CORE")\n',
+}
+
+
+@pytest.mark.parametrize("name", sorted(EVASIONS))
+def test_cheap_evasions_are_red(tree, name):
+  write(tree, f"{S}/planted.py", EVASIONS[name])
+  assert codes(check(tree)) & {"ENV-UNGATED:PODTRACKD_CORE", "ENV-WHOLE:"} or any(p.startswith(("ENV-UNGATED:PODTRACKD_CORE", "ENV-WHOLE")) for p in check(tree)), name
+
+
+def test_a_read_through_the_dev_mapping_is_green_per_read(tree):
+  write(tree, f"{S}/planted.py", 'from openpilot.starpilot.sidepod.release import dev_environ\ndef f(env=None):\n  env = dev_environ() if env is None else env\n  return env.get("PODTRACKD_CORE")\n')
+  assert check(tree) == []
+
+
+def test_a_cython_read_is_red(tree):
+  write(tree, f"{S}/track/native/fast.pyx", 'import os\nx = os.environ.get("PODTRACKD_CORE")\ny = os.environ["SIDEPOD_UNLISTED_ONE"]\n')
+  c = codes(check(tree))
+  assert "ENV-UNGATED:PODTRACKD_CORE" in c and "ENV-UNCLASSIFIED:SIDEPOD_UNLISTED_ONE" in c
+
+
+@pytest.mark.parametrize("name", DEV)
+def test_a_development_variable_read_outside_the_sidepod_folder_is_red(tree, name):
+  write(tree, "openpilot/common/planted_reader.py", f'import os\nx = os.environ.get("{name}")\n')
+  write(tree, "openpilot/system/loggerd/planted.cc", f'auto x = util::getenv("{name}", "d");\n')
+  extra = ["openpilot/common/planted_reader.py", "openpilot/system/loggerd/planted.cc"]
+  found = [p for p in check(tree, extra=extra) if p.startswith(f"ENV-UNGATED:{name} ")]
+  assert len(found) == 2, found
+  assert not [p for p in check(tree) if p.startswith(f"ENV-UNGATED:{name} ")]           # not listed as changed: not looked at (the builder lists them from the fork diff)
+
+
+def test_outside_the_folder_only_names_of_the_policy_count_and_helpers_are_green(tree):
+  write(tree, "openpilot/common/ok.py", 'import os\nx = os.environ.get("HOME")\ny = os.environ.copy()\n')
+  write(tree, "openpilot/system/loggerd/ok.cc", '#include "common/sidepod_release.h"\nauto x = sidepod_release::dev_getenv("POD_LOG_ROOT", "d"); auto h = getenv("HOME");\n')
+  assert check(tree, extra=["openpilot/common/ok.py", "openpilot/system/loggerd/ok.cc"]) == []
+
+
+def test_the_builder_lists_the_changed_files_outside_the_folder_from_the_fork_diff(tmp_path):
+  src = make_source(tmp_path / "src", late={"openpilot/common/late_reader.py": 'import os\nx = os.environ.get("POD_LOG_ROOT")\n'})
+  assert rig.build(src, tmp_path / "out") == 1                         # base = the first commit: the second added the file
+  src2 = make_source(tmp_path / "src2", extra={"openpilot/common/early_reader.py": 'import os\nx = os.environ.get("POD_LOG_ROOT")\n'})
+  assert rig.build(src2, tmp_path / "out2") == 0                       # the same file in the base itself is the fork's: not ours to judge
+  assert rig.build(make_source(tmp_path / "src3"), tmp_path / "out3", "--fork-base", "no-such-ref") == 1
+
+
+def test_pod_isolation_pod_root_ignores_the_variable_in_a_release(tmp_path, monkeypatch):
+  from openpilot.common import pod_isolation
+  monkeypatch.setenv("POD_LOG_ROOT", "/elsewhere")
+  monkeypatch.setattr(pod_isolation, "RELEASE_FILE", str(tmp_path / "sidepod_release.json"))
+  assert pod_isolation.pod_root() == "/elsewhere"
+  (tmp_path / "sidepod_release.json").write_text("{}")
+  assert pod_isolation.pod_root() != "/elsewhere"
+
+
+def test_both_pod_log_root_readers_follow_the_same_rule(tmp_path, monkeypatch):
+  """the supervisor hands pod_isolation.pod_root() to podlinkd; podlog.paths reads the variable itself: they must not split"""
+  from openpilot.common import pod_isolation
+  from openpilot.starpilot.sidepod.podlog import paths
+  monkeypatch.setenv("POD_LOG_ROOT", "/elsewhere")
+  assert pod_isolation.pod_root() == paths.pod_log_root() == "/elsewhere"
+  (tmp_path / "sidepod_release.json").write_text("{}")
+  monkeypatch.setattr(pod_isolation, "RELEASE_FILE", str(tmp_path / "sidepod_release.json"))
+  monkeypatch.setattr(release, "DEFAULT_ROOT", tmp_path)
+  assert "/elsewhere" not in (pod_isolation.pod_root(), paths.pod_log_root())
+
+
+def test_the_pod_log_root_in_bootlog_is_read_only_through_the_release_helper():
+  text = (rig.REPO / "openpilot/system/loggerd/bootlog.cc").read_text()
+  assert 'dev_getenv("POD_LOG_ROOT"' in text and 'dev_getenv("PSTORE_PATH"' in text and 'util::getenv("POD_LOG_ROOT"' not in text and 'util::getenv("PSTORE_PATH"' not in text
+
+
+def test_the_release_build_compiles_the_switch_in_and_the_helper_is_inert(tmp_path):
+  b = load("build_sidepod_release")
+  seen = []
+
+  class A:
+    scons, jobs, panda_cert = "scons", 2, None
+  b.compile_tree(tmp_path, A, lambda cmd, cwd=None, env=None, capture=False: seen.append((cmd, env)))
+  assert seen[0][1]["SIDEPOD_RELEASE"] == "1"
+  sc = (rig.REPO / "SConstruct").read_text()
+  assert 'os.environ.get("SIDEPOD_RELEASE") == "1"' in sc and "-DSIDEPOD_RELEASE" in sc
+  src = tmp_path / "t.cc"
+  src.write_text('#include "common/sidepod_release.h"\n#include <cstdio>\nint main(){ printf("%s\\n", sidepod_release::dev_getenv("R8_PROBE", "unset").c_str()); }\n')
+  for define, expect in (([], "set"), (["-DSIDEPOD_RELEASE"], "unset")):
+    subprocess.run(["g++", "-std=c++17", *define, f"-I{rig.REPO / 'openpilot'}", str(src), "-o", str(tmp_path / "t")], check=True)
+    out = subprocess.run([str(tmp_path / "t")], capture_output=True, text=True, env={"R8_PROBE": "set"}).stdout.strip()
+    assert out == expect
+
+
+def test_podlinkd_refuses_its_test_options_in_a_release_build(tmp_path):
+  """the option table of main.cc compiled both ways (main.cc itself needs the device libraries); the daemon must route EVERY flag through it first"""
+  main = (rig.REPO / S / "podlinkd/main.cc").read_text()
+  first_flag = main.index('if (a == "--transport")')
+  assert main.index("refused_in_release(a)") < first_flag and '#include "release_args.h"' in main
+  src = tmp_path / "t.cc"
+  src.write_text('#include "release_args.h"\n#include <cstdio>\nint main(int c, char**v){ for(int i=1;i<c;i++) printf("%d ", (int)podlinkd::refused_in_release(v[i])); }\n')
+  flags = ["--transport", "--record-dir", "--fault-write-delay-ms", "--check-prefs", "--no-realtime", "--log-root", "--calibration-dir"]
+  for define, expect in (([], "0 0 0 0 0 0 0"), (["-DSIDEPOD_RELEASE"], "1 1 1 1 1 0 0")):
+    subprocess.run(["g++", "-std=c++17", *define, f"-I{rig.REPO / S / 'podlinkd'}", str(src), "-o", str(tmp_path / "t")], check=True)
+    assert subprocess.run([str(tmp_path / "t"), *flags], capture_output=True, text=True).stdout.strip() == expect
+
+
+def test_every_shipped_binary_must_be_aarch64(tree):
+  device_like(tree)
+  for rel in POLICY["required_binaries"]:
+    keep = (tree / rel).read_bytes()
+    (tree / rel).write_bytes(rig.ELF_X86)
+    assert any(p.startswith(f"PRODUCT:{rel} is not an aarch64") for p in check(tree, device=True)), rel
+    (tree / rel).write_bytes(b"#!/bin/sh\n")
+    assert any(p.startswith(f"PRODUCT:{rel} is not an ELF") for p in check(tree, device=True)), rel
+    (tree / rel).write_bytes(keep)
+  assert check(tree, device=True) == []

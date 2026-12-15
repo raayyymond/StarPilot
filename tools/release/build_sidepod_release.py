@@ -6,7 +6,7 @@ Bench comma (clang, AGNOS/aarch64; never the stock checkout):
 
     tools/release/build_sidepod_release.sh --tag sidepod-v0.1.0 --out /data/sidepod-wt/release/out [--firmware-dir DIR] [--panda-cert FILE]
 
-`--dry` (any machine): everything except the device-only steps: the scons compile (so no binaries and no `.so` files exist and the gate does not require
+`--dry` (any machine; branch name sidepod-staging only): everything except the device-only steps: the scons compile (so no binaries and no `.so` files exist and the gate does not require
 them), the mapd provider staging, the vendor/resource checks, the AGNOS / clang / panda-certificate facts.  A dry output is never publishable (the gate with
 --publish refuses it) and says so in `sidepod_release.json` (`built.mode`).
 
@@ -54,7 +54,7 @@ def guard_source_tree(files, policy):
   """Branch-kind guard: generated content never lives on the source branch (`sidepod`)."""
   fw = policy["firmware_dir"] + "/"
   bad = [f for f in files if f in ("sidepod_release.json", "prebuilt") or f.startswith(fw)]
-  bad += [f for f in files if f in policy["message_library_products"]["removed"] + policy["message_library_products"]["shipped"]]
+  bad += [f for f in files if f in policy["message_library_products"]["shipped"]]       # our stale .so; the fork's own two .a files may stay tracked
   return bad
 
 
@@ -104,6 +104,9 @@ def build(a):
   work = Path(a.work).absolute() if a.work else Path(str(out) + ".src")
   if not TAG_RE.match(a.tag):
     raise BuildError(f"tag {a.tag!r} must look like sidepod-vX.Y.Z")
+  a.branch = a.branch or ("sidepod-staging" if a.dry else "sidepod-release")
+  if a.dry and a.branch != "sidepod-staging":
+    raise BuildError("a dry build is never published: it goes to sidepod-staging only, never to the name sidepod-release")
   if not BRANCH_RE.match(a.branch):
     raise BuildError(f"branch {a.branch!r}: generated content goes to sidepod-release or sidepod-staging only, never to the source branch")
   for d in (out, work):
@@ -114,6 +117,12 @@ def build(a):
   if not a.dry and not (Path("/AGNOS").exists() and os.uname().machine == "aarch64"):
     raise BuildError("a real build needs the bench comma (AGNOS/aarch64); use --dry elsewhere")
   commit = run(["git", "-C", str(src), "rev-parse", "--verify", "--end-of-options", f"refs/tags/{a.tag}^{{commit}}"], capture=True)
+  base = a.fork_base or policy["fork_base_ref"]
+  try:
+    changed = run(["git", "-C", str(src), "diff", "--name-only", "-z", "--no-renames", f"{base}...{commit}"], capture=True).split("\0")
+  except subprocess.CalledProcessError:
+    raise BuildError(f"fork base {base!r} not found in {src}: give --fork-base")
+  extra = [c for c in changed if c and not c.startswith(policy["scan_root"] + "/")]
 
   print(f"[-] clean clone of {a.tag} ({commit[:12]}) T={time.monotonic():.0f}")
   run(["git", "clone", "--quiet", "--shared", "--no-checkout", str(src), str(work)])
@@ -156,7 +165,7 @@ def build(a):
   run(["git", "-c", "core.compression=0", "add", "-f", "."], cwd=out)
   gate.load_module(out / "openpilot/common/prebuilt_manifest.py", "release_prebuilt_manifest").write_receipt(out)
   run(["git", "add", "-f", "prebuilt.json"], cwd=out)
-  problems = gate.check_tree(out, policy, device=not a.dry, with_receipt=True)
+  problems = gate.check_tree(out, policy, device=not a.dry, with_receipt=True, extra=extra)
   if problems:
     raise BuildError("content gate failed, nothing committed:\n  " + "\n  ".join(problems))
   env = {**os.environ, **IDENTITY}
@@ -164,7 +173,7 @@ def build(a):
   run(["git", "-c", "core.compression=0", "-c", "gc.auto=0", "commit", "--quiet", "-m", msg], cwd=out, env=env)
   if run(["git", "rev-list", "--count", "HEAD"], cwd=out, capture=True) != "1":
     raise BuildError("the release branch is not a single commit")
-  problems = gate.check_tree(out, policy, device=not a.dry, with_receipt=True)
+  problems = gate.check_tree(out, policy, device=not a.dry, with_receipt=True, extra=extra)
   if problems:
     raise BuildError("content gate failed after the commit:\n  " + "\n  ".join(problems))
   if a.journal:
@@ -177,7 +186,7 @@ def build(a):
 def compile_tree(out, a, run):
   """The device-only steps: full scons, optional release panda firmware."""
   (out / ".sconsign.dblite").unlink(missing_ok=True)
-  env = {**os.environ, "PYTHONPATH": ":".join(str(out / p).rstrip("/") for p in ("", "msgq_repo", "opendbc_repo", "rednose_repo", "teleoprtc_repo", "tinygrad_repo", "jetlink_repo"))}
+  env = {**os.environ, "SIDEPOD_RELEASE": "1", "PYTHONPATH": ":".join(str(out / p).rstrip("/") for p in ("", "msgq_repo", "opendbc_repo", "rednose_repo", "teleoprtc_repo", "tinygrad_repo", "jetlink_repo"))}
   run([a.scons, f"-j{a.jobs}"], cwd=out, env=env)
   if a.panda_cert:
     run([a.scons, "panda/"], cwd=out, env={**env, "RELEASE": "1", "CERT": str(a.panda_cert)})
@@ -197,7 +206,8 @@ def main(argv=None):
   ap.add_argument("--out", required=True, help="empty or absent directory: the squashed branch content")
   ap.add_argument("--source", default=str(gate.SRC_ROOT), help="repository holding the tag (default: this one)")
   ap.add_argument("--work", help="temporary clone (default: <out>.src, removed at the end)")
-  ap.add_argument("--branch", default="sidepod-release")
+  ap.add_argument("--branch", help="sidepod-release (default) or sidepod-staging (default and only choice for --dry)")
+  ap.add_argument("--fork-base", help="ref of the fork the branch is measured from (default: policy fork_base_ref, origin/dev): files our branch adds or changes outside the sidepod folder are scanned too")
   ap.add_argument("--dry", action="store_true")
   ap.add_argument("--firmware-dir", help="pod application bundle + pod OS manifest to place in S/firmware/ (package R1/R6); default: the placeholder slot")
   ap.add_argument("--panda-cert", help="release certificate: panda firmware is built with RELEASE=1 CERT=...")

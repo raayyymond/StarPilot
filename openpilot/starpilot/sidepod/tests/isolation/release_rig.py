@@ -15,7 +15,11 @@ REPO = Path(BASEDIR)
 TOOLS = REPO / "tools/release"
 ID = {"GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com"}
 REAL = [f"{S}/release.py", f"{S}/limits.py", f"{S}/supervisor.py", f"{S}/isolation_guard.py", f"{S}/podlog/paths.py", "openpilot/common/prebuilt_manifest.py"]
-STALE = ["msgq_repo/libmsgq.a", "msgq_repo/libvisionipc.a", "msgq_repo/msgq/_ipc.so", "msgq_repo/msgq/visionipc/_visionipc.so"]
+STALE_A = ["msgq_repo/libmsgq.a", "msgq_repo/libvisionipc.a"]
+STALE_SO = ["msgq_repo/msgq/_ipc.so", "msgq_repo/msgq/visionipc/_visionipc.so"]
+STALE = STALE_A + STALE_SO
+ELF = b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + b"\x03\x00\xb7\x00" + b" aarch64"
+ELF_X86 = b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + b"\x03\x00\x3e\x00" + b" x86"
 
 
 def load(name):
@@ -56,7 +60,7 @@ MINI = {
 }
 
 
-def make_source(path, extra=None, stale=False):
+def make_source(path, extra=None, stale=False, late=None):
   path = Path(path)
   path.mkdir(parents=True, exist_ok=True)
   for rel in REAL:
@@ -70,6 +74,8 @@ def make_source(path, extra=None, stale=False):
   git(path, "commit", "-q", "-m", "one")
   for i in (2, 3):
     write(path, f"{S}/history{i}.txt", f"{i}\n")
+    for rel, text in (late or {}).items() if i == 2 else ():
+      write(path, rel, text)
     git(path, "add", "-f", ".")
     git(path, "commit", "-q", "-m", f"c{i}")
   git(path, "tag", "sidepod-v0.0.1")
@@ -79,7 +85,7 @@ def make_source(path, extra=None, stale=False):
 def build(source, out, *extra, journal=None):
   """Run the builder in-process (dry); returns its exit code."""
   b = load("build_sidepod_release")
-  args = ["--dry", "--source", str(source), "--tag", "sidepod-v0.0.1", "--out", str(out), "--build-id", "test-build", *extra]
+  args = ["--dry", "--source", str(source), "--tag", "sidepod-v0.0.1", "--out", str(out), "--build-id", "test-build", "--fork-base", "sidepod-v0.0.1~2", *extra]
   if journal:
     args += ["--journal", str(journal)]
   return b.main(args)
