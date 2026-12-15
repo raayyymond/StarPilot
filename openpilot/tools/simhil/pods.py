@@ -35,6 +35,7 @@ class PodScene:
   tracks: dict | None = None
   stale_mask: int = 0
   measured: bool = True
+  range_covers: bool = True      # zone.rangeCoversZone of both sides (false: the trusted range does not yet cover the zone: yellow, never green)
 
 
 def link_pod(slot: int, **kw) -> dict:
@@ -253,6 +254,7 @@ def tracks_message(scene: PodScene):
     zone.state, zone.reason, zone.calibrationMeasured = zone_state, reason, scene.measured
     zone.sinceNs = max(1, msg.logMonoTime - int(lasted * 1e9))
     zone.verdictTimeNs = msg.logMonoTime
+    zone.rangeCoversZone = bool(getattr(scene, "range_covers", True))
   return msg
 
 

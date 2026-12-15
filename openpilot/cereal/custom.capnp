@@ -2171,6 +2171,9 @@ struct PodTracks @0xc679046b2570d6f8 {
                                          # inspection only: the lane-change hook must not act on this zone
     verdictTimeNs @6 :UInt64;            # the time this verdict refers to (boot clock): validTimeNs of the output it was computed from; 0 = not stated
                                          # (an old message, or unknown). A consumer must not read `free` from a verdict older than its own limit.
+    rangeCoversZone @7 :Bool;            # the trusted range of the side's cameras reaches the whole part of the zone each covers: the one condition `free` needs
+                                         # on range grounds (while it is false the zone never reads `free`, though `occupied` is still published from a track inside
+                                         # the range). false (also an old message) = this side cannot yet clear a lane change: the pod icon is green only while true.
 
     enum State {
       unknown @0;                        # first value: an unset or old message reads as unknown

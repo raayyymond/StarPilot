@@ -108,7 +108,7 @@ icon colour, the number and the short text of each pod. Nothing else words or co
 `podLinkState`, `podCalibration` and `podTracks`; they never write to a pod service or add anything to what the device uploads.
 
 - On every on-road surface the two pod icons are ONE paired glyph (left pod on the left) at the top centre, never in the corners:
-  comma 4 36 px per half, 3X 72 px, StarPort 56 px. Each pod's percentage sits beside the pair (left pod's to its left, right pod's
+  comma 4 50 px per half, 3X 72 px, StarPort 56 px. Each pod's percentage sits beside the pair (left pod's to its left, right pod's
   to its right). Colours: gray = enabled but not detected, yellow = calibrating / recalibrating / degraded, green = calibrated with a
   valid zone, red = unavailable until someone acts.
 - comma 4 and the StarPort stream: an icon and a percentage only (no words). The StarPort stream adds the short debug line and
