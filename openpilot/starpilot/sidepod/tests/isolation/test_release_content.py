@@ -659,11 +659,22 @@ def test_followup_script_is_all_or_nothing(tmp_path):
   mod = importlib.util.module_from_spec(spec)
   spec.loader.exec_module(mod)
   first, second = list(mod.EDITS)
-  (tmp_path / first).parent.mkdir(parents=True)
-  (tmp_path / second).parent.mkdir(parents=True)
-  text = "from openpilot.starpilot.sidepod.limits import (\n" + 'which = which or os.environ.get("PODTRACKD_CORE", "auto")\n'
-  (tmp_path / first).write_text(text)
-  (tmp_path / second).write_text("nothing to anchor on\n")
+  # the FIRST file carries ALL its anchors (so a non-atomic script would rewrite it); the SECOND has none (so the run as a whole must fail)
+  text = "".join(a + "\n" for _kind, a, _b in mod.EDITS[first])
+  second_ok = "".join(a + "\n" for _kind, a, _b in mod.EDITS[second])
+  assert len(mod.EDITS[first]) == 5 and all(a in text for _k, a, _b in mod.EDITS[first])
+  # control: with anchors in BOTH files the same script writes the first file (the check below could fail)
+  good = tmp_path / "good"
+  for rel, body in ((first, text), (second, second_ok)):
+    (good / rel).parent.mkdir(parents=True, exist_ok=True)
+    (good / rel).write_text(body)
+  mod.apply(good)
+  assert (good / first).read_text() != text, "control: the script did not edit a file that has all its anchors"
+  bad = tmp_path / "bad"
+  for rel, body in ((first, text), (second, "nothing to anchor on\n")):
+    (bad / rel).parent.mkdir(parents=True, exist_ok=True)
+    (bad / rel).write_text(body)
   with pytest.raises(SystemExit):
-    mod.apply(tmp_path)
-  assert (tmp_path / first).read_text() == text
+    mod.apply(bad)
+  assert (bad / first).read_bytes() == text.encode()
+  assert (bad / second).read_bytes() == b"nothing to anchor on\n"
