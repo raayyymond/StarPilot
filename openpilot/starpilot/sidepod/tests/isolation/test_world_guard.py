@@ -34,16 +34,18 @@ def test_a_modified_tracked_file_makes_the_world_refuse_and_names_the_path(repo)
     world.assert_clean_tree(repo)
 
 
-def test_a_modified_stock_file_is_refused_too_and_an_untracked_file_is_not(repo):
-  (repo / "stock.py").write_text("a = 2\n")
+def test_a_modified_stock_file_or_build_product_without_a_pod_word_does_not_trip_it_and_an_untracked_file_does_not_count(repo):
+  (repo / "stock.py").write_text("a = 2\n")                       # the build of ./dev rewrites tracked products like this before every run
   (repo / "new_untracked.txt").write_text("x\n")
   assert world.dirty_tracked_files(repo) == ["stock.py"]
-  with pytest.raises(world.DirtyTree):
+  world.assert_clean_tree(repo)                                  # no pod word in the path: nothing the boot-log scan could flag
+  (repo / "sidepod" / "podlinkd.cc").write_text("// edited\n")
+  with pytest.raises(world.DirtyTree, match=r"sidepod/podlinkd\.cc"):
     world.assert_clean_tree(repo)
 
 
 def test_only_the_mutation_gate_may_run_a_world_on_a_dirty_tree(repo, monkeypatch):
-  (repo / "stock.py").write_text("a = 3\n")
+  (repo / "sidepod" / "podlinkd.cc").write_text("// edited\n")
   monkeypatch.setenv("SIDEPOD_WORLD_DIRTY_OK", "1")
   world.assert_clean_tree(repo)
   monkeypatch.setenv("SIDEPOD_WORLD_DIRTY_OK", "0")

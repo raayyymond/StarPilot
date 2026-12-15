@@ -9,6 +9,7 @@ pod service no daemon publishes. Stock side: STOCKCANARY_* in every stock channe
 """
 import json
 import os
+import re
 import signal
 import shutil
 import subprocess
@@ -28,6 +29,9 @@ class DirtyTree(AssertionError):
     pass
 
 
+POD_WORD = re.compile(r"pod|pppilot", re.I)       # a path with one of these in it is what the boot-log scan flags (sidepod, podlinkd, podcalibd, pppilot ...)
+
+
 def dirty_tracked_files(repo=BASEDIR) -> list[str]:
     """tracked files of `repo` whose content differs from the index or HEAD (`git status --porcelain`, untracked files left out)"""
     r = subprocess.run(["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True)
@@ -45,7 +49,9 @@ def assert_clean_tree(repo=BASEDIR) -> None:
     not pod data, accepted.)  `SIDEPOD_WORLD_DIRTY_OK=1` is set by the mutation gate, which edits tracked files on purpose, one at a time."""
     if os.environ.get("SIDEPOD_WORLD_DIRTY_OK") == "1":
         return
-    dirty = dirty_tracked_files(repo)
+    # Only a path that names the pod matters: the build of `./dev` itself rewrites tracked build products (.so, .a: msgq_repo/..., acados) before the world
+    # starts, and their paths carry no pod word, so they would print nothing the boot-log scan could flag.
+    dirty = [p for p in dirty_tracked_files(repo) if POD_WORD.search(p)]
     if dirty:
         shown = "\n  ".join(dirty[:12]) + (f"\n  ... and {len(dirty) - 12} more" if len(dirty) > 12 else "")
         raise DirtyTree(f"the work tree has {len(dirty)} uncommitted tracked file(s); the manager of the world would print their paths into the boot log:\n  {shown}\n"
