@@ -159,8 +159,9 @@ def test_six_services_at_design_rates_with_every_field_populated(make_bench, tmp
   p = b.pod_state("PA")
   assert p.connected and p.serial == "PA" and p.name and p.swVersion and p.protoVersion == 2 and p.sessionId and p.features
   assert p.state == "active" and p.usbSpeed == 3 and p.linkUpCount >= 1 and 0 < p.lastRxNs < 2**64 - 1 and p.recoveryStep == "none"
-  # the 5.1 map counters are published; a rare refused receive time (none, counted) is allowed, a converted-looking raw time never
-  assert p.sync.mapUnconverted <= 3 and p.sync.mapAmbiguous == 0 and p.sync.mapConflicts == 0
+  # the 5.1 map counters are published. No receive time of a healthy session is refused (design 5.1, "Refused conversions"):
+  # podlinkd takes a map reading before it opens the transport, and the fake pod's HEALTH follows the pod's state like podd's
+  assert p.sync.mapUnconverted == 0 and p.sync.mapAmbiguous == 0 and p.sync.mapConflicts == 0
   assert p.health.valid and p.health.uptimeS >= 0 and len(p.health.camFps) == 2 and p.health.memAvailableKb > 0
   assert p.sync.state == "locked" and p.sync.exchanges >= 20 and p.sync.acceptedBins > 0 and p.sync.boundNs < 5_000_000
   host_ppb.append(host_boot_minus_raw_ppb(1.0))

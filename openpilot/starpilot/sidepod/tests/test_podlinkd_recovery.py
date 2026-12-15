@@ -90,9 +90,10 @@ def test_a_receive_time_the_map_no_longer_reaches_is_published_as_none_not_as_li
   assert any(rx == UINT64_MAX for rx, _ in seen), "the 4 s map never refused lastRxNs during a 5.5 s stall"
   stall_refusals = [u for rx, u in seen if rx == UINT64_MAX]
   assert min(stall_refusals) >= u0 + 1             # counted
-  # once per stamp, not once per snapshot: the stall's stamp is refused in several snapshots but counted once (a stray
-  # refusal under load, e.g. all on-demand checks of a snapshot preempted, may add one or two)
-  assert len(stall_refusals) >= 2 and max(stall_refusals) - u0 <= 3
+  # once per stamp, not once per snapshot: during the stall exactly two stamps age past the map's 4 s - the last receive time
+  # and the last HEALTH receive time (the pod sends nothing) - each refused in several snapshots but counted once
+  assert u0 == 0, "a refused receive time before the stall"
+  assert len(stall_refusals) >= 2 and max(stall_refusals) - u0 == 2, stall_refusals
   b.wait_for(lambda: b.pod_state("PA").lastRxNs != UINT64_MAX, 5, "lastRxNs converted again after the stall")
 
 
