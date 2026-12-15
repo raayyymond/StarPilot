@@ -135,14 +135,15 @@ struct PodSnapshot {
     RecStatus rec;
     uint8_t recovery = REC_NONE;
     uint32_t link_up_count = 0;
-    uint64_t last_rx_ns = 0;
+    uint64_t last_rx_ns = UINT64_MAX;  // CLOCK_BOOTTIME; UINT64_MAX: none (the map refused the stamp)
     bool health_valid = false;
-    uint64_t health_rx_ns = 0;
+    uint64_t health_rx_ns = UINT64_MAX;
     pl_health health = {};
     pl::SyncEstimate sync;
     int64_t asymmetry_ns = 0;
     uint32_t sync_violations = 0;    // estimates withdrawn because a sample contradicted them (counted as steps)
     int64_t e_map_ns = 0;            // bound of the link clock -> CLOCK_BOOTTIME map in force at the snapshot (0: no map yet)
+    uint32_t map_jumps = 0, map_ambiguous = 0, map_conflicts = 0, map_unconverted = 0;   // BootMap events (5.1), cumulative
     unsigned n_cams = 0;
     pl_tlv_sensor sensors[2] = {};
     bool cam_running[2] = {};

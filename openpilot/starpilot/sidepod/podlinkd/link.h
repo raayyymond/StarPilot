@@ -93,6 +93,8 @@ class PodLink {
     pl::BootClock boot_;                            // CLOCK_BOOTTIME: what is published
     pl::BootMap map_;                               // link clock -> CLOCK_BOOTTIME with its error bound (5.1); link thread only
     int64_t map_last_ = 0;
+    uint32_t map_unconverted_ = 0;                  // published times left without a value because the map refused them (once per stamp)
+    int64_t unconv_last_[2] = {INT64_MIN, INT64_MIN};   // the last refused stamp of lastRxNs, health.rxNs
     std::string unix_prefix_;
     mutable std::mutex tmu_;                        // serial_, snapshot_
     std::string serial_, new_serial_;

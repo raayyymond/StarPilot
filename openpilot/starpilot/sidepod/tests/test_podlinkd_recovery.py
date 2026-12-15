@@ -2,6 +2,8 @@
 import signal
 import time
 
+UINT64_MAX = 2**64 - 1
+
 from openpilot.starpilot.sidepod.tests.test_podlinkd_util import make_bench, podlinkd_bin, fakepod_bin, prefs_doc  # noqa: F401
 
 
@@ -68,6 +70,30 @@ def test_stall_climbs_the_ladder_in_order_and_returns_to_none(make_bench):
   assert "resendConfig" in seq and "restartCommand" in seq, seq
   assert seq.index("resendConfig") < seq.index("restartCommand")
   assert seq[-1] == "none"
+
+
+def test_a_receive_time_the_map_no_longer_reaches_is_published_as_none_not_as_link_time(make_bench):
+  # Review: lastRxNs fell back to the raw link-clock time when the BOOTTIME map refused the stamp (a pod silent for
+  # longer than the map's 4 s), a value that looks converted. It must be "none" (UINT64_MAX) and counted.
+  b, pod = _start(make_bench)
+  n0 = b.collector.count("podLinkState")
+  u0 = b.pod_state("PA").sync.mapUnconverted
+  pod.cmd("stall 5500", wait=False)    # under the ladder's USB-reset step (6 s): still the same session
+  time.sleep(5.0)
+  b.wait_for(lambda: b.pod_state("PA").recoveryStep == "none" and b.pod_state("PA").state == "active", 20, "recovered")
+  seen = []
+  for _, e in b.collector.events("podLinkState", n0):
+    for p in e.podLinkState.pods:
+      if p.serial == "PA":
+        seen.append((p.lastRxNs, p.sync.mapUnconverted))
+        assert p.lastRxNs == UINT64_MAX or 0 < p.lastRxNs <= e.logMonoTime
+  assert any(rx == UINT64_MAX for rx, _ in seen), "the 4 s map never refused lastRxNs during a 5.5 s stall"
+  stall_refusals = [u for rx, u in seen if rx == UINT64_MAX]
+  assert min(stall_refusals) >= u0 + 1             # counted
+  # once per stamp, not once per snapshot: the stall's stamp is refused in several snapshots but counted once (a stray
+  # refusal under load, e.g. all on-demand checks of a snapshot preempted, may add one or two)
+  assert len(stall_refusals) >= 2 and max(stall_refusals) - u0 <= 3
+  b.wait_for(lambda: b.pod_state("PA").lastRxNs != UINT64_MAX, 5, "lastRxNs converted again after the stall")
 
 
 def test_disconnect_is_reported_and_the_link_returns(make_bench):

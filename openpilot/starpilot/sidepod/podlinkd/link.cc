@@ -957,19 +957,26 @@ void PodLink::build_snapshot(int64_t now) {
     p.config_bad_offset = s.cfg_bad_offset;
     p.recovery = s.recovery;
     p.link_up_count = link_ups_;
-    // CLOCK_BOOTTIME where the map reaches (it covers the last 4 s), the link clock otherwise (a pod silent for longer)
-    auto boot_of = [&](int64_t t) -> uint64_t {
+    // CLOCK_BOOTTIME where the map converts the stamp (it covers the last 4 s); otherwise NO value (UINT64_MAX, as rxNs of
+    // every message), counted once per stamp: a refused conversion never publishes the raw link-clock time in its place.
+    auto boot_of = [&](int64_t t, int field) -> uint64_t {
         int64_t b = 0, e = 0;
-        return static_cast<uint64_t>(std::max<int64_t>(0, map_.convert(t, &b, &e) ? b : t));
+        if (map_.convert(t, &b, &e)) return b > 0 ? static_cast<uint64_t>(b) : 0;
+        if (unconv_last_[field] != t) { unconv_last_[field] = t; map_unconverted_++; }
+        return UINT64_MAX;
     };
-    p.last_rx_ns = boot_of(s.last_rt_in);
+    p.last_rx_ns = boot_of(s.last_rt_in, 0);
     {
         int64_t b = 0, e = 0;
-        p.e_map_ns = map_.convert(now, &b, &e) ? e : 0;
+        p.e_map_ns = map_.convert(now, &b, &e) ? e : 0;   // 0: no map for this moment (eMapNs' documented "none")
     }
+    p.map_jumps = map_.jumps();
+    p.map_ambiguous = map_.ambiguous();
+    p.map_conflicts = map_.conflicts();
+    p.map_unconverted = map_unconverted_;
     p.health_valid = s.health_valid;
     p.health = s.health;
-    p.health_rx_ns = boot_of(s.health_rx);
+    p.health_rx_ns = s.health_valid ? boot_of(s.health_rx, 1) : UINT64_MAX;
     p.sync = s.sync.estimate(now);
     pl::SyncEstimator::BinRecord fresh[kMaxBins];   // bins closed since the last snapshot
     int n_fresh = 0;

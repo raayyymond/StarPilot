@@ -1680,7 +1680,7 @@ struct PodLinkState @0x84af66a5a77e60f1 {
     configStatus @19 :UInt16;            # last CONFIG_STATE status: 0 ok, 2 bad argument, 3 unsupported, 4 busy
     recoveryStep @20 :RecoveryStep;
     linkUpCount @21 :UInt32;             # connections since podlinkd started
-    lastRxNs @22 :UInt64;                # comma time of the last message of any kind from this pod
+    lastRxNs @22 :UInt64;                # comma time of the last message of any kind from this pod; UINT64_MAX = none (the 5.1 map refused it: sync.mapUnconverted)
     health @23 :Health;
     sync @24 :Sync;
     cameras @25 :List(Camera);
@@ -1752,7 +1752,7 @@ struct PodLinkState @0x84af66a5a77e60f1 {
     # Last HEALTH message (1 Hz; 0.2 Hz in STANDBY). `valid` false until one arrived in this session.
     struct Health {
       valid @0 :Bool;
-      rxNs @1 :UInt64;
+      rxNs @1 :UInt64;                   # comma time the HEALTH message arrived; UINT64_MAX = none (the 5.1 map refused it)
       uptimeS @2 :UInt32;
       cpuTempC @3 :Float32;
       cpuLoadPct @4 :UInt8;
@@ -1795,6 +1795,11 @@ struct PodLinkState @0x84af66a5a77e60f1 {
       modelViolations @13 :UInt32;       # 5.3 check c: the pod clock left the model (fault bit 9, or pair slopes beyond the rate limit)
       txRegressions @14 :UInt32;         # 5.3 check b: a t_tx lower than the previous one (pod clock stepped back)
       eMapNs @15 :UInt32;                # 5.1: bound on the link clock -> CLOCK_BOOTTIME map in force now; 0 = no map yet
+      # 5.1 map events since podlinkd started (cumulative; pod log only, like the rest of this message):
+      mapJumps @16 :UInt32;              # REALTIME - MONO jumps (a suspend or a wall-clock step): new epochs
+      mapAmbiguous @17 :UInt32;          # distinct stamps refused because they fell between two epochs
+      mapConflicts @18 :UInt32;          # offset readings that contradicted the epoch (a suspend under the 10 us test): both epochs dropped
+      mapUnconverted @19 :UInt32;        # lastRxNs / health.rxNs published as none because the map refused the stamp (once per stamp)
 
       struct Bin {
         tBinNs @0 :UInt64;               # comma time of the start of the bin

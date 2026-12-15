@@ -355,7 +355,7 @@ int64_t Publisher::link_state(Scratch& s, const PodSnapshot* snaps, int n, int64
                 }
                 o.setRecoveryStep(static_cast<cereal::PodLinkState::Pod::RecoveryStep>(p.recovery));
                 o.setLinkUpCount(p.link_up_count);
-                o.setLastRxNs(u64(static_cast<int64_t>(p.last_rx_ns)));
+                o.setLastRxNs(p.last_rx_ns);   // UINT64_MAX: no value (never the link-clock time)
                 auto h = o.initHealth();
                 h.setValid(p.health_valid);
                 if (p.health_valid) {
@@ -397,6 +397,10 @@ int64_t Publisher::link_state(Scratch& s, const PodSnapshot* snaps, int n, int64
                 sy.setModelViolations(se.model_violations);
                 sy.setTxRegressions(se.tx_regressions);
                 sy.setEMapNs(static_cast<uint32_t>(std::min<int64_t>(std::max<int64_t>(0, p.e_map_ns), UINT32_MAX)));
+                sy.setMapJumps(p.map_jumps);
+                sy.setMapAmbiguous(p.map_ambiguous);
+                sy.setMapConflicts(p.map_conflicts);
+                sy.setMapUnconverted(p.map_unconverted);
                 auto bl = sy.initBins(static_cast<unsigned>(p.n_bins));
                 for (int b = 0; b < p.n_bins; b++) {
                     const auto& r = p.bins[b];
