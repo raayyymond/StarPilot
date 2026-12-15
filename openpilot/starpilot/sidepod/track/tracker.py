@@ -27,6 +27,7 @@ from .kalman import ACC_LIMITS, KF, solve2
 TENTATIVE, CONFIRMED, COASTING = 'tentative', 'confirmed', 'coasting'
 XPOD_EDGES_M = (5.0, 10.0, 15.0, 25.0)       # range bins of the cross-pod residual: [0,5) [5,10) [10,15) [15,25) [25,inf) m
 CLASS_GROUP = {0: 'veh', 1: 'veh', 2: 'two', 4: 'two', 3: 'ped'}
+MAX_TRACKS = 128                   # PT_MAX_TRACKS of the native core (podtrack.h): alive tracks; a start beyond it is refused and counted
 BOX_W = 0.5                        # image-box velocity smoothing: weight of the new value at every hit of the same camera (constant, docs/POD_TRACKER_TIMING.md B)
 
 
@@ -135,6 +136,7 @@ class Tracker:
     self._next_id = 1
     self.id_queue = []      # replay (per-frame path): the ids the replayed frame gave its new tracks the first time, in creation order
     self.created = []       # ids of the tracks started since the caller cleared it
+    self.dropped_tracks = 0  # starts refused because MAX_TRACKS tracks were alive (native `dropped_tracks`)
 
   def restart(self, reason):
     """every track retired (logged with `reason`; ids are never reused), the filter clock and the per-cycle state cleared; statistics, the
@@ -280,6 +282,9 @@ class Tracker:
     free = [tr for tr in self.tracks if id(tr) not in {id(t) for t in upd} and self.frame in tr.hit_frames]
     for m in rest_hi:
       if any(tr.kf.mahalanobis(m['zv'], m['Rtot'], np.zeros(2)) < P.DUP_D2 for tr in free):
+        continue
+      if len(self.tracks) >= MAX_TRACKS:      # the native core's fixed track table is full: no start, no id used (rect_tracker.cpp tracker_update)
+        self.dropped_tracks += 1
         continue
       if self.id_queue:
         nid = self.id_queue.pop(0)
