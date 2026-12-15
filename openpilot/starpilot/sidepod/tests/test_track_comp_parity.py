@@ -121,3 +121,8 @@ def test_native_vs_live_python_with_the_gate_and_zone_margins():
   print(m.text(), f'; zone probability: smallest margin to 0.3 {p_margin:.3g}, largest between-core difference {p_diff:.3g}')
   m.check()
   assert 100.0 * p_diff <= p_margin
+
+
+from pytest import mark as _mark  # noqa: E402
+
+pytestmark = _mark.python_reference

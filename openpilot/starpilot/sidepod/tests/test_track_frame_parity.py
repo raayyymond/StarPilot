@@ -22,7 +22,7 @@ try:
 except ImportError:
   N, NATIVE = None, False
 
-pytestmark = pytest.mark.skipif(not NATIVE, reason='libpodtrack.so with the per-frame entry points not built')
+pytestmark = [pytest.mark.skipif(not NATIVE, reason='libpodtrack.so with the per-frame entry points not built'), pytest.mark.python_reference]
 RTOL, ATOL = 1e-6, 1e-7
 N_CYC = 70
 CALS = None

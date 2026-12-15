@@ -102,3 +102,8 @@ def test_two_pods_decide_opposite_sides_without_conflict():
   a, b = res.steps[-1][1]["P0"], res.steps[-1][1]["P1"]
   print(f"\ntwo pods: {a.side}/{b.side} confirmed {a.sideConfirmed}/{b.sideConfirmed} status {a.status.name}/{b.status.name} progress {a.progress}/{b.progress}")
   assert a.side == "left" and b.side == "right"
+
+
+from pytest import mark as _mark  # noqa: E402
+
+pytestmark = _mark.montecarlo

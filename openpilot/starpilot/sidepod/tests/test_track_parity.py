@@ -219,3 +219,8 @@ def test_public_output_consistent_with_debug():
       assert np.isclose(sum(t.class_probs.values()), 1.0)
     assert [lb.key for lb in out.lanes] == ['L2', 'L1', 'R1', 'R2'] and [lb.key for lb in out.edges] == ['EL', 'ER']
     assert out.health.n_tracks_published == len(out.tracks)
+
+
+from pytest import mark as _mark  # noqa: E402
+
+pytestmark = _mark.python_reference

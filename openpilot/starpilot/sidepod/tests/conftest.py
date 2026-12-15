@@ -1,0 +1,13 @@
+"""Markers of the sidepod tests.  They SELECT, they never exclude by default: a plain run runs every test.
+
+  python_reference  the file exists to compare a native core against the Python reference tracker (or to replay it): the Python core takes 5-8 s per cycle
+                    on the comma 4 (aarch64), so on a device these files are the slow ones.  Deselect with `-m "not python_reference"`.
+  montecarlo        the file runs seeded simulated drives / statistical simulation (minutes of CPU per file).  Deselect with `-m "not montecarlo"`.
+
+Which markers a "device set" would exclude is the owner's decision (cfix report, item 13b); nothing here applies one.
+"""
+
+
+def pytest_configure(config):
+  config.addinivalue_line("markers", "python_reference: compares against, or replays, the Python reference tracker core (slow on the device)")
+  config.addinivalue_line("markers", "montecarlo: seeded simulated drives or statistical simulation (slow on the device)")
