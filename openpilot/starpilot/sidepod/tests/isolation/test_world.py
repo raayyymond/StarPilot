@@ -343,8 +343,9 @@ def test_w_crash_the_sdk_saw_only_stock_crashes(w_pods):
 # ----------------------------------------------------------------------------------------------------------------------- W-BOOT
 def test_w_boot_bootlog_is_clean_and_keeps_the_stock_lines(w_pods, w_nopod):
   assert w_pods.boot_texts, "no bootlog"
-  hits = scan.find_tokens({f"boot{i}": t.encode() for i, t in enumerate(w_pods.boot_texts)})
-  assert not hits, hits_text(hits)
+  boots = {f"boot{i}": t.encode() for i, t in enumerate(w_pods.boot_texts)}
+  hits = scan.find_tokens(boots)
+  assert not hits, hits_text(hits, boots)
   expected = [ln for ln in World._corpus_input("clean.txt", False).splitlines() if ln]
   joined = "\n".join(w_pods.boot_texts)
   assert all(ln in joined for ln in expected), [ln for ln in expected if ln not in joined]
@@ -390,7 +391,7 @@ def test_c_nopod(w_nopod):
   journal_in = w_nopod.journal
   boot = "".join(w_nopod.boot_texts)
   assert journal_in and journal_in in boot, "the bootlog changed text that has no pod content"
-  assert scan.find_tokens(w_nopod.items) == [], hits_text(scan.find_tokens(w_nopod.items))
+  assert scan.find_tokens(w_nopod.items) == [], hits_text(scan.find_tokens(w_nopod.items), w_nopod.items)
 
 
 # ---------------------------------------------------------------------------------------------------------------------- C-BRANCH
