@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from openpilot.starpilot.sidepod.tests.isolation import scan
+from openpilot.starpilot.sidepod.tests.isolation.pidns import require_pid_namespaces
 from openpilot.starpilot.sidepod.tests.isolation.tokens import FORBIDDEN, SERIALS, STOCK_CANARY
 from openpilot.starpilot.sidepod.tests.isolation.world import World
 from openpilot.tools.lib.logreader import LogReader
@@ -189,6 +190,7 @@ def isolation_problem() -> str | None:
 
 
 def build(tmp_path_factory, name, **kw) -> Result:
+  require_pid_namespaces()       # a host that cannot make one (the comma 4) skips; a host that can still fails loudly when not run inside one
   problem = isolation_problem()
   if problem:
     pytest.fail(f"the world test must run in its own PID namespace: {problem}.\n  {RUN_WORLD}", pytrace=False)

@@ -14,6 +14,7 @@ from openpilot.common import pod_isolation
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params
 from openpilot.starpilot.sidepod import isolation_guard
+from openpilot.starpilot.sidepod.tests.isolation.pidns import UNSHARE, require_pid_namespaces
 from openpilot.starpilot.sidepod.tests.isolation.stockroot import make_stock_root
 
 HELPERS = Path(__file__).parent / "helpers"
@@ -159,7 +160,8 @@ def test_stock_manager_starts_with_no_pod_configured(tmp_path):
 def test_reap_orphans_kills_only_processes_that_provably_carry_the_marker():
   """Review 2, finding: the start of the supervisor SIGKILLed any same-user process with parent pid 1 and an EMPTY environment (an `env -i` stock
   process, or a stock process whose long title overwrote its environ memory). Only a readable environment with the marker is evidence."""
-  r = subprocess.run(["unshare", "--user", "--map-root-user", "--pid", "--fork", "--mount-proc", "bash", str(HELPERS / "reap_ns.sh"), sys.executable],
+  require_pid_namespaces()
+  r = subprocess.run([*UNSHARE, "bash", str(HELPERS / "reap_ns.sh"), sys.executable],
                      cwd=BASEDIR, capture_output=True, text=True, timeout=60)
   lines = dict(ln.split()[:2] for ln in r.stdout.splitlines() if ln.split()[:1] and ln.split()[0] in ("KILLED", "empty", "titled", "pod"))
   assert "pod" in lines, f"the namespace did not run (unshare unavailable?): {r.stdout!r} {r.stderr[-300:]!r}"
