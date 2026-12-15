@@ -341,7 +341,8 @@ class PodTrackDaemon:
     self.valid_ref_ns = 0            # the time the newest output is predicted to (reference time); == valid_ns without compensation
     self.last_lead_ns = 0            # the lead of the newest compensated output (an empty cycle repeats it)
     self.photon_ms = [deque(maxlen=PHOTON_RING) for _ in range(4)]   # per camera (side * 2 + cam): mid-exposure -> arrival at this daemon, ms
-    self.rx_proc_ms = deque(maxlen=100)    # newest frame arrival (or window close, if later) -> output ready, ms
+    self.rx_proc_ms = deque(maxlen=100)    # newest frame arrival (or window close, if later) -> output ready, ms; per-frame path: see rx_unsnapped_ns
+    self.rx_unsnapped_ns = None       # per-frame path: arrival of the OLDEST accepted frame not yet in a stored snapshot (None: every one is)
     self.clamped_total, self._clamped_prev = 0, 0
     self.last_proc_ns = dict.fromkeys(SIDES)
     self.last_sync_refusal_ns = dict.fromkeys(SIDES)
@@ -1123,6 +1124,7 @@ class PodTrackDaemon:
         self.last_cam_ns[k] = max(pf.mid_ns, self.last_cam_ns.get(k, 0))
         self.changed_pending = self.changed_pending or bool(r.changed)
         self.rx_last_ns = max(self.rx_last_ns, pf.first_ns)
+        self.rx_unsnapped_ns = pf.first_ns if self.rx_unsnapped_ns is None else min(self.rx_unsnapped_ns, pf.first_ns)
       self._after_core(core)
     return True
 
@@ -1225,7 +1227,13 @@ class PodTrackDaemon:
     if comp:
       self.valid_ref_ns = max(self.valid_ref_ns, int(round(t_ref * 1e9)))
       self.last_lead_ns = int(round(float(getattr(out, "lead_s", 0.0)) * 1e9))
-      self.rx_proc_ms.append(max(0.0, (self.clock() - self.rx_last_ns) * 1e-6))
+      # receive -> output ready, once per snapshot that holds new frames, from the arrival of the OLDEST of them (the frame that waited longest).
+      # Measured from the newest arrival before, and on every snapshot: the idle-tick snapshots (no new frame) appended the age of the last
+      # frame, growing in 20 ms steps while no frame came (the device run's p99 318 / max 338 ms after the replay ended), and a snapshot
+      # covering several frames hid the wait of all but the newest.
+      if self.rx_unsnapped_ns is not None:
+        self.rx_proc_ms.append(max(0.0, (self.clock() - self.rx_unsnapped_ns) * 1e-6))
+        self.rx_unsnapped_ns = None
       try:
         cur = int(out.health.stats.get("comp_clamped", 0))
       except Exception:
