@@ -1,7 +1,10 @@
-"""Design test T1 / T3 for the pod-height estimator (podcal/height.py, section 16 revision 4.11): replay of the 103 recorded sequences.
+"""Replay of the recorded sequences against the pod-height estimator (podcal/height.py, section 16 revision 4.12).  Since 16.12 ruling 6 it is
+a REGRESSION and stress test, not a certification: bias per pod at no injected error within 2.5 cm, within 5 cm over the injected heights
+0, +-0.10, -0.26, -0.34 m; the T1b check that the published sigma covers the error of every half of the sequences (--halves); T3 emulated.
+The estimate is compared with the EFFECTIVE height at L_REF (equal to the tape height when the injected mounting rotation is zero).
 
     python3 height_replay.py base                       -> build the base observations (detections associated to the tracks of record), cache
-    python3 height_replay.py run  [--draws N] [--out DIR]   -> T1 table + CSV
+    python3 height_replay.py run  [--draws N] [--nseq K] [--out DIR]   -> regression table + CSV (K: first K sequences, the val sequences come first)
     python3 height_replay.py t3   [--draws N] [--out DIR]   -> T3 (association re-run under a wrong calibration in force), emulated
 
 WHAT THIS IS, AND IS NOT.  The tracks and detections are the research twin's output on PandaSet (roof pinhole cameras, the dataset's own
@@ -155,79 +158,101 @@ def robust_sd(a):
   return 1.4826 * float(np.median(np.abs(a - np.median(a)))) if len(a) else float("nan")
 
 
-def make_cfgs(lens_deg, speed_std):
-  return [H.HConfig(pod=H.PodGeom(side=s, xy=(POD[0], POD[1]), lens_cov=H.lens_prior_cov(lens_deg)), speed_std=speed_std, pod_index=i)
-          for i, s in enumerate((1, -1))]
+def make_cfgs(speed_std):
+  """one estimator per pod; the mounting rotation in force = the nominal one (0), the factory lens record = no correction"""
+  return [H.HConfig(pod=H.PodGeom(side=s, xy=(POD[0], POD[1])), speed_std=speed_std, pod_index=i) for i, s in enumerate((1, -1))]
+
+
+def eff_height(dh, att_deg):
+  """the effective height at L_REF of a pod whose true mounting has the rotation error `att_deg` (rotation vector, deg) and height 0.9 + dh"""
+  E = rot.from_rotvec(np.array(att_deg) * D2R)
+  out = []
+  for fx in (-6.0, -3.0, 0.0, 3.0, 6.0):
+    w = E.T @ np.array([fx, H.L_REF_M, -(H.H_NOMINAL_M + dh)])
+    out.append(H.L_REF_M * (-w[2]) / w[1])
+  return float(np.mean(out))
+
+
+def subset(base, nseq):
+  """the first nseq sequences (the 34 val sequences come first in the stitched timeline)"""
+  if nseq is None or nseq >= int(base["seq"].max()) + 1:
+    return base
+  m = base["seq"] < nseq
+  out = {k: v[m] for k, v in base.items() if k != "dur"}
+  out["dur"] = base["dur"][:nseq]
+  return out
 
 
 def run(args):
-  base = load_base(base_path(args.source), source=args.source)
+  base = subset(load_base(base_path(args.source), source=args.source), args.nseq)
   pool = pickle.load(open(POOL, "rb"))["pools"]["end of drive (lane lines, no lines, stop-and-go)"]
-  rng = np.random.default_rng(4411)
+  rng = np.random.default_rng(4412)
   nseq = int(base["seq"].max()) + 1
   total_min = base["dur"].sum() / 60
-  wins = ((8, 6, "1 min"), (37, 3, "5 min"), (nseq, 1, "13.6 min"))
-  lens_deg = args.lens
+  sv_sig = 0.003
+  cfgs = make_cfgs(sv_sig)
+  ests = [H.HeightEstimator(c) for c in cfgs]
+  Lc = np.linalg.cholesky(H.lens_prior_cov(args.lens))
   rows = []
   t0 = time.time()
-  levels = [(0.003, DHS)] + [(0.01, (0.0, -0.34)), (0.025, (0.0, -0.34))]
-  for sv_sig, dhs in levels:
-    cfgs = make_cfgs(lens_deg, sv_sig)
-    Lc = np.linalg.cholesky(H.lens_prior_cov(lens_deg))
-    ests = [H.HeightEstimator(c) for c in cfgs]
-    for dh in dhs:
-      for di in range(args.draws):
-        p = pool[int(rng.integers(0, len(pool)))]
-        truth = dict(dh=dh, att=list(p["att"]), pe=(p["pos_err"][0], p["pos_err"][1]), lam=Lc @ rng.standard_normal(7), sv=sv_sig * float(rng.standard_normal()))
-        for ns, reps, wname in wins:
-          for _ in range(reps):
-            sub = np.sort(rng.choice(nseq, ns, replace=False)) if ns < nseq else np.arange(nseq)
-            mask = np.isin(base["seq"], sub)
-            minutes = base["dur"][sub].sum() / 60
-            for pi, rec in enumerate(rays_for(base, mask, truth, cfgs)):
-              r = ests[pi].solve(rec)
-              h_true = H.H_NOMINAL_M + dh
-              pub = H.published_sigma(r.sigma_stat, sv_sig, honesty=1.6, load=0.02)
-              rows.append(dict(sv_sigma=sv_sig, dh=dh, window=wname, minutes=round(minutes, 2), pod=pi, draw=di, estimate=r.height if r.n_stretches else float("nan"),
-                               err_cm=100 * (r.height - h_true) if r.n_stretches else float("nan"), stored=r.n_stretches, tracks=r.n_tracks,
-                               share=r.accepted_share, valid=int(r.valid), sigma_total_cm=100 * r.sigma_total, sigma_pub_cm=100 * pub,
-                               below_2sig=int(r.n_stretches > 0 and h_true < r.height - 2 * pub), reason=r.reason))
-        print("sv %.3f dh %+.2f draw %d  (%.0f s)" % (sv_sig, dh, di, time.time() - t0), flush=True)
+  mask = np.ones(len(base["t"]), bool)
+  halves = [np.isin(base["seq"], np.arange(0, nseq // 2)), np.isin(base["seq"], np.arange(nseq // 2, nseq))] if args.halves else []
+  for dh in DHS:
+    cases = [("clean", dict(dh=dh, att=[0.0, 0.0, 0.0], pe=(0.0, 0.0), lam=np.zeros(7), sv=0.0))]
+    for di in range(args.draws):
+      p = pool[int(rng.integers(0, len(pool)))]
+      cases.append(("pool", dict(dh=dh, att=list(p["att"]), pe=(p["pos_err"][0], p["pos_err"][1]), lam=Lc @ rng.standard_normal(7), sv=sv_sig * float(rng.standard_normal()))))
+    for kind, truth in cases:
+      h_eff = eff_height(dh, truth["att"])
+      for part, m in [("all", mask)] + [("half%d" % (i + 1), hm) for i, hm in enumerate(halves)]:
+        for pi, rec in enumerate(rays_for(base, m, truth, cfgs)):
+          r = ests[pi].solve(rec)
+          got = r.n_stretches > 0
+          rows.append(dict(kind=kind, part=part, dh=dh, pod=pi, h_eff=h_eff, estimate=r.height if got else float("nan"),
+                           err_cm=100 * (r.height - h_eff) if got else float("nan"), stored=r.n_stretches, held=r.n_held_back, not_stored=r.n_not_stored,
+                           tracks=r.n_tracks, valid=int(r.valid), sigma_pub_cm=100 * r.sigma_pub, sigma_stat_cm=100 * r.sigma_stat, birge=r.birge,
+                           covered_2sig=int(got and abs(r.height - h_eff) <= 2 * r.sigma_pub), reason=r.reason))
+    print("dh %+.2f (%.0f s)" % (dh, time.time() - t0), flush=True)
   os.makedirs(args.out, exist_ok=True)
   sfx = "" if args.source == "dets" else "_" + args.source
-  with open(os.path.join(args.out, "t1_replay%s.csv" % sfx), "w", newline="") as f:
+  with open(os.path.join(args.out, "regression%s.csv" % sfx), "w", newline="") as f:
     w = csv.DictWriter(f, fieldnames=list(rows[0]))
     w.writeheader()
     w.writerows(rows)
-  write_tables(rows, args, total_min)
+  write_tables(rows, args, total_min, nseq)
 
 
-def write_tables(rows, args, total_min):
-  lines = ["# T1 replay of the 103 recorded sequences (%.1f min), estimator revision 4.11 / HF1" % total_min, "",
+def write_tables(rows, args, total_min, nseq):
+  lines = ["# Replay regression, estimator revision 4.12 / HF1: first %d of the recorded sequences (%.1f min)" % (nseq, total_min), "",
            "PandaSet roof cameras (pinhole), the dataset's own speed; the pod geometry is applied by calculation (see height_replay.py header).",
-           "Lens errors drawn in angle space from the factory-record covariance (%.2f deg at 50 deg off axis), mounting rotation / position errors from the" % args.lens,
-           "Monte-Carlo pool, speed scale drawn from the prior sigma of its row.  Error = estimate - true height, cm (+ = pod read HIGH = dangerous).",
-           "'got' = share of pod-stretches with at least one stored stretch.  sigma_pub = the 16.5 formula (honesty 1.6, load 2 cm).", ""]
-  hdr = "| speed sigma | dh (m) | window | n | got | bias | robust sd | sd | 95 % |err| | valid | median sigma_total | median sigma_pub | truth < est - 2 sigma_pub |"
-  lines += [hdr, "|" + "---|" * 13]
-  keys = sorted({(r["sv_sigma"], r["dh"], r["window"]) for r in rows}, key=lambda k: (k[0], -k[1], ("1 min", "5 min", "13.6 min").index(k[2])))
-  for sv, dh, wn in keys:
-    rr = [r for r in rows if (r["sv_sigma"], r["dh"], r["window"]) == (sv, dh, wn)]
+           "Error = estimate - EFFECTIVE height at L_REF = 3.5 m, cm (+ = pod read HIGH = dangerous).  'clean': no injected rotation / lens / speed error;",
+           "'pool': mounting rotation and position errors from the Monte-Carlo pool, lens error from the factory-record covariance (%.2f deg), speed 0.3 %%." % args.lens, ""]
+  lines += ["| case | part | dh (m) | pod | n | stored stretches (median) | bias | worst |err| | robust sd | 95 % |err| | valid | median sigma_pub | covered by 2 sigma_pub |",
+            "|" + "---|" * 13]
+  keys = sorted({(r["kind"], r["part"], r["dh"], r["pod"]) for r in rows}, key=lambda k: (k[0], k[1], -k[2], k[3]))
+  worst_clean0, worst_clean = 0.0, 0.0
+  for kind, part, dh, pod in keys:
+    rr = [r for r in rows if (r["kind"], r["part"], r["dh"], r["pod"]) == (kind, part, dh, pod)]
     e = np.array([r["err_cm"] for r in rr])
     ok = np.isfinite(e)
-    ee = e[ok]
-    if ok.sum() < 3:
-      lines.append("| %.1f %% | %+.2f | %s | %d | %.0f %% | - | - | - | - | %.0f %% | - | - | - |" % (100 * sv, dh, wn, len(rr), 100 * ok.mean(), 100 * np.mean([r["valid"] for r in rr])))
+    if ok.sum() == 0:
+      lines.append("| %s | %s | %+.2f | %d | %d | %d | - | - | - | - | %.0f %% | - | - |" % (kind, part, dh, pod, len(rr), np.median([r["stored"] for r in rr]), 100 * np.mean([r["valid"] for r in rr])))
       continue
-    lines.append("| %.1f %% | %+.2f | %s | %d | %.0f %% | %+.2f | %.2f | %.2f | %.2f | %.0f %% | %.1f | %.1f | %d of %d |" % (
-        100 * sv, dh, wn, len(rr), 100 * ok.mean(), ee.mean(), robust_sd(ee), ee.std(), np.percentile(np.abs(ee), 95), 100 * np.mean([r["valid"] for r in rr]),
-        np.median([r["sigma_total_cm"] for r in rr if np.isfinite(r["err_cm"])]), np.median([r["sigma_pub_cm"] for r in rr if np.isfinite(r["err_cm"])]),
-        sum(r["below_2sig"] for r in rr), ok.sum()))
-  lines += ["", "Reference (design 16.1, estimate, one pod, factory lens 0.05 deg, speed 0.2 %, with the own-speed factor 2.4): about 8 / 4.5 / 2.5 cm robust sd at 1 / 5 / 20 min;",
-            "T1 bars: bias within 1.0 cm; 5 min robust sd 3.0 cm, 13.6 min 2.0 cm; pods -0.26 / -0.34 m: 95 % within 6 cm at 13.6 min.",
-            "Old 4.9 prototype (displaced tracker positions, no lens or speed states): about 9 cm heavy-tailed / 4-5.5 / 3-4 cm plus a 4.5 cm offset (the simulator's lens mismatch)."]
+    ee = e[ok]
+    if kind == "clean" and part == "all":
+      worst_clean = max(worst_clean, abs(ee.mean()))
+      if dh == 0.0:
+        worst_clean0 = max(worst_clean0, abs(ee.mean()))
+    lines.append("| %s | %s | %+.2f | %d | %d | %d | %+.2f | %.2f | %.2f | %.2f | %.0f %% | %.1f | %d of %d |" % (
+        kind, part, dh, pod, len(rr), np.median([r["stored"] for r in rr]), ee.mean(), np.abs(ee).max(), robust_sd(ee), np.percentile(np.abs(ee), 95),
+        100 * np.mean([r["valid"] for r in rr]), np.median([r["sigma_pub_cm"] for r in rr if np.isfinite(r["err_cm"])]),
+        sum(r["covered_2sig"] for r in rr), ok.sum()))
+  lines += ["", "Regression bars (16.12 ruling 6a): bias per pod at no injected error within 2.5 cm: worst %.2f cm -> %s;" % (worst_clean0, "PASS" if worst_clean0 <= 2.5 else "FAIL"),
+            "within 5 cm over the injected heights 0, +-0.10, -0.26, -0.34 m: worst %.2f cm -> %s." % (worst_clean, "PASS" if worst_clean <= 5.0 else "FAIL"),
+            "Debugger's numbers on the 34 val sequences (fixed rotation and own speed): -0.9 / -2.3 cm, worst 4.7 cm.",
+            "The 6 cm tail bar and 16.7's 2-3 cm bars are withdrawn from T1 (ruling 6); fewer than 5 stored stretches = not valid (the prior sigma is published)."]
   sfx = "" if args.source == "dets" else "_" + args.source
-  open(os.path.join(args.out, "t1_replay%s.md" % sfx), "w").write("\n".join(lines) + "\n")
+  open(os.path.join(args.out, "regression%s.md" % sfx), "w").write("\n".join(lines) + "\n")
   print("\n".join(lines))
 
 
@@ -236,7 +261,7 @@ def t3(args):
   tracks and detections scaled 0.56 / 0.90 about the pod) and with the rotation wrong by 2 deg: how far does the estimate move?"""
   pool = pickle.load(open(POOL, "rb"))["pools"]["end of drive (lane lines, no lines, stop-and-go)"]
   rng = np.random.default_rng(4412)
-  cfgs = make_cfgs(args.lens, 0.003)
+  cfgs = make_cfgs(0.003)
   est = [H.HeightEstimator(c) for c in cfgs]
   Lc = np.linalg.cholesky(H.lens_prior_cov(args.lens))
   variants = {"true calibration in force": dict(), "height in force -0.34 m": dict(scale=0.56 / 0.90), "rotation in force 2 deg": dict(rot_deg=2.0),
@@ -272,7 +297,9 @@ def t3(args):
 if __name__ == "__main__":
   ap = argparse.ArgumentParser()
   ap.add_argument("cmd", choices=["base", "run", "t3"])
-  ap.add_argument("--draws", type=int, default=10)
+  ap.add_argument("--draws", type=int, default=2, help="pool-drawn error cases per injected height (plus one clean case)")
+  ap.add_argument("--nseq", type=int, default=None, help="first K sequences only (the 34 val sequences come first)")
+  ap.add_argument("--halves", action="store_true", help="also fit each half of the sequences alone (T1b)")
   ap.add_argument("--lens", type=float, default=0.05, help="ray-angle sigma at 50 deg off axis, deg (factory record 0.05, none 0.3)")
   ap.add_argument("--out", default=OUT)
   ap.add_argument("--source", default="dets", choices=["dets", "tracks"], help="rays from the saved detections (design) or the tracker's filtered positions (4.9 prototype)")
