@@ -342,7 +342,7 @@ struct Pod {
 
     void generator(Session& s) {
         pl_config c;
-        int64_t next_frame[2] = {0, 0}, next_imu = 0, next_health = 0;
+        int64_t next_frame[2] = {0, 0}, next_imu = 0, last_health = INT64_MIN;
         uint32_t frame_id[2] = {0, 0}, au_seq[2] = {0, 0}, frames_since_key[2] = {1u << 30, 1u << 30}, batch_seq = 0, tick = 1000;
         uint32_t my_epoch = epoch.load();
         int64_t active_since = 0;
@@ -442,8 +442,10 @@ struct Pod {
                     rt_push(s, PL_MSG_IMU, ib, ib_.finish());
                 }
             }
-            if (now >= next_health) {
-                next_health = now + (active ? 1000000000ll : 5000000000ll);
+            // like podd (emit_health): the period of the CURRENT state, from the last HEALTH, so the first ACTIVE HEALTH follows
+            // the switch by at most 1 s (a 5 s STANDBY gap must not outlive the comma's 4 s clock map)
+            if (last_health == INT64_MIN || now - last_health >= (active ? 1000000000ll : 5000000000ll)) {
+                last_health = now;
                 pl_health h = {};
                 h.struct_version = 1; h.state = st; h.usb_speed = 3; h.uptime_s = static_cast<uint32_t>(now / 1000000000ll);
                 h.cpu_temp_c10 = 550; h.mem_available_kb = 600000; h.cam_fps_c10[0] = h.cam_fps_c10[1] = static_cast<uint16_t>(c.cam_fps * 10);
