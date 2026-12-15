@@ -2243,9 +2243,10 @@ struct PodTracks @0xc679046b2570d6f8 {
     lastCalibMode @45 :UInt8;            # the last change: 0 none, 1 add, 2 refine, 3 reseat, 4 remove
     refusedCalibration @46 :UInt32;      # per-frame path: frames older than the last calibration change, refused (the replay log does not cross it)
     coverageFailMask @47 :UInt8;         # bit per side: the cameras' declared fields do not cover the zone (that side reads unknown / uncalibrated)
-    # Where the ego car's zone comes from (podtrackd; design 8.3). live = the carParams of this drive (also what an empty message reads as); persisted = the
-    # car stored by the last drive, widened to the padded generic zone until the live message arrives; genericPadded = no car known, front edge padded long.
-    enum ZoneSource { live @0; persisted @1; genericPadded @2; }
+    # Where the ego car's zone comes from (podtrackd; design 8.3). unknown (@0) = what an empty / unset message reads as: it never claims live data;
+    # live = the carParams of this drive with a usable wheelbase; persisted = the car stored by the last drive, widened to the padded generic zone until
+    # the live message arrives; genericPadded = no car known, or a live message whose wheelbase is unusable: the front edge is padded long.
+    enum ZoneSource { unknown @0; live @1; persisted @2; genericPadded @3; }
     zoneSource @48 :ZoneSource;
     persistedCarUnreadable @49 :UInt32;  # start-up reads of the stored car that failed (not counting "nothing stored")
   }

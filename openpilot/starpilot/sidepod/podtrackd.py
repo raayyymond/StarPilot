@@ -315,7 +315,8 @@ class PodTrackDaemon:
     if config is None:
       self.config.zone = car_mod.zone_config(car_mod.priors(self.car_table, "", float("nan")), self.zone_base)      # no wheelbase yet: padded long
     self.zone_wanted = self.config.zone     # what the snapshot is built with; the core gets it in `_sync_core`
-    self.zone_source = "genericPadded"      # live (this drive's carParams) | persisted (the stored car, widened) | genericPadded (no car known)
+    self.zone_source = "genericPadded"      # live (this drive's carParams, usable wheelbase) | persisted (the stored car, widened) | genericPadded (no car known, or a live wheelbase that is unusable)
+    self.live_seen = False                  # a live carParams has arrived (whatever it made of the zone_source): the stored car is history from then on
     self._log_zone("", float("nan"), self.zone_wanted, self.zone_source)
     self.applied_zone = None                # the zone the core holds
     self.core_choice = core
@@ -469,10 +470,13 @@ class PodTrackDaemon:
     key = (fp, round(wb, 3) if math.isfinite(wb) else None)
     with self.lock:
       if source == "live":
-        if key == self.car_key and self.zone_source == "live":
+        if key == self.car_key and self.live_seen:
           return
         self.car_key = key
-      elif self.zone_source == "live":
+        self.live_seen = True
+        if not car_mod.priors(self.car_table, fp, wb).wheelbase_known:
+          source = "genericPadded"                    # a live message with an unusable wheelbase: the padded generic dimensions are in use, so it is not "live"
+      elif self.live_seen:
         return                                        # a live car is already known: the stored one is history
       zone = car_mod.zone_config(car_mod.priors(self.car_table, fp, wb), self.zone_base)
       if source == "persisted":

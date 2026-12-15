@@ -544,7 +544,26 @@ def test_the_zone_source_is_in_the_pod_log_only_at_start_and_on_every_change():
   assert f"front edge {zone_of(CORolla[0], CORolla[1]).ego_front:.2f} m" in zl[2]
 
 
-@pytest.mark.parametrize("src,text", [("live", None), ("persisted", "stored car zone"), ("genericPadded", "generic car zone")])
+def test_an_unset_zone_source_never_reads_live():
+  """review item 3: enum value 0 is `unknown`; a message in which nothing set the field must not claim live data."""
+  from openpilot.starpilot.sidepod.tests import test_calibration_display as CD
+  assert str(CD.tracks_message().health.zoneSource) == "unknown"
+
+
+@pytest.mark.parametrize("wb", [float("nan"), 0.0, 9.0, -2.0])
+def test_a_live_message_with_an_unusable_wheelbase_reads_generic_padded_not_live(wb):
+  d = daemon_with_table()
+  d.on_car_params(PU.car_params_msg(CORolla[0], wb), T0)
+  assert d.zone_source == "genericPadded" and source_of(d) == "genericPadded"
+  d.on_car_params(PU.car_params_msg(CORolla[0], wb), T0)                    # the same garbage again: still not live
+  assert source_of(d) == "genericPadded"
+  d.load_persisted_car(FakeParams(persisted(F150[0], F150[1])))              # a live message was seen: the stored car stays history
+  assert source_of(d) == "genericPadded" and d.zone_wanted == zone_of(CORolla[0], wb)
+  d.on_car_params(PU.car_params_msg(CORolla[0], CORolla[1]), T0)             # a usable one arrives: now it is live
+  assert source_of(d) == "live" and d.zone_wanted == zone_of(CORolla[0], CORolla[1])
+
+
+@pytest.mark.parametrize("src,text", [("unknown", None), ("live", None), ("persisted", "stored car zone"), ("genericPadded", "generic car zone")])
 def test_the_debug_line_of_a_working_pod_names_a_zone_not_from_the_live_car(src, text):
   from openpilot.starpilot.sidepod import calibration_display as D
   from openpilot.starpilot.sidepod.tests import test_calibration_display as CD
@@ -554,3 +573,46 @@ def test_the_debug_line_of_a_working_pod_names_a_zone_not_from_the_live_car(src,
   pair = D.sides(True, D.Observed(CD.link_message([CD.link_pod("left", 0), CD.link_pod("right", 1)]), n),
                  D.Observed(CD.cal_message([CD.cal_pod("left", 0), CD.cal_pod("right", 1)]), n), D.Observed(tr, n), n)
   assert pair[0].colour == D.GREEN and pair[0].row == 19 and pair[0].text == text      # the colour never changes: only the line
+
+
+# ================================================================================================ review item 4: a mid-drive switch of the zone
+def switch_run(core, pf, switch_s=None, live_from_start=False, run_s=11.0):
+  """a car in the left zone that leaves through the rear; the zone comes from a stored F-150 (the outer envelope) and the live Corolla message switches it
+  at `switch_s` (None: no switch, `live_from_start`: the live car alone from the beginning).  Returns the list of (seconds after T0, left state)."""
+  from openpilot.starpilot.sidepod.tests import test_track_scene as S
+  d = H.make_daemon(core, pf)
+  d.car_table = table()
+  s = H.Session(d, [S.Car(0.0, 3.2, -0.8, -0.5)])
+  s.pods[0] = H.true_pod("left", "LSER", trusted=15.0)
+  if live_from_start:
+    d.on_car_params(PU.car_params_msg(CORolla[0], CORolla[1]), T0)
+  else:
+    d.load_persisted_car(FakeParams(persisted(F150[0], F150[1])))
+  if switch_s is not None:
+    s.events[at(switch_s)] = lambda ss: d.on_car_params(PU.car_params_msg(CORolla[0], CORolla[1]), T0 + at(switch_s))
+  s.run(T0, run_s)
+  return d, [((r["t"] - T0) / 1e9, r["left"]) for r in s.rec]
+
+
+def first_free(rec):
+  return next((t for t, z in rec if z[0] == "free"), None)
+
+
+@pytest.mark.parametrize("core,pf", COMBOS)
+def test_a_mid_drive_switch_from_the_envelope_zone_to_the_live_zone_leaves_no_glitch_and_keeps_the_hold(core, pf):
+  d, ctl = switch_run(core, pf, live_from_start=True)
+  t_free = first_free(ctl)
+  assert t_free is not None and 3.5 < t_free < 10.0, t_free                  # the car does leave, late enough to switch while it is inside
+  assert all(z == ("occupied", "none") for t, z in ctl if 2.0 <= t < t_free - 0.25)
+  for switch_s in (3.0, t_free - 0.2):                                       # (a) the car is deep inside; (b) it has just left: inside the 0.3 s hold
+    d, rec = switch_run(core, pf, switch_s=switch_s)
+    assert d.zone_source == "live" and d.zone_wanted == zone_of(CORolla[0], CORolla[1])
+    before_free = [(t, z) for t, z in rec if 2.0 <= t < (first_free(rec) or 99.0)]
+    assert all(z == ("occupied", "none") for t, z in before_free), [x for x in before_free if x[1] != ("occupied", "none")][:5]      # no unknown / free glitch frame
+    f = first_free(rec)
+    assert f is not None
+    if switch_s == 3.0:
+      assert f == pytest.approx(t_free, abs=0.051), (f, t_free)             # the hold is kept across the switch: free at the same time as without it
+    else:
+      assert t_free - 0.051 <= f <= t_free + 0.6, (f, t_free)               # never before the live zone's own verdict, and the hold is not restarted twice
+    assert all(z[0] == "free" for t, z in rec if t >= f + 0.1)
