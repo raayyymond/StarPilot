@@ -63,6 +63,11 @@ def test_a_dirty_pod_named_file_is_refused_even_next_to_dirty_build_products(rep
   assert "libx.so" not in str(e.value)
 
 
+def test_the_named_tracked_executable_the_host_build_removes_is_allowed_but_a_stock_sink_executable_is_not():
+  assert world.is_build_product("openpilot/tools/replay/replay")
+  assert not world.is_build_product("openpilot/system/loggerd/loggerd") and not world.is_build_product("openpilot/system/loggerd/bootlog")
+
+
 def test_a_file_whose_name_only_resembles_a_build_product_is_refused(repo):
   (repo / "notes.so.txt").write_text("x\n")
   (repo / "also.sox").write_text("x\n")

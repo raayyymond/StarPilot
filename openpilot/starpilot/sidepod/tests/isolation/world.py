@@ -33,8 +33,12 @@ class DirtyTree(AssertionError):
 BUILD_PRODUCT = re.compile(r"\.(so(\.\d+)*|a|o)$")
 
 
+# The one tracked native executable (no extension) that the host build of `./dev` removes from the runtime copy (seen: `D openpilot/tools/replay/replay`).
+BUILD_PRODUCT_PATHS = frozenset({"openpilot/tools/replay/replay"})
+
+
 def is_build_product(path: str) -> bool:
-    return BUILD_PRODUCT.search(path) is not None
+    return BUILD_PRODUCT.search(path) is not None or path in BUILD_PRODUCT_PATHS
 
 
 def dirty_tracked_files(repo=BASEDIR) -> list[str]:
