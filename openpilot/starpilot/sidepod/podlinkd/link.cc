@@ -463,8 +463,11 @@ void PodLink::on_hello(const pl::RxMsg& m) {
         s.rt_gap.observe(m.h.seq);   // adopt the sequence of this first message
         backoff_ms_ = 1000;
     }
-    // the pod announces itself again (its own restart or a retry): answer so it learns our session
-    if (!fresh || m.t_rx_ns - s.last_hello_sent > 200 * kMs) send_hello();
+    // the pod announces itself again (its own restart or a retry): answer so it learns our session.  A new pod session is always answered; a
+    // repeated HELLO of the same session only when our last HELLO is older than 200 ms.  The pod (podd, fakepod) answers EVERY HELLO with a
+    // HELLO: answering every one here too made a HELLO ping-pong at the link round-trip rate (measured with fakepod: ~1,480 HELLO/s each way
+    // per pod, 20 wake-ups per published message, 41 % of a core on the comma); the 200 ms limit ends the exchange after one round.
+    if (fresh || m.t_rx_ns - s.last_hello_sent > 200 * kMs) send_hello();
 }
 
 Times PodLink::make_times(int64_t t_rx) {
