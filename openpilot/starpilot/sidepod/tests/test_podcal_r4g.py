@@ -44,3 +44,24 @@ def test_TU3_an_unplugged_pod_reads_uncalibrated(bg_state):
   cal = copy.deepcopy(cal0)
   cal.disconnect(t)
   assert cal.step(t + 0.25).status == Status.uncalibrated
+
+
+def test_TC1_the_range_without_the_residual_is_kept_next_to_the_published_one(bg_state):
+  """[4.6 G3] without a residual the two ranges are equal; with a residual of 4.8 deg the published one is the lower"""
+  import numpy as np
+  from openpilot.starpilot.sidepod.podcal import rot
+  cal0, t = bg_state
+  cal = copy.deepcopy(cal0)
+  cal.last_pod_imu_t = t + 0.25
+  p = cal.step(t + 0.25)
+  assert cal.range_noresid == {c.role: c.trustedRangeM for c in p.cameras}
+  orig = cal._estimate
+
+  def est():
+    e = copy.copy(orig())
+    e.r_vb = rot.from_euler(0.0, 0.0, 5.0 * math.pi / 180) @ e.r_vb
+    return e
+  cal._estimate = est
+  cal.last_pod_imu_t = t + 0.5
+  p = cal.step(t + 0.5)
+  assert all(cal.range_noresid[c.role] > c.trustedRangeM for c in p.cameras), (cal.range_noresid, [c.trustedRangeM for c in p.cameras])

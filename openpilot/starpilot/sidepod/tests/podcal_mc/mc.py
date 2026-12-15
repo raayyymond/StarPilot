@@ -84,16 +84,17 @@ class _ResidHook:
   """[4.5] wraps the step hook of a drive: records the residual of every message (aligned with `res.steps`)"""
 
   def __init__(self, cals, inner):
-    self.cals, self.inner, self.resid = cals, inner, []
+    self.cals, self.inner, self.resid, self.nr = cals, inner, [], []
 
   def __call__(self, t, outs):
     c = self.cals.get("P0")
     self.resid.append(resid_deg(c) if c is not None else 0.0)
+    self.nr.append(dict(getattr(c, "range_noresid", {})) if c is not None else {})
     if self.inner:
       self.inner(t, outs)
 
 
-def pub_rot(res, resid, serial="P0"):
+def pub_rot(res, resid, nr=None, serial="P0"):
   """[4.5] the published rotation of one drive: the largest change between two consecutive messages that are both `calibrated` with equal `mountEvents`
   (cameras and rpy; deg), the largest change of the position, whether the first `calibrated` message after any other status carries a residual, and the
   seconds with a residual / the seconds of them in which the range is below the range of the last message before the residual began"""
@@ -101,6 +102,7 @@ def pub_rot(res, resid, serial="P0"):
   prev = None
   res_s, low_s, low_max = 0, 0, 0.0
   ref = None
+  cost_n, cost_max, series = 0, 0.0, []
   for i, (t, out) in enumerate(res.steps):
     p = out[serial]
     cams = [np.array(c.vehicleFromCamera).reshape(3, 3) for c in p.cameras]
@@ -115,6 +117,12 @@ def pub_rot(res, resid, serial="P0"):
       n_first += 1
       first_resid = max(first_resid, resid[i] if i < len(resid) else 0.0)
     r_i = resid[i] if i < len(resid) else 0.0
+    if nr is not None and i < len(nr) and nr[i]:                 # [4.6 G3] the range cost of the slew alone: this message against the same message without the residual
+      diff = max((nr[i].get(c.role, 0.0) - c.trustedRangeM for c in p.cameras), default=0.0)
+      if diff > 1e-9:
+        cost_n += 1
+        cost_max = max(cost_max, diff)
+    series.append(chr(48 + int(round(rr * 2))))
     if r_i > 1e-4:
       res_s += 1
       if ref is None:
@@ -126,7 +134,8 @@ def pub_rot(res, resid, serial="P0"):
       ref = None
     prev = cur
   return dict(pub_max_deg=round(worst, 4), pub_viol=viol, pub_pos_max=round(pos, 6), pub_first_resid_deg=round(first_resid, 4), pub_first_n=n_first,
-              resid_s=round(0.25 * res_s, 2), resid_lower_s=round(0.25 * low_s, 2), resid_lower_max_m=round(low_max, 2))
+              resid_s=round(0.25 * res_s, 2), resid_lower_s=round(0.25 * low_s, 2), resid_lower_max_m=round(low_max, 2),
+              slew_cost_s=round(0.25 * cost_n, 2), slew_cost_max_m=round(cost_max, 2), rng_series="".join(series))
 
 
 def yellow_split(res, t_a, t_b, serial="P0"):
@@ -517,8 +526,11 @@ def removal_metrics(c, rem, scn, d_extra=None, lanes=True, redo=True):
           break
     pre = [x for x in seg if x[1].status.name != "calibrated"]
     d["lu_msgs"] = len(pre)
-    d["lu_not_recal"] = sum(1 for t, p in pre if p.status.name != "recalibrating")
-    d["lu_status_other"] = sorted({p.status.name for t, p in pre if p.status.name != "recalibrating"})
+    d["lu_not_recal"] = sum(1 for t, p in pre if p.status.name not in ("recalibrating", "invalid"))          # [4.6] `invalid` for the mount band is listed, not counted
+    d["lu_status_other"] = sorted({p.status.name for t, p in pre if p.status.name not in ("recalibrating", "invalid")})
+    inv = [p for t, p in pre if p.status.name == "invalid"]
+    d["lu_invalid_msgs"] = len(inv)
+    d["lu_invalid"] = [dict(band=int(inv[0].cameras[0].mountBand), rpy_deg=[round(math.degrees(x), 2) for x in inv[0].rpy], rpy_std_deg=[round(math.degrees(x), 2) for x in inv[0].rpyStd])] if inv else []
     d["lu_range_max"] = max((max(cm.trustedRangeM for cm in p.cameras) for t, p in pre), default=0.0)
     d["lu_mount_changed"] = sum(1 for t, p in pre if "mountChanged" in [r.name for r in p.reasons])
     d["lu_reached_calibrated"] = int(len(pre) < len(seg))
@@ -891,8 +903,11 @@ def work(c):
   def drive_probe(scn, calibrators, step_hook=None, **kw):
     hook = _ResidHook(calibrators, step_hook)
     res = orig_drive(scn, calibrators, step_hook=hook, **kw)
-    drives.append((res, hook.resid))
+    drives.append((res, hook.resid, hook.nr))
     return res
+  if os.environ.get("MC_NOSLEW") == "1":                        # [4.6] the paired runs: the same seeds without the slew
+    from openpilot.starpilot.sidepod.podcal import facade as _facade
+    _facade.SLEW_DEG = 1e3
   try:
     ps.drive = drive_probe
     try:
@@ -900,11 +915,15 @@ def work(c):
     finally:
       ps.drive = orig_drive
     if drives:                                                  # [4.5] the published rotation of EVERY run of EVERY set (the worst of its drives)
-      pr = [pub_rot(r, rs) for r, rs in drives]
+      pr = [pub_rot(r, rs, nr) for r, rs, nr in drives]
       d.update(max(pr, key=lambda x: x["pub_max_deg"]))
       d["pub_viol"] = sum(x["pub_viol"] for x in pr)
       d["resid_s"] = round(sum(x["resid_s"] for x in pr), 2)
       d["resid_lower_s"] = round(sum(x["resid_lower_s"] for x in pr), 2)
+      d["slew_cost_s"] = round(sum(x["slew_cost_s"] for x in pr), 2)
+      d["slew_cost_max_m"] = max(x["slew_cost_max_m"] for x in pr)
+      if os.environ.get("MC_SERIES") != "1" or c["set"] in ("side", "imu"):
+        d.pop("rng_series", None)                              # the per-message range, kept only for the paired runs (design 10.1 [4.6])
     d["cpu_s"] = round(time.time() - t0, 1)
     d["error"] = ""
   except Exception as e:                                       # a failing run is a result, not a crash of the batch

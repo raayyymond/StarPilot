@@ -30,13 +30,13 @@ def write_csv(name, rows):
   keys = []
   for r in rows:
     for k in r:
-      if k not in keys:
+      if k not in keys and k != "rng_series":                 # (the per-message ranges stay in the jsonl)
         keys.append(k)
   with open(os.path.join(OUT, f"{name}.csv"), "w", newline="") as f:
     w = csv.DictWriter(f, fieldnames=keys)
     w.writeheader()
     for r in rows:
-      w.writerow({k: json.dumps(v) if isinstance(v, (list, dict)) else v for k, v in r.items()})
+      w.writerow({k: json.dumps(v) if isinstance(v, (list, dict)) else v for k, v in r.items() if k != "rng_series"})
 
 
 def pct(x, q):
@@ -258,8 +258,9 @@ def removal(rows, T, notes):
   lu = [r for r in good if "lu_msgs" in r and r.get("calibrated_before")]
   if lu:
     bad = [(r["id"], r["lu_not_recal"], r["lu_status_other"]) for r in lu if r["lu_not_recal"] or r["lu_range_max"] > 0 or r["lu_mount_changed"] or not r["lu_reached_calibrated"]]
-    T.add("removal, counted link-up without a moved event: status `recalibrating` in every message until `calibrated`, range 0, reason mountChanged absent", "all",
-          f"{len(lu) - len(bad)}/{len(lu)}; deviating {bad[:6]}", not bad, "[D]", n_cases=len(lu))
+    inv = [(r["id"], r["lu_invalid_msgs"], r["lu_invalid"]) for r in lu if r.get("lu_invalid_msgs")]
+    T.add("removal, counted link-up without a moved event: status `recalibrating` in every message until `calibrated`, range 0, reason mountChanged absent (a message `invalid` for the mount band is listed, not counted)", "all",
+          f"{len(lu) - len(bad)}/{len(lu)}; deviating {bad[:6]}; `invalid` messages listed (not counted): {inv[:6]}", not bad, "[D]", n_cases=len(lu))
   else:
     T.add("removal, counted link-up without a moved event: status `recalibrating` in every message until `calibrated`", "all", "not recorded (rows of an older harness)", None, "[D]")
   det = [r for r in unp if r["moved"]]
@@ -565,9 +566,17 @@ def pubrot(name, good, T):
     T.add(f"published rotation ({name}): the first calibrated message after any other status carries the estimate itself", "residual 0",
           f"{len(fr)} runs with a residual {fr[:6]}", not fr, "[D]", n_cases=nf)
   rs = [r["resid_s"] for r in good]
-  rl = [r["resid_lower_s"] for r in good]
-  T.add(f"  published rotation ({name}): seconds per run with a residual; of them with a range below the range before (reported, no bar)", "(info)",
-        f"residual {pct(rs, 50):.1f} median / {max(rs):.1f} max s; range lower {pct(rl, 50):.1f} median / {max(rl):.1f} max s, by at most {max(r['resid_lower_max_m'] for r in good):.1f} m", None)
+  if all("slew_cost_s" in r for r in good):
+    cs = [r["slew_cost_s"] for r in good]
+    cm = [r["slew_cost_max_m"] for r in good]
+    T.add(f"published rotation, range cost ({name}): per run, seconds in which the published range is below the range the same message carries without the residual, and the largest difference",
+          "(info, no bar)", f"residual {pct(rs, 50):.1f} median / {max(rs):.1f} max s; cost seconds median {pct(cs, 50):.2f} / p90 {pct(cs, 90):.2f} / max {max(cs):.2f}; "
+          f"runs affected {sum(1 for x in cs if x > 0)} of {len(good)}; largest difference per run median-of-affected {pct([m for m in cm if m > 0], 50) if any(m > 0 for m in cm) else 0:.1f} / max {max(cm):.1f} m; "
+          f"runs with 1.0 m or more {sum(1 for m in cm if m >= 1.0)}", None)
+  else:
+    rl = [r["resid_lower_s"] for r in good]
+    T.add(f"  published rotation ({name}): seconds per run with a residual; of them with a range below the range before (reported, no bar)", "(info)",
+          f"residual {pct(rs, 50):.1f} median / {max(rs):.1f} max s; range lower {pct(rl, 50):.1f} median / {max(rl):.1f} max s, by at most {max(r['resid_lower_max_m'] for r in good):.1f} m", None)
 
 
 def recal_info(name, good, T):
@@ -578,6 +587,51 @@ def recal_info(name, good, T):
   rc = [(r["id"], r["recal_s"]) for r in good if r["recal_s"] > 0]
   ev = [x for x in rc if next(r for r in good if r["id"] == x[0]).get("moved", 0)]
   T.add("  status calibrating after calibrated, any run (reported)", "(info)", f"{len(rc)} of {len(good)} runs {rc[:8]}; of them with a moved event (by design) {len(ev)}", None)
+
+
+def paired_md():
+  """[4.6] the range cost of the slew alone, from PAIRED runs: the same seeds with (OUT/<set>.jsonl) and without the slew (OUT/noslew/<set>.jsonl, run with MC_NOSLEW=1).
+  Per run: the seconds in which the published range is below the range of the unslewed run in the same message, and the largest difference; the per-message ranges are
+  kept as `rng_series` (one character per message, 48 + 2 x range).  The library's own counterfactual (`slew_cost_s`: the range of the same message without the residual)
+  is compared with it run by run."""
+  out = []
+  for name, _ in SECTIONS:
+    a = {r["id"]: r for r in load(name) if not r.get("error") and r.get("rng_series")}
+    path = os.path.join(OUT, "noslew", f"{name}.jsonl")
+    if not a or not os.path.exists(path):
+      continue
+    b = {}
+    with open(path) as f:
+      for line in f:
+        try:
+          r = json.loads(line)
+        except Exception:
+          continue
+        if not r.get("error") and r.get("rng_series"):
+          b[r["id"]] = r
+    ids = sorted(set(a) & set(b))
+    if not ids:
+      continue
+    cs, cm, diff_cf = [], [], []
+    for i in ids:
+      sa, sb = a[i]["rng_series"], b[i]["rng_series"]
+      n = min(len(sa), len(sb))
+      d = [(ord(sb[k]) - ord(sa[k])) * 0.5 for k in range(n)]
+      cs.append(0.25 * sum(1 for x in d if x > 0))
+      cm.append(max([x for x in d if x > 0], default=0.0))
+      diff_cf.append(abs(cs[-1] - a[i].get("slew_cost_s", cs[-1])))
+    nz = [m for m in cm if m > 0]
+    out.append(f"| {name} | {len(ids)} | {pct(cs, 50):.2f} / {pct(cs, 90):.2f} / {max(cs):.2f} | {sum(1 for x in cs if x > 0)} | "
+               f"{pct(nz, 50) if nz else 0:.1f} / {max(cm):.1f} | {sum(1 for m in cm if m >= 1.0)} | {sum(1 for x in diff_cf if x > 0.26)} |")
+  if not out:
+    return []
+  return ["## slew cost, paired runs (design 10.1 [4.6])", "",
+          "Method: every run listed was driven twice with the same seed, once with the slew (`results/`) and once with it switched off (`MC_NOSLEW=1`, `results/noslew/`; the "
+          "estimate, the rings and the events do not depend on the slew, so the unslewed run is the library as it was before revision 4.5).  Cost of the slew alone = per run the "
+          "seconds in which the published range of the slewed run is lower than the range of the unslewed run in the same message (4 Hz), and the largest such difference.  "
+          "The last column counts the runs in which the library's own counterfactual (the range of the same message without the residual) differs from the paired result by more than one message.", "",
+          "| set | paired runs | cost seconds per run: median / p90 / max | runs affected | largest difference per affected run: median / max (m) | runs with 1.0 m or more | runs where the counterfactual differs |",
+          "|---|---|---|---|---|---|---|"] + out + [""]
 
 
 SECTIONS = (("clean", clean), ("imu", imu), ("m1", m1), ("removal", removal), ("gentle", gentle), ("creep", creep), ("wash", wash), ("people", people),
@@ -603,6 +657,7 @@ def main():
     errs = [r for r in rows if r.get("error")]
     if errs:
       md += [f"{len(errs)} runs raised; first: `{errs[0]['id']}`", "", "```", errs[0]["error"], "```", ""]
+  md += paired_md()
   with open(os.path.join(HERE if OUT == os.path.join(HERE, "results") else OUT, "RESULTS.md"), "w") as f:
     f.write("\n".join(md) + "\n")
   print("wrote RESULTS.md")

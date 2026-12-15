@@ -118,6 +118,7 @@ class PodCalibrator:
     self.a2_recent = deque(maxlen=5)                # [4.2] rotations of the last 5 CLOSED A2 blocks (6.4 a is judged on their medoid)
     self.vision_block_bad = False                   # [4.2] the latest block that counts for (b) lies more than 12 deg from the expected direction
     self.a_agree = False
+    self.range_noresid = {}
     self.r_pub, self.prev_out = None, None          # [4.5 F1] the published rotation and (status, mountEvents) of the previous message
     self.a_held = False                             # [4.4 E3] 6.4 (a) is held once the pod is `calibrated`: set in the step that reads `calibrated`, cleared with a2_recent
     self.pair_deltas = deque(maxlen=50)             # (delta_az, delta_el) of the pair blocks: the lane model's range bias, in the stats
@@ -1096,12 +1097,16 @@ class PodCalibrator:
     resid = np.abs(rot.to_rotvec(r_est @ self.r_pub.T)) if r_est is not None else np.zeros(3)      # roll, pitch, yaw parts in V
     sigma_est = np.hypot(est.sigma, resid) if r_est is not None else est.sigma
     sigma_rss_est = np.hypot(est.sigma_rss, resid) if (r_est is not None and est.sigma_rss is not None) else est.sigma_rss
+    sigma_rss_nr = est.sigma_rss if est.sigma_rss is not None else est.sigma      # the same without the residual (the unslewed library's value; harness only)
 
     # ---- trusted range: min(computed, ceiling) while calibrated and confirmed, else 0 (design 2.2)
     sig = dict(roll=float(sigma_est[0]), pitch=float(sigma_est[1]), yaw=float(sigma_est[2]), height=pos_std[2], x=pos_std[0], y=pos_std[1])
     sig_r = dict(sig, roll=float(sigma_rss_est[0]), pitch=float(sigma_rss_est[1]), yaw=float(sigma_rss_est[2])) if sigma_rss_est is not None else sig
     bias = dict(roll=float(est.bias[0]), pitch=float(est.bias[1]), yaw=float(est.bias[2])) if est.bias is not None else None
     base_range = budget.trusted_range(sig_r, bias) if (est.r_vb is not None and side is not None) else 0.0
+    sig_nr = dict(sig, roll=float(est.sigma[0]), pitch=float(est.sigma[1]), yaw=float(est.sigma[2]))                # [4.6 G3] without the slew residual
+    sig_nr = dict(sig_nr, roll=float(sigma_rss_nr[0]), pitch=float(sigma_rss_nr[1]), yaw=float(sigma_rss_nr[2]))
+    base_range_nr = budget.trusted_range(sig_nr, bias) if (est.r_vb is not None and side is not None) else 0.0
     # the ceiling (a rise limiter) is judged against the sigma WITHOUT the transient of a tilt that is seen and not applied yet: the dip of the
     # published range between detection and application is allowed (design 7.3), a slow recovery after it is not
     sig_s = dict(sig, roll=float(est.sigma_settled_rss[0]), pitch=float(est.sigma_settled_rss[1]), yaw=float(est.sigma_settled_rss[2])) if est.sigma_settled_rss is not None else sig
@@ -1116,16 +1121,19 @@ class PodCalibrator:
           lim.restart()
       self.range_side = detected
     out_cams = []
+    self.range_noresid = {}                              # [4.6 G3] per camera role: the range this message would carry without the slew residual (not in the message)
     for role, phys, band, dx, dy, ddy in cams:
       comp, comp_c = base_range, ceil_range
+      comp_nr = base_range_nr
       if band == MOUNT_REDUCED:
-        comp, comp_c = min(comp, mount.REDUCED_RANGE_CAP_M), min(comp_c, mount.REDUCED_RANGE_CAP_M)
+        comp, comp_c, comp_nr = min(comp, mount.REDUCED_RANGE_CAP_M), min(comp_c, mount.REDUCED_RANGE_CAP_M), min(comp_nr, mount.REDUCED_RANGE_CAP_M)
       if self.height_suspect:
-        comp, comp_c = min(comp, SUSPECT_RANGE_CAP_M), min(comp_c, SUSPECT_RANGE_CAP_M)
+        comp, comp_c, comp_nr = min(comp, SUSPECT_RANGE_CAP_M), min(comp_c, SUSPECT_RANGE_CAP_M), min(comp_nr, SUSPECT_RANGE_CAP_M)
       ceiling = self.limiter[role].update(t, comp_c if has_attitude else None, armed=detected is not None)
       open_ = (status == Status.calibrated and self.side_confirmed and self.connected and self.factory_source is not None
                and not imu_dead and self.synced and not self.comma_moved and band != MOUNT_INVALID)
       rng = min(ceiling, comp) if open_ else 0.0
+      self.range_noresid[role] = min(ceiling, comp_nr) if open_ else 0.0
       r_vc = (self.r_pub @ frames.body_from_camera(phys)) if self.r_pub is not None else np.eye(3)
       acc = self.acc[role]
       out_cams.append(Camera(role, phys, tuple(float(x) for x in r_vc.ravel()), tuple(float(sigma_pub[i]) for i in range(3)), float(rng),
