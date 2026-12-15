@@ -7,6 +7,7 @@ Pending follow-ups (call sites in files other branches own, patches in the R8 ha
 import copy
 import json
 import shutil
+import re
 import subprocess
 from pathlib import Path
 
@@ -626,8 +627,15 @@ def test_podlinkd_refuses_its_test_options_in_a_release_build(tmp_path):
   assert main.index("refused_in_release(a)") < first_flag and '#include "release_args.h"' in main
   src = tmp_path / "t.cc"
   src.write_text('#include "release_args.h"\n#include <cstdio>\nint main(int c, char**v){ for(int i=1;i<c;i++) printf("%d ", (int)podlinkd::refused_in_release(v[i])); }\n')
-  flags = ["--transport", "--record-dir", "--fault-write-delay-ms", "--check-prefs", "--no-realtime", "--log-root", "--calibration-dir"]
-  for define, expect in (([], "0 0 0 0 0 0 0"), (["-DSIDEPOD_RELEASE"], "1 1 1 1 1 0 0")):
+  # every option the parser accepts (any quoted "--x" literal in parse_args) must be classified: refused in a release, or explicitly kept
+  body = main[main.index("bool parse_args("):main.index("int main(")]
+  accepted = sorted(set(re.findall(r'"(--[A-Za-z0-9_-]+)"', body)))
+  refused = ["--transport", "--record-dir", "--fault-write-delay-ms", "--check-prefs", "--no-realtime"]
+  kept = ["--log-root", "--calibration-dir"]
+  assert accepted, "no option found in parse_args: the scan is broken"
+  assert sorted(refused + kept) == accepted, f"main.cc accepts an unclassified option (or lost one): {sorted(set(accepted) ^ set(refused + kept))}: add it to release_args.h or to the kept list"
+  flags = refused + kept
+  for define, expect in (([], " ".join("0" for _ in flags)), (["-DSIDEPOD_RELEASE"], " ".join(["1"] * len(refused) + ["0"] * len(kept)))):
     subprocess.run(["g++", "-std=c++17", *define, f"-I{rig.REPO / S / 'podlinkd'}", str(src), "-o", str(tmp_path / "t")], check=True)
     assert subprocess.run([str(tmp_path / "t"), *flags], capture_output=True, text=True).stdout.strip() == expect
 
@@ -642,3 +650,20 @@ def test_every_shipped_binary_must_be_aarch64(tree):
     assert any(p.startswith(f"PRODUCT:{rel} is not an ELF") for p in check(tree, device=True)), rel
     (tree / rel).write_bytes(keep)
   assert check(tree, device=True) == []
+
+
+def test_followup_script_is_all_or_nothing(tmp_path):
+  """a missing anchor in the SECOND file must leave the first file untouched"""
+  import importlib.util
+  spec = importlib.util.spec_from_file_location("followups", rig.REPO / "tools/release/apply_sidepod_followups.py")
+  mod = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(mod)
+  first, second = list(mod.EDITS)
+  (tmp_path / first).parent.mkdir(parents=True)
+  (tmp_path / second).parent.mkdir(parents=True)
+  text = "from openpilot.starpilot.sidepod.limits import (\n" + 'which = which or os.environ.get("PODTRACKD_CORE", "auto")\n'
+  (tmp_path / first).write_text(text)
+  (tmp_path / second).write_text("nothing to anchor on\n")
+  with pytest.raises(SystemExit):
+    mod.apply(tmp_path)
+  assert (tmp_path / first).read_text() == text

@@ -29,6 +29,8 @@ EDITS = {
 
 
 def apply(root):
+  """All or nothing: every anchor of every file is checked and every new text computed before any file is written."""
+  out = {}
   for rel, edits in EDITS.items():
     path = Path(root) / rel
     text = path.read_text()
@@ -36,8 +38,10 @@ def apply(root):
       if b.strip() in text:
         continue
       if a not in text:
-        raise SystemExit(f"{rel}: anchor not found: {a!r}")
+        raise SystemExit(f"{rel}: anchor not found: {a!r} (nothing was written)")
       text = text.replace(a, b + a, 1) if kind == "anchor" else text.replace(a, a + b, 1) if kind == "after" else text.replace(a, b, 1)
+    out[path] = text
+  for path, text in out.items():
     path.write_text(text)
 
 
