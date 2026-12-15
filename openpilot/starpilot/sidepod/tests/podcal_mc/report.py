@@ -560,8 +560,10 @@ def pubrot(name, good, T):
   T.add(f"published rotation ({name}): between consecutive calibrated messages with equal mountEvents, at most 0.2 deg (+0.01), position unchanged", "0 violations",
         f"{len(bad)} runs above {bad[:6]}; largest change per run: median {pct(mx, 50):.3f} / max {max(mx):.3f} deg; position {max(r['pub_pos_max'] for r in good):.3f} m", not bad, "[D]", n_cases=len(good))
   fr = [(r["id"], r["pub_first_resid_deg"]) for r in good if r["pub_first_resid_deg"] > 1e-3]
-  T.add(f"published rotation ({name}): the first calibrated message after any other status carries the estimate itself", "residual 0",
-        f"{len(fr)} runs with a residual {fr[:6]}", not fr, "[D]", n_cases=sum(1 for r in good if r["pub_first_n"]))
+  nf = sum(1 for r in good if r["pub_first_n"])
+  if nf:                                                          # (a set whose pod never reaches `calibrated`, signerr, has no such message: the row is not made)
+    T.add(f"published rotation ({name}): the first calibrated message after any other status carries the estimate itself", "residual 0",
+          f"{len(fr)} runs with a residual {fr[:6]}", not fr, "[D]", n_cases=nf)
   rs = [r["resid_s"] for r in good]
   rl = [r["resid_lower_s"] for r in good]
   T.add(f"  published rotation ({name}): seconds per run with a residual; of them with a range below the range before (reported, no bar)", "(info)",
