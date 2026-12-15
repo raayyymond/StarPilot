@@ -319,6 +319,26 @@ void RectTracker::init_track(Track& trk, int tid, const Meas& m) {
 
 // ---------------------------------------------------------------------------------------------- K2: the tie at the first miss
 // rect_tracker.rect_view / tie_fuse / RectTracker._tie.  Notation as there: a, A = the point filter, b, B = the rectangle's view of itself.
+// The inverse of the tie, refused (false) when the matrix is singular to working precision: an exactly zero pivot (inv) OR a condition number
+// (infinity norm) above TIE_COND_MAX.  An exactly singular input does not reliably give an exactly zero pivot: the rounding of the elimination
+// differs by platform (on the comma, aarch64 with fused multiply-add, a duplicated row left a pivot of ~1e-17 and an "inverse" of ~1e17).
+// Same rule as rect_tracker.tie_fuse.
+static constexpr double TIE_COND_MAX = 1e12;
+static double norm_inf(const Mat<4, 4>& M) {
+  double best = 0.0;
+  for (int i = 0; i < 4; i++) {
+    double s = 0.0;
+    for (int j = 0; j < 4; j++) s += std::fabs(M.a[i][j]);
+    best = std::max(best, s);
+  }
+  return best;
+}
+static bool inv_tie(const Mat<4, 4>& M, Mat<4, 4>& Mi) {
+  if (!inv(M, Mi)) return false;
+  const double c = norm_inf(M) * norm_inf(Mi);
+  return std::isfinite(c) && c <= TIE_COND_MAX;
+}
+
 bool tie_fuse(const KF& kf, const RectKF& r, double xc[4], double Pc[4][4]) {
   const double c = std::cos(r.x[2]), s = std::sin(r.x[2]);
   Mat<4, 4> A, B;
@@ -343,11 +363,11 @@ bool tie_fuse(const KF& kf, const RectKF& r, double xc[4], double Pc[4][4]) {
   const double ta = A.a[0][0] + A.a[1][1], tb = B.a[0][0] + B.a[1][1];
   const double w = (ta + tb > 0) ? tb / (ta + tb) : 0.5;
   Mat<4, 4> Ai, Bi, Wa, Wb, Pi, Pf;
-  if (!inv(A, Ai) || !inv(B, Bi)) return false;
+  if (!inv_tie(A, Ai) || !inv_tie(B, Bi)) return false;
   Wa = Ai * w;
   Wb = Bi * (1.0 - w);
   Pi = Wa + Wb;
-  if (!inv(Pi, Pf)) return false;
+  if (!inv_tie(Pi, Pf)) return false;
   double ya[4], yb[4], z[4], x[4];
   mv(Wa, a, ya);
   mv(Wb, b, yb);
