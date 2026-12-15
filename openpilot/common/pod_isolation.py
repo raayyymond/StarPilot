@@ -310,7 +310,24 @@ def call(name: str, default=None, *args, **kwargs):
     return default
 
 
-def resolve(name: str, default=None, warm: str = ""):
+class Throttle:
+  """Pod-log reports of one fault source, at most one per `min_interval_s`; the rest are counted (`suppressed`, and `count` of all). For a hot loop
+  (a UI frame) that would otherwise send one datagram per frame."""
+
+  def __init__(self, min_interval_s: float = 1.0):
+    self.min_interval_s, self.count, self.suppressed, self._last = min_interval_s, 0, 0, -1e18
+
+  def report(self, text: str) -> None:
+    self.count += 1
+    now = time.monotonic()
+    if now - self._last < self.min_interval_s:
+      self.suppressed += 1
+      return
+    self._last = now
+    report(text if not self.suppressed else f"{text} (+{self.suppressed} suppressed so far)")
+
+
+def resolve(name: str, default=None, warm: str = "", throttle: "Throttle | None" = None):
   """The init-time half of `call`, for a hot loop (modeld): the module is imported, and `warm` (a no-argument function of the API that builds the
   caller's state) is run, ONCE, here; the returned function runs `stock_api.<name>(*args)` with the contract of `call` (default on ANY failure,
   reported to the pod log only). An absent or broken package is cached as absent: the returned function then answers `default` with no lookup,
@@ -328,7 +345,7 @@ def resolve(name: str, default=None, warm: str = ""):
     try:
       return fn(*args, **kwargs)
     except Exception as e:
-      report(f"stock_api.{name} failed: {type(e).__name__}: {e}")
+      (throttle.report if throttle is not None else report)(f"stock_api.{name} failed: {type(e).__name__}: {e}")
       return default
   return run
 

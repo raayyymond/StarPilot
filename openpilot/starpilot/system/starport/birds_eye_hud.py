@@ -883,13 +883,18 @@ class BirdsEyeHud:
     Every value comes from the pod display code through ui/pod_gateway.py."""
     from openpilot.starpilot.ui import pod_gateway, pod_icon
     from openpilot.system.ui.lib.multilang import tr_display as tr
-    sides = self._pods(sm, now_ns)
-    if not sides:
+    try:       # everything that comes from the pod code is read here, before anything is drawn: a fault draws nothing and raises nothing
+      sides = self._pods(sm, now_ns)
+      if not sides:
+        return
+      shown = {status.side: one for status in sides if (one := pod_gateway.present(status, 'starport')) is not None}
+      moved_text = pod_gateway.texts().get('moved_text')
+    except Exception as e:
+      pod_gateway.fault('birds_eye_hud._draw_pods', e)
       return
-    rl, g = self.rl, pod_geometry(width, height)
-    shown = {status.side: one for status in sides if (one := pod_gateway.present(status, 'starport')) is not None}
     if set(shown) != {'left', 'right'}:
       return
+    rl, g = self.rl, pod_geometry(width, height)
     pair = pod_icon.pair_width(g.icon)
     x = g.centre - pair / 2
     pod_icon.draw_pair(rl, x, g.top, g.icon, *((shown[side].colour, shown[side].mark) for side in ('left', 'right')), POD_PALETTE)
@@ -905,7 +910,7 @@ class BirdsEyeHud:
       line = shown[side].line
       if line is None:
         continue
-      line = tr(line) if line == pod_gateway.texts().get('moved_text') else line
+      line = tr(line) if line == moved_text else line
       size, w, h = self._fitted(line, g.line, g.room)
       self.text.draw(line, size, round(g.centre - w / 2), round(y), rl.Color(*ACTUAL, 255))
       y += h + g.gap

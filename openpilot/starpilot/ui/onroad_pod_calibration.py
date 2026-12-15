@@ -28,11 +28,15 @@ def update_pod_sides(session, snapshot, *, onroad, now_ns=None):
   ui = session.adapter.ui_state
   if getattr(ui, "replay_clock", None) is not None or getattr(ui, "params", None) is None or getattr(ui, "sm", None) is None:
     return snapshot
-  source = getattr(session, "pod_source", None)
-  if source is None:
-    source = session.pod_source = pod_gateway.live_source(ui.params)
-  sides = pod_gateway.sides(source, ui.sm, time.monotonic_ns() if now_ns is None else now_ns)
-  if sides == snapshot.onroad.pod_sides:
+  try:
+    source = getattr(session, "pod_source", None)
+    if source is None:
+      source = session.pod_source = pod_gateway.live_source(ui.params)
+    sides = pod_gateway.sides(source, ui.sm, time.monotonic_ns() if now_ns is None else now_ns)
+    if sides == snapshot.onroad.pod_sides:
+      return snapshot
+  except Exception as e:      # a pod fault never raises into the render loop: the snapshot stays as stock built it
+    pod_gateway.fault("update_pod_sides", e)
     return snapshot
   return replace(snapshot, onroad=replace(snapshot.onroad, pod_sides=sides))
 
@@ -64,7 +68,12 @@ def render_pod_calibration(fonts, state, profile) -> None:
   number_size = pod_icon.NUMBER_SIZES[profile]
   gap = ICON_GAP * size / 64
   screen = "large" if profile == "large" else "compact"
-  shown = {status.side: one for status in sides if (one := pod_gateway.present(status, screen)) is not None}
+  try:       # everything that comes from the pod code is read here, before anything is drawn: a fault draws nothing and raises nothing
+    shown = {status.side: one for status in sides if (one := pod_gateway.present(status, screen)) is not None}
+    moved_text = pod_gateway.texts().get("moved_text")
+  except Exception as e:
+    pod_gateway.fault("render_pod_calibration", e)
+    return
   if set(shown) != {"left", "right"}:
     return
   pair_x = left + (width - pod_icon.pair_width(size)) / 2
@@ -82,7 +91,7 @@ def render_pod_calibration(fonts, state, profile) -> None:
     line = shown[side].line
     if line is None:
       continue
-    line = tr(line) if line == pod_gateway.texts().get("moved_text") else line
+    line = tr(line) if line == moved_text else line
     line_size = _fit(fonts, line, FontRole.BOLD, pod_icon.LINE_SIZE["large"], width)
     measured = fonts.measure(line, FontRole.BOLD, line_size)
     _text(fonts, line, FontRole.BOLD, line_size, pair_x + pod_icon.pair_width(size) / 2 - measured.width / 2, y)

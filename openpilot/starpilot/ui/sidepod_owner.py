@@ -90,8 +90,12 @@ class SidePodOwner:
     self.source = pod_gateway.live_source(ui_state.params)
 
   def rows(self, now_ns: int) -> tuple[FeatureRow, ...]:
-    got = pod_gateway.settings_input(self.source, self.ui.sm, self.ui.params, now_ns)
-    if got is None:
+    try:       # a fault in anything the pod code gave is reported and the Side pods rows are simply absent: the System page is stock
+      got = pod_gateway.settings_input(self.source, self.ui.sm, self.ui.params, now_ns)
+      if got is None:
+        return ()
+      doc, saved = got
+      return rows_from_document(doc, saved)
+    except Exception as e:
+      pod_gateway.fault("SidePodOwner.rows", e)
       return ()
-    doc, saved = got
-    return rows_from_document(doc, saved)
