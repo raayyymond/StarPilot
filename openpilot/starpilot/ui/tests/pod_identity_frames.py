@@ -3,6 +3,7 @@ import hashlib, json, os, sys
 from dataclasses import replace
 from pathlib import Path
 
+os.environ["SCALE"] = "1"      # without it preview_shell opens and closes a 1x1 window for the auto scale and the second init_window segfaults
 sys.path.insert(0, os.getcwd())
 kind, out = sys.argv[1], Path(sys.argv[2])
 out.mkdir(parents=True, exist_ok=True)
@@ -10,6 +11,7 @@ pod = os.environ.get("POD")
 from openpilot.starpilot.ui.raylib import rl
 from openpilot.starpilot.ui.presentation import BitmapFonts, Profile, default_font_directory
 report = {}
+WALL = 1_700_000_000.0     # the StarPort clock text is drawn from the wall clock: fixed, so a differing frame is never the time
 
 
 def sides():
@@ -56,7 +58,7 @@ if kind == "starport":
   if pod:
     s = sides()
     extra["pods"] = lambda sm, now_ns: s
-  hud = BirdsEyeHud(rl, text, lambda: (FakeSM(), None), feedback=lambda sm, cp: TorqueFeedback(), clock=lambda: 0.0, **extra)
+  hud = BirdsEyeHud(rl, text, lambda: (FakeSM(), None), feedback=lambda sm, cp: TorqueFeedback(), clock=lambda: 0.0, wall_clock=lambda: WALL, **extra)
   for _ in range(3):
     rl.begin_drawing()
     rl.clear_background(rl.BLACK)
