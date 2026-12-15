@@ -191,6 +191,33 @@ TEST(bootmap_drops_a_stretched_check) {
     CHECK_EQ(m.dropped(), 0u);
 }
 
+TEST(bootmap_a_stamp_ahead_of_the_last_reading_converts_only_within_the_callers_bound) {
+    FakeKernel k;
+    BootMap m(k.raw, k.mono, k.real, k.boot);
+    for (int i = 0; i < 200; i++) { k.raw.advance(kMs); m.sample(); }
+    const int64_t now = k.raw.now_ns();
+    int64_t g0 = 0, e0 = 0, g = 0, e = 0;
+    CHECK(m.convert(now, &g0, &e0));
+    const int64_t bound = 300000;                       // 300 us: what a converted stamp is published with (asymmetry allowance inside)
+    // ahead by less than the bound: converted, its error (map error + the excess) inside e + bound, e not smaller than at the reading
+    for (int64_t ahead : {1000ll, 100000ll, 250000ll, 300000ll}) {
+        const int64_t t = now + ahead;
+        CHECK(!m.to_boot(t, &g, &e));                   // the plain conversion still refuses it
+        CHECK(!m.convert(t, &g, &e));                   // and so does convert() with no tolerance (the default)
+        CHECK(m.convert(t, &g, &e, bound));
+        CHECK(e >= e0);
+        CHECK(std::llabs(g - (k.mono_at(t) + k.offs_boot)) <= e);
+    }
+    // ahead by more than the bound: refused (a stamp from a stepped pod clock, a broken map)
+    CHECK(!m.convert(now + bound + 1, &g, &e, bound));
+    CHECK(!m.convert(now + 5 * kMs, &g, &e, bound));    // a forward step of the pod clock of 5 ms
+    CHECK(!m.convert(now + 3 * kSec, &g, &e, bound));   // a large forward step
+    // nothing changed for older stamps
+    CHECK(m.convert(now - 20 * kMs, &g, &e, bound));
+    CHECK(std::llabs(g - (k.mono_at(now - 20 * kMs) + k.offs_boot)) <= e);
+    CHECK(!m.convert(now - 4500 * kMs, &g, &e, bound));
+}
+
 TEST(bootmap_a_wall_clock_step_costs_only_the_stamps_since_the_last_reading) {
     FakeKernel k;
     BootMap m(k.raw, k.mono, k.real, k.boot);

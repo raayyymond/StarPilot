@@ -212,9 +212,19 @@ class BootMap {
     }
     // The conversion a consumer should use: like to_boot(), but first takes a reading on demand when the stamp is newer
     // than the last verified time of the epoch (a suspend between the last reading and now is then seen first).
-    bool convert(int64_t t_link, int64_t* boot_ns, int64_t* e_map_ns) {
+    //
+    // `ahead_ns` (default 0): a stamp that maps LATER than the newest epoch's last verified reading by at most `ahead_ns`
+    // is converted with that epoch; by more it stays refused. The caller passes the bound its converted stamp is published
+    // with (it contains the direction-asymmetry allowance of the link): a stamp the pod has already taken cannot lie in the
+    // comma's future, so an excess inside that bound is the error of the conversion, an excess beyond it a step or a broken
+    // map. The map's own error (e_map) is what is returned; the caller's bound covers the excess. No extrapolation beyond
+    // `ahead_ns` and kMaxExtrapolateNs; nothing changes for stamps at or before the last reading.
+    bool convert(int64_t t_link, int64_t* boot_ns, int64_t* e_map_ns, int64_t ahead_ns = 0) {
         for (int i = 0; i < kTries && (n_ == 0 || !cur_.have_off || t_link > cur_.end); i++) sample();
         if (to_boot(t_link, boot_ns, e_map_ns)) return true;
+        if (ahead_ns > 0 && cur_.started && cur_.have_off && t_link >= cur_.start && t_link > cur_.end && t_link - cur_.end <= ahead_ns &&
+            to_boot_in(cur_, t_link, boot_ns, e_map_ns))
+            return true;
         if (prev_.started && t_link > prev_.end && t_link < cur_.start) note_ambiguous(t_link);
         return false;
     }
@@ -223,11 +233,7 @@ class BootMap {
     bool to_boot(int64_t t_link, int64_t* boot_ns, int64_t* e_map_ns) const {
         const Epoch* ep = epoch_for(t_link);
         if (!ep) return false;
-        int64_t mono = 0, er = 0;
-        if (!mono_of(t_link, &mono, &er)) return false;
-        *boot_ns = mono + ep->lo + (ep->hi - ep->lo) / 2;
-        *e_map_ns = er + kWallJumpNs + ep->max_len;   // e_off widened by the residual of an unseen short suspend (above)
-        return true;
+        return to_boot_in(*ep, t_link, boot_ns, e_map_ns);
     }
     size_t size() const { return n_; }
     uint32_t dropped() const { return dropped_; }           // ring readings dropped (bracket too wide)
@@ -302,6 +308,13 @@ class BootMap {
         ring_[(head_ + n_) % kRing] = e;
         n_++;
         while (n_ > 2 && e.link - at(0).link > kKeepNs) { head_ = (head_ + 1) % kRing; n_--; }
+    }
+    bool to_boot_in(const Epoch& ep, int64_t t_link, int64_t* boot_ns, int64_t* e_map_ns) const {
+        int64_t mono = 0, er = 0;
+        if (!mono_of(t_link, &mono, &er)) return false;
+        *boot_ns = mono + ep.lo + (ep.hi - ep.lo) / 2;
+        *e_map_ns = er + kWallJumpNs + ep.max_len;   // e_off widened by the residual of an unseen short suspend (above)
+        return true;
     }
     const Epoch* epoch_for(int64_t t) const {
         if (cur_.started && cur_.have_off && t >= cur_.start && t <= cur_.end) return &cur_;
