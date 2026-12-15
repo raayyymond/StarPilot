@@ -201,6 +201,10 @@ MUTATIONS = [
   M("X31", "a pod native name equals a system process name (systemd-journald)",
     [("common/pod_isolation.py", "POD_EXE_NAMES = (\"podlinkd\",)", "POD_EXE_NAMES = (\"podlinkd\", \"systemd-journald\")")],
     [ST + "::test_no_pod_native_process_name_equals_a_stock_process_name"], design="review rpl4 item 5"),
+  M("XW1", "the fake pods start BEFORE the supervisor (the old order): its reap_orphans() kills them and no pod ever links",
+    [("starpilot/sidepod/tests/isolation/world.py", "      self._start_fakepods()\n      self._wait_pods_linked()\n", "      self._wait_pods_linked()\n"),
+     ("starpilot/sidepod/tests/isolation/world.py", "    manager = self.popen([sys.executable, str(self.helpers_dir() / \"manager_driver.py\")]", "    if self.pods:\n      self._start_fakepods()\n    manager = self.popen([sys.executable, str(self.helpers_dir() / \"manager_driver.py\")]")],
+    [WD + "::test_w_scan_both_pods_linked_through_podlinkd"], world=True, design="debug-lfr: world-fix"),
 ]
 
 

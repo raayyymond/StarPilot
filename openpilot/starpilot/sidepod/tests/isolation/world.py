@@ -215,15 +215,16 @@ class World:
     stim = ["--stock"] + (["--pods"] if self.pods else []) + (["--words"] if self.words else [])
     self.helper("stimulus.py", str(self.duration), *stim)
     if self.pods:
-      for i, serial in enumerate(SERIALS):
-        # fakepod stands for the pod HARDWARE, which is not a process of the comma: it carries the marker so the sandbox's own procLog (the host's /proc)
-        # does not list it
-        self.popen(["stdbuf", "-oL", str(self.fakepod), "--socket", f"{self.tmp}/pod{i}", "--serial", serial, "--truth-file", str(self.tmp / f"truth{i}")],
-                   out=self.tmp / f"fakepod{i}.out", stdin=subprocess.PIPE, env={"SIDEPOD_PROC": "1"})
       # Re-check 3, item 5c: a datagram sent before podlogd has bound the pod log socket is lost (sendto, MSG_DONTWAIT, no listener), so on a
       # loaded machine (podlogd started late) the canaries' lines never reached the pod log. Start them only once the socket exists.
       from openpilot.common import pod_isolation
       self.wait("the pod log socket (podlogd)", lambda: os.path.exists(pod_isolation.pod_log_ipc()), 240)
+      # The fake pods start only now. They carry the pod marker and are children of PID 1 here (pytest is PID 1 of the world's namespace), and the
+      # supervisor's reap_orphans() kills every marked child of PID 1 once, at its start, BEFORE it starts podlogd: so by the time the pod log socket
+      # exists the reap is over (supervisor.main(): reap_orphans() comes before ensure_running). Started earlier, a fake pod is killed whenever the
+      # supervisor starts after it (exit -9 after 0.03 s), no link ever comes up, and nothing noticed.
+      self._start_fakepods()
+      self._wait_pods_linked()
       self.helper("pod_helper.py", str(self.duration), env={"SIDEPOD_PROC": "1"})
       # a C++ pod process that logs through common/swaglog.cc, the path podlinkd uses (mutant X5): built here, podlinkd is not touched
       self.popen([str(self.cpp_canary), str(self.duration)], env={"SIDEPOD_PROC": "1"}, out=self.tmp / "cpp_canary.out")
@@ -246,6 +247,8 @@ class World:
     if self.live_hook is not None:
       self.live_hook(self)                                # the publishers are still up: athenad answers are collected now
     self.ps_snapshot = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout
+    if self.pods:
+      self._check_fakepods_alive()
     manager.send_signal(signal.SIGTERM)
     manager.wait(60)
     (self.tmp / "stop").write_text("1")
@@ -259,6 +262,41 @@ class World:
     self._bootlog()
     self._collect_sdk()
     return self
+
+  def _start_fakepods(self):
+    self.fakepods = []
+    for i, serial in enumerate(SERIALS):
+      # fakepod stands for the pod HARDWARE, which is not a process of the comma: it carries the marker so the sandbox's own procLog (the host's /proc)
+      # does not list it
+      self.fakepods.append(self.popen(["stdbuf", "-oL", str(self.fakepod), "--socket", f"{self.tmp}/pod{i}", "--serial", serial, "--truth-file", str(self.tmp / f"truth{i}")],
+                                      out=self.tmp / f"fakepod{i}.out", stdin=subprocess.PIPE, env={"SIDEPOD_PROC": "1"}))
+
+  def _fakepod_out(self, i: int) -> str:
+    f = self.tmp / f"fakepod{i}.out"
+    return f.read_text(errors="replace") if f.exists() else ""
+
+  def _wait_pods_linked(self, timeout: float = 60.0):
+    """SETUP check: podlinkd really connected to BOTH fake pods (fakepod prints CONNECTED), else nothing later in the world means anything."""
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout:
+      for i, p in enumerate(self.fakepods):
+        if p.poll() is not None and "CONNECTED" not in self._fakepod_out(i):
+          raise AssertionError(f"SETUP: fake pod {i} (serial {SERIALS[i]}) exited with code {p.returncode} before podlinkd linked to it; its output: {self._fakepod_out(i)!r}")
+      if all("CONNECTED" in self._fakepod_out(i) for i in range(len(SERIALS))):
+        return
+      time.sleep(0.1)
+    missing = [i for i in range(len(SERIALS)) if "CONNECTED" not in self._fakepod_out(i)]
+    raise AssertionError(f"SETUP: podlinkd did not link to fake pod(s) {missing} within {timeout:.0f} s (no CONNECTED in fakepod<i>.out); output: "
+                         f"{[self._fakepod_out(i) for i in missing]!r}")
+
+  def _check_fakepods_alive(self):
+    for i, p in enumerate(self.fakepods):
+      if p.poll() is not None:
+        raise AssertionError(f"fake pod {i} (serial {SERIALS[i]}) died during the run with exit code {p.returncode}: the world ran without it; output: {self._fakepod_out(i)!r}")
+    for i in range(len(SERIALS)):
+      out = self._fakepod_out(i)
+      print(f"LINKEVID fakepod{i} serial={SERIALS[i]} connected={out.count('CONNECTED') - out.count('DISCONNECTED')} connect_lines={out.count('CONNECTED')} "
+            f"config_lines={out.count('config seq')} lines={len(out.splitlines())}", flush=True)
 
   def _manager_process_names(self) -> list[str]:
     out = subprocess.run([sys.executable, "-c", "from openpilot.system.manager.process_config import managed_processes as m; print(' '.join(m))"],
