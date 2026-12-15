@@ -210,3 +210,66 @@ def test_a_pod_with_no_published_record_never_gets_a_range(runs):
   last = runs["none_daemon"][-1][1]["P0"]
   assert last.factorySource == "" and pm.Reason.noFactoryRecord in last.reasons        # the library keeps its status; the range and the reason say it (calibration design 2.2)
   assert all(c.trustedRangeM == 0.0 for c in last.cameras)
+
+
+# ---------------------------------------------------------------------------------------------------- a daemon that starts while the pod is already linked
+# podlinkd sends the 288 bytes only on a link-up, a change and every 10 s: a podcalibd that (re)starts in between sees state open + the crc and NO bytes.
+# The stored calibration is kept or voided by comparing the record's crc, so the pod must not be built (and the store not judged) with "no record" in that gap.
+from openpilot.starpilot.sidepod.podcal import store as store_mod  # noqa: E402
+from openpilot.starpilot.sidepod.tests.test_podcalibd_persist import params_with, record_for  # noqa: E402
+
+
+def late_start(stored_crc, secs_without_bytes=3.0):
+  rec = fu.record_for("P0")
+  crc = int.from_bytes(rec[284:288], "little")
+  d = u.new_daemon(params=params_with(record_for("P0", crc=stored_crc)), factory="link")
+  f = u.Feeder(d, real=True, factory={"P0": ("open", b"", crc)})     # the daemon's very first message already says open + crc, with no bytes
+  f.run(secs_without_bytes)
+  return d, f, rec, crc
+
+
+def test_pending_record_builds_no_pod_and_judges_no_store_until_the_bytes_come():
+  d, f, rec, crc = late_start(int.from_bytes(fu.record_for("P0")[284:288], "little"))
+  assert "P0" not in d.pods and d.stats.get("storeVoidFactory", 0) == 0
+  out = published(f, 0.3)
+  assert "P0" not in out                                    # not published as a pod yet: no status, no "Pod moved", no reason
+  assert d.stats.get("factoryRecordInvalid", 0) == 0
+
+
+def test_late_start_with_a_stored_calibration_and_the_matching_record_keeps_the_store():
+  crc = int.from_bytes(fu.record_for("P0")[284:288], "little")
+  d, f, rec, _ = late_start(crc)
+  f.factory = {"P0": ("open", rec, crc)}                    # the 10 s re-send
+  f.link()
+  f.run(0.6)
+  cal = d.pods["P0"].cal
+  assert cal.link_pending and cal.recal                      # restored: the gravity reference is carried over
+  assert d.stats.get("storeVoidFactory", 0) == 0
+
+
+def test_late_start_with_a_stored_calibration_of_another_record_voids_the_store_as_designed():
+  crc = int.from_bytes(fu.record_for("P0")[284:288], "little")
+  d, f, rec, _ = late_start(crc ^ 0x55)
+  f.factory = {"P0": ("open", rec, crc)}
+  f.link()
+  f.run(0.6)
+  assert not d.pods["P0"].cal.link_pending and d.stats["storeVoidFactory"] == 1
+
+
+def test_bytes_that_never_come_end_in_the_no_record_path_with_a_counted_fault():
+  crc = int.from_bytes(fu.record_for("P0")[284:288], "little")
+  d, f, _, _ = late_start(crc, secs_without_bytes=podcalibd.FACTORY_PENDING_MAX_S - 1.0)
+  assert "P0" not in d.pods                                  # still inside the wait
+  f.run(3.0)                                                 # past it
+  p = published(f, 0.3)["P0"]
+  assert pm.Reason.noFactoryRecord in p.reasons and p.factorySource == "" and [c.trustedRangeM for c in p.cameras] == [0.0, 0.0]
+  assert d.stats.get("factoryBytesNeverArrived", 0) == 1 and d.stats.get("storeVoidFactory", 0) == 1
+
+
+def test_a_pod_with_no_record_at_all_is_not_made_to_wait():
+  d = u.new_daemon(factory="link")
+  f = u.Feeder(d, real=True)
+  f.factory = {"P0": ("none", b"", 0)}
+  f.link()
+  f.run(0.6)
+  assert "P0" in d.pods

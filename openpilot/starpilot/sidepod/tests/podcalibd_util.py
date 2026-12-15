@@ -186,14 +186,15 @@ G = 9.80665
 class Feeder:
   """drives a daemon with a quiet world at its real rates (comma IMU 104 Hz, pod IMU 104 Hz per pod, car 20 Hz, link 2 Hz), `real` capnp or doubles"""
 
-  def __init__(self, daemon, serials=("P0",), real=False, t0=T0, car=True):
+  def __init__(self, daemon, serials=("P0",), real=False, t0=T0, car=True, factory=None):
     self.d, self.serials, self.real, self.t = daemon, serials, real, t0
+    self.factory_at_start = dict(factory or {})         # the link state of the very first message (a daemon that starts while the pod is linked)
     self.k = 0
     self.car = car
     self.up = dict.fromkeys(serials, 0)
     self.connected = dict.fromkeys(serials, True)
     self.applied = dict.fromkeys(serials)
-    self.factory = {}                                   # serial -> (factoryState, factoryRecord, factoryCrc) in the link state, absent = none published
+    self.factory = dict(self.factory_at_start)          # serial -> (factoryState, factoryRecord, factoryCrc) in the link state, absent = none published
     self.d.ingest(self.d.on_extrinsics, extrinsics_msg((0.0, 0.0, 0.0), real=real), self.t)
     self.d.ingest(self.d.on_car_params, car_params_msg(real=real), self.t)
     self.link()
