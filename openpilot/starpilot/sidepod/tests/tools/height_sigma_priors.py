@@ -1,4 +1,6 @@
-"""Cost per solve and the sigma over driving time on synthetic scenes with structured range errors (podcal/height.py, revision 4.12).
+"""Cost per solve and the sigma over driving time on synthetic scenes with structured range errors (podcal/height.py, revision 4.13).
+In 4.13 the estimate is valid only after 8 stretches over 30 minutes (3 windows, 3 m/s of speed span): before that the published sigma is the prior's
+0.10 m, and in stage 0 it never drops below 0.10 m; the table shows what the statistics alone would give.
 
     python3 height_sigma_priors.py [--drives N] [--minutes 5,10,20]
 Part 1: ms per stretch fit at 60 / 300 / 1000 fitting tracks, and per accumulate / result.  (Run it on a free core: the figures are meant for the
@@ -50,7 +52,7 @@ def over_time(drives, minutes):
   for k in range(drives):
     rng = np.random.default_rng(900 + k)
     truth = S.Truth(h=0.9 + 0.05 * float(rng.standard_normal()), sv=0.003 * float(rng.standard_normal()))
-    rec = S.make_scene(rng, cfg, truth, seconds=60.0 * max(minutes) + 30, n_obj=int(110 * max(minutes)), struct=S.Struct.draw(rng))[0]
+    rec = S.make_scene(rng, cfg, truth, seconds=60.0 * max(minutes) + 30, n_obj=int(110 * max(minutes)), struct=S.Struct.draw(rng), car_kind="town_var")[0]
     eqs = [est.fit_stretch(p) for p in est.split_stretches(rec)]
     runs.append((truth, eqs))
   for m in minutes:
@@ -59,7 +61,7 @@ def over_time(drives, minutes):
       part = [e for e in eqs if e.t1 <= 60.0 * m + 30]
       r = est.result(part)
       if r.n_stretches:
-        rows.append((r.n_stretches, 100 * r.sigma_stat, r.birge, 100 * r.sigma_pub, 100 * (r.height - S.effective_height(truth, cfg))))
+        rows.append((r.n_stretches, 100 * r.sigma_stat, r.birge, 100 * r.sigma_pub, 100 * (r.height - S.effective_height(truth, cfg, l_ref=r.l_ref))))
     if not rows:
       continue
     a = np.array(rows)

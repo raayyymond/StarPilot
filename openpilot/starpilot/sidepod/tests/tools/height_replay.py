@@ -1,10 +1,13 @@
-"""Replay of the recorded sequences against the pod-height estimator (podcal/height.py, section 16 revision 4.12).  Since 16.12 ruling 6 it is
-a REGRESSION and stress test, not a certification: bias per pod at no injected error within 2.5 cm, within 5 cm over the injected heights
-0, +-0.10, -0.26, -0.34 m; the T1b check that the published sigma covers the error of every half of the sequences (--halves); T3 emulated.
-The estimate is compared with the EFFECTIVE height at L_REF (equal to the tape height when the injected mounting rotation is zero).
+"""Replay of the recorded sequences against the pod-height estimator (podcal/height.py, section 16 revision 4.13).  Since 16.13 ruling 8 it is a
+RATE-AND-GATE test, not a height test (every height bar of 16.12 is withdrawn: the estimator measures how far objects MOVE, and the recorded
+detections are PandaSet roof-camera positions turned into pod rays by calculation, so their height information is not a pod's).  It reports, per pod:
+the stored-stretch RATE per hour at the real track densities and speeds (bar: >= 10 per hour and pod on the recorded town set [P]); the gates on real
+traffic (share of tracks held, the free own speed, the reasons stretches are not stored, the ego-speed context); the per-track ratio statistics at
+the true height (median and robust sd of the ratio s: 1 at the right height); and T3 (re-association under a wrong calibration in force).
+The rays are built with the SIMULATOR's independent projection (tests/podcal_height_sim.py), not the estimator's helpers.
 
     python3 height_replay.py base                       -> build the base observations (detections associated to the tracks of record), cache
-    python3 height_replay.py run  [--draws N] [--nseq K] [--out DIR]   -> regression table + CSV (K: first K sequences, the val sequences come first)
+    python3 height_replay.py run  [--draws N] [--nseq K] [--out DIR]   -> rate-and-gate table + CSV (K: first K sequences, the val sequences come first)
     python3 height_replay.py t3   [--draws N] [--out DIR]   -> T3 (association re-run under a wrong calibration in force), emulated
 
 WHAT THIS IS, AND IS NOT.  The tracks and detections are the research twin's output on PandaSet (roof pinhole cameras, the dataset's own
@@ -27,7 +30,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.abspath(os.path.join(HERE, *[".."] * 5)))
 from openpilot.starpilot.sidepod.podcal import height as H  # noqa: E402
-from openpilot.starpilot.sidepod.podcal import rot  # noqa: E402
+from openpilot.starpilot.sidepod.tests import podcal_height_sim as S  # noqa: E402
 
 RES = "/home/dudei/projects/rv_review_experiments/tke/twin/npu/results/bevtrack/"
 POOL = "/home/dudei/projects/rv_review_experiments/pcd44/zp_pool.pkl"
@@ -131,10 +134,12 @@ def base_path(source):
 
 
 def rays_for(base, mask, truth, cfgs):
-  """HRecords per pod for the observations `mask`, seen by pods with the TRUE state `truth` (dict: dh, att deg, pe (x, y), lam (7), sv)"""
+  """HRecords per pod for the observations `mask`, seen by pods with the TRUE state `truth` (dict: dh, att deg, pe (x, y), lam (7), sv); the
+  projection is the simulator's, written independently of the estimator"""
   recs = []
-  E = rot.from_rotvec(np.array(truth["att"]) * D2R)
-  Rr = rot.from_rotvec(np.array(truth["lam"][4:7]))
+  a = np.array(truth["att"]) * D2R
+  E = S._rvec(a)
+  Rr = S._rvec(np.array(truth["lam"][4:7]))
   for pi, cfg in enumerate(cfgs):
     g = cfg.pod
     m = mask & (base["side"] == g.side)
@@ -144,12 +149,11 @@ def rays_for(base, mask, truth, cfgs):
     d = d @ E @ g.R_pub
     cam = (d[:, 0] < 0).astype(int)
     ray = np.empty_like(d)
-    cl = [H.CameraLens(A) for A in g.axes]
     for c in (0, 1):
       mm = cam == c
       if mm.any():
         dd = d[mm] @ Rr if c == 1 else d[mm]
-        ray[mm] = cl[c].distort(dd, truth["lam"][2 * c], truth["lam"][2 * c + 1])
+        ray[mm] = S._distort(g.axes[c], dd, truth["lam"][2 * c], truth["lam"][2 * c + 1])
     recs.append(H.HRecords(base["t"][m], np.full(m.sum(), pi), cam, base["trk"][m], ray, base["v"][m] * (1 + truth["sv"]), base["w"][m]))
   return recs
 
@@ -163,16 +167,6 @@ def make_cfgs(speed_std):
   return [H.HConfig(pod=H.PodGeom(side=s, xy=(POD[0], POD[1])), speed_std=speed_std, pod_index=i) for i, s in enumerate((1, -1))]
 
 
-def eff_height(dh, att_deg):
-  """the effective height at L_REF of a pod whose true mounting has the rotation error `att_deg` (rotation vector, deg) and height 0.9 + dh"""
-  E = rot.from_rotvec(np.array(att_deg) * D2R)
-  out = []
-  for fx in (-6.0, -3.0, 0.0, 3.0, 6.0):
-    w = E.T @ np.array([fx, H.L_REF_M, -(H.H_NOMINAL_M + dh)])
-    out.append(H.L_REF_M * (-w[2]) / w[1])
-  return float(np.mean(out))
-
-
 def subset(base, nseq):
   """the first nseq sequences (the 34 val sequences come first in the stitched timeline)"""
   if nseq is None or nseq >= int(base["seq"].max()) + 1:
@@ -181,6 +175,19 @@ def subset(base, nseq):
   out = {k: v[m] for k, v in base.items() if k != "dur"}
   out["dur"] = base["dur"][:nseq]
   return out
+
+
+def ratio_stats(est, rec):
+  """per-track ratio s at the NOMINAL height (1 at the right height up to the own-speed term): n tracks, median, robust sd"""
+  d = est._prep(rec, est.cfg.rpy)
+  if d is None:
+    return 0, float("nan"), float("nan")
+  x = est.mean[:1].copy()
+  c = est._select(x, d, 1.0)
+  if c.ntr < 6:
+    return int(c.ntr), float("nan"), float("nan")
+  s, _g = est._sg(x, d, c)
+  return int(c.ntr), float(np.median(s)), robust_sd(s)
 
 
 def run(args):
@@ -195,23 +202,29 @@ def run(args):
   Lc = np.linalg.cholesky(H.lens_prior_cov(args.lens))
   rows = []
   t0 = time.time()
-  mask = np.ones(len(base["t"]), bool)
-  halves = [np.isin(base["seq"], np.arange(0, nseq // 2)), np.isin(base["seq"], np.arange(nseq // 2, nseq))] if args.halves else []
   for dh in DHS:
     cases = [("clean", dict(dh=dh, att=[0.0, 0.0, 0.0], pe=(0.0, 0.0), lam=np.zeros(7), sv=0.0))]
     for di in range(args.draws):
       p = pool[int(rng.integers(0, len(pool)))]
       cases.append(("pool", dict(dh=dh, att=list(p["att"]), pe=(p["pos_err"][0], p["pos_err"][1]), lam=Lc @ rng.standard_normal(7), sv=sv_sig * float(rng.standard_normal()))))
     for kind, truth in cases:
-      h_eff = eff_height(dh, truth["att"])
-      for part, m in [("all", mask)] + [("half%d" % (i + 1), hm) for i, hm in enumerate(halves)]:
-        for pi, rec in enumerate(rays_for(base, m, truth, cfgs)):
-          r = ests[pi].solve(rec)
-          got = r.n_stretches > 0
-          rows.append(dict(kind=kind, part=part, dh=dh, pod=pi, h_eff=h_eff, estimate=r.height if got else float("nan"),
-                           err_cm=100 * (r.height - h_eff) if got else float("nan"), stored=r.n_stretches, held=r.n_held_back, not_stored=r.n_not_stored,
-                           tracks=r.n_tracks, valid=int(r.valid), sigma_pub_cm=100 * r.sigma_pub, sigma_stat_cm=100 * r.sigma_stat, birge=r.birge,
-                           covered_2sig=int(got and abs(r.height - h_eff) <= 2 * r.sigma_pub), reason=r.reason))
+      mask = np.ones(len(base["t"]), bool)
+      for pi, rec in enumerate(rays_for(base, mask, truth, cfgs)):
+        est = ests[pi]
+        eqs = [est.fit_stretch(part) for part in est.split_stretches(rec)]
+        r = est.result(eqs)
+        reasons = {}
+        for e in eqs:
+          reasons[e.reason or "stored"] = reasons.get(e.reason or "stored", 0) + 1
+        ntr, smed, ssd = ratio_stats(est, rec)
+        st = [e for e in eqs if e.stored]
+        rows.append(dict(kind=kind, dh=dh, pod=pi, minutes=total_min, stretches=len(eqs), stored=len(st), held_back=r.n_held_back,
+                         rate_per_h=len(st) / (total_min / 60.0), tracks=ntr, ratio_median=smed, ratio_sd=ssd,
+                         share_held=float(np.mean([e.accepted_share for e in eqs])) if eqs else float("nan"),
+                         q_free_med=float(np.median([e.q_free for e in eqs])) if eqs else float("nan"),
+                         q_free_absmax=float(np.max([abs(e.q_free) for e in eqs])) if eqs else float("nan"),
+                         l_centroid=float(np.mean([e.l_centroid for e in eqs])) if eqs else float("nan"), v_mean=float(np.mean([e.v_mean for e in eqs])) if eqs else float("nan"),
+                         valid=int(r.valid), reasons=";".join("%s:%d" % kv for kv in sorted(reasons.items()))))
     print("dh %+.2f (%.0f s)" % (dh, time.time() - t0), flush=True)
   os.makedirs(args.out, exist_ok=True)
   sfx = "" if args.source == "dets" else "_" + args.source
@@ -223,34 +236,25 @@ def run(args):
 
 
 def write_tables(rows, args, total_min, nseq):
-  lines = ["# Replay regression, estimator revision 4.12 / HF1: first %d of the recorded sequences (%.1f min)" % (nseq, total_min), "",
+  lines = ["# Replay rate-and-gate, estimator revision 4.13 / HF1: first %d of the recorded sequences (%.1f min)" % (nseq, total_min), "",
            "PandaSet roof cameras (pinhole), the dataset's own speed; the pod geometry is applied by calculation (see height_replay.py header).",
-           "Error = estimate - EFFECTIVE height at L_REF = 3.5 m, cm (+ = pod read HIGH = dangerous).  'clean': no injected rotation / lens / speed error;",
-           "'pool': mounting rotation and position errors from the Monte-Carlo pool, lens error from the factory-record covariance (%.2f deg), speed 0.3 %%." % args.lens, ""]
-  lines += ["| case | part | dh (m) | pod | n | stored stretches (median) | bias | worst |err| | robust sd | 95 % |err| | valid | median sigma_pub | covered by 2 sigma_pub |",
-            "|" + "---|" * 13]
-  keys = sorted({(r["kind"], r["part"], r["dh"], r["pod"]) for r in rows}, key=lambda k: (k[0], k[1], -k[2], k[3]))
-  worst_clean0, worst_clean = 0.0, 0.0
-  for kind, part, dh, pod in keys:
-    rr = [r for r in rows if (r["kind"], r["part"], r["dh"], r["pod"]) == (kind, part, dh, pod)]
-    e = np.array([r["err_cm"] for r in rr])
-    ok = np.isfinite(e)
-    if ok.sum() == 0:
-      lines.append("| %s | %s | %+.2f | %d | %d | %d | - | - | - | - | %.0f %% | - | - |" % (kind, part, dh, pod, len(rr), np.median([r["stored"] for r in rr]), 100 * np.mean([r["valid"] for r in rr])))
-      continue
-    ee = e[ok]
-    if kind == "clean" and part == "all":
-      worst_clean = max(worst_clean, abs(ee.mean()))
-      if dh == 0.0:
-        worst_clean0 = max(worst_clean0, abs(ee.mean()))
-    lines.append("| %s | %s | %+.2f | %d | %d | %d | %+.2f | %.2f | %.2f | %.2f | %.0f %% | %.1f | %d of %d |" % (
-        kind, part, dh, pod, len(rr), np.median([r["stored"] for r in rr]), ee.mean(), np.abs(ee).max(), robust_sd(ee), np.percentile(np.abs(ee), 95),
-        100 * np.mean([r["valid"] for r in rr]), np.median([r["sigma_pub_cm"] for r in rr if np.isfinite(r["err_cm"])]),
-        sum(r["covered_2sig"] for r in rr), ok.sum()))
-  lines += ["", "Regression bars (16.12 ruling 6a): bias per pod at no injected error within 2.5 cm: worst %.2f cm -> %s;" % (worst_clean0, "PASS" if worst_clean0 <= 2.5 else "FAIL"),
-            "within 5 cm over the injected heights 0, +-0.10, -0.26, -0.34 m: worst %.2f cm -> %s." % (worst_clean, "PASS" if worst_clean <= 5.0 else "FAIL"),
-            "Debugger's numbers on the 34 val sequences (fixed rotation and own speed): -0.9 / -2.3 cm, worst 4.7 cm.",
-            "The 6 cm tail bar and 16.7's 2-3 cm bars are withdrawn from T1 (ruling 6); fewer than 5 stored stretches = not valid (the prior sigma is published)."]
+           "NO height bar: the recorded detections carry no pod height information (16.13 ruling 8).  What is tested: the RATE of stored stretches per hour",
+           "and pod, the gates on real traffic and the per-track ratio at the true height.  'clean': no injected error; 'pool': injected rotation / lens / speed error.", ""]
+  lines += ["| case | dh (m) | pod | n | stretches | stored (median) | rate per hour (median) | held back | tracks | ratio median | ratio robust sd | share held | free q median | free q max abs | centroid l (m) | mean speed | reasons (first) |",
+            "|" + "---|" * 17]
+  keys = sorted({(r["kind"], r["dh"], r["pod"]) for r in rows}, key=lambda k: (k[0], -k[1], k[2]))
+  for kind, dh, pod in keys:
+    rr = [r for r in rows if (r["kind"], r["dh"], r["pod"]) == (kind, dh, pod)]
+    med = lambda k: float(np.nanmedian([r[k] for r in rr]))
+    lines.append("| %s | %+.2f | %d | %d | %d | %d | %.1f | %d | %d | %.3f | %.3f | %.2f | %+.2f | %.2f | %.2f | %.1f | %s |" % (
+        kind, dh, pod, len(rr), med("stretches"), med("stored"), med("rate_per_h"), med("held_back"), med("tracks"), med("ratio_median"), med("ratio_sd"),
+        med("share_held"), med("q_free_med"), med("q_free_absmax"), med("l_centroid"), med("v_mean"), rr[0]["reasons"]))
+  worst = {pod: min(r["rate_per_h"] for r in rows if r["pod"] == pod) for pod in (0, 1)}
+  clean = {pod: float(np.median([r["rate_per_h"] for r in rows if r["pod"] == pod and r["kind"] == "clean"])) for pod in (0, 1)}
+  lines += ["", "Rate bar (16.13 ruling 8, [P]): at least 10 stored stretches per hour and pod on the recorded town set.  Median clean rate per pod: left %.1f, right %.1f"
+            " per hour; the lowest case %.1f / %.1f -> %s." % (clean[0], clean[1], worst[0], worst[1],
+                                                                "PASS" if min(clean.values()) >= 10 else "FAIL (see reasons)"),
+            "The recorded set is %.1f minutes of 8-second clips stitched together: a stretch needs 60 s and 25 tracks, so the rate is an extrapolation." % total_min]
   sfx = "" if args.source == "dets" else "_" + args.source
   open(os.path.join(args.out, "regression%s.md" % sfx), "w").write("\n".join(lines) + "\n")
   print("\n".join(lines))
