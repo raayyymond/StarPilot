@@ -59,6 +59,8 @@ GAP_SPLIT_S = 1.0
 LINE_STARTS = (0.0, 0.5, 1.0, 1.5)     # own speeds the robust line starts from (q411.py)
 LINE_WINDOW = 0.12
 MODE_KERNEL = 0.06
+CONVERGE_SIGMA = 0.5             # [P] hdbg: stored only if the stretch's own equations + priors move h by under 0.5 of its sigma
+Q_MAX = 3.0                      # [P] hdbg: own speed of the set above 3 m/s is no creeping queue: not stored
 
 
 # ------------------------------------------------------------------ lens, geometry, configuration
@@ -132,6 +134,7 @@ class HConfig:
   speed_std: float = 0.025                        # prior sigma of the speed scale (2.5 % raw wheel speed until the GNSS factor is learned, 16.3)
   rule: str = "line"                              # "line" (4.11: own-speed line per stretch) or "mode" (4.10 densest ratio; comparison only)
   extra_states: tuple = ()                        # later packages: ((name, mean, std), ...)
+  q_std: float = 0.0                              # hdbg: prior sigma of the stretch's own speed q, m/s (0 = free, HF1); see hdbg findings
   valid_max_sigma_m: float = 0.10                 # OPEN: 4.11 states no validity gate for the accumulated estimate; placeholder = better than the prior
 
 
@@ -480,7 +483,7 @@ class HeightEstimator:
     x = self._clip(x)
     q = q0 / max(cc, 0.3)
     n = len(x)
-    qprec = 1e12 if cfg.rule == "mode" else 1e-6
+    qprec = 1e12 if cfg.rule == "mode" else (1.0 / cfg.q_std ** 2 if cfg.q_std > 0 else 1e-6)
     for it in range(GN_ITERATIONS + 1):
       c = self._select(x, d)
       if c.ntr < 6:
@@ -529,11 +532,22 @@ class HeightEstimator:
     inv_v = 1.0 / c.v[inl]
     spread = float(np.percentile(inv_v, 90) - np.percentile(inv_v, 10))
     share = ni / max(c.n_elig, 1)
+    # convergence (hdbg): the linearised stretch alone must reproduce its own linearisation point, else its normal equations
+    # extrapolate a Newton step that was never taken (seen on recorded data: 20 cm steps, own speed 6 m/s)
+    try:
+      xs = np.linalg.solve(self.prec + lam, self.prec @ self.mean + eta)
+      conv_step = float(abs(xs[1] - x[1]))
+    except np.linalg.LinAlgError:
+      conv_step = float("inf")
     stored, reason = True, ""
     if ni < STRETCH_MIN_FIT:
       stored, reason = False, "few_tracks"
     elif cfg.rule == "line" and spread < STRETCH_MIN_SPREAD:
       stored, reason = False, "speed_not_spread"
+    elif not conv_step <= CONVERGE_SIGMA * max(h_sig, 1e-3):
+      stored, reason = False, "not_converged"
+    elif cfg.rule == "line" and abs(q) > Q_MAX:
+      stored, reason = False, "own_speed_implausible"
     return StretchEq(self.names, lam, eta, x.copy(), float(x[1]), h_sig, float(q), q_sig, int(c.n_elig), ni, float(share), spread,
                      float(c.t0.min()), float(c.t1.max()), stored, reason)
 
