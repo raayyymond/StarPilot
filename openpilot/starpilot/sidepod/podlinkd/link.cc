@@ -916,7 +916,7 @@ bool PodLink::stream_expected(int k) const {
 
 void PodLink::sample_map() {
     const int64_t n = clk_.now_ns();
-    if (n - map_last_ >= kMs) { map_.sample(); map_last_ = n; }   // once per 1 ms tick at the most: RAW, BOOTTIME, RAW
+    if (n - map_last_ >= kMs) { map_.sample(); map_last_ = n; }   // once per 1 ms tick at the most: RAW, MONO, RAW, REALTIME, RAW (vDSO)
 }
 
 void PodLink::service(int64_t now) {
@@ -960,12 +960,12 @@ void PodLink::build_snapshot(int64_t now) {
     // CLOCK_BOOTTIME where the map reaches (it covers the last 4 s), the link clock otherwise (a pod silent for longer)
     auto boot_of = [&](int64_t t) -> uint64_t {
         int64_t b = 0, e = 0;
-        return static_cast<uint64_t>(std::max<int64_t>(0, map_.to_boot(t, &b, &e) ? b : t));
+        return static_cast<uint64_t>(std::max<int64_t>(0, map_.convert(t, &b, &e) ? b : t));
     };
     p.last_rx_ns = boot_of(s.last_rt_in);
     {
         int64_t b = 0, e = 0;
-        p.e_map_ns = map_.to_boot(now, &b, &e) ? e : 0;
+        p.e_map_ns = map_.convert(now, &b, &e) ? e : 0;
     }
     p.health_valid = s.health_valid;
     p.health = s.health;

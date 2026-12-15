@@ -1,5 +1,5 @@
-// Tests of BootMap (link clock -> CLOCK_BOOTTIME, design 5.1) against a fake clock pair in which BOOTTIME is slewed, and of
-// the pod-side ClockHealth check behind fault bit 9.
+// Tests of BootMap (link clock -> CLOCK_BOOTTIME, design 5.1: RAW -> MONO ring + BOOT - MONO per epoch, suspends and
+// wall-clock steps) against a fake kernel, and of the pod-side ClockHealth check behind fault bit 9.
 #include <math.h>
 
 #include "../clock.hpp"
@@ -12,13 +12,18 @@ namespace {
 
 constexpr int64_t kMs = 1000000, kUs = 1000, kSec = 1000000000;
 
-// BOOTTIME as the kernel's time daemon could steer it: raw + offset + the integral of a rate that is +-500 ppm and flips
-// every 0.7 s (the worst case the design budgets: a rate change between two readings).
-struct SlewBoot : Clock {
-    const VirtualClock& raw;
+// The comma's clocks as the kernel keeps them: RAW free-running; MONO = RAW + a slew of +-500 ppm that flips every 0.7 s
+// (the worst case the design budgets: a rate change between two readings); BOOT = MONO + offs_boot; REALTIME = MONO +
+// offs_real. A suspend moves neither RAW nor MONO and adds the time asleep to offs_boot and offs_real; setting the wall
+// clock moves offs_real only.
+struct FakeKernel {
+    VirtualClock raw;
     int64_t t0;
-    int64_t step = 0;
-    explicit SlewBoot(const VirtualClock& r) : raw(r), t0(r.now_ns()) {}
+    int64_t offs_boot = 9000 * kSec, offs_real = 1700000000 * kSec;
+    struct Mono : Clock { const FakeKernel& k; explicit Mono(const FakeKernel& x) : k(x) {} int64_t now_ns() const override { return k.mono_at(k.raw.now_ns()); } } mono{*this};
+    struct Boot : Clock { const FakeKernel& k; explicit Boot(const FakeKernel& x) : k(x) {} int64_t now_ns() const override { return k.mono_at(k.raw.now_ns()) + k.offs_boot; } } boot{*this};
+    struct Real : Clock { const FakeKernel& k; explicit Real(const FakeKernel& x) : k(x) {} int64_t now_ns() const override { return k.mono_at(k.raw.now_ns()) + k.offs_real; } } real{*this};
+    FakeKernel() : raw(100 * kSec), t0(raw.now_ns()) {}
     static double integral(int64_t dt) {   // ns of slew accumulated after dt ns
         const int64_t period = 700 * kMs;
         const int64_t full = dt / period, rem = dt % period;
@@ -27,8 +32,9 @@ struct SlewBoot : Clock {
         acc += ((full % 2) ? -500e-6 : 500e-6) * static_cast<double>(rem);
         return acc;
     }
-    int64_t at(int64_t r) const { return r + 9000 * kSec + static_cast<int64_t>(llround(integral(r - t0))) + step; }
-    int64_t now_ns() const override { return at(raw.now_ns()); }
+    int64_t mono_at(int64_t r) const { return r + 5000 * kSec + static_cast<int64_t>(llround(integral(r - t0))); }
+    int64_t boot_now() const { return boot.now_ns(); }   // the truth for a stamp taken now
+    void suspend(int64_t asleep) { offs_boot += asleep; offs_real += asleep; }
 };
 
 // A clock that advances by `per_read` ns on every reading (a slow clock_gettime).
@@ -48,23 +54,21 @@ struct OffsetClock : Clock {
 
 }  // namespace
 
-TEST(bootmap_follows_a_slewed_boottime_within_its_stated_error) {
-    VirtualClock raw(100 * kSec);
-    SlewBoot boot(raw);
-    BootMap map(raw, boot);
+TEST(bootmap_follows_a_slewed_clock_within_its_stated_error) {
+    FakeKernel k;
+    BootMap map(k.raw, k.mono, k.real, k.boot);
     int64_t worst = 0, worst_e = 0;
     long checked = 0, exceeded = 0;
     uint64_t rng = 88172645463325252ull;
     for (int tick = 0; tick < 8000; tick++) {          // 8 s of 1 ms service ticks
-        raw.advance(kMs);
+        k.raw.advance(kMs);
         map.sample();
-        for (int k = 0; k < 4; k++) {                  // stamps between ticks, up to 3.5 s old, and one 0.4 ms newer than the reading
+        for (int kk = 0; kk < 4; kk++) {               // stamps between ticks, up to 3.5 s old
             rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
-            const int64_t back = k == 0 ? -400 * kUs : static_cast<int64_t>(rng % static_cast<uint64_t>(3500 * kMs));
-            const int64_t t = raw.now_ns() - back;
+            const int64_t t = k.raw.now_ns() - static_cast<int64_t>(rng % static_cast<uint64_t>(3500 * kMs));
             int64_t got = 0, e = 0;
             if (!map.to_boot(t, &got, &e)) continue;
-            const int64_t err = std::llabs(got - boot.at(t));
+            const int64_t err = std::llabs(got - (k.mono_at(t) + k.offs_boot));
             checked++;
             if (err > e) exceeded++;
             worst = std::max(worst, err); worst_e = std::max(worst_e, e);
@@ -74,32 +78,116 @@ TEST(bootmap_follows_a_slewed_boottime_within_its_stated_error) {
            static_cast<long long>(worst_e), exceeded);
     CHECK(checked > 20000);
     CHECK_EQ(exceeded, 0);
-    CHECK(worst_e <= 1500);                           // design: <= 1 us bracket + 0.25 us
+    CHECK(worst_e <= 1500);                           // design: bracket / 2 + 0.25 us + e_off
+    CHECK_EQ(map.e_off(), 1);                         // instantaneous fake reads: the interval is the +-1 ns rounding
     int64_t got, e;
-    CHECK(!map.to_boot(raw.now_ns() - 4500 * kMs, &got, &e));   // older than the ring: not convertible
-    CHECK(!map.to_boot(raw.now_ns() + 50 * kMs, &got, &e));     // too far ahead of the last reading
+    CHECK(!map.to_boot(k.raw.now_ns() - 4500 * kMs, &got, &e));   // older than the ring: not convertible
+    CHECK(!map.to_boot(k.raw.now_ns() + 50 * kMs, &got, &e));     // newer than the last verified reading
+    CHECK(map.convert(k.raw.now_ns(), &got, &e));
 }
 
-TEST(bootmap_drops_wide_readings_and_empties_on_a_jump) {
+TEST(bootmap_drops_wide_readings) {
     SlowRead slow(3 * kUs);                            // two reads 3 us apart: no reading is kept
-    BootMap m1(slow, slow);
+    BootMap m1(slow, slow, slow, slow);
     CHECK(!m1.sample());
     CHECK_EQ(m1.size(), 0u);
     CHECK_EQ(m1.dropped(), 1u);
     int64_t g, e;
     CHECK(!m1.to_boot(0, &g, &e));
-    VirtualClock raw(100 * kSec);
-    SlewBoot boot(raw);
-    BootMap m2(raw, boot);
-    for (int i = 0; i < 100; i++) { raw.advance(kMs); m2.sample(); }
-    const int64_t old_stamp = raw.now_ns() - 50 * kMs;
-    CHECK(m2.to_boot(old_stamp, &g, &e));
-    boot.step = 20 * kMs;                              // suspended / stepped: BOOTTIME - RAW jumps by more than 1 ms
-    raw.advance(kMs);
-    m2.sample();
-    CHECK_EQ(m2.jumps(), 1u);
-    CHECK(!m2.to_boot(old_stamp, &g, &e));             // the readings before the jump are gone
-    CHECK(m2.to_boot(raw.now_ns(), &g, &e));
+    CHECK(!m1.convert(slow.t, &g, &e));
+}
+
+TEST(bootmap_a_suspend_starts_a_new_epoch_and_stamps_across_it_are_refused_not_stale) {
+    FakeKernel k;
+    BootMap m(k.raw, k.mono, k.real, k.boot);
+    for (int i = 0; i < 100; i++) { k.raw.advance(kMs); m.sample(); }
+    int64_t g, e;
+    const int64_t old_stamp = k.raw.now_ns() - 50 * kMs;
+    const int64_t old_truth = k.mono_at(old_stamp) + k.offs_boot;
+    k.raw.advance(300 * kUs);
+    const int64_t pre = k.raw.now_ns();                // taken before the suspend, after the last reading
+    k.suspend(5 * kSec);                               // RAW and MONO stand still, BOOTTIME and REALTIME jump
+    k.raw.advance(300 * kUs);
+    const int64_t post = k.raw.now_ns();               // taken after the resume, before any reading: RAW cannot tell it from `pre`
+    CHECK(!m.to_boot(post, &g, &e));                   // the passive conversion never extrapolates past the last verified reading
+    CHECK(!m.to_boot(pre, &g, &e));
+    CHECK(!m.convert(post, &g, &e));                   // the on-demand reading sees the jump: refused, not converted with the old offset
+    CHECK_EQ(m.jumps(), 1u);
+    CHECK(!m.convert(pre, &g, &e));
+    CHECK(m.ambiguous() >= 2u);
+    CHECK(m.convert(old_stamp, &g, &e));               // the previous epoch still converts its own stamps, with its own offset
+    CHECK(std::llabs(g - old_truth) <= e);
+    k.raw.advance(kMs);
+    const int64_t fresh = k.raw.now_ns();
+    CHECK(m.convert(fresh, &g, &e));                   // after the new epoch's start: the new offset
+    CHECK(std::llabs(g - (k.mono_at(fresh) + k.offs_boot)) <= e);
+    CHECK_EQ(m.ring_resets(), 0u);                     // RAW -> MONO is continuous across a suspend
+}
+
+TEST(bootmap_a_wall_clock_step_costs_only_the_stamps_since_the_last_reading) {
+    FakeKernel k;
+    BootMap m(k.raw, k.mono, k.real, k.boot);
+    for (int i = 0; i < 100; i++) { k.raw.advance(kMs); m.sample(); }
+    const int64_t old_stamp = k.raw.now_ns() - 20 * kMs;
+    k.offs_real += 3 * kSec;                           // `date -s`: REALTIME - MONO jumps, offs_boot does not move
+    k.raw.advance(kMs);
+    m.sample();
+    CHECK_EQ(m.jumps(), 1u);
+    int64_t g, e;
+    CHECK(m.convert(old_stamp, &g, &e));
+    CHECK(std::llabs(g - (k.mono_at(old_stamp) + k.offs_boot)) <= e);
+    k.raw.advance(kMs);
+    CHECK(m.convert(k.raw.now_ns(), &g, &e));
+    CHECK(std::llabs(g - k.boot_now()) <= e);
+    CHECK_EQ(m.conflicts(), 0u);
+}
+
+TEST(bootmap_an_offset_that_moves_without_a_jump_is_a_conflict_not_a_silent_error) {
+    FakeKernel k;
+    BootMap m(k.raw, k.mono, k.real, k.boot);
+    for (int i = 0; i < 100; i++) { k.raw.advance(kMs); m.sample(); }
+    k.offs_boot += 7 * kUs;                            // impossible on Linux: offs_boot moves while REALTIME - MONO does not
+    for (int i = 0; i < 120 && m.conflicts() == 0; i++) { k.raw.advance(kMs); m.sample(); }
+    CHECK_EQ(m.conflicts(), 1u);                       // seen at the next offset reading (<= 100 ms)
+    int64_t g, e;
+    k.raw.advance(kMs);
+    CHECK(m.convert(k.raw.now_ns(), &g, &e));
+    CHECK(std::llabs(g - k.boot_now()) <= e);
+}
+
+// The property the owner asked for: under random suspends, wall-clock steps and slews, every stamp the map converts
+// (stamps converted 0-5 ms after they were taken, as podlinkd does) is within its stated bound of the BOOTTIME it was
+// taken at. Stamps that cannot be placed are refused, never converted with a stale offset.
+TEST(bootmap_no_stamp_is_ever_converted_with_a_stale_offset) {
+    FakeKernel k;
+    BootMap m(k.raw, k.mono, k.real, k.boot);
+    struct Stamp { int64_t t, truth, due; };
+    Stamp q[64];
+    size_t qn = 0;
+    long converted = 0, refused = 0, outside = 0, suspends = 0, steps = 0;
+    uint64_t rng = 0x9E3779B97F4A7C15ull;
+    auto rnd = [&](uint64_t n) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return static_cast<int64_t>(rng % n); };
+    for (int tick = 0; tick < 60000; tick++) {         // 60 s of RAW time in 100 us steps, a service tick every 1 ms
+        k.raw.advance(100 * kUs);
+        if (rnd(4000) == 0) { k.suspend(kMs + rnd(static_cast<uint64_t>(10 * kSec))); suspends++; }
+        if (rnd(8000) == 0) { k.offs_real += rnd(static_cast<uint64_t>(20 * kSec)) - 10 * kSec; steps++; }
+        if (tick % 10 == 0) m.sample();
+        if (qn < 64 && rnd(3) == 0) q[qn++] = Stamp{k.raw.now_ns(), k.boot_now(), k.raw.now_ns() + rnd(static_cast<uint64_t>(5 * kMs))};
+        for (size_t i = 0; i < qn;) {
+            if (q[i].due > k.raw.now_ns()) { i++; continue; }
+            int64_t g = 0, e = 0;
+            if (m.convert(q[i].t, &g, &e)) { converted++; if (std::llabs(g - q[i].truth) > e) outside++; }
+            else refused++;
+            q[i] = q[--qn];
+        }
+    }
+    printf("    bootmap random: %ld suspends, %ld wall steps, %ld converted, %ld refused, %ld outside, %u ambiguous\n", suspends, steps,
+           converted, refused, outside, m.ambiguous());
+    CHECK(suspends >= 5 && steps >= 3);
+    CHECK(converted > 15000);
+    CHECK_EQ(outside, 0L);
+    CHECK(refused > 0);
+    CHECK(refused < converted / 20);                   // refusals are confined to the stretches around a jump
 }
 
 TEST(clockhealth_flags_a_divergence_of_more_than_2us) {
@@ -193,27 +281,4 @@ TEST(clockhealth_catches_a_slew_a_ntp_step_and_clears_after_the_window) {
         CHECK(cleared);                                 // the base is refreshed: a step is not a permanent fault
         for (int i = 0; i < 100; i++) { raw.advance(100 * kMs); CHECK(!h.violated()); }
     }
-}
-
-TEST(bootmap_convert_samples_on_demand_and_sees_a_suspend_between_ticks) {
-    VirtualClock raw(100 * kSec);
-    SlewBoot boot(raw);
-    BootMap m(raw, boot);
-    for (int i = 0; i < 100; i++) { raw.advance(kMs); m.sample(); }
-    int64_t g, e;
-    // passive conversion: a stamp 5 ms past the newest reading is no longer extrapolated (limit 2 ms)
-    raw.advance(5 * kMs);
-    CHECK(!m.to_boot(raw.now_ns(), &g, &e));
-    // the comma suspends between two ticks: BOOTTIME jumps by 5 s while RAW does not
-    boot.step = 5 * kSec;
-    const int64_t before = raw.now_ns() - 3 * kMs;       // taken after the last reading: the pre-suspend offset would be silently wrong for it
-    CHECK(m.convert(raw.now_ns(), &g, &e));              // the on-demand reading sees the jump and re-reads the map
-    CHECK_EQ(m.jumps(), 1u);
-    CHECK(std::llabs(g - boot.at(raw.now_ns())) <= e);
-    CHECK(!m.convert(before, &g, &e));                   // not convertible: the map was reset
-    CHECK(!m.convert(raw.now_ns() - 100 * kMs, &g, &e));
-    raw.advance(kMs);
-    m.sample();
-    CHECK(m.convert(raw.now_ns() - 500 * kUs, &g, &e));
-    CHECK(std::llabs(g - boot.at(raw.now_ns() - 500 * kUs)) <= e);
 }
