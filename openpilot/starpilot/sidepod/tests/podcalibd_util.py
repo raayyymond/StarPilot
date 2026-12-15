@@ -42,7 +42,7 @@ def prefs(**pods):
 
 def new_daemon(params=None, read_prefs=None, factory=("design", 0), t0=T0, redo_state_path=None, **kw):
   params = params if params is not None else FakeParams()
-  d = podcalibd.PodCalibDaemon(params, read_prefs=read_prefs, clock_ns=lambda: t0, factory_of=(lambda lp: factory) if factory != "link" else podcalibd.factory_from_link,
+  d = podcalibd.PodCalibDaemon(params, read_prefs=read_prefs, clock_ns=lambda: t0, factory_of=(lambda lp: factory) if factory != "link" else None,
                                redo_state_path=redo_state_path, now_ns=t0, **kw)
   return d
 

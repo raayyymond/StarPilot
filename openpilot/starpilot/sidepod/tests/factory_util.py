@@ -35,6 +35,14 @@ def record_for(serial, source=1, version=1):
   return refresh_crc(b)
 
 
+def lens_changed(b, factor=1.15):
+  """the first camera's fx scaled (a lens block that does not describe this unit); the crc is NOT refreshed here"""
+  b = bytearray(b)
+  fx = struct.unpack_from("<f", b, 68)[0]
+  struct.pack_into("<f", b, 68, fx * factor)
+  return bytes(b)
+
+
 def flip(b, off, mask=0x10, fix_crc=False):
   """one corrupted byte (the crc is left alone unless fix_crc)"""
   b = bytearray(b)

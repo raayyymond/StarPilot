@@ -1,7 +1,8 @@
 """podcalibd and the pod's factory record (POD_FACTORY_CAL.md 3.7; calibration design 4.6): what `PodLinkState.Pod` says about the record becomes
-`factorySource` / `factoryCrc` and the reason `noFactoryRecord`.  A record that verified is used (the jig id is the source, the range loses the design-lens
-floor); every other case is `noFactoryRecord`, range 0 and `factorySource` "" (no fallback to the design lens: it exists only as an explicit stub record,
+`factorySource` / `factoryCrc` and the reason `noFactoryRecord`.  A record that verified is reported (the jig id is the source) but, until the library
+reads its lens, it earns NO range over the stub (interim, review of link-factory); every other case is `noFactoryRecord`, range 0 and `factorySource` "" (no fallback to the design lens: it exists only as an explicit stub record,
 source 2, which reads "design" and keeps its floor).  The standard simulated drive gives the trusted range with a record and with the stub."""
+import dataclasses
 from types import SimpleNamespace as NS
 
 import pytest
@@ -83,6 +84,57 @@ def test_a_record_that_arrives_later_is_taken_and_one_that_goes_bad_is_dropped()
   assert d.stats.get("storeVoidFactory", 0) == 0                          # nothing was stored yet: nothing to void
 
 
+def test_the_bytes_ride_only_some_messages_and_the_record_is_held_between_them():
+  """podlinkd sends the 288 bytes when new and every 10 s; the messages between say open + crc and carry no bytes: the verified record is held, no flapping"""
+  d = u.new_daemon(factory="link")
+  f = u.Feeder(d, real=True)
+  rec = fu.record_for("P0")
+  crc = int.from_bytes(rec[284:288], "little")
+  f.factory = {"P0": ("open", rec, crc)}
+  f.link()
+  assert published(f)["P0"].factorySource == "BOOTH-P1-R1"
+  f.factory = {"P0": ("open", b"", crc)}                                    # the next 2 Hz messages: state and crc only
+  for _ in range(6):
+    f.link()
+    p = published(f, 0.5)["P0"]
+    assert p.factorySource == "BOOTH-P1-R1" and p.factoryCrc == crc and pm.Reason.noFactoryRecord not in p.reasons
+  assert d.stats.get("factoryRecordInvalid", 0) == 0
+
+
+def test_a_daemon_restarted_mid_drive_has_no_record_until_the_bytes_come_and_is_not_counted_as_bad():
+  """podcalibd restarted: its first messages are bytes-less (podlinkd re-sends every 10 s): noFactoryRecord, range 0, no `factoryRecordInvalid`; the re-send fixes it"""
+  d = u.new_daemon(factory="link")
+  f = u.Feeder(d, real=True)
+  rec = fu.record_for("P0")
+  crc = int.from_bytes(rec[284:288], "little")
+  f.factory = {"P0": ("open", b"", crc)}
+  for _ in range(4):
+    f.link()
+    p = published(f, 0.5)["P0"]
+    assert p.factorySource == "" and pm.Reason.noFactoryRecord in p.reasons and [c.trustedRangeM for c in p.cameras] == [0.0, 0.0]
+  assert d.stats.get("factoryRecordInvalid", 0) == 0
+  f.factory = {"P0": ("open", rec, crc)}                                    # the re-send
+  f.link()
+  p = published(f, 0.5)["P0"]
+  assert p.factorySource == "BOOTH-P1-R1" and pm.Reason.noFactoryRecord not in p.reasons
+
+
+def test_a_changed_crc_without_bytes_is_not_the_held_record_and_a_withdrawn_state_clears_it():
+  d = u.new_daemon(factory="link")
+  f = u.Feeder(d, real=True)
+  rec = fu.record_for("P0")
+  crc = int.from_bytes(rec[284:288], "little")
+  f.factory = {"P0": ("open", rec, crc)}
+  f.link()
+  assert published(f)["P0"].factorySource == "BOOTH-P1-R1"
+  f.factory = {"P0": ("open", b"", crc ^ 1)}                                 # another record is announced, its bytes not here yet
+  f.link()
+  assert published(f, 0.5)["P0"].factorySource == ""
+  f.factory = {"P0": ("open", b"", crc)}                                     # the old crc again without bytes: still not held (it was dropped)
+  f.link()
+  assert published(f, 0.5)["P0"].factorySource == ""
+
+
 def test_an_open_state_with_a_bad_record_is_counted():
   d = u.new_daemon(factory="link")
   f = u.Feeder(d, real=True)
@@ -113,26 +165,44 @@ def runs():
   rec = fu.record_for("P0")
   crc = int.from_bytes(rec[284:288], "little")
   stub_direct = u.replay_direct(log, serials)                                                 # the library with the design-lens stub
-  with_direct = u.replay_direct(log, serials, factory_source="BOOTH-P1-R1", factory_crc=crc)    # the library with a record
+  with_direct = u.replay_direct(log, serials, factory_source="design", factory_crc=crc)         # the library as the daemon drives it today: a record = the stub's floor
+  trusting = u.replay_direct(log, serials, factory_source="BOOTH-P1-R1", factory_crc=crc)       # what the library WOULD do for a jig record (the follow-up, not today)
   stub_daemon, _ = u.replay_daemon(log, serials, daemon=u.new_daemon(t0=0))                     # the daemon: stub forced (the test harness way)
   link_daemon, d = u.replay_daemon(log, serials, daemon=u.new_daemon(t0=0, factory="link"), factory={"P0": ("open", rec, crc)})
+  wrong_rec = fu.refresh_crc(fu.lens_changed(rec))
+  wrong_crc = int.from_bytes(wrong_rec[284:288], "little")
+  wrong_daemon, _ = u.replay_daemon(log, serials, daemon=u.new_daemon(t0=0, factory="link"), factory={"P0": ("open", wrong_rec, wrong_crc)})
   none_daemon, _ = u.replay_daemon(log, serials, daemon=u.new_daemon(t0=0, factory="link"))     # a pod that publishes no record (today's real pods)
-  return dict(stub_direct=stub_direct, with_direct=with_direct, stub_daemon=stub_daemon, link_daemon=link_daemon, none_daemon=none_daemon, d=d, crc=crc)
+  return dict(stub_direct=stub_direct, with_direct=with_direct, trusting=trusting, stub_daemon=stub_daemon, link_daemon=link_daemon, wrong_daemon=wrong_daemon,
+              none_daemon=none_daemon, d=d, crc=crc, wrong_crc=wrong_crc)
 
 
-def test_with_a_record_over_the_link_the_range_is_the_librarys_range_with_a_record(runs):
-  compare(runs["with_direct"], runs["link_daemon"])           # the daemon adds nothing: every field of every step equals the library driven directly
+def relabel(steps, label):
+  return [(t, {s: dataclasses.replace(p, factorySource=label) for s, p in out.items()}) for t, out in steps]
+
+
+def test_with_a_record_over_the_link_the_library_is_driven_with_the_stub_floor_and_the_message_says_what_was_received(runs):
+  compare(relabel(runs["with_direct"], "BOOTH-P1-R1"), runs["link_daemon"])    # the daemon adds nothing else: every field of every step equals the library driven directly
   last = runs["link_daemon"][-1][1]["P0"]
   assert last.factorySource == "BOOTH-P1-R1" and last.factoryCrc == runs["crc"]
 
 
-def test_the_record_lifts_the_trusted_range_over_the_stub(runs):
+def test_a_record_buys_no_range_over_the_stub_until_the_library_uses_its_lens(runs):
+  """INTERIM (review of link-factory): the library still computes with the design lens, so the record's trust must not exceed the stub's."""
   r_rec, r_stub = final_range(runs["link_daemon"]), final_range(runs["stub_daemon"])
-  print(f"trusted range after the standard drive: stub {r_stub} m, record {r_rec} m")
+  print(f"trusted range after the standard drive: stub {r_stub} m, record {r_rec} m; a library that trusted the jig id: {final_range(runs['trusting'])} m")
   assert r_stub <= 6.5 + 1e-9                                 # the design-lens stub: capped by its 1.0 deg floor
-  assert r_rec >= 7.5 and r_rec <= 8.0 + 1e-9                 # a record: calibration design 4.6 (8.0 m once the ceiling allows it)
-  assert r_rec > r_stub
+  assert abs(r_rec - r_stub) < 1e-9                           # a record: the same
+  assert final_range(runs["trusting"]) >= 7.5                 # what the follow-up unlocks (calibration design 4.6, 8.0 m); shows the test drive can tell the two apart
   compare(runs["stub_direct"], runs["stub_daemon"])
+
+
+def test_a_valid_crc_record_with_a_wrong_lens_block_gains_no_range(runs):
+  """the unearned-trust case of the review: the crc and the serial are right, the lens numbers are not, and the library does not read them"""
+  assert runs["wrong_crc"] != runs["crc"]
+  last = runs["wrong_daemon"][-1][1]["P0"]
+  assert last.factorySource == "BOOTH-P1-R1" and last.factoryCrc == runs["wrong_crc"]
+  assert final_range(runs["wrong_daemon"]) <= final_range(runs["stub_daemon"]) + 1e-9 <= 6.5 + 1e-9
 
 
 def test_a_pod_with_no_published_record_never_gets_a_range(runs):

@@ -62,6 +62,13 @@ class Publisher {
     int64_t emit(Scratch&, const char* name, bool valid, Build&&, Stamp&&);
     std::unique_ptr<PubMaster> pm_;
     pl::Mutex mu_;
+    // The 288-byte factory record rides in podLinkState only when it is NEW to a reader (it changed, or the pod's session changed) and then once every
+    // kFactoryRepublishNs, for a consumer that started later (podcalibd after its own restart); `factoryState` and `factoryCrc` are in every message.
+    struct FactorySent { bool sent = false; uint32_t crc = 0, session = 0; int64_t ns = 0; };
+    std::vector<FactorySent> factory_sent_;
+    bool factory_record_due(int slot, const PodSnapshot& p, int64_t now);
+ public:
+    static constexpr int64_t kFactoryRepublishNs = 10LL * 1000000000LL;
 };
 
 }  // namespace podlinkd

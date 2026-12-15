@@ -28,6 +28,7 @@ Fail-safe (design 9 and the owner's rule that bad data never calibrates)
     "input stalled", so `waitingFor` cannot name it (listed as a schema gap).
 Single thread: every library call is made from the main loop.
 """
+import dataclasses
 import math
 import os
 import re
@@ -105,26 +106,50 @@ def _floats(seq, n=None):
 def factory_claims_record(p):
   """True when the link state says the pod holds a usable record (`factoryState` open / sealed): used to count the ones that then do not verify"""
   try:
-    return enum_name(p.factoryState) in ("open", "sealed")
+    return enum_name(p.factoryState) in ("open", "sealed") and len(bytes(p.factoryRecord)) > 0     # open with no bytes yet is waiting for the next send, not a bad record
   except Exception:
     return False
 
 
-def factory_from_link(p):
+def factory_from_link(p, held=None):
   """(source or None, crc) of the factory record of one pod, from its `PodLinkState.Pod` (`factoryState`, `factoryRecord`, `factoryCrc`).
+  `held` (the daemon's dict serial -> (crc, label)): podlinkd sends the 288 bytes only when new and every 10 s (`Publisher::kFactoryRepublishNs`), so a message
+  with the state open / sealed and NO bytes means "the record I sent before": it is taken when its crc is the verified one held here, and is no record when
+  nothing is held for that crc (the daemon has just started: the bytes come within 10 s).
   source = the jig id of a real record, "design" for a stub record (source 2 / 3), None = no usable record: `noFactoryRecord`, range 0 (POD_FACTORY_CAL.md 3.7:
   the comma does not fall back to design intrinsics on its own).  podlinkd has checked the record; it is checked again here, against the same serial, because
   this is the one input that decides whether a zone may read free: state open / sealed, 288 bytes, magic, version, crc, serial, and the published crc must
   be the record's.  A podlinkd without the fields (the attributes do not exist, or the capnp defaults read `unknown`) is no record."""
   try:
+    serial = str(p.serial)
     if enum_name(p.factoryState) not in ("open", "sealed"):
+      if held is not None:
+        held.pop(serial, None)
       return None, 0
-    rec = fac.parse(bytes(p.factoryRecord), serial=str(p.serial))
+    raw = bytes(p.factoryRecord)
+    if not raw and held is not None:
+      h = held.get(serial)
+      if h is not None and h[0] == int(p.factoryCrc):
+        return h[1], h[0]
+      held.pop(serial, None)                         # another record is announced: the held one is not the one in force any more
+      return None, 0
+    rec = fac.parse(raw, serial=serial)
     if int(p.factoryCrc) != rec.crc:
       return None, 0
   except Exception:                                  # FactoryError, a missing attribute, a wrong type: all the same, no record
     return None, 0
-  return fac.source_label(rec), rec.crc
+  label = fac.source_label(rec)
+  if held is not None:
+    held[serial] = (rec.crc, label)
+  return label, rec.crc
+
+
+def library_source(source):
+  """what the library is told about the record in force.  INTERIM (review of package link-factory, 2026-12-14): the library still computes with its design
+  lens (`PodCalibrator(lens=...)` is never given the record's intrinsics), so a record, whatever its source, buys NO trust over the design stub: it gets the
+  stub's floor ("design" = the 1.0 deg floor and the 6.5 m cap) until the record's lens reaches the library (follow-up package after the facade branch).
+  None stays None (no record, range 0).  The message still says what was really received (`factorySource` is overwritten from the daemon's own label)."""
+  return None if source is None else "design"
 
 
 # ======================================================================================== message conversion
@@ -245,10 +270,12 @@ class _Pod:
 
 
 class PodCalibDaemon:
-  def __init__(self, params, read_prefs=None, clock_ns=boot_ns, car_table=None, factory_of=factory_from_link, redo_state_path=None, now_ns=None):
+  def __init__(self, params, read_prefs=None, clock_ns=boot_ns, car_table=None, factory_of=None, redo_state_path=None, now_ns=None):
     """params: get(key) -> bytes | str | None and put(key, value) (the real `Params`, or a fake).  read_prefs() -> Preferences.
     redo_state_path: where the last handled redo generation is kept (so a restarted daemon does not repeat it); None = in memory only."""
-    self.params, self.read_prefs, self.clock_ns, self.factory_of = params, read_prefs, clock_ns, factory_of
+    self.params, self.read_prefs, self.clock_ns = params, read_prefs, clock_ns
+    self.factory_held = {}                 # serial -> (crc, label) of the last record that verified (podlinkd re-sends the bytes only when new / every 10 s)
+    self.factory_of = factory_of if factory_of is not None else (lambda lp: factory_from_link(lp, self.factory_held))
     self.car_table = car_table if car_table is not None else car_mod.load()
     self.redo_state_path = redo_state_path
     self.stats = {}
@@ -342,7 +369,7 @@ class PodCalibDaemon:
   def _make_cal(self, serial, slot, factory):
     car = car_mod.priors(self.car_table, self.fingerprint, self.wheelbase) if self.car_key is not None else None
     src, crc = factory
-    cal = PodCalibrator(serial, slot=slot, car=car, preference=self._pref_of(serial), factory_source=src, factory_crc=crc)
+    cal = PodCalibrator(serial, slot=slot, car=car, preference=self._pref_of(serial), factory_source=library_source(src), factory_crc=crc)
     self._load_store()
     rec = self.records.get(serial)
     if rec is not None and not cal.restore(rec):
@@ -676,7 +703,7 @@ class PodCalibDaemon:
         self.count("unknownEnum:appliedSide")
     if factory != self.factory_by_serial.get(p.serial):
       self.factory_by_serial[p.serial] = factory
-      p.cal.set_factory(*factory)
+      p.cal.set_factory(library_source(factory[0]), factory[1])
     p.link_synced = sync in VALID_SYNC and int(lp.sync.boundNs) <= SYNC_BOUND_NS
 
   def _pod_of_slot(self, slot):
@@ -796,6 +823,7 @@ class PodCalibDaemon:
         out = safe_pod(p.serial, p.slot, p.connected, p.physical, p.out.sinceNs if p.out is not None else 0)
       else:
         p.physical = tuple(c.physical for c in sorted(out.cameras, key=lambda c: c.role))
+        out = dataclasses.replace(out, factorySource=self.factory_by_serial.get(p.serial, (None, 0))[0] or "")   # what was received, not the library's interim label
       p.out = out
       pods.append(out)
     self._persist_after_step(now_ns)
