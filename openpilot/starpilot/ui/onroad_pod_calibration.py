@@ -2,13 +2,12 @@
 
 Per side: the status icon (always while the feature is enabled), the calibration percentage beside it (only while that pod
 calibrates) and, on the large view only, one debug line above the box for a yellow or red icon. Everything shown comes from
-`starpilot.sidepod.calibration_display`; this module draws and keeps no state of its own. The comma four draws no word.
+the pod display code, reached only through `ui/pod_gateway.py`; this module draws and keeps no state of its own. The comma four draws no word.
 """
 from dataclasses import replace
 import time
 
-from openpilot.starpilot.sidepod import calibration_display as display
-from openpilot.starpilot.ui import pod_icon
+from openpilot.starpilot.ui import pod_gateway, pod_icon
 from openpilot.starpilot.ui.onroad_customization import placement
 from openpilot.starpilot.ui.presentation import FontRole
 from openpilot.starpilot.ui.raylib import rl
@@ -31,8 +30,8 @@ def update_pod_sides(session, snapshot, *, onroad, now_ns=None):
     return snapshot
   source = getattr(session, "pod_source", None)
   if source is None:
-    source = session.pod_source = display.LiveSource(ui.params)
-  sides = source.sides(ui.sm, time.monotonic_ns() if now_ns is None else now_ns)
+    source = session.pod_source = pod_gateway.live_source(ui.params)
+  sides = pod_gateway.sides(source, ui.sm, time.monotonic_ns() if now_ns is None else now_ns)
   if sides == snapshot.onroad.pod_sides:
     return snapshot
   return replace(snapshot, onroad=replace(snapshot.onroad, pod_sides=sides))
@@ -65,7 +64,9 @@ def render_pod_calibration(fonts, state, profile) -> None:
   number_size = pod_icon.NUMBER_SIZES[profile]
   gap = ICON_GAP * size / 64
   screen = "large" if profile == "large" else "compact"
-  shown = {s.side: s for s in (display.present(status, screen) for status in sides)}
+  shown = {status.side: one for status in sides if (one := pod_gateway.present(status, screen)) is not None}
+  if set(shown) != {"left", "right"}:
+    return
   pair_x = left + (width - pod_icon.pair_width(size)) / 2
   icon_y = top if profile == "large" else top + (height - size) / 2
   pod_icon.draw_pair(rl, pair_x, icon_y, size, *((shown[side].colour, shown[side].mark) for side in ("left", "right")), pod_icon.ROAD_PALETTE)
@@ -81,7 +82,7 @@ def render_pod_calibration(fonts, state, profile) -> None:
     line = shown[side].line
     if line is None:
       continue
-    line = tr(line) if line == display.MOVED_TEXT else line
+    line = tr(line) if line == pod_gateway.texts().get("moved_text") else line
     line_size = _fit(fonts, line, FontRole.BOLD, pod_icon.LINE_SIZE["large"], width)
     measured = fonts.measure(line, FontRole.BOLD, line_size)
     _text(fonts, line, FontRole.BOLD, line_size, pair_x + pod_icon.pair_width(size) / 2 - measured.width / 2, y)

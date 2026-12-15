@@ -880,15 +880,16 @@ class BirdsEyeHud:
   def _draw_pods(self, sm, width, height, now_ns) -> None:
     """The two pods as one pair of icons at the top centre, each pod's percentage beside it while it calibrates (the left
     pod's to the left, the right pod's to the right) and under it the debug lines of yellow or red icons, one row each.
-    Every value comes from calibration_display.present."""
-    from openpilot.starpilot.sidepod import calibration_display
-    from openpilot.starpilot.ui import pod_icon
+    Every value comes from the pod display code through ui/pod_gateway.py."""
+    from openpilot.starpilot.ui import pod_gateway, pod_icon
     from openpilot.system.ui.lib.multilang import tr_display as tr
     sides = self._pods(sm, now_ns)
     if not sides:
       return
     rl, g = self.rl, pod_geometry(width, height)
-    shown = {s.side: s for s in (calibration_display.present(status, 'starport') for status in sides)}
+    shown = {status.side: one for status in sides if (one := pod_gateway.present(status, 'starport')) is not None}
+    if set(shown) != {'left', 'right'}:
+      return
     pair = pod_icon.pair_width(g.icon)
     x = g.centre - pair / 2
     pod_icon.draw_pair(rl, x, g.top, g.icon, *((shown[side].colour, shown[side].mark) for side in ('left', 'right')), POD_PALETTE)
@@ -904,7 +905,7 @@ class BirdsEyeHud:
       line = shown[side].line
       if line is None:
         continue
-      line = tr(line) if line == calibration_display.MOVED_TEXT else line
+      line = tr(line) if line == pod_gateway.texts().get('moved_text') else line
       size, w, h = self._fitted(line, g.line, g.room)
       self.text.draw(line, size, round(g.centre - w / 2), round(y), rl.Color(*ACTUAL, 255))
       y += h + g.gap

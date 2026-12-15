@@ -55,7 +55,7 @@ def test_calibrated_shows_the_range_in_the_detail_not_as_more_rows():
 
 def test_moved_uses_the_moved_sentence_and_reduced_range_its_hint():
   moved = owner.rows_from_document(doc_of("moved", 8.0))
-  assert any(owner.MOVED_SENTENCE in r.reason for r in moved)
+  assert any(D.REASON_TEXTS["mountChanged"] in r.reason for r in moved)
   reduced = owner.rows_from_document(doc_of("degraded", 3.0))
   assert any("range reduced" in r.reason.lower() for r in reduced)
 

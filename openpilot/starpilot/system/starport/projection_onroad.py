@@ -189,9 +189,9 @@ def birds_eye_dependencies():
   def birds_eye_hud(text, source):
     """The acceleration bar and torque arc over the birds-eye view (imported only when built)."""
     from openpilot.starpilot.system.starport.birds_eye_hud import BirdsEyeHud
-    from openpilot.starpilot.sidepod.calibration_display import LiveSource
-    pods = LiveSource(ui_state.params)
-    return BirdsEyeHud(rl, text, source, pods=lambda sm, now_ns: pods.sides(sm, now_ns))
+    from openpilot.starpilot.ui import pod_gateway
+    pods = pod_gateway.live_source(ui_state.params)
+    return BirdsEyeHud(rl, text, source, pods=lambda sm, now_ns: pod_gateway.sides(pods, sm, now_ns))
 
   def now_playing_widget(fonts):
     """The camera composition's now-playing card, drawn by itself."""
@@ -855,9 +855,10 @@ class ProjectionOnroad:
       return ()
     source = getattr(self, '_pod_source', None)
     if source is None:
-      from openpilot.starpilot.sidepod.calibration_display import LiveSource
-      source = self._pod_source = LiveSource(ui.params)
-    return source.sides(ui.sm, now_ns)
+      from openpilot.starpilot.ui import pod_gateway
+      source = self._pod_source = pod_gateway.live_source(ui.params)
+    from openpilot.starpilot.ui import pod_gateway
+    return pod_gateway.sides(source, ui.sm, now_ns)
 
   def render(self):
     ui = self.native.ui_state

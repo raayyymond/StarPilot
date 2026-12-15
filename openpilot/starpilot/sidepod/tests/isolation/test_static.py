@@ -325,6 +325,15 @@ POD_AWARE_FILES = {
   "starpilot/galaxy/sidepod_http.py": ("the pod inspector", "local Galaxy only"),
   "starpilot/galaxy/server.py": ("sidepod_http", "local Galaxy only"),
   "starpilot/analytics/settings.py": ("Params with a settings row", "skips the SidePod prefix (design Q4)"),
+  # reviewed 2026-12-14 (cfix item 9): the UI side of the pod display.  None of these imports the pod package (test_import_...): the stock UI processes
+  # reach it only through starpilot/ui/pod_gateway.py -> pod_isolation.resolve -> sidepod.stock_api, which answers a default on ANY failure.
+  "starpilot/ui/pod_gateway.py": ("pod_isolation.resolve of stock_api.ui_*", "default on any failure; failures go to the pod log only; draws nothing itself"),
+  "starpilot/ui/sidepod_owner.py": ("pod status document (dict) from the gateway", "rows of the 3X System page on screen; writes nothing"),
+  "starpilot/ui/runtime_app.py": ("builds SidePodOwner lazily", "adds the read-only Side pods rows to the System page"),
+  "starpilot/system/starport/birds_eye_hud.py": ("pod statuses from the gateway (PodGeometry)", "draws the pod icon pair on screen"),
+  "selfdrive/ui/ui_state.py": ("subscribes podLinkState / podCalibration / podTracks", "SubMaster of the UI process: receive-only, a missing service is just not received"),
+  "tools/simhil/pods.py": ("PC simulator: publishes scripted pod messages", "dev tool, never on a device"),
+  "tools/simhil/publisher.py": ("PC simulator: the pod service list", "dev tool, never on a device"),
 }
 FLOW_PATTERN = re.compile(r"sidepod|podlog|pod_isolation|POD_SERVICES|\bpod[A-Z][A-Za-z]+|SidePod|PodBlindspot", re.IGNORECASE)
 FLOW_PATTERN_CASED = re.compile(r"\bpod[A-Z][A-Za-z]+|SidePod|POD_SERVICES|pod_isolation|[Pp]od[Bb]lindspot")
