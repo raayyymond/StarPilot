@@ -32,9 +32,11 @@ def clean(monkeypatch):
   monkeypatch.setattr(widget, "rl", recorder)
   pod_gateway._fns.clear()
   pod_gateway._throttles.clear()
+  pod_gateway._budget.clear()
   yield NS(sent=sent, rl=recorder)
   pod_gateway._fns.clear()
   pod_gateway._throttles.clear()
+  pod_gateway._budget.clear()
 
 
 def raising(*a, **k):
@@ -136,3 +138,59 @@ def test_reports_are_at_most_one_per_second_per_function_and_counted(monkeypatch
   assert len(clean.sent) == 1, len(clean.sent)
   faults, suppressed = pod_gateway.fault_counts()["ui_present"]
   assert faults >= 200 and suppressed == faults - 1
+
+
+# ---- time budget: pod code must not slow the stock frame
+def test_a_slow_pod_function_costs_the_frame_a_bounded_time(monkeypatch, clean):
+  import time
+  monkeypatch.setattr(pod_gateway, "BUDGET_S", 0.005)
+  monkeypatch.setattr(api, "ui_present", lambda *a, **k: time.sleep(0.05))          # 10 x the budget on every call
+  frames = []
+  for _ in range(60):
+    t0 = time.perf_counter()
+    render_onroad(clean.rl)                                                         # 2 profiles x 2 sides = 4 calls per render
+    frames.append(time.perf_counter() - t0)
+  slow_calls, skipped = pod_gateway.budget_counts()["ui_present"]
+  assert slow_calls == pod_gateway.STRIKES and skipped >= 60 * 4 - pod_gateway.STRIKES      # three slow calls, every later one skipped
+  assert sum(frames) < (pod_gateway.STRIKES + 1) * 0.05 + 1.0, sum(frames)           # unbudgeted: 60 x 4 x 50 ms = 12 s
+  assert sorted(frames)[-4] < 0.05, "no more than the first frames feel the stall"
+  assert len(clean.sent) <= 2
+
+
+def test_the_back_off_ends_with_one_probe(monkeypatch, clean):
+  now = [100.0]
+  monkeypatch.setattr(pod_gateway, "_clock", lambda: now[0])
+  calls = []
+
+  def slow_then_fast(*a, **k):
+    calls.append(now[0])
+    now[0] += 0.05 if len(calls) <= 5 else 0.0001                                   # the fake clock moves by the call's own duration
+    return None
+  monkeypatch.setattr(api, "ui_present", slow_then_fast)
+  st = state_for("calibrating_done", 3.0, "large").pod_sides[0]
+  for _ in range(10):
+    pod_gateway.present(st, "large")
+  assert len(calls) == pod_gateway.STRIKES, "after the strikes the function is not called during the back-off"
+  now[0] += pod_gateway.BACKOFF_S + 1
+  pod_gateway.present(st, "large")                                                   # the probe: slow again (4th slow call) -> straight back into the back-off
+  assert len(calls) == pod_gateway.STRIKES + 1
+  pod_gateway.present(st, "large")
+  assert len(calls) == pod_gateway.STRIKES + 1
+  now[0] += pod_gateway.BACKOFF_S + 1
+  pod_gateway.present(st, "large")                                                   # 5th: slow; then the probe after the next back-off is fast
+  now[0] += pod_gateway.BACKOFF_S + 1
+  pod_gateway.present(st, "large")
+  pod_gateway.present(st, "large")
+  assert len(calls) == pod_gateway.STRIKES + 4, "a fast probe ends the back-off for good"
+
+
+def test_normal_calls_stay_far_under_the_budget(clean):
+  import time
+  st = state_for("calibrating_done", 3.0, "large").pod_sides[0]
+  t0 = time.perf_counter()
+  for _ in range(2000):
+    pod_gateway.present(st, "large")
+    pod_gateway.texts()
+  per_call = (time.perf_counter() - t0) / 4000
+  assert per_call < pod_gateway.BUDGET_S / 20, per_call
+  assert pod_gateway.budget_counts()["ui_present"] == (0, 0)

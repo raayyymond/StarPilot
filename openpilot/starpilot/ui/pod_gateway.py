@@ -7,13 +7,28 @@ the stock render loops read fields of these values with no guard of their own. R
 (`pod_isolation.Throttle`; `fault_counts()` has the totals). Callers that use a value further (the three drawing surfaces) wrap that use in
 `fault` as well: a pod fault never raises into the stock UI's render loop and never changes what stock draws.
 Objects the pod code returns (a live source) are passed through opaquely.
+
+TIME BUDGET. The pod code must not slow a stock frame. A call cannot be interrupted, so the cost is bounded by what is learned from it: a call that takes
+longer than BUDGET_S counts as a strike; STRIKES in a row and the function is not called again for BACKOFF_S (it answers its default meanwhile, so the pod
+part simply draws nothing), then ONE probe call: fast resets the count, slow goes straight back into the back-off. So a pod function that stalls costs
+the stock frame at most STRIKES x its stall per BACKOFF_S, not its stall per frame. Measured normal cost (PC, 2026-12-15): about 2 us per gateway call
+(`present`, `texts`), so 5 ms is 2000 x normal on the PC and still about 200 x on the comma. A stalled call is reported once per back-off (throttled) and
+counted: `budget_counts()` = {function: (over-budget calls, calls skipped)}.
 """
+import time
+
 from openpilot.common import pod_isolation
+
+BUDGET_S = 0.005
+STRIKES = 3
+BACKOFF_S = 10.0
+_clock = time.monotonic
 
 COLOURS = ("gray", "green", "yellow", "red")
 SIDES = ("left", "right")
 _fns: dict = {}
 _throttles: dict = {}
+_budget: dict = {}      # name -> [consecutive strikes, back-off until, over-budget calls, skipped calls]
 
 
 def _throttle(name):
@@ -24,8 +39,32 @@ def _throttle(name):
 
 def _fn(name, default):
   if name not in _fns:
-    _fns[name] = pod_isolation.resolve(name, default, throttle=_throttle(name))
+    run = pod_isolation.resolve(name, default, throttle=_throttle(name))
+    state = _budget.setdefault(name, [0, 0.0, 0, 0])
+
+    def budgeted(*args, **kwargs):
+      t0 = _clock()
+      if t0 < state[1]:
+        state[3] += 1
+        return default
+      out = run(*args, **kwargs)
+      if _clock() - t0 > BUDGET_S:
+        state[0] += 1
+        state[2] += 1
+        if state[0] >= STRIKES:
+          state[1] = _clock() + BACKOFF_S
+          state[0] = STRIKES - 1                    # after the back-off one slow probe is enough to go back
+          _throttle(name + ".budget").report(f"stock_api.{name} over its {BUDGET_S * 1000:g} ms budget {STRIKES} times in a row: not called for {BACKOFF_S:g} s")
+      else:
+        state[0] = 0
+      return out
+    _fns[name] = budgeted
   return _fns[name]
+
+
+def budget_counts() -> dict:
+  """{function: (over-budget calls, calls skipped during a back-off)}"""
+  return {k: (v[2], v[3]) for k, v in _budget.items()}
 
 
 def fault_counts() -> dict:

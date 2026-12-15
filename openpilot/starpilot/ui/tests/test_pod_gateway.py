@@ -21,8 +21,10 @@ def broken(request, monkeypatch):
     for name in ("ui_live_source", "ui_sides", "ui_present", "ui_texts", "ui_saved_pods", "ui_settings_input"):
       monkeypatch.setattr(api, name, boom)
   pod_gateway._fns.clear()
+  pod_gateway._budget.clear()
   yield
   pod_gateway._fns.clear()
+  pod_gateway._budget.clear()
 
 
 def test_every_gateway_call_answers_its_default(broken):
