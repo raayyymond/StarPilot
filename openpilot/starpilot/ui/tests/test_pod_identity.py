@@ -44,13 +44,36 @@ def _render(tree, script, out, pod=None):
     assert done.returncode == 0 and "done" in done.stdout, (kind, done.stdout[-500:], done.stderr[-1500:])
 
 
-def _base_tree(scratch):
-  """the built runtime copied, its tracked sources put back to BASE_REV (ignored build products stay: the base UI needs no pod native code)"""
+def _git_state(root):
+  """what the read-only guard compares: HEAD commit, the branch (or detached), and the status of the tree"""
+  def run(*args):
+    done = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+    return done.returncode, done.stdout, done.stderr
+  return {"head": run("rev-parse", "HEAD"), "branch": run("symbolic-ref", "-q", "HEAD"), "status": run("status", "--porcelain")}
+
+
+def _base_tree(scratch, root=ROOT, base_rev=BASE_REV):
+  """the built runtime copied, its tracked sources put back to base_rev (ignored build products stay: the base UI needs no pod native code).
+
+  Git NEVER runs inside the copy: the copy has no `.git` at all, and the only git commands that touch `root` are read-only (`diff --name-only`, `archive`).
+  (An earlier form copied the `.git` FILE of a linked worktree and ran `git checkout -f --detach` in the copy; the copy shares the real git folder, so that
+  moved the HEAD and the index of the worktree the tests run in.) The git state of `root` is compared before and after."""
+  before = _git_state(root)
   tree = scratch / "base"
-  subprocess.run(["cp", "-a", "--reflink=auto", str(ROOT), str(tree)], check=True)
-  subprocess.run(["git", "checkout", "-q", "-f", "--detach", BASE_REV], cwd=tree, check=True)
+  tree.mkdir(parents=True)
+  subprocess.run(["rsync", "-a", "--exclude=.git", f"{root}/", f"{tree}/"], check=True)
+  # files the branch added after base_rev do not exist in the base: remove them (--no-renames: a rename is a delete plus an add)
+  added = subprocess.run(["git", "-C", str(root), "diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", base_rev, "HEAD"], check=True, capture_output=True).stdout
+  for name in filter(None, added.decode().split("\0")):
+    (tree / name).unlink(missing_ok=True)
+  # every file of base_rev written over the copy (tracked sources put back; files the branch deleted come back)
+  with subprocess.Popen(["git", "-C", str(root), "archive", base_rev], stdout=subprocess.PIPE) as archive:
+    subprocess.run(["tar", "-x", "-C", str(tree)], stdin=archive.stdout, check=True)
+    archive.stdout.close()
+  assert archive.returncode == 0, "git archive failed"
   # compiled products (.so) are not sources: the runtime's own build replaces whatever binary the base commit tracked (an old prebuilt one does not load)
-  subprocess.run(["rsync", "-a", "--exclude=.git", "--include=*/", "--include=*.so", "--include=*.so.*", "--exclude=*", f"{ROOT}/", f"{tree}/"], check=True)
+  subprocess.run(["rsync", "-a", "--exclude=.git", "--include=*/", "--include=*.so", "--include=*.so.*", "--exclude=*", f"{root}/", f"{tree}/"], check=True)
+  assert _git_state(root) == before, "building the base tree changed the git state of the tree the tests run in"
   return tree
 
 
