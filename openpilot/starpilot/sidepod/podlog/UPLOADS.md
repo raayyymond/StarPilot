@@ -32,6 +32,7 @@ Stock files contain only `pod_isolation` calls marked `SIDEPOD` (at most about f
 sinks with a pod stack in simulation, a forbidden-token scan over everything uploadable, a with / without pod differential, stock canaries).
 The world test must be started through `tests/isolation/run_world.sh` (own PID namespace, bare file name: proclogd reports every process of the machine, and the test runner's own command line names the pod package). `mutations.py` is the gate: it breaks one cut at a time and requires a named test to fail; it writes `sink_hashes.json` (T-SINKHASH). Run it after
 every merge of upstream into the stock sink files: `python -m openpilot.starpilot.sidepod.tests.isolation.mutations`.
+The world refuses to start on a work tree with an uncommitted tracked file (`world.assert_clean_tree`): the stock manager's start runs `git update-index --refresh`, which prints the PATH of every edited tracked file into the terminal, launch log and boot log. On a user's device the tree is clean and nothing is printed; on a developer's dirty tree the paths of any edited file, stock or ours, would be printed, which is not pod data and is accepted. Commit or stash first.
 
 ## Rules fixed by the second review (2026-12-13)
 

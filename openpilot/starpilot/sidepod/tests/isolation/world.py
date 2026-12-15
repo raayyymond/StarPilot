@@ -24,6 +24,34 @@ from openpilot.starpilot.sidepod.tests.isolation import hostbin
 from openpilot.starpilot.sidepod.tests.isolation.stockroot import make_stock_root
 from openpilot.starpilot.sidepod.tests.isolation.tokens import SERIALS, STOCK_CANARY, USB_PRODUCT, USB_VENDOR, VALUE_MARK
 
+class DirtyTree(AssertionError):
+    pass
+
+
+def dirty_tracked_files(repo=BASEDIR) -> list[str]:
+    """tracked files of `repo` whose content differs from the index or HEAD (`git status --porcelain`, untracked files left out)"""
+    r = subprocess.run(["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise DirtyTree(f"git status failed in {repo}: {r.stderr.strip()}")
+    return [ln[3:] for ln in r.stdout.splitlines() if ln.strip()]
+
+
+def assert_clean_tree(repo=BASEDIR) -> None:
+    """The world runs the stock manager in the REAL work tree (cwd = BASEDIR), and the manager's start (`get_build_metadata` -> `common/version.py is_dirty`)
+    runs `git update-index --refresh`, which prints `<path>: needs update` for every tracked file that was edited and not committed; that text goes to the
+    manager's terminal, the launch log and the boot log, which is an UPLOADED channel.  So with an uncommitted edit of a file whose path carries a pod word
+    ("sidepod", "podlinkd", ...) every world fails the boot-log scan for a reason that is the work tree's, not the code's: refused here, with the paths.
+    (On a device the tree is clean and nothing is printed; on a developer's dirty tree the paths of the edited files, stock or ours, are printed: a path is
+    not pod data, accepted.)  `SIDEPOD_WORLD_DIRTY_OK=1` is set by the mutation gate, which edits tracked files on purpose, one at a time."""
+    if os.environ.get("SIDEPOD_WORLD_DIRTY_OK") == "1":
+        return
+    dirty = dirty_tracked_files(repo)
+    if dirty:
+        shown = "\n  ".join(dirty[:12]) + (f"\n  ... and {len(dirty) - 12} more" if len(dirty) > 12 else "")
+        raise DirtyTree(f"the work tree has {len(dirty)} uncommitted tracked file(s); the manager of the world would print their paths into the boot log:\n  {shown}\n"
+                        "commit or stash them (or run the world from a clean checkout) and run again")
+
+
 HELPERS = Path(__file__).parent / "helpers"
 SEG_S = 2
 POD_KEYS = ("SidePodPreferences", "SidePodCalibration", "SidePodCalibrationReset", "SidePodMountOverride", "SidePodImuOnlyZones")
@@ -78,6 +106,7 @@ class World:
 
   # ------------------------------------------------------------------------------------------------------------ environment
   def __enter__(self):
+    assert_clean_tree()
     self.prefix = OpenpilotPrefix()
     self.prefix.__enter__()
     self.saved_env = dict(os.environ)
