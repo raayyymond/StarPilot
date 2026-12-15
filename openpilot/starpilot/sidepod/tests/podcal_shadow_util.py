@@ -1,6 +1,7 @@
 """Helpers of the shadow-estimator tests (HF2): the simulator's records as the daemon would see them (detection pixels of the footprint centres, ego
 samples), real capnp `podDetections` messages, and a driver."""
 import math
+import time
 from types import SimpleNamespace as NS
 
 import numpy as np
@@ -10,6 +11,7 @@ from openpilot.starpilot.sidepod.podcal.lens import Lens
 from openpilot.starpilot.sidepod.tests import podcal_height_sim as S
 
 LENS = Lens()
+QUEUE_HIGH = 1000
 
 
 def pod_args(cfg, rpy=None):
@@ -53,6 +55,9 @@ def feed(shadow, rec, cfg, serial="P0", fill=True, pump_every=200, args=None, un
       ei += 1
     shadow.offer_det(serial, cam, t, uv)
     n += 1
+    if shadow.thread is not None:                    # a running worker thread: pace the offers so that the bounded queue never overflows (the drive is replayed far faster than real time)
+      while len(shadow.q) > QUEUE_HIGH and not shadow.dead:
+        time.sleep(0.002)
     if pump_every and n % pump_every == 0:
       shadow.pump()
   if pump_every:

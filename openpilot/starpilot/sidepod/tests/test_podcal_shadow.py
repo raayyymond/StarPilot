@@ -331,10 +331,12 @@ def _daemon(shadow=None, real=False, **kw):
   return d, f
 
 
-def _drive_daemon(d, f, real, rec, cfg, seconds):
-  """the daemon's inputs for `seconds` of the simulated drive: car 20 Hz with yaw, detection frames, the library's 4 Hz step; -> the published bytes"""
+def _drive_daemon(d, f, real, rec, cfg, seconds, pump_every=100):
+  """the daemon's inputs for `seconds` of the simulated drive: car 20 Hz with yaw, detection frames, the library's 4 Hz step; -> the published bytes.
+  A shadow in the daemon is pumped (worker body, in this thread) every `pump_every` frames, as its worker thread would keep up: without it the 2048-item
+  queue overflows after ~65 s and the shadow sees only the start of the drive"""
   frames, (et, ev, ew) = U.frames_from_rec(rec, cfg)
-  pub, ei = [], 0
+  pub, ei, nf = [], 0, 0
   t_ns0 = f.t
   for t, cam, uv in frames:
     if t > seconds:
@@ -344,6 +346,9 @@ def _drive_daemon(d, f, real, rec, cfg, seconds):
       d.ingest(d.on_car_state, U.car_msg_yaw(t_ns0 + int(et[ei] * 1e9), float(ev[ei]), float(ew[ei]), real), now)
       ei += 1
     d.ingest(d.on_detections, U.det_msg(0, cam, now, uv, real), now)
+    nf += 1
+    if d.shadow is not None and pump_every and nf % pump_every == 0:
+      d.shadow.pump()
     if cam == 1 and int(round(t / S.DT)) % 3 == 0:
       m = d.build(now)
       m.logMonoTime = 0
@@ -362,10 +367,18 @@ def test_the_published_calibration_is_byte_identical_with_the_estimator_on_and_o
     if on:
       sh.pump()
       assert sh.counters["frames"] > 1000 and sh.counters["tracks"] > 50 and not sh.dead
+      assert sh.input_dropped == 0, "the shadow must have seen the whole drive, not only the start"
+      assert sh.counters["frames"] == sum(1 for fr in U.frames_from_rec(rec, cfg)[0] if fr[0] <= 420.0)
       assert d.stats.get("shadowError", 0) == 0
     runs.append(pub)
   assert len(runs[0]) == len(runs[1]) > 100
   assert runs[0] == runs[1]
+  assert all(isinstance(b, bytes) and len(b) > 100 for b in runs[0])
+  # control: the comparison is sensitive: the same daemon on a different drive publishes different bytes (so equality above is not trivially constant)
+  cfg2, rec2 = _scene(4)
+  d2, f2 = _daemon(None, real=real)
+  other = _drive_daemon(d2, f2, real, rec2, cfg2, 420.0)
+  assert other != runs[0]
 
 
 def test_a_shadow_that_raises_in_the_daemon_changes_nothing_published():
