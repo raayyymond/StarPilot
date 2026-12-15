@@ -363,6 +363,13 @@ def rect_o(cx, P, cls=0, L=4.6, W=1.9, cy=2.7):
 BROKEN = {
   "negative_x": np.diag([-1.0, 0.04, 1e-4]), "negative_y": np.diag([0.04, -1.0, 1e-4]), "both_negative": np.diag([-1.0, -1.0, 1e-4]),
   "nan": np.diag([np.nan, 0.04, 1e-4]), "inf": np.diag([np.inf, 0.04, 1e-4]), "huge": np.diag([1e18, 1e18, 1e-4]),
+  # the sampling cannot be done for these (no Cholesky factor, or not a covariance at all): never a "free" from them
+  "offdiag_indefinite": np.array([[0.01, 1.0, 0.0], [1.0, 0.01, 0.0], [0.0, 0.0, 1e-3]]),
+  "asymmetric_01": np.array([[0.01, 1.0, 0.0], [0.0, 0.01, 0.0], [0.0, 0.0, 1e-3]]),
+  "asymmetric_10": np.array([[0.01, 0.0, 0.0], [1.0, 0.01, 0.0], [0.0, 0.0, 1e-3]]),
+  "heading_variance_negative": np.diag([0.09, 0.09, -1.0]),
+  "off_diagonal_nan_only": np.array([[0.09, np.nan, 0.0], [np.nan, 0.09, 0.0], [0.0, 0.0, 1e-3]]),
+  "huge_1e6": np.diag([1e6, 0.09, 1e-3]),
 }
 
 
@@ -380,6 +387,22 @@ def test_both_cores_agree_on_broken_covariances(name):
   for behind in (2.0, 5.0, 7.9, 8.5, 12.0, 30.0):
     o = rect_o(ZB[0] - behind, BROKEN[name])
     assert py_p(o) == native_p(o), (name, behind)
+
+
+# a singular covariance or a heading variance of 0 is valid after the floor: the result must equal the sampling without any reject
+VALID_AFTER_FLOOR = {
+  "singular": np.array([[0.04, 0.04, 0.0], [0.04, 0.04, 0.0], [0.0, 0.0, 1e-4]]),
+  "heading_variance_zero": np.diag([0.04, 0.04, 0.0]),
+}
+
+
+@pytest.mark.parametrize("core", FC.CORES)
+@pytest.mark.parametrize("name", sorted(VALID_AFTER_FLOOR))
+@pytest.mark.parametrize("behind", [-0.2, 0.0, 0.3, 2.0, 5.0, 30.0])
+def test_a_singular_covariance_or_zero_heading_variance_is_sampled_as_before(core, name, behind):
+  f = py_p if core == "python" else native_p
+  o = rect_o(ZB[0] - behind, VALID_AFTER_FLOOR[name])
+  assert f(o) == pytest.approx(reference_p(o), abs=1e-12)
 
 
 def reference_p(o, zone=ZB):

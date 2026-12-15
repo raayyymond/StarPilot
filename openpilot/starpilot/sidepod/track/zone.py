@@ -138,23 +138,21 @@ def _p_overlap_state(o, zone, scale, Z):
   dx = max(x0 - s[0], 0.0, s[0] - x1)
   dy = max(y0 - s[1], 0.0, s[1] - y1)
   reach = 0.5 * math.hypot(s[3], s[4])
-  if np.isfinite(P).all() and min(P[0, 0], P[1, 1]) >= 0.0 and max(P[0, 0], P[1, 1]) <= POS_VAR_MAX * scale * scale:
-    reach += Z_MAX_NORM * math.sqrt(max(P[0, 0] + 0.1 ** 2, 0.0) + max(P[1, 1] + 0.1 ** 2, 0.0)) + 1e-9
-  else:
-    reach = max(reach, 8.0)
+  # The covariance must be representable BEFORE it may bound anything: finite, symmetric, position variance within POS_VAR_MAX and a Cholesky
+  # factor of the floored matrix.  A track whose uncertainty cannot be represented is no evidence that the zone is empty: it is never quick-rejected
+  # nearer than max(8 m, half diagonal) and counts as overlapping (probability 1) within that reach (the daemon also refuses to publish such a track).
+  Lc = None
+  if np.isfinite(P).all() and max(P[0, 0], P[1, 1]) <= POS_VAR_MAX * scale * scale and \
+      all(abs(P[i, j] - P[j, i]) <= 1e-6 * (1.0 + abs(P[i, j]) + abs(P[j, i])) for i in range(3) for j in range(i + 1, 3)):
+    try:
+      Lc = np.linalg.cholesky(P + np.diag([0.1 ** 2, 0.1 ** 2, math.radians(1.0) ** 2]))
+    except np.linalg.LinAlgError:
+      Lc = None
+  if Lc is None:
+    return 0.0 if math.hypot(dx, dy) > max(reach, 8.0) else 1.0
+  reach += Z_MAX_NORM * math.sqrt(P[0, 0] + 0.1 ** 2 + P[1, 1] + 0.1 ** 2) + 1e-9
   if math.hypot(dx, dy) > reach:
     return 0.0
-  # An INVALID covariance (not finite, indefinite beyond the floor below, or a position variance above POS_VAR_MAX: the
-  # track does not know where it is) is no evidence that the zone is empty: a track whose centre is within the 8 m reach
-  # counts as overlapping with probability 1 (zone state occupied, as for a confident car; the daemon also refuses to
-  # publish such a track).  Valid covariances are unchanged.
-  if not (np.isfinite(P).all() and max(P[0, 0], P[1, 1]) <= POS_VAR_MAX * scale * scale):
-    return 1.0
-  P = P + np.diag([0.1 ** 2, 0.1 ** 2, math.radians(1.0) ** 2])
-  try:
-    Lc = np.linalg.cholesky(P)
-  except np.linalg.LinAlgError:
-    return 1.0
   hit = 0
   for z in Z:
     d = Lc @ z
