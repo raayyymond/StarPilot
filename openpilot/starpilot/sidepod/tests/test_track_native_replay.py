@@ -6,6 +6,7 @@
   test_config_defaults_equal      pt_config_default == the Python TrackerConfig defaults, field by field
   test_sigma_literals             the pinned fit_sigma literals equal the least-squares values the reference computes at import
 """
+import math
 import os
 from pathlib import Path
 
@@ -165,11 +166,30 @@ def test_config_defaults_equal():
 
 
 def test_sigma_literals():
-  """the native build pins the results of the import-time least-squares fits of measurement.py (numpy lstsq); they must equal them."""
+  """the native build pins the results of the import-time least-squares fits of measurement.py (numpy lstsq on NOISE_TABLE) as literals in
+  track/native/src/measure.cpp; read them from there and require that they describe the same noise model.
+
+  What must agree is what the product uses: sigma_range(r)^2 = a0 + a2 r^2 + a4 r^4 and B_SIGMA.  They agree to 1e-12 relative on every platform.  The
+  coefficients themselves do not: the rect_img table has 2 points for 3 unknowns, so lstsq returns the minimum-norm solution through an SVD, and the
+  tiny a0 (1.2e-5, 1e-11 of the sigma^2 at 10 m) is the ill-conditioned component: the PC (x86_64 OpenBLAS) and the comma (aarch64) differ in it by
+  3.7e-11 relative (measured on the device, 2026-12-14).  That moves sigma_range by 1e-16 relative.  So the coefficients are compared at 1e-6 (any
+  change of NOISE_TABLE or of the fit moves them by orders more), and the model they define at 1e-12."""
+  import re
+
   from openpilot.starpilot.sidepod.track import measurement as MM
-  assert np.allclose(MM.SIGMA_COEF['plane'], [0.36311371105027473, 0.005740846110568067, 1.4918486925599717e-05], rtol=1e-12, atol=0)
-  assert np.allclose(MM.SIGMA_COEF['rect_img'], [1.212274346995006e-05, 0.007977383215981711, 1.0517864789467305e-06], rtol=1e-12, atol=0)
-  assert np.isclose(MM.B_SIGMA, 0.007531769150378477, rtol=1e-12)
+  src = (Path(__file__).parent.parent / 'track/native/src/measure.cpp').read_text()
+
+  def pinned(name):
+    m = re.search(rf'static const double {name}\[3\] = \{{([^}}]*)\}};', src)
+    assert m, f'{name} not found in measure.cpp'
+    return [float(x) for x in m.group(1).split(',')]
+  r = np.linspace(0.0, 70.0, 281)
+  for key, name in (('plane', 'SIGMA_PLANE'), ('rect_img', 'SIGMA_RECT_IMG')):
+    lit, ref = np.array(pinned(name)), np.array(MM.SIGMA_COEF[key])
+    assert np.allclose(lit, ref, rtol=1e-6, atol=0), (key, lit, ref)
+    var = lambda c: c[0] + c[1] * r ** 2 + c[2] * r ** 4   # noqa: E731
+    assert np.allclose(var(lit), var(ref), rtol=1e-12, atol=0), (key, float(np.max(np.abs(var(lit) / var(ref) - 1))))
+  assert np.isclose(math.sqrt(pinned('SIGMA_PLANE')[2]) * MM.H_NOM, MM.B_SIGMA, rtol=1e-12)
 
 
 @needs
