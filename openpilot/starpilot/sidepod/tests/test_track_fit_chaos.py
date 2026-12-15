@@ -40,7 +40,7 @@ def decision(out):
 
 
 @needs_native
-@pytest.mark.xfail(reason='spec gap: a rectangle start from a chaotic fit (see the module text); fails on sidepod 248a9932de', strict=False)
+@pytest.mark.xfail(reason='spec gap: a rectangle start from a chaotic fit (see the module text); fails on sidepod 248a9932de', strict=False, raises=AssertionError)
 @pytest.mark.parametrize('case', sorted(CASES.files))
 def test_a_rectangle_start_is_decided_alike_in_both_cores(case):
   x = CASES[case]
@@ -51,7 +51,7 @@ def test_a_rectangle_start_is_decided_alike_in_both_cores(case):
     np.testing.assert_allclose(s_nat[:3], s_py[:3], atol=1e-3, err_msg=case)
 
 
-@pytest.mark.xfail(reason='spec gap: a rectangle start from a chaotic fit (see the module text); fails on sidepod 248a9932de', strict=False)
+@pytest.mark.xfail(reason='spec gap: a rectangle start from a chaotic fit (see the module text); fails on sidepod 248a9932de', strict=False, raises=AssertionError)
 @pytest.mark.parametrize('case', sorted(CASES.files))
 def test_a_rectangle_start_does_not_hang_on_the_last_bit(case):
   """the Python reference alone: one ulp on any one keypoint pixel coordinate leaves the start decision, and an accepted start's position and
