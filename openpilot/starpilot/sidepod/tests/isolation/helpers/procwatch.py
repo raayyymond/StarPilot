@@ -15,6 +15,8 @@ import os
 import sys
 import time
 
+from supclass import is_supervisor              # the script's own folder is sys.path[0], in the world's copy of the helpers too
+
 out, stop = sys.argv[1], sys.argv[2]
 known: dict[int, dict] = {}                     # pid -> record of a recorded descendant (or supervisor instance)
 sups: dict[int, int] = {}                       # pid -> start of every supervisor instance seen
@@ -39,17 +41,9 @@ def table():
   return rows
 
 
-def is_supervisor(pid: int, start: int, state: str) -> bool:
-  key = (pid, start)
-  if key not in cmd_cache:
-    if state == "Z":
-      return False                              # a zombie has no command line: it is decided by its parent chain like any other row
-    try:
-      with open(f"/proc/{pid}/cmdline", "rb") as f:
-        cmd_cache[key] = b"sidepod.supervisor" in f.read()
-    except OSError:
-      return False
-  return cmd_cache[key]
+def names_supervisor(pid: int) -> bool:
+  with open(f"/proc/{pid}/cmdline", "rb") as f:
+    return b"sidepod.supervisor" in f.read()
 
 
 def dump():
@@ -66,7 +60,7 @@ while True:
   for pid, (comm, ppid, start, state) in rows.items():
     if pid in known and known[pid]["start"] != start:
       del known[pid]                            # the pid was reused by another process
-    if is_supervisor(pid, start, state) and sups.get(pid) != start:
+    if is_supervisor(pid, start, ppid, state, sups, cmd_cache, names_supervisor) and sups.get(pid) != start:
       sups[pid] = start
       known[pid] = {"start": start, "ppid": ppid, "comm": comm, "root": pid}
   grew = True

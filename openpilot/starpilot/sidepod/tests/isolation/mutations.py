@@ -193,7 +193,7 @@ MUTATIONS = [
     [("system/proclogd.py", "procs = [r for r in _procs() if not pod_isolation.pid_is_pod(r['pid'])]", "procs = [r for r in _procs() if not pod_isolation.pid_is_pod(r['pid']) or r['name'] == 'podplant_c2']")],
     [WD + "::test_w_ancestry_no_logged_procLog_row_is_a_recorded_descendant_of_any_supervisor_instance"], world=True, design="review rpl4 item 2"),
   M("X35", "the ancestry sampler follows only the first supervisor instance it sees (no restarts)",
-    [("starpilot/sidepod/tests/isolation/helpers/procwatch.py", "if is_supervisor(pid, start, state) and sups.get(pid) != start:", "if not sups and is_supervisor(pid, start, state) and sups.get(pid) != start:")],
+    [("starpilot/sidepod/tests/isolation/helpers/procwatch.py", "if is_supervisor(pid, start, ppid, state, sups, cmd_cache, names_supervisor) and sups.get(pid) != start:", "if not sups and is_supervisor(pid, start, ppid, state, sups, cmd_cache, names_supervisor) and sups.get(pid) != start:")],
     [WD + "::test_w_ancestry_the_sampler_recorded_every_supervisor_instance_and_the_planted_processes"], world=True, design="review rpl4 item 2"),
   M("X30", "a pod native name equals a stock manager process (loggerd)",
     [("common/pod_isolation.py", "POD_EXE_NAMES = (\"podlinkd\",)", "POD_EXE_NAMES = (\"podlinkd\", \"loggerd\")")],
