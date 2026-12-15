@@ -468,3 +468,80 @@ def test_the_estimator_runs_only_while_the_pod_is_calibrated():
   sh.pump()
   assert sh.counters["skipped_uncalibrated"] == 1 and not sh.pods["P0"].cur
   assert threading.active_count() >= 1
+
+
+# ------------------------------------------------------------------------------------------------ containment is structural
+def test_the_arguments_of_an_offer_are_evaluated_inside_the_guard():
+  """what the daemon reads for the shadow (the pod's lens, rotation, outputs) can raise: it must stay out of the real-time step"""
+  class NoLens:
+    def __init__(self, cal):
+      self._c = cal
+
+    def __getattr__(self, name):
+      if name == "lens":
+        raise AttributeError("no lens")
+      return getattr(self._c, name)
+
+  outs = []
+  for on in (False, True):
+    sh, _out = _shadow() if on else (None, None)
+    d, f = _daemon(sh)
+    f.run(2.0)
+    for p in d.pods.values():
+      p.cal = NoLens(p.cal)
+    pub = []
+    for _ in range(4):
+      f.run(0.5)
+      m = d.build(f.t)
+      m.logMonoTime = 0
+      pub.append(m.to_bytes())
+    outs.append(pub)
+    if on:
+      assert d.stats.get("shadowError", 0) >= 1 and sh.dead.startswith("offer:")
+      assert d.stats.get("fault:handler", 0) == 0
+  assert outs[0] == outs[1]
+
+
+def test_a_bad_yaw_sample_is_skipped_and_the_shadow_lives_on():
+  sh, _out = _shadow()
+  d = DU.new_daemon(shadow=sh)
+  for yaw in (float("nan"), 50.0, "x"):
+    cs = DU.NS(yawRate=yaw)
+    d._shadow_lazy("offer_ego", lambda cs=cs: d._ego_args(cs, 1.0, 5.0))
+  assert not sh.dead and len(sh.q) == 0 and d.stats.get("shadowError", 0) == 0
+  d._shadow_lazy("offer_ego", lambda: d._ego_args(DU.NS(yawRate=0.1), 2.0, 5.0))
+  assert len(sh.q) == 1
+
+
+def test_podDetections_is_subscribed_only_while_the_shadow_is_on():
+  from openpilot.starpilot.sidepod import podcalibd as PD
+  subs = []
+  sh, _out = _shadow()
+  d = DU.new_daemon(shadow=sh)
+  socks = {"carState": object()}
+
+  def subscribe(n):
+    subs.append(n)
+    return object()
+  sh.enabled = False
+  PD.sync_shadow_sub(d, socks, subscribe)
+  assert "podDetections" not in socks and subs == []                  # switch off at start: never subscribed
+  sh.enabled = True
+  PD.sync_shadow_sub(d, socks, subscribe)
+  PD.sync_shadow_sub(d, socks, subscribe)
+  assert "podDetections" in socks and subs == ["podDetections"]
+  sh.enabled = False
+  PD.sync_shadow_sub(d, socks, subscribe)
+  assert "podDetections" not in socks and "carState" in socks         # switched off while running: closed
+  sh.enabled, sh.dead = True, "x"
+  PD.sync_shadow_sub(d, socks, subscribe)
+  assert "podDetections" not in socks                                 # dead shadow: no stream
+  sh.dead = ""
+
+  def broken(n):
+    raise OSError("no socket")
+  PD.sync_shadow_sub(d, socks, broken)
+  assert sh.dead == "subscribe" and d.stats["shadowError"] == 1 and "podDetections" not in socks
+  d0 = DU.new_daemon()
+  PD.sync_shadow_sub(d0, socks, subscribe)                            # no shadow object at all
+  assert "podDetections" not in socks

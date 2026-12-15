@@ -267,12 +267,27 @@ class PodCalibDaemon:
     self.stats[key] = self.stats.get(key, 0) + n
 
   def _shadow(self, name, *args):
-    """the real-time side of the shadow estimator: an enqueue.  Whatever it raises disables the shadow for the session; it never reaches the caller"""
+    """the real-time side of the shadow estimator: an enqueue.  Whatever it raises disables the shadow for the session; it never reaches the caller.
+    Only for arguments that are plain locals; anything computed at the call site goes through `_shadow_lazy`"""
     s = self.shadow
     if s is None or s.dead:
       return
     try:
       getattr(s, name)(*args)
+    except Exception:
+      self.count("shadowError")
+      s.dead = "offer:" + name
+
+  def _shadow_lazy(self, name, make_args):
+    """like `_shadow`, but the arguments come from `make_args()` which runs INSIDE the guard: nothing the caller evaluates for the shadow can raise into
+    the real-time path (pods, outputs and lenses are read here, not at the call site)"""
+    s = self.shadow
+    if s is None or s.dead or not s.enabled:
+      return
+    try:
+      args = make_args()
+      if args is not None:
+        getattr(s, name)(*args)
     except Exception:
       self.count("shadowError")
       s.dead = "offer:" + name
@@ -524,12 +539,7 @@ class PodCalibDaemon:
       return
     self.car_t, self.last_car_ns = t, now_ns
     if self.shadow is not None:
-      try:
-        yaw = float(cs.yawRate)
-      except Exception:
-        yaw = float("nan")
-      if math.isfinite(yaw) and abs(yaw) <= 10.0:
-        self._shadow("offer_ego", t, v, yaw)
+      self._shadow_lazy("offer_ego", lambda: self._ego_args(cs, t, v))
     forward, standstill = gear in FORWARD_GEARS, bool(cs.standstill)
     blinker = bool(cs.leftBlinker) or bool(cs.rightBlinker)
     self._each(now_ns, lambda p: p.cal.feed_car(t, v, standstill, forward, steer, blinker), "feed")
@@ -721,6 +731,14 @@ class PodCalibDaemon:
       p.last_imu_t = t
       self._one(p, now_ns, lambda q, t=t, a=a, g=g: q.cal.feed_pod_imu(t, a, g), "feed")
 
+  @staticmethod
+  def _ego_args(cs, t, v):
+    try:
+      yaw = float(cs.yawRate)
+    except (TypeError, ValueError, AttributeError):
+      return None
+    return (t, v, yaw) if math.isfinite(yaw) and abs(yaw) <= 10.0 else None       # None = an unusable sample: skipped, the shadow lives on
+
   def on_detections(self, msg, now_ns=None):
     """podDetections -> the shadow height estimator (the footprint-centre pixel of each usable car detection).  Nothing here can raise or change
     what is published: an enqueue, and any failure disables the shadow only"""
@@ -842,8 +860,9 @@ class PodCalibDaemon:
       p.out = out
       pods.append(out)
       if self.shadow is not None:
-        self._shadow("offer_cal", p.serial, real and out.status == pm.Status.calibrated, out.side if real else "unknown", out.rpy, out.position,
-                     out.mountEvents if real else None, p.physical, p.cal.lens)
+        self._shadow_lazy("offer_cal", lambda p=p, out=out, real=real: (
+          p.serial, real and out.status == pm.Status.calibrated, out.side if real else "unknown", out.rpy, out.position,
+          out.mountEvents if real else None, p.physical, p.cal.lens))
     self._persist_after_step(now_ns)
     return pm.PodCalibration(VERSION, self.reset_generation, bool(self.comma_ready), pods)
 
@@ -899,6 +918,23 @@ HANDLERS = {"podLinkState": "on_link_state", "podImu": "on_imu", "podLanes": "on
             "gyroscope": "on_gyroscope", "deviceMotion": "on_device_motion", "extrinsicsCalibration": "on_extrinsics", "carState": "on_car_state",
             "carParams": "on_car_params", "modelV2": "on_model", "podDetections": "on_detections"}
 
+SHADOW_SUB = "podDetections"                # subscribed ONLY while the height shadow is on (switch file absent) and alive
+
+
+def sync_shadow_sub(daemon, socks, subscribe):
+  """keep the podDetections subscription in step with the shadow switch: subscribed while the shadow is enabled and alive, closed otherwise (a pod that
+  has the shadow off does not even receive the 80 Hz stream).  A failure to subscribe turns the shadow off for the session, nothing else"""
+  s = daemon.shadow
+  want = s is not None and not s.dead and bool(s.enabled)
+  if want and SHADOW_SUB not in socks:
+    try:
+      socks[SHADOW_SUB] = subscribe(SHADOW_SUB)
+    except Exception:
+      daemon.count("shadowError")
+      s.dead = "subscribe"
+  elif not want and SHADOW_SUB in socks:
+    del socks[SHADOW_SUB]
+
 
 def main():  # pragma: no cover - needs sockets
   from openpilot.cereal import messaging
@@ -908,18 +944,24 @@ def main():  # pragma: no cover - needs sockets
   from openpilot.starpilot.sidepod.podlog.log import podlog
   params = Params()
   root = pod_isolation.pod_root()
-  shadow = shadow_mod.HeightShadow(persist_path=os.path.join(root, "podcalibd_height.json"))      # shadow mode: it only logs
-  shadow.start()
+  off_path = os.path.join(root, "podcalibd_height_off")
+  try:                                                  # shadow mode: it only logs; if it cannot even be built the daemon runs without it
+    shadow = shadow_mod.HeightShadow(persist_path=os.path.join(root, "podcalibd_height.json"), enabled=not os.path.exists(off_path))
+    shadow.start()
+  except Exception:
+    shadow = None
   daemon = PodCalibDaemon(params, read_prefs=lambda: preferences_module.effective(params), redo_state_path=os.path.join(root, "podcalibd_redo.txt"),
-                          shadow=shadow, shadow_off_path=os.path.join(root, "podcalibd_height_off"))
-  socks = {n: messaging.sub_sock(n, conflate=False) for n in HANDLERS}
+                          shadow=shadow, shadow_off_path=off_path)
+  socks = {n: messaging.sub_sock(n, conflate=False) for n in HANDLERS if n != SHADOW_SUB}
+  sub = lambda n: messaging.sub_sock(n, conflate=False)
   pub = messaging.PubMaster(["podCalibration"])
   last_stats, last_log = {}, time.monotonic()
   try:
     while True:
       daemon.refresh_clock_offset()
       now = daemon.clock_ns()
-      for n, s in socks.items():
+      sync_shadow_sub(daemon, socks, sub)
+      for n, s in list(socks.items()):
         for m in messaging.drain_sock(s):
           daemon.ingest(getattr(daemon, HANDLERS[n]), m, now)
       out = daemon.tick(now)
