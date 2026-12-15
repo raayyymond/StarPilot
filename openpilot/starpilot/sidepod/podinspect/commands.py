@@ -19,7 +19,7 @@ STREAM_CODES = {"frame": ("frame_id_gap",), "det": ("missing_detections",), "lan
 def _zone_geometry():
   """the zone the tracker uses for the generic car (podcal.car.zone_config: ONE definition, vehicle frame, origin on the rear-axle centre)"""
   from openpilot.starpilot.sidepod.podcal import car as car_mod
-  z = car_mod.zone_config(car_mod.priors(car_mod.load(), "", car_mod.GENERIC_WHEELBASE_M))
+  z = car_mod.zone_config(car_mod.priors(car_mod.load(), "", float("nan")))
   return {"ego_front": z.ego_front, "ego_rear": z.ego_rear, "ego_half_width": z.ego_half_width, "lat_min": z.lat_min, "lat_max": z.lat_max,
           "bsz_behind": z.bsz_behind, "note": "the generic car's zone of starpilot/sidepod/podcal/car.py zone_config (the recorded car's own may differ)"}
 

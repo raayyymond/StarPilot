@@ -99,7 +99,7 @@ def test_svc_pod_code_publishes_only_registered_services():
 # ----------------------------------------------------------------------------------------------------------------- T-PARAM
 PARAM_METHODS = {"get", "put", "get_bool", "put_bool", "remove", "get_int", "put_int", "get_float", "put_nonblocking", "put_bool_nonblocking",
                  "check_key", "get_default_value", "get_key_type", "get_key_flag"}
-STOCK_KEYS_POD_MAY_READ = {"IsOffroad", "CurrentRoute", "IsMetric", "DongleId"}
+STOCK_KEYS_POD_MAY_READ = {"IsOffroad", "CurrentRoute", "IsMetric", "DongleId", "CarParamsPersistent"}      # CarParamsPersistent: start-up read of the car (podtrackd zone)
 
 
 def param_keys_in(p: Path) -> set[str]:

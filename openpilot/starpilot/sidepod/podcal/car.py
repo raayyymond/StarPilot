@@ -66,6 +66,7 @@ class CarPriors:
   front_std_m: float
   rear_edge_m: float                # from the rear axle
   rear_std_m: float
+  wheelbase_known: bool = True      # False: the wheelbase was missing or garbage and 2.7 m (sigma 0.5 m) stands in for it
 
   def zone_edges(self):
     return ZoneEdges(ego_front=self.wheelbase_m + self.front_edge_m + self.front_std_m,
@@ -86,6 +87,8 @@ def zone_config(priors, base=None):
     e = priors
     length = e.rear_edge_m + e.wheelbase_m + e.front_edge_m              # body rear edge .. body front edge
     pad_rear, pad_front, pad_side = e.rear_std_m, e.front_std_m, e.y_std_m
+    if not e.wheelbase_known:
+      pad_front += GENERIC_WHEELBASE_STD_M       # the front edge is the wheelbase away from the rear axle: a missing wheelbase errs long (toward occupied)
 
     def body_x_to_frame(x_body):
       return x_body - e.rear_edge_m                                      # rear-axle origin: the rear body edge is at -rear_edge
@@ -185,8 +188,8 @@ def priors(table, fingerprint, wheelbase_m):
     reason = table.reasons.get(fingerprint, "not in the table")
   if table.file_reason:
     reason = reason or table.file_reason
-  wb, x_std = wheelbase_m, X_STD_M
+  wb, x_std, known = wheelbase_m, X_STD_M, True
   if not _num(wb, *WHEELBASE_RANGE_M):
-    wb, x_std, reason = GENERIC_WHEELBASE_M, GENERIC_WHEELBASE_STD_M, reason or "bad wheelbase"
+    wb, x_std, reason, known = GENERIC_WHEELBASE_M, GENERIC_WHEELBASE_STD_M, reason or "bad wheelbase", False
   return CarPriors(entry.listed, reason, entry.source, float(wb), float(wb), x_std, entry.width_m / 2.0, entry.width_std_m / 2.0 if not entry.listed else LISTED_STD_M,
-                   HEIGHT_M, HEIGHT_STD_M, entry.front_edge_m, entry.front_std_m, entry.rear_edge_m, entry.rear_std_m)
+                   HEIGHT_M, HEIGHT_STD_M, entry.front_edge_m, entry.front_std_m, entry.rear_edge_m, entry.rear_std_m, known)

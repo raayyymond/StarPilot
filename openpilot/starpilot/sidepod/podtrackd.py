@@ -310,9 +310,10 @@ class PodTrackDaemon:
     # the ego car's zone (design 8.3): the generic car until the first carParams; `zone_base` keeps what is not a car dimension (hold times, margins)
     self.car_table = car_mod.load()
     self.car_key = None
+    self.persisted_car_unreadable = 0
     self.zone_base = self.config.zone
     if config is None:
-      self.config.zone = car_mod.zone_config(car_mod.priors(self.car_table, "", car_mod.GENERIC_WHEELBASE_M), self.zone_base)
+      self.config.zone = car_mod.zone_config(car_mod.priors(self.car_table, "", float("nan")), self.zone_base)      # no wheelbase yet: padded long
     self.zone_wanted = self.config.zone     # what the snapshot is built with; the core gets it in `_sync_core`
     self.applied_zone = None                # the zone the core holds
     self.core_choice = core
@@ -436,7 +437,27 @@ class PodTrackDaemon:
     """carParams (0.02 Hz): the ego car's body edges give the zone (design 8.3).  Until the first one the generic car is used.  Only the snapshot
     changes here (reaches, coverage, the zone): the core is told by the worker between two steps, like a calibration."""
     cp = msg.carParams
-    fp, wb = str(cp.carFingerprint), float(cp.wheelbase)
+    self._set_car(str(cp.carFingerprint), float(cp.wheelbase), now_ns)
+
+  def load_persisted_car(self, params, now_ns=None):
+    """start-up: the car the stock system persisted (`CarParamsPersistent`, READ ONLY: this never writes a stock key), so that the zone is the car's
+    own from the first frame and not the padded generic one for the up to 50 s until the next carParams message.  Anything unreadable keeps the
+    generic zone (counted)."""
+    try:
+      from opendbc.car.structs import car as car_structs
+      from openpilot.starpilot.schema_cache import get_cache
+      raw = get_cache(params, "CarParamsPersistent")          # the stock cache envelope, verified; a read of params.get only
+      if not raw:
+        return False
+      with car_structs.CarParams.from_bytes(raw) as cp:
+        fp, wb = str(cp.carFingerprint), float(cp.wheelbase)
+    except Exception:
+      self.persisted_car_unreadable += 1
+      return False
+    self._set_car(fp, wb, now_ns)
+    return True
+
+  def _set_car(self, fp, wb, now_ns):
     key = (fp, round(wb, 3) if math.isfinite(wb) else None)
     with self.lock:
       if key == self.car_key:
@@ -1617,6 +1638,7 @@ def main():  # pragma: no cover - needs sockets
     prefs = preferences_module.Preferences()
   per_frame = per_frame_enabled(os.environ)
   daemon = PodTrackDaemon(prefs, per_frame=per_frame, compensate=os.environ.get(COMP_ENV, "1") != "0")
+  daemon.load_persisted_car(params)
   if per_frame:        # no cyclic garbage collection in the frame path: everything built so far is frozen, the idle part collects the young generation
     gc.collect()
     gc.freeze()

@@ -6,6 +6,8 @@ centre.  So the zone stopped 1.0 m short of the front bumper and reached 1.55 m 
 zone verdict, the reach / coverage of the snapshot, the range condition, the lane strip and the inspector's debug view; both cores take it live
 (`set_zone`); `carParams` selects the car, the generic car until then."""
 import copy
+import dataclasses
+import numpy as np
 import math
 
 import pytest
@@ -78,7 +80,7 @@ def test_the_open_rear_padding_is_one_named_constant():
 
 def test_the_inspectors_debug_view_reports_the_same_zone():
   g = inspect_commands.ZONE_GEOMETRY
-  z = zone_of("", 2.7)
+  z = zone_of("", float("nan"))
   assert (g["ego_front"], g["ego_rear"], g["ego_half_width"], g["lat_max"], g["bsz_behind"]) == pytest.approx(
     (z.ego_front, z.ego_rear, z.ego_half_width, z.lat_max, z.bsz_behind))
 
@@ -110,7 +112,7 @@ def test_the_daemons_snapshot_uses_the_cars_zone_for_reach_and_coverage(core, pf
   d.on_pod_calibration(H.cal_message([H.true_pod("left", "LSER", trusted=15.0)]), T0)
   specs = [sp for sp in d.snap.cams.values() if sp.side == "left"]
   assert specs and d.snap.zone == d.zone_wanted == d.config.zone       # ONE zone: the daemon's, the snapshot's, the core's start value
-  assert d.zone_wanted.bsz(1) == zone_of("", 2.7).bsz(1)               # the generic car until carParams
+  assert d.zone_wanted.bsz(1) == zone_of("", float("nan")).bsz(1)     # the generic car, wheelbase unknown (padded long), until carParams
   for sp in specs:
     assert sp.reach_m == pytest.approx(expected_reach(sp, d.zone_wanted))
   legacy = H.make_daemon(core, pf)
@@ -152,7 +154,7 @@ def test_car_params_with_a_garbage_wheelbase_give_the_generic_zone_with_its_wide
   d.on_car_params(PU.car_params_msg("UNKNOWN", float("nan")), T0)
   p = car.priors(car.load(), "UNKNOWN", float("nan"))
   assert d.zone_wanted == car.zone_config(p)
-  assert d.zone_wanted.ego_front == pytest.approx(2.7 + 0.90 + 0.12)
+  assert d.zone_wanted.ego_front == pytest.approx(2.7 + 0.90 + 0.12 + car.GENERIC_WHEELBASE_STD_M)
 
 
 # ---------------------------------------------------------------------------------------------------------------- both cores
@@ -206,3 +208,147 @@ def test_the_lane_strip_is_judged_over_the_zones_own_extent():
   x0, x1 = z.bsz(1)[:2]
   assert lanes.in_strip(rect(3.2), 1, st, x0, x1) and not lanes.in_strip(rect(3.2), 1, st)           # in front of the pod, inside the car's front edge: now seen
   assert not lanes.in_strip(rect(-5.0), 1, st, x0, x1) and lanes.in_strip(rect(-5.0), 1, st)         # behind the zone's rear limit: no longer counted
+
+
+# ================================================================================================ review fix 1: the car before / without carParams
+GENERIC_PAD = car.GENERIC_WHEELBASE_STD_M
+
+
+def test_no_car_parameters_yet_the_zone_is_padded_long_by_the_unknown_wheelbase():
+  """carParams is published every 50 s: until it (or the persisted value) arrives the wheelbase is unknown, so the front edge errs long."""
+  d = H.make_daemon("python", False)
+  assert d.zone_wanted.ego_front == pytest.approx(2.7 + 0.90 + 0.12 + GENERIC_PAD)
+  assert d.zone_wanted.ego_rear == pytest.approx(-1.20)                         # only the front depends on the wheelbase
+
+
+@pytest.mark.parametrize("wb", [float("nan"), float("inf"), 0.0, -2.7, 1.0, 9.0])
+def test_a_garbage_wheelbase_gives_the_padded_zone(wb):
+  z = car.zone_config(car.priors(car.load(), "SOME CAR", wb))
+  assert z.ego_front == pytest.approx(2.7 + 0.90 + 0.12 + GENERIC_PAD)
+  good = car.zone_config(car.priors(car.load(), "SOME CAR", 2.7))
+  assert good.ego_front == pytest.approx(2.7 + 0.90 + 0.12)                     # a known wheelbase is not padded
+
+
+class FakeParams:
+  """a read-only stand-in for the stock Params: `put` and friends must never be called"""
+  def __init__(self, raw=None, boom=False):
+    self.raw, self.boom, self.calls = raw, boom, []
+
+  def get(self, key, *a, **k):
+    self.calls.append(("get", key))
+    if self.boom:
+      raise RuntimeError("params unavailable")
+    return self.raw
+
+  def __getattr__(self, name):
+    if name.startswith(("put", "remove", "delete", "clear")):
+      raise AssertionError(f"the pod must never write the stock Params ({name})")
+    raise AttributeError(name)
+
+
+def persisted(fp, wb):
+  """what the stock system stores under CarParamsPersistent: the verified cache envelope of a CarParams"""
+  from opendbc.car.structs import car as car_structs
+  from openpilot.starpilot.schema_cache import put_cache
+
+  class Store:
+    def put(self, key, value, block=False):
+      self.value = value
+  m = car_structs.CarParams.new_message()
+  m.carFingerprint, m.wheelbase = fp, wb
+  s = Store()
+  put_cache(s, "CarParamsPersistent", m)
+  return s.value
+
+
+@pytest.mark.parametrize("core,pf", COMBOS[:1])
+def test_a_long_wheelbase_car_from_the_persisted_value_has_its_own_zone_from_the_first_frame(core, pf):
+  d = H.make_daemon(core, pf)
+  d.car_table = table()
+  p = FakeParams(persisted(F150[0], F150[1]))
+  d.load_persisted_car(p)
+  assert p.calls == [("get", "CarParamsPersistent")]
+  want = zone_of(F150[0], F150[1])
+  assert dataclasses.astuple(d.zone_wanted) == pytest.approx(dataclasses.astuple(want), abs=1e-5) and want.ego_front == pytest.approx(3.68 + 0.95 + 0.03)      # 4.66 m, not 3.72
+  s = H.Session(d, [])
+  s.pods[0] = H.true_pod("left", "LSER", trusted=15.0)
+  s.run(T0, 1.0)
+  assert dataclasses.astuple(d.core.cfg.zone) == pytest.approx(dataclasses.astuple(want), abs=1e-5)                          # the core's FIRST zone is already the car's
+
+
+@pytest.mark.parametrize("raw,boom", [(None, False), (b"", False), (b"\x00garbage", False), (None, True)])
+def test_unreadable_persisted_car_parameters_keep_the_padded_generic_zone(raw, boom):
+  d = H.make_daemon("python", False)
+  before = d.zone_wanted
+  d.load_persisted_car(FakeParams(raw, boom))
+  assert d.zone_wanted == before and d.zone_wanted.ego_front == pytest.approx(2.7 + 0.90 + 0.12 + GENERIC_PAD)
+
+
+def test_a_persisted_car_with_a_garbage_wheelbase_is_padded_and_the_message_later_replaces_it():
+  d = H.make_daemon("python", False)
+  d.car_table = table()
+  d.load_persisted_car(FakeParams(persisted(F150[0], float("nan"))))
+  assert d.zone_wanted.ego_front == pytest.approx(3.68 * 0 + 2.7 + 0.95 + 0.03 + GENERIC_PAD)    # garbage wheelbase: generic 2.7 + the car's own edge + padding
+  d.on_car_params(PU.car_params_msg(F150[0], F150[1]), T0)                                      # the message arrives mid-stream
+  assert d.zone_wanted == zone_of(F150[0], F150[1])
+
+
+# ================================================================================================ review fix 2: other cars by their rectangle
+ZONE_BOX = zone_of("", 2.7).bsz(1)
+ZB = (ZONE_BOX[0], ZONE_BOX[1], ZONE_BOX[2][0], ZONE_BOX[2][1])
+SEMI_L, SEMI_W = 16.5, 2.55
+
+
+def semi(front_inside=0.15, shift=0.0):
+  """a rectangle track (L 16.5 m) whose front is `front_inside` m inside the zone's rear edge (centre 8.1 m behind it for 0.15), `shift` m further back"""
+  cx = ZB[0] + front_inside - SEMI_L / 2 - shift
+  return dict(rect=np.array([cx, 2.7, 0.0, SEMI_L, SEMI_W, 0.0, 0.0]), rect_P=np.diag([0.04, 0.04, 1e-4]), P2=np.zeros((2, 2)), x=np.array([cx, 2.7, 0.0, 0.0]),
+              yaw=None, cls=1, id=7, p_exist=1.0)
+
+
+def native_p(o, zone=ZB):
+  import ctypes as C
+  from openpilot.starpilot.sidepod.track import native as N
+  x = np.zeros(33)
+  x[0] = o["rect"] is not None
+  if o["rect"] is not None:
+    x[1:8] = o["rect"]
+    x[8:17] = np.asarray(o["rect_P"]).ravel()
+  x[17:21] = np.asarray(o["P2"]).ravel()
+  x[21:25] = o["x"]
+  x[27] = o["cls"]
+  x[28:33] = (*zone, 1.0)
+  out = np.zeros(1)
+  N.lib().pt_test_p_overlap(x.ctypes.data_as(C.POINTER(C.c_double)), out.ctypes.data_as(C.POINTER(C.c_double)))
+  return float(out[0])
+
+
+def py_p(o, zone=ZB):
+  from openpilot.starpilot.sidepod.track import zone as ZN
+  return ZN.p_overlap(o, zone, 1.0)
+
+
+@pytest.mark.parametrize("core", FC.CORES)
+def test_a_long_vehicle_whose_front_is_inside_the_zone_is_not_rejected_by_its_centre(core):
+  f = py_p if core == "python" else native_p
+  assert ZB[0] - semi()["rect"][0] == pytest.approx(8.1)    # centre 8.1 m behind the zone edge ...
+  assert f(semi()) >= 0.3                                  # ... front 0.15 m inside: occupied by the rule p >= 0.3 (the old 8 m reject gave 0)
+  assert f(semi(front_inside=-1.5)) == 0.0                 # 1.5 m further back it really is out (a 16.5 m body swings 0.2 m per degree of heading noise)
+  assert f(semi(shift=40.0)) == 0.0                        # far away: still the cheap reject
+
+
+@pytest.mark.parametrize("core", FC.CORES)
+def test_a_point_state_truck_with_a_wide_position_uncertainty_is_not_rejected_beyond_8_m(core):
+  o = dict(rect=None, rect_P=None, P2=np.diag([25.0, 0.01]), x=np.array([ZB[0] - 8.6, 2.7, 0.0, 0.0]), yaw=None, cls=1, id=3, p_exist=1.0)
+  f = py_p if core == "python" else native_p
+  assert 0.0 < f(o) < 0.5                                  # some samples of its own covariance reach the zone
+  far = dict(o, x=np.array([ZB[0] - 40.0, 2.7, 0.0, 0.0]))
+  assert f(far) == 0.0
+
+
+@pytest.mark.skipif(len(FC.CORES) < 2, reason="no native core")
+@pytest.mark.parametrize("inside,shift,P", [(0.15, 0.0, 0.04), (-0.4, 0.0, 0.04), (0.0, 30.0, 0.04), (-1.0, 0.0, 4.0), (-6.0, 0.0, 400.0)])
+def test_both_cores_agree_on_the_long_vehicle_cases(inside, shift, P):
+  o = semi(inside, shift)
+  o["rect_P"] = np.diag([P, P, 1e-4])
+  assert py_p(o) == pytest.approx(native_p(o), abs=1e-12)
