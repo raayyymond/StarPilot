@@ -74,6 +74,29 @@ class CarPriors:
                      lat_max_extra=2.0 * self.y_std_m)
 
 
+def zone_config(priors, base=None):
+    """The ego car's zone for the tracker (design 8.3), built from the car's BODY edges, padded toward `occupied` by their sigmas.
+
+    The body is described in its own frame first: x = 0 at the rear edge of the body, x = length at the front edge, y = 0 at the centre line.
+    `body_x_to_frame` is the ONE transform to the frame the tracker works in (today the vehicle frame, origin on the rear-axle centre: the
+    rear edge sits `rear_edge` behind the origin).  Moving the origin (owner question open) is a change of that function only."""
+    from dataclasses import replace
+    from openpilot.starpilot.sidepod.track.zone import ZoneConfig
+    base = base or ZoneConfig()
+    e = priors
+    length = e.rear_edge_m + e.wheelbase_m + e.front_edge_m              # body rear edge .. body front edge
+    pad_rear, pad_front, pad_side = e.rear_std_m, e.front_std_m, e.y_std_m
+
+    def body_x_to_frame(x_body):
+      return x_body - e.rear_edge_m                                      # rear-axle origin: the rear body edge is at -rear_edge
+
+    return replace(base,
+                   ego_front=body_x_to_frame(length + pad_front),
+                   ego_rear=body_x_to_frame(-pad_rear),
+                   ego_half_width=e.y_half_m - pad_side,
+                   lat_max=base.lat_max + 2.0 * pad_side)
+
+
 @dataclass
 class CarTable:
   generic: CarEntry

@@ -16,8 +16,15 @@ DEFAULT_LIMIT = 1000
 FINDING_COMMANDS = ("summary", "streams", "sync")
 STREAM_CODES = {"frame": ("frame_id_gap",), "det": ("missing_detections",), "lane": ("missing_lanes",),
                 "video": ("au_seq_gap", "video_not_written"), "imu": ("batch_seq_gap", "tick_discontinuity")}
-ZONE_GEOMETRY = {"ego_front": 2.6, "ego_rear": -2.6, "ego_half_width": 1.0, "lat_min": 0.5, "lat_max": 3.0, "bsz_behind": 3.0,
-                 "note": "ISO 17387 era placeholder of starpilot/sidepod/track/zone.py"}
+def _zone_geometry():
+  """the zone the tracker uses for the generic car (podcal.car.zone_config: ONE definition, vehicle frame, origin on the rear-axle centre)"""
+  from openpilot.starpilot.sidepod.podcal import car as car_mod
+  z = car_mod.zone_config(car_mod.priors(car_mod.load(), "", car_mod.GENERIC_WHEELBASE_M))
+  return {"ego_front": z.ego_front, "ego_rear": z.ego_rear, "ego_half_width": z.ego_half_width, "lat_min": z.lat_min, "lat_max": z.lat_max,
+          "bsz_behind": z.bsz_behind, "note": "the generic car's zone of starpilot/sidepod/podcal/car.py zone_config (the recorded car's own may differ)"}
+
+
+ZONE_GEOMETRY = _zone_geometry()
 
 
 def _doc(command, **kw):

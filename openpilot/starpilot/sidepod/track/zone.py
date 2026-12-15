@@ -74,6 +74,11 @@ Z_TABLE = np.array([
 ])
 
 
+# The open rear padding of the zone: how far behind the ego car's rear edge it reaches (Line B).  3.0 m is the value in force; the owner has
+# NOT decided it (docs: 6.7 m vs 7.4 m of fore-aft reach behind the lens).  One name so that the decision is a one-line change.
+BSZ_BEHIND_M = 3.0
+
+
 @dataclass
 class ZoneConfig:
   # ---- ISO 17387:2008-era PLACEHOLDER geometry (vehicle frame: x forward, y left; origin = vehicle reference point)
@@ -82,7 +87,7 @@ class ZoneConfig:
   ego_half_width: float = 1.0   # m
   lat_min: float = 0.5          # m from the ego side: zone starts here ...
   lat_max: float = 3.0          # ... and ends here (adjacent lane)
-  bsz_behind: float = 3.0       # m behind the rear edge (Line B) .. the front edge
+  bsz_behind: float = BSZ_BEHIND_M   # m behind the rear edge (Line B) .. the front edge
   # ---- decision rule of record (RESEARCH_LOG E34: P >= 0.3 held 0.3 s; D6: unknown for 0.5 s after power-on)
   p_on: float = 0.3
   hold_s: float = 0.3

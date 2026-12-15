@@ -54,6 +54,7 @@ Delay compensation (2.8, constructor option `compensate`, on in main() unless en
 """
 # ruff: noqa: C408
 from collections import deque
+import dataclasses
 from dataclasses import dataclass, field
 from bisect import bisect_right
 import gc
@@ -68,6 +69,7 @@ from openpilot.common.transformations.orientation import rot_from_euler
 from openpilot.starpilot.sidepod import calibration as calibration_module
 from openpilot.starpilot.sidepod import calsnap
 from openpilot.starpilot.sidepod import preferences as preferences_module
+from openpilot.starpilot.sidepod.podcal import car as car_mod
 from openpilot.starpilot.sidepod.limits import (CYCLE_NS, LATENCY_BUDGET_ENV, LATENCY_BUDGET_MAX_MS, LATENCY_BUDGET_MIN_MS, LATENCY_BUDGET_S, PUBLISH_PERIOD_NS,  # noqa: F401
                                                 latency_budget_ns, valid_age_max_ns)
 from openpilot.starpilot.sidepod.track import CameraFrame, CommaLanes, EgoSample, Measurements, PodTracker, TrackerConfig
@@ -305,6 +307,14 @@ class PodTrackDaemon:
     self.valid_age_max_ns = valid_age_max_ns(self.budget_ns)
     self.publish_phase_ns = (self.budget_ns + int(round(PROC_BUDGET_S * 1e9))) % PUBLISH_PERIOD_NS
     self.config = config or TrackerConfig(frame_dt=None)      # elapsed time from the cycle ends, not a fixed 0.1 s per step (POD_TRACKER_NOISE.md)
+    # the ego car's zone (design 8.3): the generic car until the first carParams; `zone_base` keeps what is not a car dimension (hold times, margins)
+    self.car_table = car_mod.load()
+    self.car_key = None
+    self.zone_base = self.config.zone
+    if config is None:
+      self.config.zone = car_mod.zone_config(car_mod.priors(self.car_table, "", car_mod.GENERIC_WHEELBASE_M), self.zone_base)
+    self.zone_wanted = self.config.zone     # what the snapshot is built with; the core gets it in `_sync_core`
+    self.applied_zone = None                # the zone the core holds
     self.core_choice = core
     self.make_core = core_factory or make_core
     self.clock = clock                # the boot clock (the time base of everything inside, see the module docstring)
@@ -413,7 +423,7 @@ class PodTrackDaemon:
       rec = self.pcal.get(serial)
       cals[rec.side if rec is not None and rec.side_confirmed and rec.side in SIDES else side] = (serial, cal)
     self.cals = cals if len(cals) == len(self.file_cals) else dict(self.file_cals)       # two pods claiming one side: the preferences decide
-    snap = calsnap.build(self.snap, self.cals, self.pcal, self.config.zone, now_ns)
+    snap = calsnap.build(self.snap, self.cals, self.pcal, self.zone_wanted, now_ns)
     if snap is not self.snap:
       self.snap = snap
       self.counters.calib_time_ns = int(now_ns)
@@ -421,6 +431,19 @@ class PodTrackDaemon:
         new = snap.cams.get(name)
         if new is None or (new.usable and not cur.same(new) and calsnap.classify(cur, new)[0] == "reseat"):
           self._side_reset(name)
+
+  def on_car_params(self, msg, now_ns=None):
+    """carParams (0.02 Hz): the ego car's body edges give the zone (design 8.3).  Until the first one the generic car is used.  Only the snapshot
+    changes here (reaches, coverage, the zone): the core is told by the worker between two steps, like a calibration."""
+    cp = msg.carParams
+    fp, wb = str(cp.carFingerprint), float(cp.wheelbase)
+    key = (fp, round(wb, 3) if math.isfinite(wb) else None)
+    with self.lock:
+      if key == self.car_key:
+        return
+      self.car_key = key
+      self.zone_wanted = car_mod.zone_config(car_mod.priors(self.car_table, fp, wb), self.zone_base)
+      self._rekey(self.clock() if now_ns is None else now_ns)
 
   def on_pod_calibration(self, msg, now_ns):
     """podCalibration (4 Hz): each pod's record is validated alone; a malformed one is counted and ignored (the previous record, and with it the
@@ -831,8 +854,10 @@ class PodTrackDaemon:
       return True
     if not self._calibrated_cameras():
       return False
+    self.config.zone = dataclasses.replace(self.zone_wanted)
     self.core, self.core_name = self.make_core(self.config, [], self._core_choice())
     self.applied = {}
+    self.applied_zone = self.config.zone
     return True
 
   def _side_reset(self, name):
@@ -846,6 +871,10 @@ class PodTrackDaemon:
     is not usable keeps what it has (its tracks coast, nothing is fed).  A refusal leaves the core unchanged and is counted; the
     camera then is not fed (it is in no `applied` entry)."""
     c, changed = self.counters, False
+    if snap.zone is not None and snap.zone != self.applied_zone and hasattr(core, "set_zone"):
+      core.set_zone(snap.zone)           # the verdicts after this step use the new zone; tracks, hold timers and the warm-up are kept
+      self.applied_zone = dataclasses.replace(snap.zone)
+      changed = True
     for name in [n for n in self.applied if n not in snap.cams]:       # the pod left, or its side changed: its names are gone
       try:
         core.remove_camera(name)
@@ -1554,7 +1583,7 @@ class PodTrackDaemon:
 
 # ---------------------------------------------------------------- process entry
 HANDLERS = {"podDetections": "on_detections", "podLanes": "on_lanes", "podLinkState": "on_link_state", "podImu": "on_imu",
-            "carState": "on_car_state", "gyroscope": "on_gyro", "extrinsicsCalibration": "on_extrinsics", "modelV2": "on_model",
+            "carState": "on_car_state", "carParams": "on_car_params", "gyroscope": "on_gyro", "extrinsicsCalibration": "on_extrinsics", "modelV2": "on_model",
             "podCalibration": "on_pod_calibration"}
 
 

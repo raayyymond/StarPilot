@@ -20,6 +20,7 @@ than the pinhole `K` the research code uses.
 """
 # ruff: noqa: C408  (dict(...) calls kept as in the research code)
 import copy
+import dataclasses
 import math
 from collections import defaultdict, deque
 from dataclasses import replace
@@ -543,6 +544,18 @@ class PodTracker:
   def _restore(self, d):
     for k, v in d.items():
       setattr(self, k, v)
+    for z in self.zones.values():       # a captured state carries the zone rule of its time: the rule in force is the tracker's
+      z.cfg = self.cfg.zone
+
+  def set_zone(self, zone):
+    """the zone rule's configuration (ZoneConfig: the ego car's edges in the vehicle frame, hold times), between two steps.  Tracks, hold
+    timers and the warm-up are not touched; the per-frame replay restores states with the rule in force (`_restore`)."""
+    vals = dataclasses.astuple(zone)
+    if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in vals):
+      raise ValueError('set_zone: non-finite value')
+    self.cfg.zone = dataclasses.replace(zone)
+    for z in list(self.zones.values()) + list(self._out_zone.values()):
+      z.cfg = self.cfg.zone
 
   def _prune(self):
     while self.ring and self.ring[0]['t'] < self.t_prev - RING_S:

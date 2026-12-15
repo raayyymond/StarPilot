@@ -29,10 +29,10 @@ def scenario(kind):
 
 
 @functools.lru_cache(maxsize=None)
-def published(kind):
+def published(kind, factory=("design", 0)):
   """-> [(ns, podCalibration message)] at 4 Hz, as podcalibd publishes them for the scenario"""
   log, serials = pu.record(scenario(kind))
-  cd = pu.new_daemon(t0=0)
+  cd = pu.new_daemon(t0=0, factory=factory)
   out = []
   orig = cd.step_pods
 
@@ -48,12 +48,12 @@ def published(kind):
   return out
 
 
-def run(kind):
+def run(kind, factory=("design", 0)):
   """feed every message to the tracker daemon (the worker's `_sync_core` after each); -> (daemon, log of core calls, per-message record)"""
   d = H.make_daemon("python", False)
   calls = []
   rec = []
-  for n, m in published(kind):
+  for n, m in published(kind, factory):
     d.on_pod_calibration(m, n)
     d._ensure_core()
     if d.core is not None:
@@ -143,8 +143,9 @@ def test_how_long_the_side_stays_yellow_after_a_cold_start_and_after_a_reseat():
   """measured on podcalibd's real range: the time from the first `calibrated` message (the pod trusted) until the trusted range of both cameras reaches
   the whole zone (`_range_covers`: green may show from then on)"""
   out = {}
-  for kind in ("clean_long", "reseat_long"):
-    d, calls, rec = run(kind)
+  for factory in (("design", 0), ("jig", 1)):                 # no factory record (the design stub lens) / a factory record
+   for kind in ("clean_long", "reseat_long"):
+    d, calls, rec = run(kind, factory)
     cal = [i for i, r in enumerate(rec) if r[1] == "calibrated"]
     ev = next((i for i, r in enumerate(rec) if r[2] == 1), None)
     starts = {"cold start": cal[0]}
@@ -152,9 +153,9 @@ def test_how_long_the_side_stays_yellow_after_a_cold_start_and_after_a_reseat():
       starts["after re-seat"] = next(i for i in cal if i > ev)
     for what, i in starts.items():
       j = next((k for k in range(i, len(rec)) if rec[k][6]), None)
-      out[(kind, what)] = (rec[i][0] / 1e9, None if j is None else (rec[j][0] - rec[i][0]) / 1e9, rec[i][7], rec[i][8], rec[-1][7], (rec[-1][0] - rec[i][0]) / 1e9)
-  for (kind, what), (t, dur, r0, reach, rend, span) in out.items():
-    print(f"{what} ({kind}): calibrated at {t:.1f} s, trusted range {r0}, zone needs {reach}; "
+      out[(factory[0], kind, what)] = (rec[i][0] / 1e9, None if j is None else (rec[j][0] - rec[i][0]) / 1e9, rec[i][7], rec[i][8], rec[-1][7], (rec[-1][0] - rec[i][0]) / 1e9)
+  for (fac, kind, what), (t, dur, r0, reach, rend, span) in out.items():
+    print(f"{what} ({kind}, factory {fac}): calibrated at {t:.1f} s, trusted range {r0}, zone needs {reach}; "
           + (f"covers after {dur:.0f} s" if dur is not None else f"NOT covered within the {span:.0f} s left of the drive (range then {rend})"))
-  cold = out[("clean_long", "cold start")]
+  cold = out[("design", "clean_long", "cold start")]
   assert cold[1] is None or cold[1] > 0
