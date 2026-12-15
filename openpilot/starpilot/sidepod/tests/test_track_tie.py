@@ -18,6 +18,7 @@ import numpy as np
 import pytest
 
 from openpilot.starpilot.sidepod.tests import test_track_scene as S
+from openpilot.starpilot.sidepod.tests.native_api import needs_test_api
 from openpilot.starpilot.sidepod.track import PodTracker
 from openpilot.starpilot.sidepod.track import rect_tracker as RT
 
@@ -29,7 +30,7 @@ except ImportError:
   N, NATIVE = None, False
 
 CORES = ['python', pytest.param('native', marks=pytest.mark.skipif(not NATIVE, reason='libpodtrack.so not built'))]
-needs_leaf = pytest.mark.skipif(not NATIVE or not hasattr(N.lib(), 'pt_test_tie'), reason='libpodtrack.so (with the test API and pt_test_tie) not built')
+needs_leaf = needs_test_api('pt_test_tie')
 TOL_COAST = 1e-9           # m and m/s: the two states after the tie (they move by the same arithmetic up to rounding)
 TOL_TIE = dict(rtol=1e-9, atol=1e-11)   # fused values, Python against native (measured worst relative difference 1.5e-12 on 302 cases: see the printout of test_cross_core_fusion)
 

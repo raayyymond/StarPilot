@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 from openpilot.starpilot.sidepod.tests import test_track_parity as TP
+from openpilot.starpilot.sidepod.tests.native_api import needs_test_api
 from openpilot.starpilot.sidepod.track import PodTracker, TrackerConfig
 
 try:
@@ -172,6 +173,7 @@ def test_sigma_literals():
 
 
 @needs
+@needs_test_api('pt_test_switch')
 def test_native_replay_old_fixture():
   """the native core against the OLD fixture (docs/POD_TRACKER_TIMING.md B): same bounds and 0 discrete differences as the Python core."""
   if not TP.OLD_FIXTURE.exists():

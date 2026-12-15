@@ -18,6 +18,7 @@ import numpy as np
 import pytest
 
 from openpilot.starpilot.sidepod.tests import test_track_scene as S
+from openpilot.starpilot.sidepod.tests.native_api import needs_test_api, require_test_api
 from openpilot.starpilot.sidepod.track import PodTracker
 from openpilot.starpilot.sidepod.track import pod_tracker as PT
 from openpilot.starpilot.sidepod.track.geometry import point_state
@@ -30,7 +31,7 @@ except ImportError:
   N, NATIVE = None, False
 
 CORES = ['python', pytest.param('native', marks=pytest.mark.skipif(not NATIVE, reason='libpodtrack.so not built'))]
-needs_plant = pytest.mark.skipif(not NATIVE or not hasattr(N.lib(), 'pt_test_plant_rect'), reason='libpodtrack.so (with the test API) not built')
+needs_plant = needs_test_api('pt_test_plant_rect')
 PLANT_CYCLE = 26                  # the car is lost at t = 2 s (cycle 20); by cycle 26 the tie of K2 is long done
 
 
@@ -87,8 +88,8 @@ def thr_of(o):
 @pytest.mark.parametrize('core', CORES)
 @pytest.mark.parametrize('dy', [4.002, 6.0, 20.0, 160.0, 3700.0])
 def test_a_planted_runaway_rectangle_is_never_published(core, dy):
-  if core == 'native' and not (NATIVE and hasattr(N.lib(), 'pt_test_plant_rect')):
-    pytest.skip('no test API')
+  if core == 'native':
+    require_test_api('pt_test_plant_rect')
   outs, tid = run_planted(core, dy)
   for k in range(PLANT_CYCLE, len(outs)):
     tr = [t for t in outs[k].tracks if t.id == tid]
@@ -103,8 +104,8 @@ def test_a_planted_runaway_rectangle_is_never_published(core, dy):
 
 @pytest.mark.parametrize('core', CORES)
 def test_just_under_the_threshold_the_rectangle_is_published_just_over_it_is_not(core):
-  if core == 'native' and not (NATIVE and hasattr(N.lib(), 'pt_test_plant_rect')):
-    pytest.skip('no test API')
+  if core == 'native':
+    require_test_api('pt_test_plant_rect')
   for dy, withheld in ((3.99, False), (4.01, True)):
     outs, tid = run_planted(core, dy, n_cycles=PLANT_CYCLE + 3)
     t = [t for t in outs[-1].tracks if t.id == tid][0]
@@ -123,8 +124,8 @@ def test_without_the_gate_the_planted_runaway_is_published_and_the_zone_reads_fr
 
 @pytest.mark.parametrize('core', CORES)
 def test_the_withheld_track_is_the_point_state(core):
-  if core == 'native' and not (NATIVE and hasattr(N.lib(), 'pt_test_plant_rect')):
-    pytest.skip('no test API')
+  if core == 'native':
+    require_test_api('pt_test_plant_rect')
   outs, tid = run_planted(core, 50.0)
   for o in outs[PLANT_CYCLE:]:
     t = [t for t in o.tracks if t.id == tid][0]
@@ -173,14 +174,12 @@ def test_the_filters_do_not_depend_on_the_gate(monkeypatch):
   assert n_tracks > 100
 
 
-@pytest.mark.skipif(not NATIVE, reason='libpodtrack.so not built')
+@needs_test_api('pt_test_switch')
 def test_native_filters_do_not_depend_on_the_gate():
   """T-S1e for the native core: with the gate switched off by the test hook (pt_test_switch) every filter-derived output of every track is bit-identical
   to the run with the gate on; where the gate on publishes a rectangle it is the same rectangle, where it withholds it the gate-off run publishes one that
   lies beyond the threshold."""
   import ctypes as C
-  if not hasattr(N.lib(), 'pt_test_switch'):
-    pytest.skip('no test API')
 
   def run(gate_off):
     calibs = {n: S.make_calib(n) for n in S.CAM_NAMES}
@@ -255,7 +254,7 @@ class Margins:
             f'(ratio smallest margin / largest difference {self.min_margin / max(self.max_dd, self.max_dthr, 1e-300):.3g}; required >= 100)')
 
 
-@pytest.mark.skipif(not NATIVE, reason='libpodtrack.so not built')
+@needs_plant
 def test_gate_decisions_and_margins_agree_across_cores_on_traffic():
   """both cores through the same traffic scene (cars from 14 m ahead to 16 m behind, both sides, detections up to the edge of the cameras' range,
   keypoint-noise-free so the far fits are as ill-conditioned as the scene makes them), a rectangle planted at 3.9 m / 4.1 m / 160 m from three
