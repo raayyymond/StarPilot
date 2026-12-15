@@ -268,7 +268,8 @@ def test_a_long_wheelbase_car_from_the_persisted_value_has_its_own_zone_from_the
   p = FakeParams(persisted(F150[0], F150[1]))
   d.load_persisted_car(p)
   assert p.calls == [("get", "CarParamsPersistent")]
-  want = zone_of(F150[0], F150[1])
+  own = zone_of(F150[0], F150[1])
+  want = car.zone_envelope(own, zone_of("", float("nan")))      # until the live message: the stored car widened by the padded generic zone (it may be the old car)
   assert dataclasses.astuple(d.zone_wanted) == pytest.approx(dataclasses.astuple(want), abs=1e-5) and want.ego_front == pytest.approx(3.68 + 0.95 + 0.03)      # 4.66 m, not 3.72
   s = H.Session(d, [])
   s.pods[0] = H.true_pod("left", "LSER", trusted=15.0)
@@ -288,7 +289,7 @@ def test_a_persisted_car_with_a_garbage_wheelbase_is_padded_and_the_message_late
   d = H.make_daemon("python", False)
   d.car_table = table()
   d.load_persisted_car(FakeParams(persisted(F150[0], float("nan"))))
-  assert d.zone_wanted.ego_front == pytest.approx(3.68 * 0 + 2.7 + 0.95 + 0.03 + GENERIC_PAD)    # garbage wheelbase: generic 2.7 + the car's own edge + padding
+  assert d.zone_wanted.ego_front == pytest.approx(2.7 + 0.90 + 0.12 + GENERIC_PAD)    # garbage wheelbase: 2.7 + the edge + padding; the envelope with the generic zone is the wider (0.90 + 0.12 > 0.95 + 0.03)
   d.on_car_params(PU.car_params_msg(F150[0], F150[1]), T0)                                      # the message arrives mid-stream
   assert d.zone_wanted == zone_of(F150[0], F150[1])
 
@@ -352,3 +353,181 @@ def test_both_cores_agree_on_the_long_vehicle_cases(inside, shift, P):
   o = semi(inside, shift)
   o["rect_P"] = np.diag([P, P, 1e-4])
   assert py_p(o) == pytest.approx(native_p(o), abs=1e-12)
+
+
+# ================================================================================================ review: a broken covariance is never rejected as "far"
+def rect_o(cx, P, cls=0, L=4.6, W=1.9, cy=2.7):
+  return dict(rect=np.array([cx, cy, 0.0, L, W, 0.0, 0.0]), rect_P=np.array(P, float), P2=np.zeros((2, 2)), x=np.array([cx, cy, 0.0, 0.0]), yaw=None, cls=cls, id=5, p_exist=1.0)
+
+
+BROKEN = {
+  "negative_x": np.diag([-1.0, 0.04, 1e-4]), "negative_y": np.diag([0.04, -1.0, 1e-4]), "both_negative": np.diag([-1.0, -1.0, 1e-4]),
+  "nan": np.diag([np.nan, 0.04, 1e-4]), "inf": np.diag([np.inf, 0.04, 1e-4]), "huge": np.diag([1e18, 1e18, 1e-4]),
+}
+
+
+@pytest.mark.parametrize("core", FC.CORES)
+@pytest.mark.parametrize("name", sorted(BROKEN))
+def test_a_broken_covariance_counts_as_overlapping_when_near_and_is_not_rejected_by_a_shrunken_reach(core, name):
+  f = py_p if core == "python" else native_p
+  assert f(rect_o(ZB[0] - 5.0, BROKEN[name])) == 1.0          # 5 m behind the zone: inside the old 8 m, so occupied (before the first review fix: a clamped bound read 0 = free)
+  assert f(rect_o(ZB[0] - 30.0, BROKEN[name])) == 0.0         # far away stays rejected, as before
+
+
+@pytest.mark.skipif(len(FC.CORES) < 2, reason="no native core")
+@pytest.mark.parametrize("name", sorted(BROKEN))
+def test_both_cores_agree_on_broken_covariances(name):
+  for behind in (2.0, 5.0, 7.9, 8.5, 12.0, 30.0):
+    o = rect_o(ZB[0] - behind, BROKEN[name])
+    assert py_p(o) == native_p(o), (name, behind)
+
+
+def reference_p(o, zone=ZB):
+  """the sampling of zone.p_overlap WITHOUT any quick reject (what the reject must never change for a valid covariance)"""
+  from openpilot.starpilot.sidepod.track import zone as ZN
+  from openpilot.starpilot.sidepod.track.geometry import overlap_axis_rect, rect_poly, rect_state
+  s, has = rect_state(o)
+  P = np.array(o["rect_P"], float) if has and o.get("rect_P") is not None else np.zeros((3, 3))
+  if not (has and o.get("rect_P") is not None):
+    P[:2, :2] = np.array(o["P2"], float)
+  P = P + np.diag([0.1 ** 2, 0.1 ** 2, math.radians(1.0) ** 2])
+  Lc = np.linalg.cholesky(P)
+  hit = 0
+  for z in ZN.Z_TABLE:
+    d = Lc @ z
+    if overlap_axis_rect(rect_poly(s[:2] + d[:2], s[2] + d[2], s[4], s[3]), *zone):
+      hit += 1
+  return hit / len(ZN.Z_TABLE)
+
+
+@pytest.mark.parametrize("core", FC.CORES)
+def test_the_quick_reject_changes_nothing_for_valid_covariances(core):
+  """random tracks around the zone (centres out to 40 m, lengths 1-22 m, sigmas up to 6 m): the result equals the sampling without any reject"""
+  rng = np.random.default_rng(7)
+  f = py_p if core == "python" else native_p
+  zero = nonzero = 0
+  for _ in range(600):
+    L = float(rng.uniform(1.0, 22.0))
+    W = float(rng.uniform(0.5, 2.8))
+    cx = float(rng.uniform(ZB[0] - 40.0, ZB[1] + 40.0))
+    cy = float(rng.uniform(-6.0, 10.0))
+    sig = float(rng.choice([0.05, 0.3, 1.0, 3.0, 6.0]))
+    rect = bool(rng.integers(2))
+    P = np.diag([sig ** 2, (sig * float(rng.uniform(0.2, 1.0))) ** 2, 1e-3])
+    o = dict(rect=np.array([cx, cy, float(rng.uniform(-3, 3)), L, W, 0.0, 0.0]) if rect else None, rect_P=P if rect else None, P2=P[:2, :2].copy(),
+             x=np.array([cx, cy, 0.0, 0.0]), yaw=None, cls=int(rng.integers(0, 2)), id=1, p_exist=1.0)
+    ref = reference_p(o)
+    got = f(o)
+    assert got == pytest.approx(ref, abs=1e-12), (core, o)
+    zero += ref == 0.0
+    nonzero += ref > 0.0
+  assert zero > 50 and nonzero > 50                            # the sample covers both sides of the reject
+
+
+# ================================================================================================ review: a stale persisted car, and the zone source
+def envelope_of(a, b):
+  oa, ob = a.ego_half_width + a.lat_max, b.ego_half_width + b.lat_max
+  hw = min(a.ego_half_width, b.ego_half_width)
+  return dict(ego_front=max(a.ego_front, b.ego_front), ego_rear=min(a.ego_rear, b.ego_rear), ego_half_width=hw, lat_max=max(oa, ob) - hw)
+
+
+def assert_zone(z, want):
+  for k, v in want.items():
+    assert getattr(z, k) == pytest.approx(v, abs=1e-5), (k, getattr(z, k), v)
+
+
+def padded_generic():
+  return zone_of("", float("nan"))
+
+
+def daemon_with_table():
+  d = H.make_daemon("python", False)
+  d.car_table = table()
+  return d
+
+
+def source_of(d, t=T0):
+  return str(d.build(t).podTracks.health.zoneSource)
+
+
+def test_no_persisted_car_is_the_padded_generic_zone_until_the_live_message():
+  d = daemon_with_table()
+  assert source_of(d) == "genericPadded" and d.zone_source == "genericPadded"
+  assert_zone(d.zone_wanted, dataclasses.asdict(padded_generic()))
+  d.on_car_params(PU.car_params_msg(CORolla[0], CORolla[1]), T0)
+  assert source_of(d) == "live" and d.zone_wanted == zone_of(CORolla[0], CORolla[1])
+
+
+def test_persisted_short_car_then_live_long_car_the_front_is_never_short_in_between():
+  d = daemon_with_table()
+  d.load_persisted_car(FakeParams(persisted(CORolla[0], CORolla[1])))
+  env = envelope_of(zone_of(CORolla[0], CORolla[1]), padded_generic())
+  assert_zone(d.zone_wanted, env)
+  assert d.zone_wanted.ego_front >= padded_generic().ego_front - 1e-9      # the old car's short front edge never stands alone
+  assert source_of(d) == "persisted"
+  d.on_car_params(PU.car_params_msg(F150[0], F150[1]), T0)
+  assert d.zone_wanted == zone_of(F150[0], F150[1]) and source_of(d) == "live"
+
+
+def test_persisted_long_car_then_live_short_car_the_live_car_alone_decides():
+  d = daemon_with_table()
+  d.load_persisted_car(FakeParams(persisted(F150[0], F150[1])))
+  assert_zone(d.zone_wanted, envelope_of(zone_of(F150[0], F150[1]), padded_generic()))
+  assert d.zone_wanted.ego_front >= zone_of(F150[0], F150[1]).ego_front - 1e-5
+  d.on_car_params(PU.car_params_msg(CORolla[0], CORolla[1]), T0)
+  assert d.zone_wanted == zone_of(CORolla[0], CORolla[1]) and d.zone_wanted.ego_front < 4.0       # shorter than the envelope it replaced
+
+
+def test_the_live_message_of_the_persisted_car_still_ends_the_envelope():
+  d = daemon_with_table()
+  d.load_persisted_car(FakeParams(persisted(CORolla[0], CORolla[1])))
+  d.on_car_params(PU.car_params_msg(CORolla[0], CORolla[1]), T0)           # the same car: the key is the same, the source still becomes live
+  assert d.zone_wanted == zone_of(CORolla[0], CORolla[1]) and source_of(d) == "live"
+
+
+def test_unreadable_persisted_car_is_counted_and_published():
+  d = daemon_with_table()
+  d.load_persisted_car(FakeParams(b"\x00garbage"))
+  d.load_persisted_car(FakeParams(None, boom=True))
+  assert d.persisted_car_unreadable == 2
+  assert int(d.build(T0).podTracks.health.persistedCarUnreadable) == 2 and source_of(d) == "genericPadded"
+  d.load_persisted_car(FakeParams(None))                                   # nothing persisted (new install) is not an error
+  assert d.persisted_car_unreadable == 2
+
+
+def test_the_zone_source_is_in_the_pod_log_only_at_start_and_on_every_change():
+  import logging
+  lines = []
+
+  class H_(logging.Handler):
+    def emit(self, record):
+      lines.append(record.getMessage())
+  h = H_()
+  lg = logging.getLogger("podlog")
+  lg.addHandler(h)
+  try:
+    d = H.make_daemon("python", False)
+    d.car_table = table()
+    d.load_persisted_car(FakeParams(persisted(F150[0], F150[1])))
+    d.on_car_params(PU.car_params_msg(CORolla[0], CORolla[1]), T0)
+    d.on_car_params(PU.car_params_msg(CORolla[0], CORolla[1]), T0)         # no change: no line
+  finally:
+    lg.removeHandler(h)
+  zl = [x for x in lines if x.startswith("zone: ")]
+  assert len(zl) == 3, zl                                                  # start-up, persisted, live
+  assert "car=unknown" in zl[0] and "wheelbase=unknown" in zl[0] and "padded yes" in zl[0] and "genericPadded" in zl[0]
+  assert F150[0] in zl[1] and "wheelbase=3.68" in zl[1] and "persisted" in zl[1]
+  assert CORolla[0] in zl[2] and "wheelbase=2.7" in zl[2] and "padded no" in zl[2] and "live" in zl[2]
+  assert f"front edge {zone_of(CORolla[0], CORolla[1]).ego_front:.2f} m" in zl[2]
+
+
+@pytest.mark.parametrize("src,text", [("live", None), ("persisted", "stored car zone"), ("genericPadded", "generic car zone")])
+def test_the_debug_line_of_a_working_pod_names_a_zone_not_from_the_live_car(src, text):
+  from openpilot.starpilot.sidepod import calibration_display as D
+  from openpilot.starpilot.sidepod.tests import test_calibration_display as CD
+  tr = CD.tracks_message()
+  tr.health.zoneSource = src
+  n = CD.NOW
+  pair = D.sides(True, D.Observed(CD.link_message([CD.link_pod("left", 0), CD.link_pod("right", 1)]), n),
+                 D.Observed(CD.cal_message([CD.cal_pod("left", 0), CD.cal_pod("right", 1)]), n), D.Observed(tr, n), n)
+  assert pair[0].colour == D.GREEN and pair[0].row == 19 and pair[0].text == text      # the colour never changes: only the line

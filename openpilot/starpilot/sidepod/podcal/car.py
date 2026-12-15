@@ -100,6 +100,15 @@ def zone_config(priors, base=None):
                    lat_max=base.lat_max + 2.0 * pad_side)
 
 
+def zone_envelope(a, b):
+    """the outer envelope of two zones (per edge the one that reaches farther toward `occupied`): the front and rear edges, the inner edge toward the
+    car (smaller half width) and the outer lateral edge.  Everything else (hold times, margins) is a's."""
+    from dataclasses import replace
+    hw = min(a.ego_half_width, b.ego_half_width)
+    outer = max(a.ego_half_width + a.lat_max, b.ego_half_width + b.lat_max)
+    return replace(a, ego_front=max(a.ego_front, b.ego_front), ego_rear=min(a.ego_rear, b.ego_rear), ego_half_width=hw, lat_max=outer - hw)
+
+
 @dataclass
 class CarTable:
   generic: CarEntry

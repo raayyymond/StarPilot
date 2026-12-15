@@ -315,6 +315,8 @@ class PodTrackDaemon:
     if config is None:
       self.config.zone = car_mod.zone_config(car_mod.priors(self.car_table, "", float("nan")), self.zone_base)      # no wheelbase yet: padded long
     self.zone_wanted = self.config.zone     # what the snapshot is built with; the core gets it in `_sync_core`
+    self.zone_source = "genericPadded"      # live (this drive's carParams) | persisted (the stored car, widened) | genericPadded (no car known)
+    self._log_zone("", float("nan"), self.zone_wanted, self.zone_source)
     self.applied_zone = None                # the zone the core holds
     self.core_choice = core
     self.make_core = core_factory or make_core
@@ -437,7 +439,7 @@ class PodTrackDaemon:
     """carParams (0.02 Hz): the ego car's body edges give the zone (design 8.3).  Until the first one the generic car is used.  Only the snapshot
     changes here (reaches, coverage, the zone): the core is told by the worker between two steps, like a calibration."""
     cp = msg.carParams
-    self._set_car(str(cp.carFingerprint), float(cp.wheelbase), now_ns)
+    self._set_car(str(cp.carFingerprint), float(cp.wheelbase), now_ns, "live")
 
   def load_persisted_car(self, params, now_ns=None):
     """start-up: the car the stock system persisted (`CarParamsPersistent`, READ ONLY: this never writes a stock key), so that the zone is the car's
@@ -445,26 +447,48 @@ class PodTrackDaemon:
     generic zone (counted)."""
     try:
       from opendbc.car.structs import car as car_structs
-      from openpilot.starpilot.schema_cache import get_cache
-      raw = get_cache(params, "CarParamsPersistent")          # the stock cache envelope, verified; a read of params.get only
+      from openpilot.starpilot.schema_cache import inspect_cache
+      stored = params.get("CarParamsPersistent")              # a read of params.get only
+      if stored is None:
+        return False                                          # nothing stored (a new install): not an error
+      raw = inspect_cache("CarParamsPersistent", stored).payload      # the stock cache envelope, verified
       if not raw:
-        return False
+        raise ValueError("stored car parameters do not verify")
       with car_structs.CarParams.from_bytes(raw) as cp:
         fp, wb = str(cp.carFingerprint), float(cp.wheelbase)
     except Exception:
       self.persisted_car_unreadable += 1
       return False
-    self._set_car(fp, wb, now_ns)
+    self._set_car(fp, wb, now_ns, "persisted")
     return True
 
-  def _set_car(self, fp, wb, now_ns):
+  def _set_car(self, fp, wb, now_ns, source):
+    """the zone of the car (`source`: 'live' = this drive's carParams, 'persisted' = the stored car).  A persisted car may be the car of an earlier
+    drive (a device moved to another car starts with the old one until the first live message), so until a live message arrives the zone is the OUTER
+    ENVELOPE of the persisted car's and the padded generic zone, per edge; the live car alone replaces it."""
     key = (fp, round(wb, 3) if math.isfinite(wb) else None)
     with self.lock:
-      if key == self.car_key:
-        return
-      self.car_key = key
-      self.zone_wanted = car_mod.zone_config(car_mod.priors(self.car_table, fp, wb), self.zone_base)
+      if source == "live":
+        if key == self.car_key and self.zone_source == "live":
+          return
+        self.car_key = key
+      elif self.zone_source == "live":
+        return                                        # a live car is already known: the stored one is history
+      zone = car_mod.zone_config(car_mod.priors(self.car_table, fp, wb), self.zone_base)
+      if source == "persisted":
+        zone = car_mod.zone_envelope(zone, car_mod.zone_config(car_mod.priors(self.car_table, "", float("nan")), self.zone_base))
+      self.zone_wanted, self.zone_source = zone, source
+      self._log_zone(fp, wb, zone, source)
       self._rekey(self.clock() if now_ns is None else now_ns)
+
+  def _log_zone(self, fp, wb, zone, source):
+    """one pod-log line (the pod log only, never a stock log) at start-up and on every change: which car the zone is for and whether it is padded, so a
+    wrong zone is never silent"""
+    from openpilot.starpilot.sidepod.podlog.log import podlog
+    known = math.isfinite(wb) and 1.5 <= wb <= 4.5
+    padded = source != "live" or not known
+    wheelbase = f"{wb:g}" if known else "unknown"
+    podlog.info(f"zone: car={fp or 'unknown'}, wheelbase={wheelbase}, front edge {zone.ego_front:.2f} m, padded {'yes' if padded else 'no'}, source={source}")
 
   def on_pod_calibration(self, msg, now_ns):
     """podCalibration (4 Hz): each pod's record is validated alone; a malformed one is counted and ignored (the previous record, and with it the
@@ -1414,6 +1438,8 @@ class PodTrackDaemon:
       h.refineCount, h.calibRejected, h.calibJumpUnannounced = c.refine_count, c.calib_rejected, c.calib_jump_unannounced
       h.lastCalibMode, h.refusedCalibration = c.calib_mode, c.refused_calibration
       h.coverageFailMask = sum(1 << i for i, s in enumerate(SIDES) if s in self.snap.cov_fail)
+      h.zoneSource = self.zone_source
+      h.persistedCarUnreadable = int(self.persisted_car_unreadable)
       h.cycleMs = float(self.proc_ms[-1]) if self.proc_ms else 0.0
       h.processMsP50, h.processMsP99 = hp[4], hp[5]
       h.podsUsed = sum(1 << i for i, s in enumerate(SIDES) if reasons[s] is None)

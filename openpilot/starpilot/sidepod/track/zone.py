@@ -134,11 +134,11 @@ def _p_overlap_state(o, zone, scale, Z):
     P[:2, :2] = np.array(o.get('P2', np.eye(2) * 0.25), float) * scale * scale
   # quick reject: the footprint cannot reach the zone.  A fixed reach of the track's CENTRE (8 m) rejected a long vehicle whose front was inside the
   # zone (a 16.5 m semi, centre 8.1 m away): the bound is the footprint's own half diagonal plus the farthest sampled offset of the centre.
-  # An invalid covariance has no such bound (it counts as overlapping when near, below): the reach is then the old 8 m or the half diagonal.
+  # A covariance with no bound (not finite, a negative variance, or above POS_VAR_MAX) counts as overlapping when near, below: the reach is then the old 8 m or the half diagonal.
   dx = max(x0 - s[0], 0.0, s[0] - x1)
   dy = max(y0 - s[1], 0.0, s[1] - y1)
   reach = 0.5 * math.hypot(s[3], s[4])
-  if np.isfinite(P).all() and max(P[0, 0], P[1, 1]) <= POS_VAR_MAX * scale * scale:
+  if np.isfinite(P).all() and min(P[0, 0], P[1, 1]) >= 0.0 and max(P[0, 0], P[1, 1]) <= POS_VAR_MAX * scale * scale:
     reach += Z_MAX_NORM * math.sqrt(max(P[0, 0] + 0.1 ** 2, 0.0) + max(P[1, 1] + 0.1 ** 2, 0.0)) + 1e-9
   else:
     reach = max(reach, 8.0)

@@ -113,7 +113,7 @@ double p_overlap(const OutRec& o, double x0, double x1, double y0, double y1, do
   double dx = std::max(std::max(x0 - s[0], 0.0), s[0] - x1);
   double dy = std::max(std::max(y0 - s[1], 0.0), s[1] - y1);
   double reach = 0.5 * std::hypot(s[3], s[4]);
-  if (valid_cov) {
+  if (valid_cov && P[0][0] >= 0.0 && P[1][1] >= 0.0) {
     static const double z_max = [] {
       double m = 0.0;
       for (int zi = 0; zi < 48; zi++) m = std::max(m, std::sqrt(Z_TABLE[zi][0] * Z_TABLE[zi][0] + Z_TABLE[zi][1] * Z_TABLE[zi][1] + Z_TABLE[zi][2] * Z_TABLE[zi][2]));
