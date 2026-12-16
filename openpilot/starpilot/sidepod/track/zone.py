@@ -74,6 +74,14 @@ Z_TABLE = np.array([
 ])
 
 
+Z_MAX_NORM = float(np.max(np.linalg.norm(Z_TABLE, axis=1)))   # the farthest any of the 48 samples is from the mean, in standard deviations (all three axes)
+
+
+# The open rear padding of the zone: how far behind the ego car's rear edge it reaches (Line B).  3.0 m is the value in force; the owner has
+# NOT decided it (docs: 6.7 m vs 7.4 m of fore-aft reach behind the lens).  One name so that the decision is a one-line change.
+BSZ_BEHIND_M = 3.0
+
+
 @dataclass
 class ZoneConfig:
   # ---- ISO 17387:2008-era PLACEHOLDER geometry (vehicle frame: x forward, y left; origin = vehicle reference point)
@@ -82,7 +90,7 @@ class ZoneConfig:
   ego_half_width: float = 1.0   # m
   lat_min: float = 0.5          # m from the ego side: zone starts here ...
   lat_max: float = 3.0          # ... and ends here (adjacent lane)
-  bsz_behind: float = 3.0       # m behind the rear edge (Line B) .. the front edge
+  bsz_behind: float = BSZ_BEHIND_M   # m behind the rear edge (Line B) .. the front edge
   # ---- decision rule of record (RESEARCH_LOG E34: P >= 0.3 held 0.3 s; D6: unknown for 0.5 s after power-on)
   p_on: float = 0.3
   hold_s: float = 0.3
@@ -119,27 +127,32 @@ def _p_overlap_state(o, zone, scale, Z):
   if not state_finite(o):
     return 1.0           # F.1: a track that does not know where it is is no evidence that the zone is empty (a NaN comparison reads `no overlap`)
   s, has = rect_state(o)
-  # quick reject: centre farther than 8 m from the zone box
-  dx = max(x0 - s[0], 0.0, s[0] - x1)
-  dy = max(y0 - s[1], 0.0, s[1] - y1)
-  if math.hypot(dx, dy) > 8.0:
-    return 0.0
   if has and o.get('rect_P') is not None:
     P = np.array(o['rect_P'], float) * scale * scale
   else:
     P = np.zeros((3, 3))
     P[:2, :2] = np.array(o.get('P2', np.eye(2) * 0.25), float) * scale * scale
-  # An INVALID covariance (not finite, indefinite beyond the floor below, or a position variance above POS_VAR_MAX: the
-  # track does not know where it is) is no evidence that the zone is empty: a track whose centre is within the 8 m reach
-  # counts as overlapping with probability 1 (zone state occupied, as for a confident car; the daemon also refuses to
-  # publish such a track).  Valid covariances are unchanged.
-  if not (np.isfinite(P).all() and max(P[0, 0], P[1, 1]) <= POS_VAR_MAX * scale * scale):
-    return 1.0
-  P = P + np.diag([0.1 ** 2, 0.1 ** 2, math.radians(1.0) ** 2])
-  try:
-    Lc = np.linalg.cholesky(P)
-  except np.linalg.LinAlgError:
-    return 1.0
+  # quick reject: the footprint cannot reach the zone.  A fixed reach of the track's CENTRE (8 m) rejected a long vehicle whose front was inside the
+  # zone (a 16.5 m semi, centre 8.1 m away): the bound is the footprint's own half diagonal plus the farthest sampled offset of the centre.
+  # A covariance with no bound (not finite, a negative variance, or above POS_VAR_MAX) counts as overlapping when near, below: the reach is then the old 8 m or the half diagonal.
+  dx = max(x0 - s[0], 0.0, s[0] - x1)
+  dy = max(y0 - s[1], 0.0, s[1] - y1)
+  reach = 0.5 * math.hypot(s[3], s[4])
+  # The covariance must be representable BEFORE it may bound anything: finite, symmetric, position variance within POS_VAR_MAX and a Cholesky
+  # factor of the floored matrix.  A track whose uncertainty cannot be represented is no evidence that the zone is empty: it is never quick-rejected
+  # nearer than max(8 m, half diagonal) and counts as overlapping (probability 1) within that reach (the daemon also refuses to publish such a track).
+  Lc = None
+  if np.isfinite(P).all() and max(P[0, 0], P[1, 1]) <= POS_VAR_MAX * scale * scale and \
+      all(abs(P[i, j] - P[j, i]) <= 1e-6 * (1.0 + abs(P[i, j]) + abs(P[j, i])) for i in range(3) for j in range(i + 1, 3)):
+    try:
+      Lc = np.linalg.cholesky(P + np.diag([0.1 ** 2, 0.1 ** 2, math.radians(1.0) ** 2]))
+    except np.linalg.LinAlgError:
+      Lc = None
+  if Lc is None:
+    return 0.0 if math.hypot(dx, dy) > max(reach, 8.0) else 1.0
+  reach += Z_MAX_NORM * math.sqrt(P[0, 0] + 0.1 ** 2 + P[1, 1] + 0.1 ** 2) + 1e-9
+  if math.hypot(dx, dy) > reach:
+    return 0.0
   hit = 0
   for z in Z:
     d = Lc @ z

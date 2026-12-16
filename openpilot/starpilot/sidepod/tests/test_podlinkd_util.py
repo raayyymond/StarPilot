@@ -316,10 +316,30 @@ class Daemon:
     prefixes = ",".join(f"unix:{p.prefix}" for p in b.pods)
     args = [b.podlinkd_bin, "--transport", prefixes, "--log-root", str(b.logroot), "--calibration-dir", str(b.dir / "cal"), *extra, *b.daemon_args]
     self.log = open(b.dir / "daemon.log", "ab")
+    self.stopped_by_us = False
     self.proc = subprocess.Popen(args, stdout=self.log, stderr=subprocess.STDOUT, env=dict(os.environ, **b.daemon_env))
+
+  def status_text(self):
+    """what became of the daemon process: still running, exit status, or the signal that killed it"""
+    if self.proc is None:
+      return "never started"
+    rc = self.proc.poll()
+    if rc is None:
+      return f"still running (pid {self.proc.pid})"
+    if rc < 0:
+      try:
+        name = signal.Signals(-rc).name
+      except ValueError:
+        name = "?"
+      return f"killed by signal {name} ({-rc}), pid {self.proc.pid}" + (" (sent by the test)" if getattr(self, "stopped_by_us", False) else "")
+    return f"exit status {rc}, pid {self.proc.pid}"
+
+  def died_unexpectedly(self):
+    return self.proc is not None and self.proc.poll() is not None and not getattr(self, "stopped_by_us", False)
 
   def stop(self, sig=signal.SIGTERM, timeout=10):
     if self.proc and self.proc.poll() is None:
+      self.stopped_by_us = True
       self.proc.send_signal(sig)
       try:
         self.proc.wait(timeout)
@@ -425,8 +445,23 @@ class Bench:
   def settle(self, seconds):
     time.sleep(seconds)
 
+  def keep_evidence(self, why):
+    """copy the daemon's log and what became of the process (exit status / signal) into a kept folder that outlives the bench:
+    $SIDEPOD_TEST_KEEP, else /tmp/podlinkd_kept.  Returns the folder."""
+    root = Path(os.environ.get("SIDEPOD_TEST_KEEP") or "/tmp/podlinkd_kept")
+    dest = root / self.dir.name
+    dest.mkdir(parents=True, exist_ok=True)
+    log = self.dir / "daemon.log"
+    if log.exists():
+      shutil.copy2(log, dest / "daemon.log")
+    (dest / "status.txt").write_text(f"reason: {why}\ndaemon: {self.daemon.status_text()}\n")
+    return dest
+
   def close(self):
     self.grant.stop_ev.set()
+    if self.daemon.died_unexpectedly():
+      import sys
+      print(f"podlinkd bench: the daemon died on its own ({self.daemon.status_text()}); evidence kept in {self.keep_evidence('daemon found dead at close')}", file=sys.stderr)
     self.daemon.stop()
     for p in self.pods:
       p.stop()
@@ -441,8 +476,9 @@ class Bench:
 
 
 @pytest.fixture
-def make_bench(podlinkd_bin, fakepod_bin):
+def make_bench(podlinkd_bin, fakepod_bin, request):
   made = []
+  request.node._podlinkd_benches = made          # read by pytest_runtest_makereport below (a failing test keeps its evidence)
 
   def factory():
     b = Bench(podlinkd_bin, fakepod_bin)

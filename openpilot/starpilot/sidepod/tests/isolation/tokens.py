@@ -10,6 +10,8 @@ PAYLOAD_MARK = "PODMARK1"                        # first uint64 of every pod mes
 LOG_MARK = "PODLOGMARK_"                         # + level, in every pod log line
 VALUE_MARK = "PODVALUE_"                         # + key, the value of every SidePod* Params key
 STOCK_CANARY = "STOCKCANARY_"                    # + channel, in every stock channel of the scan set
+FACTORY_JIG = "BOOTH-P1-R1"                      # jig id inside the factory record every world pod serves (fakepod --factory valid; the golden record's)
+FACTORY_MAGIC = "PFCR\x01\x00\x20\x01"           # the record's first 8 bytes (magic, version 1, size 288): the record itself, in any file or message, whatever its jig id
 
 # (token, case_sensitive). The bare word `sidepod` is deliberately not a token: it is also a branch name (design 8.3).
 FORBIDDEN: tuple[tuple[str, bool], ...] = (
@@ -22,6 +24,7 @@ FORBIDDEN: tuple[tuple[str, bool], ...] = (
   ("podlog.zst", False), ("pod_lf", False), ("pod_lr", False), ("pod_rf", False), ("pod_rr", False), ("pod_index", False),
   ("SidePod", True),                              # every pod Params key name, see test_static.T-PARAM
   (VALUE_MARK, False), (LOG_MARK, False), (PAYLOAD_MARK, False),
+  (FACTORY_JIG, False), (FACTORY_MAGIC, True),    # the pod's factory record (POD_FACTORY_CAL.md 3.7): pod information like a serial; never in an uploadable item
   ("libpodtrack", False), ("podtrack_bench", False),                      # literal floor of the derived names below (review 2: `libpodtrack.so` in a kernel line)
 )
 

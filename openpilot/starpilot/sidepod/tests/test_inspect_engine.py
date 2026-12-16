@@ -233,7 +233,7 @@ def test_tracks_export_and_bounded_output(fake, tmp_path):
   doc = C.cmd_tracks(fake.route, fake.root, t0=10.0, t1=10.5, lanes=True)
   rec = doc["records"][0]
   assert len(rec["tracks"]) == 4 and rec["lanes"]["boundaries"] and set(rec["zones"]) == {"left", "right"}
-  assert doc["zone_geometry"]["lat_max"] == 3.0
+  assert doc["zone_geometry"]["lat_max"] == pytest.approx(3.12)      # the generic car zone (podcal.car.zone_config: outer edge 3.0 m + 2 x the 0.06 m y sigma)
   assert C.cmd_tracks(fake.route, fake.root, side="left", limit=3)["records"][0]["zones"].keys() == {"left"}
   few = C.cmd_tracks(fake.route, fake.root, limit=3)
   assert len(few["records"]) == 3 and few["truncated"] is True

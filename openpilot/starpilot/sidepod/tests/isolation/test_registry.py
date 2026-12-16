@@ -9,6 +9,21 @@ import pytest
 from openpilot.common import pod_isolation as iso
 
 
+def children_of(pid):
+  """The children of pid by a /proc/<n>/stat parent scan, as the product code finds them (supervisor.reap_orphans, pod_isolation.pid_is_pod):
+  /proc/<pid>/task/<tid>/children needs CONFIG_PROC_CHILDREN, which the comma's kernel (4.9, AGNOS) does not have."""
+  kids = []
+  for name in os.listdir("/proc"):
+    if name.isdigit():
+      try:
+        with open(f"/proc/{name}/stat") as f:
+          if int(f.read().rsplit(")", 1)[1].split()[1]) == pid:
+            kids.append(int(name))
+      except (OSError, ValueError, IndexError):
+        pass
+  return kids
+
+
 def test_marker_identity(monkeypatch):
   monkeypatch.delenv(iso.POD_ENV, raising=False)
   assert not iso.is_pod_process()
@@ -301,7 +316,7 @@ def test_an_empty_live_environment_is_judged_by_parent_chain_or_name(tmp_path, m
   stock_child = subprocess.Popen(["sleep", "30"], env={k: v for k, v in os.environ.items() if k != iso.POD_ENV})
   try:
     time.sleep(0.5)
-    kids = [int(x) for x in open(f"/proc/{pod_parent.pid}/task/{pod_parent.pid}/children").read().split()]
+    kids = children_of(pod_parent.pid)
     assert kids, "the marked parent has a child"
     pod_child = kids[0]
     assert iso.pid_is_pod(pod_parent.pid)

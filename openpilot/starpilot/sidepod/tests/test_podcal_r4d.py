@@ -116,15 +116,18 @@ def test_R15b_with_a_scatter_of_1_deg_and_G_in_the_range_without_lane_pairs_is_s
 # ------------------------------------------------------------------ [4.4 E4] no gate on the yaw rate in the side decision
 # D8 of revision 4.3 kept 0.5 s bins turning faster than 10 deg/s out of the decision block; 4.4 removes it (6.2): the pinned pull-aways into a corner of the
 # side set (side-0060 / side-0267: the two R4c cases, side-0110: the corner of the design text, side-0300: 26 deg/s falling to 10 over the whole pull)
-# are each decided within 8.0 s and none wrong (red with the gate: side-0300 after 22.6 s).
-@pytest.mark.parametrize("cid,limit", [("side-0060", 8.0), ("side-0267", 8.0), ("side-0300", 8.0), ("side-0110", 5.5)])
+# side-0300 is decided within 8.0 s and side-0110 within 5.5 s (red with the gate: side-0300 after 22.6 s); side-0060 / side-0267: decided and not wrong [4.5 F3].
+@pytest.mark.parametrize("cid,limit", [("side-0060", None), ("side-0267", None), ("side-0300", 8.0), ("side-0110", 5.5)])
 def test_R1b_a_pull_away_into_a_corner_is_decided_in_time(cid, limit):
   from openpilot.starpilot.sidepod.tests.podcal_mc import mc
   r = mc.run_side(next(c for c in mc.cases("side") if c["id"] == cid))
-  # side-0060 / side-0267 have NO qualifying pull-away (>= 2 m/s^2 for 3 s) in the present simulator (the R4c numbering belonged to an older one): the time is then the
-  # absolute time of the decision, 7.7 / 7.2 s [R4e E4: mismatch with the design text, which gives no definition for them]
+  # [4.5 F3] side-0060 / side-0267 have NO qualifying pull-away (>= 2 m/s^2 for 3 s) in the present simulator: the design promises no time for them; they assert
+  # decided and not wrong, and the time is printed.  side-0300 (8.0 s) and side-0110 (5.5 s) keep their bounds
   lag = r["decided_lag"] if r["decided_lag"] is not None else r["t_decided"]
-  assert r["wrong"] == 0 and lag is not None and lag <= limit, r
+  print(f"\n{cid}: decided after {lag} s (absolute {r['t_decided']} s)")
+  assert r["wrong"] == 0 and lag is not None, r
+  if limit is not None:
+    assert lag <= limit, r
 
 
 # ------------------------------------------------------------------ D9: one event per handling episode, the new fields
@@ -283,38 +286,8 @@ def _b_step(cal, az=2.0, el=0.3):
   cal.fusion.bp_step = np.array([az * D, el * D])                          # (azimuth, elevation) step of the pair blocks
 
 
-# [R4e E2 mismatch for the designer] the design gives 7.0 m (red 5.5 m) for T-B4 / T-B5 "from the B-and-G state" (the sigmas of 2.2: roll 1.0, pitch 0.5, yaw 0.6 deg).
-# The library's own B-and-G state has a roll sigma of 1.03 deg at best (A1's scatter is at least 1.0 deg; 15 blocks: hypot(1.0, 1.0 / sqrt(15))) and the same
-# step publishes 6.5 m (red: 5.5 m).  The designed number is kept and marked strict-xfail; the rule it tests is asserted in the `_rule` tests next to it.
-_TB_MISMATCH = pytest.mark.xfail(strict=True, reason="[R4e E2] designed 7.0 m needs roll 1.0 deg; the library's B-and-G state has 1.03 deg and publishes 6.5 m")
-
-
-@_TB_MISMATCH
-def test_TB4_a_B_pair_step_is_a_yaw_bias_only_and_the_elevation_part_is_a_sigma(bg_state):
-  base, t = _bg_copy(bg_state, tight=True)
-  est0 = base._estimate()
-  cal, t = _bg_copy(bg_state, tight=True)
-  _b_step(cal, 2.0, 0.3)
-  p = cal.step(t + 0.25)
-  est = cal._estimate()
-  assert est.b_active and Reason.sourcesDisagree in p.reasons
-  assert est.bias[0] == 0.0 and est.bias[1] == 0.0 and est.bias[2] / D == pytest.approx(2.0)
-  assert est.sigma_rss[1] == pytest.approx(math.hypot(est0.sigma_rss[1], 0.3 * D))
-  assert [c.trustedRangeM for c in p.cameras] == [7.0, 7.0]                # red: 5.5 m (the elevation part was added straight as well)
-
-
-@_TB_MISMATCH
-def test_TB5_a_measured_yaw_step_replaces_the_knock_allowance_in_the_range_but_the_published_sigma_keeps_both(bg_state):
-  base, t = _bg_copy(bg_state, tight=True)
-  est0 = base._estimate()
-  cal, t = _bg_copy(bg_state, tight=True, kn={"a1": 0.0, "b": 2.0 * D})
-  _b_step(cal, 2.0, 0.3)
-  p = cal.step(t + 0.25)
-  est = cal._estimate()
-  assert est.bias[2] / D == pytest.approx(2.0)
-  assert est.sigma_rss[2] == pytest.approx(est0.sigma_rss[2])              # the allowance is not counted twice on top of a measured step
-  assert est.sigma[2] == pytest.approx(math.sqrt(est0.sigma[2] ** 2 + (2.0 * D) ** 2 + (2.0 * D) ** 2))      # hypot(sigma, 2.0, 2.0)
-  assert [c.trustedRangeM for c in p.cameras] == [7.0, 7.0]                # red: 5.5 m
+# [4.5 F3] T-B4 / T-B5: the library is right, 6.5 m (the 7.0 m was computed on a roll sigma of exactly 1.0 deg; the B-and-G state has 1.03 deg or more and the
+# 0.3 deg pitch part tips the 0.5 m grid).  The two strict-xfail tests are gone; the tests below assert 6.5 m for the state they build and show 7.0 m on the sigmas of 2.2
 
 
 def test_TB4_rule_a_B_pair_step_is_a_yaw_bias_only_and_the_elevation_part_is_a_sigma(bg_state):
@@ -329,6 +302,7 @@ def test_TB4_rule_a_B_pair_step_is_a_yaw_bias_only_and_the_elevation_part_is_a_s
   assert est.sigma_rss[1] == pytest.approx(math.hypot(est0.sigma_rss[1], 0.3 * D))
   sig = dict(roll=est.sigma_rss[0], pitch=est.sigma_rss[1], yaw=est.sigma_rss[2], height=p.positionStd[2], x=p.positionStd[0], y=p.positionStd[1])
   assert p.cameras[0].trustedRangeM == budget.trusted_range(sig, dict(yaw=est.bias[2]))             # the range is rule (2) of 2.2 on the estimate
+  assert p.cameras[0].trustedRangeM == 6.5                                                    # [4.5 F3] the library state: roll sigma 1.03 deg
   assert budget.trusted_range(dict(SIG_BG, pitch=math.hypot(0.5, 0.3) * D), dict(yaw=2.0 * D)) == 7.0       # the designed 7.0 m, on the sigmas of 2.2
 
 
@@ -345,6 +319,7 @@ def test_TB5_rule_the_range_does_not_count_the_knock_allowance_on_top_of_a_measu
   cal2, t = _bg_copy(bg_state, tight=True)
   _b_step(cal2, 2.0, 0.3)
   assert cal2.step(t + 0.25).cameras[0].trustedRangeM == p.cameras[0].trustedRangeM            # the allowance changes nothing in the range
+  assert p.cameras[0].trustedRangeM == 6.5                                                    # [4.5 F3]
 
 
 def test_TB6_B_disagreement_is_not_evaluated_while_B_does_not_serve_the_yaw(bg_state):

@@ -1,6 +1,8 @@
 """podtrackd with delay compensation: the per-frame mode (reference time = the newest accepted frame's arrival stamp + T_PROC, the snapshot predicted
 on copies in the core) and the Python core against the native core with compensation on, in both modes (one short scene, the published message
 compared field by field)."""
+from collections import deque
+
 import numpy as np
 import pytest
 
@@ -42,6 +44,26 @@ def test_per_frame_message_carries_both_times_and_the_comp():
   assert 0 <= m.validTimeNs - m.measTimeNs <= int(0.16 * 1e9) + 1
   known = [z for z in (m.left, m.right) if str(z.state) != "unknown"]
   assert known and all(z.verdictTimeNs == m.validTimeNs for z in known)
+
+
+def test_per_frame_rx_to_ready_counts_snapshots_with_new_frames_only():
+  """procRxMsP99's samples (rx_proc_ms): one per snapshot that holds a frame not yet published, none for the idle-tick snapshots after the frames
+  stop (those appended the age of the last frame, 20, 40, ... ms: the device run's p99 318 ms while the health field said 17.9)."""
+  sim = [T0]
+  d = U.new_daemon(per_frame=True, core_factory=core_of("auto"), compensate=True, clock=lambda: sim[0])     # the daemon's clock = the simulated one
+  U.prime_bias(d)
+  d.rx_proc_ms = deque(maxlen=100_000)                     # the test counts every sample (the daemon keeps the last 100)
+  end = U.feed_stream(d, T0, T0 + int(2.5e9), step_ns=MS, latency_ns=60 * MS, dets=lambda c, mid: [car_det()], on_tick=lambda t: sim.__setitem__(0, t))
+  before = list(d.rx_proc_ms)
+  assert before and max(before) < 25.0, before            # while frames flow: arrival -> snapshot within the 20 ms snapshot gap (+ a step)
+  for k in range(1, 41):                                   # 400 ms with no frame: the worker idles, ticks the core and snapshots every 20 ms
+    t = end + k * 10 * MS
+    sim[0] = t
+    d.tick(t)
+    while d.process_one():
+      pass
+  new = list(d.rx_proc_ms)[len(before):]
+  assert len(new) <= 1 and all(v < 25.0 for v in new), new   # at most the snapshot of the frames of the last 20 ms, nothing for the idle ones
 
 
 def test_per_frame_off_is_what_it_was():

@@ -1680,7 +1680,7 @@ struct PodLinkState @0x84af66a5a77e60f1 {
     configStatus @19 :UInt16;            # last CONFIG_STATE status: 0 ok, 2 bad argument, 3 unsupported, 4 busy
     recoveryStep @20 :RecoveryStep;
     linkUpCount @21 :UInt32;             # connections since podlinkd started
-    lastRxNs @22 :UInt64;                # comma time of the last message of any kind from this pod
+    lastRxNs @22 :UInt64;                # comma time of the last message of any kind from this pod; UINT64_MAX = none (the 5.1 map refused it: sync.mapUnconverted)
     health @23 :Health;
     sync @24 :Sync;
     cameras @25 :List(Camera);
@@ -1693,6 +1693,23 @@ struct PodLinkState @0x84af66a5a77e60f1 {
     recording @30 :Recording;
     protocolMismatch @31 :Bool;          # the pod's protocol version is not the one podlinkd speaks: it is left in STANDBY, update needed
     daemonProtoVersion @32 :UInt8;       # protocol version podlinkd speaks (compare with protoVersion)
+    # The pod's factory record (POD_FACTORY_CAL.md 3.1 / 3.7), as podlinkd read it from the pod's HELLO and checked it (magic, version,
+    # size, crc32, and the pod's own serial). Same 2 Hz as the rest of this message. The record is NEVER published unless it verified.
+    factoryState @33 :FactoryState;
+    factoryRecord @34 :Data;             # the 288-byte record, verbatim: only when factoryState is open or sealed, else empty
+    factoryCrc @35 :UInt32;              # the record's own crc32 (0 unless factoryRecord is set)
+
+    # What the comma knows about the factory record of this pod; only `open` and `sealed` carry a record.
+    enum FactoryState {
+      unknown @0;                        # no HELLO of this session seen yet, or a podlinkd that does not know the field
+      unsupported @1;                    # the pod's HELLO has no factory state TLV: an older pod build
+      none @2;                           # the pod holds no record
+      open @3;                           # a valid record, not sealed
+      sealed @4;                         # a valid record, sealed
+      corrupt @5;                        # the pod says its store is not empty and holds no valid copy
+      rejected @6;                       # a record arrived but failed the comma's check (size, magic, version, crc) or contradicts the state TLV
+      wrongSerial @7;                    # the record is intact but belongs to another unit than the serial in this HELLO
+    }
 
     # The pl_config the pod reported in its last CONFIG_STATE (valid false until one arrived this session).
     struct EffectiveConfig {
@@ -1752,7 +1769,7 @@ struct PodLinkState @0x84af66a5a77e60f1 {
     # Last HEALTH message (1 Hz; 0.2 Hz in STANDBY). `valid` false until one arrived in this session.
     struct Health {
       valid @0 :Bool;
-      rxNs @1 :UInt64;
+      rxNs @1 :UInt64;                   # comma time the HEALTH message arrived; UINT64_MAX = none (the 5.1 map refused it)
       uptimeS @2 :UInt32;
       cpuTempC @3 :Float32;
       cpuLoadPct @4 :UInt8;
@@ -1795,6 +1812,11 @@ struct PodLinkState @0x84af66a5a77e60f1 {
       modelViolations @13 :UInt32;       # 5.3 check c: the pod clock left the model (fault bit 9, or pair slopes beyond the rate limit)
       txRegressions @14 :UInt32;         # 5.3 check b: a t_tx lower than the previous one (pod clock stepped back)
       eMapNs @15 :UInt32;                # 5.1: bound on the link clock -> CLOCK_BOOTTIME map in force now; 0 = no map yet
+      # 5.1 map events since podlinkd started (cumulative; pod log only, like the rest of this message):
+      mapJumps @16 :UInt32;              # REALTIME - MONO jumps (a suspend or a wall-clock step): new epochs
+      mapAmbiguous @17 :UInt32;          # distinct stamps refused because they fell between two epochs
+      mapConflicts @18 :UInt32;          # offset readings that contradicted the epoch (a suspend under the 10 us test): both epochs dropped
+      mapUnconverted @19 :UInt32;        # lastRxNs / health.rxNs published as none because the map refused the stamp (once per stamp)
 
       struct Bin {
         tBinNs @0 :UInt64;               # comma time of the start of the bin
@@ -2243,6 +2265,12 @@ struct PodTracks @0xc679046b2570d6f8 {
     lastCalibMode @45 :UInt8;            # the last change: 0 none, 1 add, 2 refine, 3 reseat, 4 remove
     refusedCalibration @46 :UInt32;      # per-frame path: frames older than the last calibration change, refused (the replay log does not cross it)
     coverageFailMask @47 :UInt8;         # bit per side: the cameras' declared fields do not cover the zone (that side reads unknown / uncalibrated)
+    # Where the ego car's zone comes from (podtrackd; design 8.3). unknown (@0) = what an empty / unset message reads as: it never claims live data;
+    # live = the carParams of this drive with a usable wheelbase; persisted = the car stored by the last drive, widened to the padded generic zone until
+    # the live message arrives; genericPadded = no car known, or a live message whose wheelbase is unusable: the front edge is padded long.
+    enum ZoneSource { unknown @0; live @1; persisted @2; genericPadded @3; }
+    zoneSource @48 :ZoneSource;
+    persistedCarUnreadable @49 :UInt32;  # start-up reads of the stored car that failed (not counting "nothing stored")
   }
 }
 

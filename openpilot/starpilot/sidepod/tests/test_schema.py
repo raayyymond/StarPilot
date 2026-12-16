@@ -202,6 +202,18 @@ def test_review_fields_are_appended_with_their_conventions():
   assert not st.effectiveConfig.valid and not st.protocolMismatch and not st.recording.active
 
 
+def test_factory_fields_take_the_next_free_ordinals_and_a_default_message_claims_no_record():
+  pod = custom.PodLinkState.Pod.schema.fields
+  assert [pod[k].proto.ordinal.explicit for k in ("factoryState", "factoryRecord", "factoryCrc")] == [33, 34, 35]
+  assert pod["factoryRecord"].proto.slot.type.which() == "data" and pod["factoryCrc"].proto.slot.type.which() == "uint32"
+  states = dict(custom.PodLinkState.Pod.FactoryState.schema.enumerants)
+  assert states == {"unknown": 0, "unsupported": 1, "none": 2, "open": 3, "sealed": 4, "corrupt": 5, "rejected": 6, "wrongSerial": 7}
+  st = messaging.new_message("podLinkState").podLinkState.init("pods", 1)[0]
+  assert st.factoryState == "unknown" and bytes(st.factoryRecord) == b"" and st.factoryCrc == 0     # an old podlinkd's message reads as "no record"
+  # the record is a field of the existing 2 Hz message: the service table gains nothing
+  assert SERVICE_LIST["podLinkState"].frequency == 2.
+
+
 def test_absent_latency_and_unconverted_defaults():
   st = messaging.new_message("podLinkState").podLinkState.init("pods", 1)[0].init("streams", 1)[0]
   assert not st.totalValid and not st.linkValid      # a stream with no sample says so; readers must not show 0 ms
