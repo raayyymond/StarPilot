@@ -14,7 +14,6 @@ from openpilot.common import pod_isolation
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params
 from openpilot.starpilot.sidepod import isolation_guard
-from openpilot.starpilot.sidepod.tests.isolation.pidns import UNSHARE, require_pid_namespaces
 from openpilot.starpilot.sidepod.tests.isolation.stockroot import make_stock_root
 
 HELPERS = Path(__file__).parent / "helpers"
@@ -22,31 +21,61 @@ PREFS = {"version": 1, "enabled": True, "mode": "active", "video": "record", "co
          "blockLaneChange": False, "asymmetryNs": 0, "pods": {}}
 
 
-_SANDBOX = {"params": None}       # this test's own PARAMS_ROOT: the identity of every process the test started (inherited through exec and fork)
+TAG_ENV = "SIDEPOD_TEST_TAG"
+_TAG = {"value": None}
 
 
-def _in_sandbox(pid: int) -> bool:
-  """a process belongs to THIS test when its environment holds this sandbox's PARAMS_ROOT (an unreadable environment is not evidence)"""
-  want = _SANDBOX["params"]
-  if want is None:
-    return False
+def _carries_tag(pid: int, tag: str) -> bool:
   try:
-    return f"PARAMS_ROOT={want}".encode() in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+    return f"{TAG_ENV}={tag}".encode() in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
   except OSError:
     return False
 
 
-def pod_pids() -> dict[int, str]:
-  """the pod processes OF THIS SANDBOX. Never the whole machine: other pytest workers and other agents run pod stacks of their own at the same time, and
-  waiting for them (or, in the teardown, killing them) is a defect of the test."""
+def pod_pids(tag: str | None = None) -> dict[int, str]:
+  """The pod processes (marker SIDEPOD_PROC) OF THIS TEST: marker AND this test's tag in the environment (the `_scope` fixture sets the tag, every
+  process the test starts inherits it). Another agent's / test's pod processes on the same machine are neither listed nor ever killed."""
+  tag = tag or _TAG["value"]
+  assert tag, "pod_pids() outside a test with a tag: it would see every pod process on the machine"
   out = {}
   for name in os.listdir("/proc"):
-    if name.isdigit() and int(name) != os.getpid() and _in_sandbox(int(name)) and pod_isolation.pid_is_pod(int(name)):
+    if name.isdigit() and int(name) != os.getpid() and pod_isolation.pid_is_pod(int(name)) and _carries_tag(int(name), tag):
       try:
         out[int(name)] = Path(f"/proc/{name}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
       except OSError:
         pass
   return out
+
+
+@pytest.fixture(autouse=True)
+def _scope(tmp_path, monkeypatch):
+  monkeypatch.setenv(TAG_ENV, str(tmp_path))
+  _TAG["value"] = str(tmp_path)
+  yield
+  _TAG["value"] = None
+
+
+def test_pod_pids_ignores_and_spares_a_foreign_pod_process(sandbox):
+  """A process that carries SIDEPOD_PROC but not this test's tag (another test's / another agent's pod process) is not counted and survives the teardown."""
+  tmp, _ = sandbox
+  env = {k: v for k, v in os.environ.items() if k != TAG_ENV}
+  env[pod_isolation.POD_ENV] = "1"
+  foreign = subprocess.Popen(["/bin/sleep", "300"], env=env)
+  mine = subprocess.Popen(["/bin/sleep", "300"], env={**env, TAG_ENV: str(tmp)})
+  try:
+    wait_for(lambda: pod_isolation.pid_is_pod(foreign.pid) and pod_isolation.pid_is_pod(mine.pid), 5, "both carry the marker")
+    seen = pod_pids()
+    assert mine.pid in seen and foreign.pid not in seen
+    # the teardown of this fixture kills what pod_pids() lists: replay it by hand and check the foreign one lives
+    for pid in pod_pids():
+      os.kill(pid, signal.SIGKILL)
+    mine.wait(10)
+    assert foreign.poll() is None, "the foreign pod process was killed"
+  finally:
+    foreign.kill()
+    mine.kill()
+    foreign.wait()
+    mine.wait()
 
 
 def wait_for(fn, timeout, what):
@@ -68,7 +97,6 @@ def sandbox(tmp_path, monkeypatch):
   from openpilot.common.prefix import OpenpilotPrefix
   with OpenpilotPrefix():
     monkeypatch.setenv("PARAMS_ROOT", str(tmp_path / "params"))
-    _SANDBOX["params"] = str(tmp_path / "params")
     monkeypatch.setenv("POD_LOG_ROOT", str(tmp_path / "podlog"))
     monkeypatch.setenv("SIDEPOD_LINK_TRANSPORT", f"unix:{tmp_path}/pod0")
     monkeypatch.delenv(pod_isolation.POD_ENV, raising=False)
@@ -82,7 +110,6 @@ def sandbox(tmp_path, monkeypatch):
         os.kill(pid, signal.SIGKILL)
       except OSError:
         pass
-    _SANDBOX["params"] = None
 
 
 def start_manager(tmp_path, restart_after="0.5"):
@@ -178,28 +205,9 @@ def test_stock_manager_starts_with_no_pod_configured(tmp_path):
 def test_reap_orphans_kills_only_processes_that_provably_carry_the_marker():
   """Review 2, finding: the start of the supervisor SIGKILLed any same-user process with parent pid 1 and an EMPTY environment (an `env -i` stock
   process, or a stock process whose long title overwrote its environ memory). Only a readable environment with the marker is evidence."""
-  require_pid_namespaces()
-  r = subprocess.run([*UNSHARE, "bash", str(HELPERS / "reap_ns.sh"), sys.executable],
+  r = subprocess.run(["unshare", "--user", "--map-root-user", "--pid", "--fork", "--mount-proc", "bash", str(HELPERS / "reap_ns.sh"), sys.executable],
                      cwd=BASEDIR, capture_output=True, text=True, timeout=60)
   lines = dict(ln.split()[:2] for ln in r.stdout.splitlines() if ln.split()[:1] and ln.split()[0] in ("KILLED", "empty", "titled", "pod"))
   assert "pod" in lines, f"the namespace did not run (unshare unavailable?): {r.stdout!r} {r.stderr[-300:]!r}"
   assert lines["pod"] == "dead" and lines["KILLED"] == "1", lines
   assert lines["empty"] == "alive" and lines["titled"] == "alive", f"a stock process was killed: {lines}"
-
-
-def test_pod_pids_and_the_teardown_touch_only_this_sandbox(sandbox):
-  """another sandbox's pod process (same marker, other PARAMS_ROOT) is neither listed nor killed by this test's cleanup"""
-  tmp, _ = sandbox
-  mine = subprocess.Popen(["/bin/sleep", "100"], env={**os.environ, pod_isolation.POD_ENV: "1"})
-  other = subprocess.Popen(["/bin/sleep", "100"], env={**os.environ, pod_isolation.POD_ENV: "1", "PARAMS_ROOT": str(tmp / "other_params")})
-  try:
-    wait_for(lambda: mine.pid in pod_pids(), 5, "this sandbox's marked process is listed")
-    assert other.pid not in pod_pids()
-    for pid in pod_pids():                                    # the teardown loop of the fixture
-      os.kill(pid, signal.SIGKILL)
-    mine.wait(5)
-    assert other.poll() is None, "the other sandbox's process was killed"
-  finally:
-    for proc in (mine, other):
-      proc.kill()
-      proc.wait()
