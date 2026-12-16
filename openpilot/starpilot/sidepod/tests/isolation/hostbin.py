@@ -33,6 +33,15 @@ def source_hash(rels) -> str:
   return h.hexdigest()[:16]
 
 
+def scons_env(env: dict | None = None) -> dict:
+  """The environment of a scons run of this harness: `env` (default: this process's) with the Windows drives (`/mnt/<x>/...`) taken out of PATH.
+  On WSL the PATH lists the Windows tool folders; every `Environment()` of the tree's SConscripts (panda/SConscript makes 18) probes PATH for compilers, each probe of a
+  Windows folder crosses into the 9p file system, and one scons run took 75 s of which 2 s are the build. No tool of the host build lives there."""
+  env = dict(os.environ if env is None else env)
+  env["PATH"] = os.pathsep.join(p for p in env.get("PATH", "").split(os.pathsep) if not p.startswith("/mnt/"))
+  return env
+
+
 def _cxx():
   """the C++ compiler (c++, g++ or clang++, or $CXX): the comma 4 has clang++ only"""
   cxx = cxx_command()
@@ -60,7 +69,7 @@ def loggerd_binaries(names=("loggerd", "bootlog")) -> dict[str, Path]:
   lock = _lock()
   try:
     if not all((cache / n).exists() for n in names):
-      env = {k: v for k, v in os.environ.items() if k not in ("SCONS_CACHE", "SP_SCONS_CACHE_DIR")}
+      env = scons_env({k: v for k, v in os.environ.items() if k not in ("SCONS_CACHE", "SP_SCONS_CACHE_DIR")})
       env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env.get("PATH", "")
       env["PWD"] = BASEDIR
       for attempt in range(4):
@@ -122,7 +131,7 @@ def podlinkd_binary() -> Path:
   lock = open(Path(tempfile.gettempdir()) / "podlinkd_build.lock", "w")
   fcntl.flock(lock, fcntl.LOCK_EX)
   try:
-    r = subprocess.run([sys.executable, "-m", "SCons", "-j6", "openpilot/starpilot/sidepod/podlinkd/podlinkd"], cwd=BASEDIR, capture_output=True, text=True)
+    r = subprocess.run([sys.executable, "-m", "SCons", "-j6", "openpilot/starpilot/sidepod/podlinkd/podlinkd"], cwd=BASEDIR, capture_output=True, text=True, env=scons_env())
     assert r.returncode == 0, f"scons failed:\n{r.stdout[-3000:]}\n{r.stderr[-3000:]}"
   finally:
     lock.close()
