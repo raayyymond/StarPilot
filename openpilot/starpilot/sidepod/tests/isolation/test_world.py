@@ -34,6 +34,9 @@ class Result:
   crash_names: list = field(default_factory=list)
   boot_names: list = field(default_factory=list)
   pod_root_files: list = field(default_factory=list)
+  route: str = ""                                    # the world's own CurrentRoute (random hex): replaced in the compared texts
+  t_sigterm_ns: int = 0                              # CLOCK_MONOTONIC just before the manager got its SIGTERM; procLog messages carry `_t` = logMonoTime
+  pod_serials: list = field(default_factory=list)    # serials in <pod root>/known_serials: written by podlogd from the podLinkState messages that NAMED a pod (= linked)
   pod_crash_files: list = field(default_factory=list)
   sdk: dict = field(default_factory=dict)
   boot_texts: list = field(default_factory=list)
@@ -86,7 +89,10 @@ def summarize(w: World, res: Result):
         which = e.which()
         res.event_types.add(which)
         if which in CONTENT_SERVICES:
-          res.msgs.setdefault((which, name[:4]), []).append(getattr(e, which).to_dict())
+          d = getattr(e, which).to_dict()
+          if which == "procLog":
+            d["_t"] = e.logMonoTime
+          res.msgs.setdefault((which, name[:4]), []).append(d)
         if which == "deviceState":
           res.usb_states.append([{"vendorId": d.vendorId, "productId": d.productId, "product": d.product, "manufacturer": d.manufacturer}
                                  for d in e.deviceState.usbState.devices])
@@ -110,6 +116,8 @@ def summarize(w: World, res: Result):
         res.boot_texts += [bytes(c.value).decode(errors="replace") for c in e.boot.pstore.entries]
   pod = Path(w.pod_root)
   res.pod_root_files = sorted(str(p.relative_to(pod)) for p in pod.rglob("*") if p.is_file()) if pod.exists() else []
+  ks = pod / "known_serials"
+  res.pod_serials = ks.read_text().split() if ks.exists() else []
   res.pod_crash_files = [f for f in res.pod_root_files if f.startswith("crash/")]
   res.sdk = dict(w.sdk_records)
   res.processes_after = w.ps_snapshot.splitlines()
@@ -127,6 +135,8 @@ def summarize(w: World, res: Result):
     except ValueError:
       pass
   res.tmp = str(w.tmp)
+  res.t_sigterm_ns = w.t_sigterm_ns
+  res.route = w.route
   from openpilot.starpilot.sidepod.tests.isolation.scan import tolerant_decode
   res.pod_log_text = b"".join(tolerant_decode(f) if f.suffix in (".zst", ".bz2") else f.read_bytes() for f in sorted(pod.rglob("*")) if f.is_file()) if pod.exists() else b""
 
@@ -274,6 +284,12 @@ def test_w_scan_no_pod_event_in_rlog_or_qlog(w_pods):
 def test_w_scan_the_pod_stack_really_ran(w_pods):
   """Positive control: the pod tree holds pod data (else the scan proves nothing), outside both uploadable roots."""
   assert w_pods.pod_root_files, "nothing under the pod root: the pod stack did not run"
+
+
+def test_w_scan_both_pods_linked_through_podlinkd(w_pods):
+  """Positive control for the LINK itself: podlogd saw a podLinkState message that lists each fake pod (a pod is listed only while linked), so the
+  pod-side tests did not run against dead fake pods (they were once killed by the supervisor's reap at its start and nothing noticed)."""
+  assert sorted(w_pods.pod_serials) == sorted(SERIALS), f"podLinkState named {w_pods.pod_serials}, expected both {list(SERIALS)}: a pod never linked"
 
 
 def test_w_scan_scanner_self_test(w_pods):
@@ -449,14 +465,43 @@ STOCK_ROW_SHARE = 0.9
 
 def normalise(text: str, res: Result) -> str:
   text = text.replace(res.tmp, "<TMP>")
+  if res.route:
+    text = text.replace(res.route, "<ROUTE>")                 # the route id is 10 random hex digits per world: only it is masked, everything else stays strict
   text = re.sub(r"\d{4}-\d\d-\d\d--\d\d-\d\d-\d\d(--\d+)?", "DATE", text)
   return re.sub(r" --(pods|words)\b", "", text)
 
 
-def persistent_rows(res: Result, file: str = "rlog"):
-  """Counter of (name, normalised command line) of the procLog rows that are present in nearly every procLog message of the world."""
-  from collections import Counter
+def steady_procLog(res: Result, file: str = "rlog") -> list:
+  """The procLog messages taken BEFORE the manager's SIGTERM. At shutdown the manager stops its processes one at a time (up to 5 s each): logmessaged is
+  SIGKILLed about 5 s after the SIGTERM while proclogd samples on for about 10 s, so the last 2-3 samples of every world lack logmessaged by design."""
   msgs = res.msgs[("procLog", file)]
+  if not res.t_sigterm_ns:
+    return msgs
+  steady = [m for m in msgs if m["_t"] < res.t_sigterm_ns]
+  print(f"STEADY procLog {file}: {len(steady)} samples before the SIGTERM, {len(msgs)} in all", flush=True)
+  if file == "rlog":
+    assert len(steady) >= 8, f"only {len(steady)} procLog samples before the manager's SIGTERM ({len(msgs)} in all): too few to prove anything"
+  return steady
+
+
+STOCK_DAEMONS = ("logmessaged", "proclogd")
+
+
+def assert_stock_daemons_in_every_steady_sample(res: Result, file: str = "rlog"):
+  """The manager-run stock daemons logmessaged and proclogd are in EVERY procLog sample before the shutdown, with the same pid (100 %, not 90 %)."""
+  msgs = steady_procLog(res, file)
+  for daemon in STOCK_DAEMONS:
+    per_msg = [{p["pid"] for p in m.get("procs", []) if chr(p["state"]) != "Z" and (p["name"] == daemon or daemon in " ".join(p.get("cmdline", [])))} for m in msgs]
+    common = set.intersection(*per_msg) if per_msg else set()
+    assert common, f"{daemon} is not in every one of the {len(msgs)} procLog samples before the SIGTERM with one pid (rows per sample: {[len(s) for s in per_msg]})"
+
+
+def persistent_rows(res: Result, file: str = "rlog"):
+  """Counter of (name, normalised command line) of the procLog rows that are present in nearly every procLog sample of the steady phase of the world
+  (before the manager's SIGTERM). The stock daemons logmessaged and proclogd must be in ALL of them."""
+  from collections import Counter
+  assert_stock_daemons_in_every_steady_sample(res, file)
+  msgs = steady_procLog(res, file)
   seen, first = Counter(), {}
   for m in msgs:
     for p in m.get("procs", []):
@@ -508,6 +553,10 @@ def supervisor_family(res: Result, file: str = "rlog") -> list[str]:
 @pytest.mark.parametrize("file", ["rlog", "qlog"])
 def test_w_diff_no_procLog_row_is_the_supervisor_or_descends_from_it(w_pods, file):
   assert w_pods.supervisor_pids, "the pod supervisor was not running when the world took its process snapshot: the proof saw nothing"
+  if file == "rlog":
+    assert_stock_daemons_in_every_steady_sample(w_pods, file)       # >= 8 samples and one proclogd pid in all of them: a proclogd that crashed can never pass this
+  else:
+    assert any(p["name"] == "proclogd" or "proclogd" in " ".join(p.get("cmdline", [])) for m in w_pods.msgs[("procLog", file)] for p in m.get("procs", [])), "no proclogd row in any qlog sample"
   hits = supervisor_family(w_pods, file)
   assert not hits, f"{len(hits)} procLog rows of the pod stack in {file} (transient rows and zombies count): {hits[:8]}"
 
