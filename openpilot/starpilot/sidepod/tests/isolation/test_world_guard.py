@@ -34,7 +34,7 @@ def test_a_modified_tracked_file_makes_the_world_refuse_and_names_the_path(repo)
     world.assert_clean_tree(repo)
 
 
-def test_a_dirty_tracked_build_product_is_allowed_and_an_untracked_file_does_not_count(repo):
+def test_a_dirty_tracked_build_product_is_allowed_and_an_untracked_file_is_not_a_dirty_tracked_file(repo):
   for name in ("libx.so", "libx.so.1.2", "libx.a", "x.o"):
     (repo / name).write_text("bin\n")
   git(repo, "add", "-A")
@@ -42,7 +42,8 @@ def test_a_dirty_tracked_build_product_is_allowed_and_an_untracked_file_does_not
   for name in ("libx.so", "libx.so.1.2", "libx.a", "x.o"):
     (repo / name).write_text("rebuilt\n")                       # the host build of ./dev overwrites the committed device libraries like this
   (repo / "new_untracked.txt").write_text("x\n")
-  assert sorted(world.dirty_tracked_files(repo)) == ["libx.a", "libx.so", "libx.so.1.2", "x.o"]
+  assert sorted(world.dirty_tracked_files(repo)) == ["libx.a", "libx.so", "libx.so.1.2", "x.o"]      # untracked files are not in this list: they are refused separately (below)
+  (repo / "new_untracked.txt").unlink()
   world.assert_clean_tree(repo)
 
 
@@ -160,16 +161,14 @@ def test_a_restarted_supervisor_under_the_manager_is_still_found_and_a_gone_proc
 
 
 # ---------------------------------------------------------------------------------------------------- the `./dev` runtime copy
-GENERATED = ("openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/acados_ocp_long.json",
-             "openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/c_generated_code/Makefile",
-             "openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/c_generated_code/acados_ocp_solver_pyx.c",
-             "openpilot/selfdrive/locationd/models/generated/car.cpp")
+GENERATED = tuple(sorted(world.GENERATED_PATHS))
 
 
 def _make_checkout(root):
   """A checkout with tracked stock, pod-named and GENERATED files, and (when asked) a runtime copy at the place `./dev` puts it, with its own repository."""
   git(root, "init", "-q")
-  for name in ("stock.py", "sidepod/podlinkd.cc", *GENERATED):
+  (root / ".gitignore").write_text(".host_runtime/\n")
+  for name in ("stock.py", "uploader.py", "sidepod/podlinkd.cc", *GENERATED):
     (root / name).parent.mkdir(parents=True, exist_ok=True)
     (root / name).write_text("original\n")
   git(root, "add", "-A")
@@ -177,14 +176,10 @@ def _make_checkout(root):
 
 
 def _make_runtime_copy(root):
+  """The copy `./dev` makes: a clone of the checkout's HEAD at <root>/.host_runtime/<system>-<machine>/<bucket>/worktree, with its own repository."""
   copy = root / ".host_runtime" / "linux-x86_64" / "shared" / "worktree"
-  copy.mkdir(parents=True)
-  for name in ("stock.py", "sidepod/podlinkd.cc", *GENERATED):
-    (copy / name).parent.mkdir(parents=True, exist_ok=True)
-    (copy / name).write_text("original\n")
-  git(copy, "init", "-q")
-  git(copy, "add", "-A")
-  git(copy, "commit", "-q", "-m", "x")
+  copy.parent.mkdir(parents=True)
+  subprocess.run(["git", "clone", "-q", str(root), str(copy)], check=True)
   return copy
 
 
@@ -238,3 +233,43 @@ def test_the_mutation_gate_still_may_run_on_a_dirty_runtime_copy_and_checkout(ch
   (root / "stock.py").write_text("edited\n")
   monkeypatch.setenv("SIDEPOD_WORLD_DIRTY_OK", "1")
   world.assert_clean_tree(copy)
+
+
+def test_a_stock_file_edited_only_in_the_runtime_copy_is_refused_pod_word_or_not(checkout):
+  root, copy = checkout
+  (copy / "uploader.py").write_text("changed in the copy only\n")           # the source is clean: the OLD guard accepted this
+  with pytest.raises(world.DirtyTree, match=r"uploader\.py"):
+    world.assert_clean_tree(copy)
+
+
+def test_a_runtime_copy_at_another_commit_than_the_checkout_is_refused(checkout):
+  root, copy = checkout
+  (root / "stock.py").write_text("second\n")
+  git(root, "commit", "-q", "-am", "second")                                  # the checkout moved on, the copy was not synced
+  with pytest.raises(world.DirtyTree, match=r"is at .* but the checkout"):
+    world.assert_clean_tree(copy)
+
+
+def test_an_untracked_not_ignored_file_in_the_checkout_is_refused_in_both_layouts(checkout):
+  root, copy = checkout
+  (root / "sitecustomize.py").write_text("import os\n")                       # `./dev` would copy it into the runtime copy, where python runs it
+  with pytest.raises(world.DirtyTree, match=r"sitecustomize\.py"):
+    world.assert_clean_tree(copy)
+  with pytest.raises(world.DirtyTree, match=r"sitecustomize\.py"):
+    world.assert_clean_tree(root)
+  (root / "sitecustomize.py").unlink()
+  (root / ".gitignore").write_text(".host_runtime/\nscratch.txt\n")
+  git(root, "commit", "-q", "-am", "ignore")
+  git(copy, "pull", "-q")
+  (root / "scratch.txt").write_text("ignored files are not copied\n")
+  world.assert_clean_tree(copy)
+
+
+def test_every_generated_path_is_accepted_and_only_those(checkout):
+  root, copy = checkout
+  for name in GENERATED:
+    (copy / name).write_text("build wrote this\n")
+  world.assert_clean_tree(copy)
+  (copy / "stock.py").write_text("x\n")
+  with pytest.raises(world.DirtyTree, match=r"stock\.py"):
+    world.assert_clean_tree(copy)

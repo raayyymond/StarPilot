@@ -71,6 +71,38 @@ def source_worktree(repo=BASEDIR) -> Path | None:
     return None
 
 
+# The tracked GENERATED files that the host build of a `./dev` runtime copy rewrites (absolute paths of the build in them): with the build products, the only
+# dirty paths a runtime copy may carry.  A fixed list, not a pattern: any other path (above all a stock sink) edited in the copy is refused.
+GENERATED_PATHS = frozenset({
+  "openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/acados_ocp_long.json",
+  "openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/c_generated_code/Makefile",
+  "openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/c_generated_code/acados_ocp_solver_pyx.c",
+  "openpilot/selfdrive/locationd/models/generated/car.cpp",
+  "openpilot/selfdrive/locationd/models/generated/car.h",
+  "openpilot/selfdrive/locationd/models/generated/pose.cpp",
+  "openpilot/selfdrive/locationd/models/generated/pose.h",
+})
+
+
+def untracked_files(repo) -> list[str]:
+  """Files of `repo` that are neither tracked nor ignored.  `./dev` copies them into the runtime copy (tools/host_runtime.py source_paths: ls-files --others --exclude-standard)."""
+  r = subprocess.run(["git", "-C", str(repo), "ls-files", "--others", "--exclude-standard"], capture_output=True, text=True)
+  if r.returncode != 0:
+    raise DirtyTree(f"git ls-files failed in {repo}: {r.stderr.strip()}")
+  return [ln for ln in r.stdout.splitlines() if ln.strip()]
+
+
+def _head(repo) -> str:
+  r = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True)
+  return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def _refuse_untracked(repo, files):
+  shown = "\n  ".join(files[:12]) + (f"\n  ... and {len(files) - 12} more" if len(files) > 12 else "")
+  raise DirtyTree(f"{repo} has {len(files)} untracked, not ignored file(s); `./dev` copies them into the runtime copy, where a sitecustomize.py or conftest.py would run unseen by this check:\n  {shown}\n"
+                  "commit, delete or ignore them and run again")
+
+
 def _refuse(repo, dirty: list[str], what: str) -> None:
     shown = "\n  ".join(dirty[:12]) + (f"\n  ... and {len(dirty) - 12} more" if len(dirty) > 12 else "")
     raise DirtyTree(f"{what} {repo} has {len(dirty)} uncommitted tracked file(s); the manager of the world would print their paths into the boot log:\n  {shown}\n"
@@ -87,8 +119,8 @@ def assert_clean_tree(repo=BASEDIR) -> None:
     Two cases.  (1) `./dev` runs the world in a runtime COPY of the checkout (index = the checkout's HEAD).  The build of that copy rewrites tracked GENERATED files in
     it (acados_ocp_long.json and the c_generated_code Makefile and .c with absolute paths, the locationd car / pose sources, the committed device .so / .a / .o files), so the
     copy is never clean and its own `git status` says nothing about the code under test.  What is under test is the CHECKOUT the copy was synced from: it must have no
-    uncommitted tracked file at all (no exemption, no name list), and then the copy's sources are the checkout's HEAD.  The copy's own dirty paths are only what the
-    build wrote, but the manager prints them, so none of them may carry a forbidden token.  (2) Tests started in a plain checkout: every dirty tracked file is refused except a tracked
+    uncommitted tracked file at all (no exemption, no name list) and no untracked, non-ignored file (`./dev` copies those into the copy); the copy must be at the checkout's HEAD;
+    and the copy's own dirty paths may only be build products and the fixed GENERATED_PATHS list, whatever the path says.  (2) Tests started in a plain checkout: every dirty tracked file is refused except a tracked
     build product by name (.so, .so.*, .a, .o), as before."""
     if os.environ.get("SIDEPOD_WORLD_DIRTY_OK") == "1":
         return
@@ -97,10 +129,16 @@ def assert_clean_tree(repo=BASEDIR) -> None:
         dirty_source = dirty_tracked_files(source)
         if dirty_source:
             _refuse(source, dirty_source, "the checkout this runtime copy was synced from,")
-        from openpilot.starpilot.sidepod.tests.isolation.scan import find_tokens
-        named = [p for p in dirty_tracked_files(repo) if find_tokens({p: p.encode()})]
-        if named:
-            _refuse(repo, named, "the runtime copy")
+        extra = untracked_files(source)
+        if extra:
+            _refuse_untracked(source, extra)
+        if _head(repo) != _head(source):
+            raise DirtyTree(f"the runtime copy {repo} is at {_head(repo) or '?'} but the checkout {source} is at {_head(source) or '?'}: the copy does not hold the code that is committed; run `./dev` again to sync it")
+        # Only the build's own output may differ in the copy: build products and the fixed list of generated files.  Any other path (a stock sink edited only in the
+        # copy, pod-named or not) is code that is not committed.
+        other = [p for s, p in dirty_tracked_entries(repo) if not is_accepted_dirty(s, p) and p not in GENERATED_PATHS]
+        if other:
+            _refuse(repo, other, "the runtime copy")
         return
     # Every dirty tracked file is refused except a tracked build product (.so, .so.*, .a, .o): `./dev` restores the committed device libraries on every
     # sync and its host build overwrites them, so those paths are not the code under test.
@@ -109,6 +147,9 @@ def assert_clean_tree(repo=BASEDIR) -> None:
     dirty = [p for s, p in dirty_tracked_entries(repo) if not is_accepted_dirty(s, p)]
     if dirty:
         _refuse(repo, dirty, "the work tree")
+    extra = untracked_files(repo)
+    if extra:
+        _refuse_untracked(repo, extra)
 
 
 HELPERS = Path(__file__).parent / "helpers"
