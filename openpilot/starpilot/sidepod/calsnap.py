@@ -17,6 +17,7 @@ Rules fixed here (every number is the design's):
   * the zone reach of a camera is the largest ground distance from it to the part of the zone it covers (forward-role camera: the part
     ahead of it, rear-role: behind it); `trustedRangeM` below the reach withholds `free` (never `occupied` from a track inside the range).
 """
+import dataclasses
 from dataclasses import dataclass
 import math
 
@@ -101,6 +102,7 @@ class CalSnap:
   cov_fail: frozenset        # sides whose camera fields do not cover the zone
   msg_ns: int                # arrival time of the message / file read that produced it
   key: tuple = ()
+  zone: object = None        # the ego car's ZoneConfig the reaches and the coverage were computed with (one zone for the whole snapshot)
 
 
 def _lens_key(m):
@@ -206,10 +208,11 @@ def build(prev, cals, pcal, zone_cfg, msg_ns):
       cov_fail.add(side)
       why = "uncalibrated"
     side_state[side] = why
-  key = (tuple(s.key for s in cams.values()), tuple(sorted(side_state.items(), key=lambda kv: kv[0])), tuple(sorted(cov_fail)))
+  zone = dataclasses.replace(zone_cfg)
+  key = (tuple(s.key for s in cams.values()), tuple(sorted(side_state.items(), key=lambda kv: kv[0])), tuple(sorted(cov_fail)), dataclasses.astuple(zone))
   if prev is not None and prev.key == key:
     return prev
-  return CalSnap((prev.seq if prev else 0) + 1, cams, side_state, frozenset(cov_fail), int(msg_ns), key)
+  return CalSnap((prev.seq if prev else 0) + 1, cams, side_state, frozenset(cov_fail), int(msg_ns), key, zone)
 
 
 def classify(cur, new):

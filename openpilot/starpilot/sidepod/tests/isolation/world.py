@@ -110,6 +110,7 @@ class World:
   def __init__(self, tmp: Path, *, pods: bool, branch: str = "release-stock", origin: str = "github.com/x/stock-fork", block_lane_change: bool = False,
                missing: bool = False, words: bool = False, nofilter: bool = False, duration: float = 3 * SEG_S + 2, live_hook=None):
     self.live_hook = live_hook
+    duration += float(os.environ.get("SIDEPOD_WORLD_EXTRA_S", "0"))        # the proof that the result does not depend on the number of samples lengthens the steady phase
     self.tmp, self.pods, self.branch, self.origin = Path(tmp), pods, branch, origin
     self.block_lane_change, self.missing, self.words, self.duration = block_lane_change, missing, words, duration
     self.nofilter = nofilter
@@ -119,6 +120,8 @@ class World:
     self.athena: dict[str, object] = {}
     self.tombstone_expected = 0
     self.ps_snapshot = ""
+    self.t_sigterm_ns = 0
+    self.route = ""
 
   # ------------------------------------------------------------------------------------------------------------ environment
   def __enter__(self):
@@ -250,10 +253,21 @@ class World:
     self.watch = self.helper("procwatch.py", str(self.tmp / "procwatch.json"), str(self.tmp / "procwatch_stop"))
     self.helper("devicestate_pub.py", str(self.tmp / "sysfs"), str(started), str(stop))
     manager = self.popen([sys.executable, str(self.helpers_dir() / "manager_driver.py")], env=env, out=self.tmp / "terminal.out")
-    (self.tmp / "loggerd_cwd").mkdir(exist_ok=True)
-    self.popen([str(self.bins["loggerd"])], env={"MANAGER_DAEMON": "loggerd"}, out=self.tmp / "loggerd.out", cwd=self.tmp / "loggerd_cwd")  # cached host copy
-    self.wait("loggerd route", lambda: Params().get("CurrentRoute"), 120)
+    # loggerd logs "logging to ..." at its start: logmessaged must be listening on the swaglog socket BEFORE that, else the line is lost in about one world
+    # in ten and the with / without a pod text compare sees a difference that is only this start-up race
     self.wait("swaglog socket", lambda: os.path.exists(Paths.swaglog_ipc()), 30)
+    (self.tmp / "loggerd_cwd").mkdir(exist_ok=True)
+    # as on a device (loggerd is only_onroad): loggerd starts after the manager has set IsOffroad = 0, else its initData holds a value that depends on the race
+    self.wait("IsOffroad = 0 (the manager's first onroad transition)", lambda: not Params().get_bool("IsOffroad"), 60)
+    loggerd = self.popen([str(self.bins["loggerd"])], env={"MANAGER_DAEMON": "loggerd"}, out=self.tmp / "loggerd.out", cwd=self.tmp / "loggerd_cwd")  # cached host copy
+    try:
+      self.wait("loggerd route", lambda: Params().get("CurrentRoute"), 120)
+    except AssertionError as e:
+      out = (self.tmp / "loggerd.out").read_bytes()[-1500:].decode(errors="replace") if (self.tmp / "loggerd.out").exists() else "<no loggerd.out>"
+      state = subprocess.run(["ps", "-o", "pid,stat,wchan:20,etime,args", "-p", str(loggerd.pid)], capture_output=True, text=True).stdout
+      raise AssertionError(f"{e}: loggerd exit code {loggerd.poll()}; process state:\n{state}\nend of loggerd.out:\n{out}") from None
+    route = Params().get("CurrentRoute") or ""
+    self.route = route.decode() if isinstance(route, bytes) else str(route)
     self.helper("tombstone_driver.py", str(self.tmp / "apport"), '100000', str(self.tmp / "sdk_tombstone.jsonl"), str(self.tmp / "tombstone_ready"))
     self.wait("tombstoned started", lambda: (self.tmp / "tombstone_ready").exists(), 120)    # it clears the apport folder at start and ignores what was there
     self.write_apport()
@@ -294,6 +308,7 @@ class World:
     self.ps_snapshot = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout
     if self.pods:
       self._check_fakepods_alive()
+    self.t_sigterm_ns = time.monotonic_ns()               # CLOCK_MONOTONIC like the logMonoTime of the procLog samples: what follows is the manager's teardown
     manager.send_signal(signal.SIGTERM)
     manager.wait(60)
     (self.tmp / "stop").write_text("1")
