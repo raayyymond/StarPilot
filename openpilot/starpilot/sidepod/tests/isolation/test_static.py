@@ -313,6 +313,7 @@ def test_proctitle_pod_python_processes_use_the_pod_launcher():
 POD_AWARE_FILES = {
   "cereal/services.py": ("the pod service table", "service list (never logged)"),
   "common/hardware/hw.h": ("the pod log socket (C++)", "pod processes' log datagrams"),
+  "common/sidepod_release.h": ("release switch dev_getenv", "none: compiles a development env read to its default in a release"),
   "system/loggerd/logger.cc": ("is_pod_param", "erases SidePod* keys from the initData of rlog / qlog"),
   "system/loggerd/bootlog.cc": ("scrub", "pod lines / identity removed from the bootlog text and pstore"),
   "selfdrive/controls/lib/desire_helper.py": ("pod_blindspot input", "adds a lane-change block only (design Q3)"),
