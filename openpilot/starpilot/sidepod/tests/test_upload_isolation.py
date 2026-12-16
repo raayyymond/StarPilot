@@ -11,6 +11,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -29,6 +30,7 @@ from openpilot.common.hardware.hw import Paths
 from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.cereal.services import POD_SERVICES as POD_SERVICE_SET
+from openpilot.starpilot.sidepod.tests import podlog_guard
 from openpilot.starpilot.sidepod.podlog.paths import pod_log_root
 from openpilot.starpilot.sidepod.podlog.podlogd import LOG_NAME, SEGMENT_RE, PodLog, log_files, read_podlog_dir
 from openpilot.system.athena import athenad
@@ -118,11 +120,16 @@ def check_isolation(stock_root: str, services=None):
 class TestUploadIsolation(OpenpilotTestCase):
   def setUp(self):
     super().setUp()
-    # these tests check the DEFAULT pod log location (next to the stock root, named podlog); the session guard (podlog_session.py) points POD_LOG_ROOT at a
-    # private temp folder for every other test, so take that override away for this class
-    saved = os.environ.pop("POD_LOG_ROOT", None)
-    if saved is not None:
-      self.addCleanup(os.environ.__setitem__, "POD_LOG_ROOT", saved)
+    # A test must never write into the product's pod log folder (podlog_guard.py), so this class does not clear POD_LOG_ROOT: it points it at a folder of its
+    # own, named `podlog` like the product one, and every expected path below is derived from the variable.
+    saved = os.environ.get("POD_LOG_ROOT")
+    base = tempfile.mkdtemp(prefix="sidepod_upload_isolation_")
+    self.pod_root = os.path.join(base, "podlog")
+    os.environ["POD_LOG_ROOT"] = self.pod_root
+    self.addCleanup(shutil.rmtree, base, ignore_errors=True)
+    self.addCleanup(os.environ.pop, "POD_LOG_ROOT", None) if saved is None else self.addCleanup(os.environ.__setitem__, "POD_LOG_ROOT", saved)
+    podlog_guard.check()                                              # still refuses a product location
+    assert pod_log_root() == self.pod_root
 
   def _drive(self, num_segs=3, segment_length=4):
     if COMMA_HARDWARE:      # the device encoder (V4L, VENUS) refuses 320x240 (VIDIOC_STREAMON fails and encoderd aborts, also with camerad's aligned layout;
@@ -203,7 +210,7 @@ class TestUploadIsolation(OpenpilotTestCase):
 
     # the pod tree DOES hold the messages, in segments aligned with the stock ones, and parses
     pod_root = Path(pod_log_root())
-    assert pod_root.parent == Path(stock.rstrip("/")).parent and not str(pod_root).startswith(stock.rstrip("/") + "/")
+    assert str(pod_root) == self.pod_root and not str(pod_root).startswith(stock.rstrip("/") + "/")
     stock_names = {d.name for d in Path(stock).iterdir() if SEGMENT_RE.fullmatch(d.name)}
     all_dirs = {d.name: d for d in pod_root.iterdir() if SEGMENT_RE.fullmatch(d.name)}
     pod_dirs = {n: d for n, d in all_dirs.items() if not n.startswith("offroad_")}
@@ -301,7 +308,7 @@ class TestUploadIsolation(OpenpilotTestCase):
     table = {p.name: p for p in supervisor.table()}
     cmd = table["podlinkd"].cmdline
     root = cmd[cmd.index("--log-root") + 1]
-    assert root.rstrip("/").endswith("/podlog") and "realdata" not in root and not root.startswith(Paths.log_root())
+    assert root == self.pod_root and "realdata" not in root and not root.startswith(Paths.log_root())
     assert "podlogd" in table
     assert not any("pod" in name.lower() for name in managed_processes), "the stock manager knows no pod process (design 2.2)"
     shutil.rmtree(pod_log_root(), ignore_errors=True)
