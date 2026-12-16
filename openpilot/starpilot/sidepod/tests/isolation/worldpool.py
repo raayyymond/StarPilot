@@ -114,6 +114,7 @@ class WorldPool:
     self.prebuilt: dict | None = None
     self.serial = os.environ.get("SIDEPOD_WORLD_SERIAL") == "1"
     self.plant = os.environ.get("SIDEPOD_WORLD_PLANT", "")
+    self.start_error = ""                 # why the worlds could not be started (a build failed ...): reported by the tests that need a world, never as a collection error
 
   # ---------------------------------------------------------------------------------------------------------------- start
   def _prebuild(self, pods: bool):
@@ -127,10 +128,13 @@ class WorldPool:
     if self.serial:
       return
     todo = [n for n in names if n not in self.handles]
-    if todo:
-      self._prebuild(any(CONFIGS[n]["pods"] for n in todo))
-    for name in todo:
-      self._spawn(name)
+    try:
+      if todo:
+        self._prebuild(any(CONFIGS[n]["pods"] for n in todo))
+      for name in todo:
+        self._spawn(name)
+    except Exception as e:  # noqa: BLE001  (a failed build of a host binary is what the world tests report, as the serial version did when its fixture failed)
+      self.start_error = f"{type(e).__name__}: {e}"
 
   def _spawn(self, name: str) -> Handle:
     self._prebuild(CONFIGS[name]["pods"])
@@ -138,7 +142,6 @@ class WorldPool:
     shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir(parents=True)
     h = Handle(name, tmp)
-    self.handles[name] = h
     h.slot = _acquire_slot(time.monotonic() + WORLD_TIMEOUT_S)
     (tmp / "world").mkdir()                          # the sandbox of the world (what `pytest`'s tmp folder was)
     job = {"name": name, "tmp": str(tmp / "world"), "out": str(h.out), "prebuilt": self.prebuilt, "plant": self.plant}
@@ -149,6 +152,7 @@ class WorldPool:
     h.proc = subprocess.Popen(argv, cwd=HERE, stdin=subprocess.PIPE, stdout=open(h.log, "wb"), stderr=subprocess.STDOUT, preexec_fn=_die_with_parent)
     h.proc.stdin.write(json.dumps(job).encode())
     h.proc.stdin.close()
+    self.handles[name] = h
     threading.Thread(target=self._release_when_done, args=(h,), daemon=True).start()
     return h
 
@@ -162,7 +166,12 @@ class WorldPool:
   # ------------------------------------------------------------------------------------------------------------------ get
   def get(self, name: str) -> dict:
     """-> the Result fields of the world, or raises AssertionError with the worker's own error text."""
-    h = self.handles.get(name) or self._spawn(name)
+    if self.start_error and name not in self.handles:
+      raise AssertionError(f"world {name!r} could not be started: {self.start_error}")
+    try:
+      h = self.handles.get(name) or self._spawn(name)
+    except Exception as e:  # noqa: BLE001
+      raise AssertionError(f"world {name!r} could not be started: {type(e).__name__}: {e}") from None
     if h.payload is None:
       try:
         h.proc.wait(max(1.0, WORLD_TIMEOUT_S - (time.monotonic() - h.t_start)))

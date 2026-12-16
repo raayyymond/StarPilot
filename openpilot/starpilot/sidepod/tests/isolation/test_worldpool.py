@@ -65,3 +65,14 @@ def test_the_gate_names_the_test_that_failed_first():
   assert mutations.first_failure(out) == "test_sinks.py::test_x[a b]"
   assert mutations.first_failure("ERROR openpilot/x/test_world.py::test_y - openpilot.Err: boom\n") == "test_world.py::test_y"
   assert mutations.first_failure("3 passed in 1s") == ""
+
+
+def test_a_failed_build_is_reported_by_the_tests_that_need_a_world_not_as_a_collection_error(tmp_path, monkeypatch):
+  pool = worldpool.WorldPool(tmp_path)
+
+  def broken(self, pods):
+    raise RuntimeError("scons failed: boom")
+  monkeypatch.setattr(worldpool.WorldPool, "_prebuild", broken)
+  pool.start(["pods", "nopod"])                                       # does not raise: the session goes on with the tests that need no world
+  with pytest.raises(AssertionError, match="could not be started: RuntimeError: scons failed: boom"):
+    pool.get("pods")
