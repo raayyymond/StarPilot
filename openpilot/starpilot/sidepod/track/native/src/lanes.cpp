@@ -654,7 +654,7 @@ static bool lane_strip(const MapR& lm, int sd, double st[4][3]) {
   return true;
 }
 
-static bool in_strip(const double poly[4][2], int sd, const double st[4][3]) {
+static bool in_strip(const double poly[4][2], int sd, const double st[4][3], double x_lo, double x_hi) {
   double P[17][2];
   int np_ = 0;
   for (int i = 0; i < 4; i++) {
@@ -675,7 +675,7 @@ static bool in_strip(const double poly[4][2], int sd, const double st[4][3]) {
   double xs[4], yi[4], yo[4];
   for (int q = 0; q < 4; q++) { xs[q] = st[q][0]; yi[q] = st[q][1]; yo[q] = st[q][2]; }
   for (int i = 0; i < np_; i++) {
-    if (!(-5.6 <= P[i][0] && P[i][0] <= 2.6)) continue;
+    if (!(x_lo <= P[i][0] && P[i][0] <= x_hi)) continue;
     double y = P[i][1] * sd;
     if (np_interp(P[i][0], xs, yi, 4) < y && y < np_interp(P[i][0], xs, yo, 4)) return true;
   }
@@ -691,7 +691,7 @@ void lane_zone(const MapR& lm, const OutRec* outs, int nouts, int sd, const pt_z
       for (int j = 0; j < 3; j++) lz.strip[i][j] = st[i][j];
   bool occ = false;
   double x0, x1, y0, y1;
-  if (!known) zone_bsz(zc, sd, x0, x1, y0, y1);
+  zone_bsz(zc, sd, x0, x1, y0, y1);   // the strip is judged over the zone's own fore-aft extent (one definition: ZoneConfig)
   for (int i = 0; i < nouts; i++) {
     double s[5];
     bool has;
@@ -701,7 +701,7 @@ void lane_zone(const MapR& lm, const OutRec* outs, int nouts, int sd, const pt_z
     if (!finite) { occ = true; break; }
     double poly[4][2];
     rect_corners(s, s[2], s[4], s[3], poly);
-    bool hit = known ? in_strip(poly, sd, st) : overlap_axis_rect(poly, x0, x1, y0, y1);
+    bool hit = known ? in_strip(poly, sd, st, x0, x1) : overlap_axis_rect(poly, x0, x1, y0, y1);
     if (hit) { occ = true; break; }
   }
   lz.mode_rect = !known;

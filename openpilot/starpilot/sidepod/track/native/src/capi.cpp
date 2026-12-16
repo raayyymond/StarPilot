@@ -1,4 +1,5 @@
 // The C ABI of podtrack.h.  Nothing throws across it; every entry point catches and reports through the error text.
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <new>
@@ -129,6 +130,18 @@ PT_API int pt_set_camera(pt_tracker* t, const pt_camera_calib* calib, int mode) 
     set_err(t->core.err, sizeof t->core.err, "pt_set_camera: exception");
   }
   return PT_ERR_INTERNAL;
+}
+
+PT_API int pt_set_zone(pt_tracker* t, const pt_zone_config* zone) {
+  if (!t || !zone) return PT_ERR_ARG;
+  const double* v = reinterpret_cast<const double*>(zone);
+  for (size_t i = 0; i < sizeof(pt_zone_config) / sizeof(double); i++)
+    if (!std::isfinite(v[i])) {
+      set_err(t->core.err, sizeof t->core.err, "pt_set_zone: non-finite value");
+      return PT_ERR_ARG;
+    }
+  t->core.cfg.zone = *zone;  // the zone rule reads cfg.zone at every verdict (cycle, per-frame and replay): nothing else holds a copy
+  return PT_OK;
 }
 
 PT_API int pt_remove_camera(pt_tracker* t, const char* name) {
