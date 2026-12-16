@@ -77,6 +77,7 @@ class World:
     self.tombstone_expected = 0
     self.ps_snapshot = ""
     self.t_sigterm_ns = 0
+    self.route = ""
 
   # ------------------------------------------------------------------------------------------------------------ environment
   def __enter__(self):
@@ -211,8 +212,16 @@ class World:
     # in ten and the with / without a pod text compare sees a difference that is only this start-up race
     self.wait("swaglog socket", lambda: os.path.exists(Paths.swaglog_ipc()), 30)
     (self.tmp / "loggerd_cwd").mkdir(exist_ok=True)
-    self.popen([str(self.bins["loggerd"])], env={"MANAGER_DAEMON": "loggerd"}, out=self.tmp / "loggerd.out", cwd=self.tmp / "loggerd_cwd")  # cached host copy
-    self.wait("loggerd route", lambda: Params().get("CurrentRoute"), 120)
+    # as on a device (loggerd is only_onroad): loggerd starts after the manager has set IsOffroad = 0, else its initData holds a value that depends on the race
+    self.wait("IsOffroad = 0 (the manager's first onroad transition)", lambda: Params().get("IsOffroad") == b"0", 60)
+    loggerd = self.popen([str(self.bins["loggerd"])], env={"MANAGER_DAEMON": "loggerd"}, out=self.tmp / "loggerd.out", cwd=self.tmp / "loggerd_cwd")  # cached host copy
+    try:
+      self.wait("loggerd route", lambda: Params().get("CurrentRoute"), 120)
+    except AssertionError as e:
+      out = (self.tmp / "loggerd.out").read_bytes()[-1500:].decode(errors="replace") if (self.tmp / "loggerd.out").exists() else "<no loggerd.out>"
+      state = subprocess.run(["ps", "-o", "pid,stat,wchan:20,etime,args", "-p", str(loggerd.pid)], capture_output=True, text=True).stdout
+      raise AssertionError(f"{e}: loggerd exit code {loggerd.poll()}; process state:\n{state}\nend of loggerd.out:\n{out}") from None
+    self.route = (Params().get("CurrentRoute") or b"").decode()
     self.helper("tombstone_driver.py", str(self.tmp / "apport"), '100000', str(self.tmp / "sdk_tombstone.jsonl"), str(self.tmp / "tombstone_ready"))
     self.wait("tombstoned started", lambda: (self.tmp / "tombstone_ready").exists(), 120)    # it clears the apport folder at start and ignores what was there
     self.write_apport()

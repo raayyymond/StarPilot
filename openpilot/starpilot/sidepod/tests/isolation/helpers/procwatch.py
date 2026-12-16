@@ -41,6 +41,16 @@ def table():
   return rows
 
 
+def same_cmd_as_parent(pid: int, ppid: int) -> bool:
+  """True when the process shows exactly its parent's (non-empty) command line: it was sampled between fork and exec."""
+  try:
+    with open(f"/proc/{pid}/cmdline", "rb") as f, open(f"/proc/{ppid}/cmdline", "rb") as g:
+      a = f.read()
+      return bool(a) and a == g.read()
+  except OSError:
+    return False
+
+
 def names_supervisor(pid: int) -> bool:
   with open(f"/proc/{pid}/cmdline", "rb") as f:
     return b"sidepod.supervisor" in f.read()
@@ -60,7 +70,7 @@ while True:
   for pid, (comm, ppid, start, state) in rows.items():
     if pid in known and known[pid]["start"] != start:
       del known[pid]                            # the pid was reused by another process
-    if is_supervisor(pid, start, ppid, state, sups, cmd_cache, names_supervisor) and sups.get(pid) != start:
+    if is_supervisor(pid, start, ppid, state, sups, cmd_cache, names_supervisor, same_cmd_as_parent) and sups.get(pid) != start:
       sups[pid] = start
       known[pid] = {"start": start, "ppid": ppid, "comm": comm, "root": pid}
   grew = True

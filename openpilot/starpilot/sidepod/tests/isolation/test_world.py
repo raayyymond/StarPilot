@@ -34,6 +34,7 @@ class Result:
   crash_names: list = field(default_factory=list)
   boot_names: list = field(default_factory=list)
   pod_root_files: list = field(default_factory=list)
+  route: str = ""                                    # the world's own CurrentRoute (random hex): replaced in the compared texts
   t_sigterm_ns: int = 0                              # CLOCK_MONOTONIC just before the manager got its SIGTERM; procLog messages carry `_t` = logMonoTime
   pod_serials: list = field(default_factory=list)    # serials in <pod root>/known_serials: written by podlogd from the podLinkState messages that NAMED a pod (= linked)
   pod_crash_files: list = field(default_factory=list)
@@ -135,6 +136,7 @@ def summarize(w: World, res: Result):
       pass
   res.tmp = str(w.tmp)
   res.t_sigterm_ns = w.t_sigterm_ns
+  res.route = w.route
   from openpilot.starpilot.sidepod.tests.isolation.scan import tolerant_decode
   res.pod_log_text = b"".join(tolerant_decode(f) if f.suffix in (".zst", ".bz2") else f.read_bytes() for f in sorted(pod.rglob("*")) if f.is_file()) if pod.exists() else b""
 
@@ -463,6 +465,8 @@ STOCK_ROW_SHARE = 0.9
 
 def normalise(text: str, res: Result) -> str:
   text = text.replace(res.tmp, "<TMP>")
+  if res.route:
+    text = text.replace(res.route, "<ROUTE>")                 # the route id is 10 random hex digits per world: only it is masked, everything else stays strict
   text = re.sub(r"\d{4}-\d\d-\d\d--\d\d-\d\d-\d\d(--\d+)?", "DATE", text)
   return re.sub(r" --(pods|words)\b", "", text)
 
@@ -549,6 +553,10 @@ def supervisor_family(res: Result, file: str = "rlog") -> list[str]:
 @pytest.mark.parametrize("file", ["rlog", "qlog"])
 def test_w_diff_no_procLog_row_is_the_supervisor_or_descends_from_it(w_pods, file):
   assert w_pods.supervisor_pids, "the pod supervisor was not running when the world took its process snapshot: the proof saw nothing"
+  if file == "rlog":
+    assert_stock_daemons_in_every_steady_sample(w_pods, file)       # >= 8 samples and one proclogd pid in all of them: a proclogd that crashed can never pass this
+  else:
+    assert any(p["name"] == "proclogd" or "proclogd" in " ".join(p.get("cmdline", [])) for m in w_pods.msgs[("procLog", file)] for p in m.get("procs", [])), "no proclogd row in any qlog sample"
   hits = supervisor_family(w_pods, file)
   assert not hits, f"{len(hits)} procLog rows of the pod stack in {file} (transient rows and zombies count): {hits[:8]}"
 
