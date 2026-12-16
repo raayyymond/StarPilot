@@ -2,7 +2,8 @@
 consumer process stays light.  One definition: the consumer's freshness limit for a verdict is the daemon's own `VALID_AGE_MAX` (a verdict older than
 the daemon itself tolerates is not used), so a change of the latency budget D (development override `PODTRACKD_LATENCY_BUDGET_MS`) moves both."""
 import math
-import os
+
+from openpilot.starpilot.sidepod.release import dev_environ
 
 CYCLE_NS = 100_000_000
 LATENCY_BUDGET_S = 0.100   # D: a window closes this long after its end (TIMING A.2: budget - p99 of the product-like link >= 30 ms)
@@ -14,7 +15,7 @@ PUBLISH_PERIOD_NS = 50_000_000
 def latency_budget_ns(env=None):
   """the latency budget D in ns: LATENCY_BUDGET_S, or the environment override in ms clamped to 60..250 (an unreadable value is
   ignored).  Read once when the daemon starts."""
-  env = os.environ if env is None else env
+  env = dev_environ() if env is None else env     # a release ignores the environment (release.py)
   raw = env.get(LATENCY_BUDGET_ENV)
   try:
     ms = float(raw) if raw not in (None, "") else None

@@ -8,7 +8,7 @@
  "selfdrive/modeld/modeld.py": "2021b244f25884cb6588e8bce0ed8977f857eaac3743200527709c7a5e843931",
  "system/athena/athenad.py": "bd811fc96a940b7dcbacb98cb743080b51c02319c1c42509ee0084089e1248ca",
  "system/hardware/hardwared.py": "ae80939b03c97a8227d26e601880cb3328b2ac552d87e5c18ee2f206fe7c2388",
- "system/loggerd/bootlog.cc": "fe739b775a9f2821aa51993d70fe354f74dbc9fdf86aabf7da390b3b176bcb11",
+ "system/loggerd/bootlog.cc": "5af6c4afe0009929156cd075541b334ec0e8afaa4070947d6e387a453ad31b22",
  "system/loggerd/deleter.py": "2cf53c6f99dfe0fcd2093a3569a8a214b876a29c217f4a28db40d6d1f9eb624e",
  "system/loggerd/logger.cc": "9c632d6fcf355202ac88532980d2a4c905a7e5f0a961aa0f004aa5f9db54818c",
  "system/loggerd/loggerd.cc": "3564bce08fc9a7b4604a1316741e622b7b49c5e83c08faff71ed7b2f5bc369c0",

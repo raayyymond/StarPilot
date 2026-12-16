@@ -52,7 +52,8 @@ INVALID_LINES: tuple[tuple[str, str], ...] = (
   ("visionDisagrees", "vision disagrees"),
 )
 INVALID_OTHER = "cal invalid"
-RANGE_BUILDING_TEXT = "range building"    # row 20: calibrated and the zone has a verdict, but the trusted range does not yet cover the zone (it grows while driving)
+ZONE_SOURCE_LINES = {"persisted": "stored car zone", "genericPadded": "generic car zone"}      # row 19 debug line: the zone is not from this drive's car
+RANGE_BUILDING_TEXT ="range building"    # row 20: calibrated and the zone has a verdict, but the trusted range does not yet cover the zone (it grows while driving)
 REDUCED_REASONS = ("heightSuspect", "sourcesDisagree")
 CALIBRATING = ("uncalibrated", "calibrating", "recalibrating")
 
@@ -259,7 +260,7 @@ def _status(pod: _Pod, calibration: Any | None, tracks: Any | None) -> PodSideSt
   if status == "calibrated" and zone_valid and not bool(getattr(zone, "rangeCoversZone", True)):
     return make(YELLOW, 20, RANGE_BUILDING_TEXT)       # owner 2026-12-15: green = this side can check lane-change clearance now; the trusted range still grows
   if status == "calibrated" and zone_valid:
-    return make(GREEN, 19, None)
+    return make(GREEN, 19, ZONE_SOURCE_LINES.get(_name(getattr(getattr(tracks, "health", None), "zoneSource", "live"))))      # the colour stays green: only the debug line
   return make(YELLOW, 13, "zone unknown")      # an unknown status string or a state not covered above: never green alone
 
 

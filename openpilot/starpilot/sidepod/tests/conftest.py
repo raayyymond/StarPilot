@@ -5,7 +5,9 @@
   montecarlo        the file runs seeded simulated drives / statistical simulation (minutes of CPU per file).  Deselect with `-m "not montecarlo"`.
 
 Which markers a "device set" would exclude is the owner's decision (cfix report, item 13b); nothing here applies one.
+Also: a failing podlinkd test keeps the daemon's log and exit status in a folder that outlives the bench (see test_podlinkd_util.Bench.keep_evidence).
 """
+import pytest
 
 
 def pytest_configure(config):
@@ -24,3 +26,16 @@ def pytest_runtest_setup(item):
 
 # The session guard for the pod log folder (podlog_guard.py) is in the repository's root `conftest.py`: it must cover every test under the repository
 # (UI, galaxy, simhil, ... tests also import the pod code), not only the runs whose paths are under this folder.
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+  outcome = yield
+  rep = outcome.get_result()
+  if rep.when != "call" or not rep.failed:
+    return
+  for b in getattr(item, "_podlinkd_benches", ()):
+    try:
+      dest = b.keep_evidence(f"test failed: {item.nodeid}")
+      rep.sections.append(("podlinkd daemon evidence", f"daemon: {b.daemon.status_text()}\nkept in: {dest}"))
+    except Exception as ex:  # noqa: BLE001  (evidence is best effort, never a second failure)
+      rep.sections.append(("podlinkd daemon evidence", f"could not keep evidence: {ex!r}"))

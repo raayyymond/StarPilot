@@ -66,12 +66,47 @@ class CarPriors:
   front_std_m: float
   rear_edge_m: float                # from the rear axle
   rear_std_m: float
+  wheelbase_known: bool = True      # False: the wheelbase was missing or garbage and 2.7 m (sigma 0.5 m) stands in for it
 
   def zone_edges(self):
     return ZoneEdges(ego_front=self.wheelbase_m + self.front_edge_m + self.front_std_m,
                      ego_rear=-(self.rear_edge_m + self.rear_std_m),
                      ego_half_width=self.y_half_m - self.y_std_m,
                      lat_max_extra=2.0 * self.y_std_m)
+
+
+def zone_config(priors, base=None):
+    """The ego car's zone for the tracker (design 8.3), built from the car's BODY edges, padded toward `occupied` by their sigmas.
+
+    The body is described in its own frame first: x = 0 at the rear edge of the body, x = length at the front edge, y = 0 at the centre line.
+    `body_x_to_frame` is the ONE transform to the frame the tracker works in (today the vehicle frame, origin on the rear-axle centre: the
+    rear edge sits `rear_edge` behind the origin).  Moving the origin (owner question open) is a change of that function only."""
+    from dataclasses import replace
+    from openpilot.starpilot.sidepod.track.zone import ZoneConfig
+    base = base or ZoneConfig()
+    e = priors
+    length = e.rear_edge_m + e.wheelbase_m + e.front_edge_m              # body rear edge .. body front edge
+    pad_rear, pad_front, pad_side = e.rear_std_m, e.front_std_m, e.y_std_m
+    if not e.wheelbase_known:
+      pad_front += GENERIC_WHEELBASE_STD_M       # the front edge is the wheelbase away from the rear axle: a missing wheelbase errs long (toward occupied)
+
+    def body_x_to_frame(x_body):
+      return x_body - e.rear_edge_m                                      # rear-axle origin: the rear body edge is at -rear_edge
+
+    return replace(base,
+                   ego_front=body_x_to_frame(length + pad_front),
+                   ego_rear=body_x_to_frame(-pad_rear),
+                   ego_half_width=e.y_half_m - pad_side,
+                   lat_max=base.lat_max + 2.0 * pad_side)
+
+
+def zone_envelope(a, b):
+    """the outer envelope of two zones (per edge the one that reaches farther toward `occupied`): the front and rear edges, the inner edge toward the
+    car (smaller half width) and the outer lateral edge.  Everything else (hold times, margins) is a's."""
+    from dataclasses import replace
+    hw = min(a.ego_half_width, b.ego_half_width)
+    outer = max(a.ego_half_width + a.lat_max, b.ego_half_width + b.lat_max)
+    return replace(a, ego_front=max(a.ego_front, b.ego_front), ego_rear=min(a.ego_rear, b.ego_rear), ego_half_width=hw, lat_max=outer - hw)
 
 
 @dataclass
@@ -162,8 +197,8 @@ def priors(table, fingerprint, wheelbase_m):
     reason = table.reasons.get(fingerprint, "not in the table")
   if table.file_reason:
     reason = reason or table.file_reason
-  wb, x_std = wheelbase_m, X_STD_M
+  wb, x_std, known = wheelbase_m, X_STD_M, True
   if not _num(wb, *WHEELBASE_RANGE_M):
-    wb, x_std, reason = GENERIC_WHEELBASE_M, GENERIC_WHEELBASE_STD_M, reason or "bad wheelbase"
+    wb, x_std, reason, known = GENERIC_WHEELBASE_M, GENERIC_WHEELBASE_STD_M, reason or "bad wheelbase", False
   return CarPriors(entry.listed, reason, entry.source, float(wb), float(wb), x_std, entry.width_m / 2.0, entry.width_std_m / 2.0 if not entry.listed else LISTED_STD_M,
-                   HEIGHT_M, HEIGHT_STD_M, entry.front_edge_m, entry.front_std_m, entry.rear_edge_m, entry.rear_std_m)
+                   HEIGHT_M, HEIGHT_STD_M, entry.front_edge_m, entry.front_std_m, entry.rear_edge_m, entry.rear_std_m, known)

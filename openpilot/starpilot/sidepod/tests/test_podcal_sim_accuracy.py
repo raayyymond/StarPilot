@@ -22,8 +22,46 @@ RUNS = {
 def run(name):
   r = RUNS[name]
   scn = ps.Scenario(profile=r["profile"], duration_s=r["minutes"] * 60, seed=r["seed"], pods=(ps.PodSpec("P0", r["side"], dev_deg=r["dev"]),))
-  res = ps.drive(scn, {"P0": PodCalibrator("P0")})
+  cal = PodCalibrator("P0")
+  flags = []                                                     # [4.5 F3] per message: is a transient open (sourcesDisagree, a pending tilt, a slew residual)?
+  res = ps.drive(scn, {"P0": cal}, step_hook=lambda t, out: flags.append(_transient(cal, out["P0"])))
+  TRANSIENT[name] = flags
   return res, ps.summary(res, "P0"), ps.trace(res, "P0")
+
+
+TRANSIENT = {}
+
+
+def _transient(cal, p):
+  from openpilot.starpilot.sidepod.podcal import rot
+  est = cal.est
+  resid = est is not None and est.r_vb is not None and getattr(cal, "r_pub", None) is not None and rot.angle(est.r_vb @ cal.r_pub.T) > 1e-6
+  return any(r.name == "sourcesDisagree" for r in p.reasons) or cal.fusion.pending_tilt > 0 or bool(resid)
+
+
+def rise_violations(msgs):
+  """[4.5 F3] the rise rule of the range: msgs = [(t, range m, transient)].  A rise faster than 0.05 m/s is allowed only in the first message after a transient
+  ends and only up to `ref` + 0.05 m/s x the transient's duration, `ref` = the range published in the last message before the transient began"""
+  bad, prev, ref, t_start = [], None, None, None
+  for t, r, tr in msgs:
+    if prev is not None:
+      pt, pr, ptr = prev
+      if tr and not ptr:
+        ref, t_start = pr, pt                                    # a transient begins: the range before it
+      if pr > 0 and r - pr > 0.05 * (t - pt) + 1e-6:
+        if not (ptr and not tr and ref is not None and r <= ref + 0.05 * (t - t_start) + 1e-6):
+          bad.append((t, r, pr, ref))
+    prev = (t, r, tr)
+  return bad
+
+
+def test_the_rise_rule_is_red_on_a_return_to_a_range_the_ceiling_has_left():
+  """a range of 8.0 m, the ceiling lowered to 6.5 m, a 10 s disagreement, then 8.0 m in one message: not allowed (the old rule, back to the highest range ever shown, passed it)"""
+  msgs = [(0.25 * i, 8.0, False) for i in range(8)] + [(2.0 + 0.25 * i, 6.5, False) for i in range(4)]
+  msgs += [(3.0 + 0.25 * i, 6.5, True) for i in range(40)] + [(13.0, 8.0, False)]
+  assert rise_violations(msgs) == [(13.0, 8.0, 6.5, 6.5)]
+  ok = [(0.25 * i, 8.0, False) for i in range(8)] + [(2.0 + 0.25 * i, 5.0, True) for i in range(40)] + [(12.0, 8.0, False)]
+  assert rise_violations(ok) == []                               # back to the range published before the transient began
 
 
 @pytest.mark.parametrize("name", RUNS)
@@ -92,23 +130,24 @@ def test_range_never_exceeds_what_the_error_supports():
 
 def test_range_follows_the_ceiling_and_never_returns_to_zero():
   """design 2.2: the ceiling starts at 0 and rises at 0.05 m/s from the moment the side is decided; the published range is min(computed,
-  ceiling) once calibrated and confirmed (it may open at the ceiling), rises at most that fast afterwards, and never returns to zero"""
+  ceiling) once calibrated and confirmed (it may open at the ceiling), rises at most that fast afterwards, and never returns to zero.
+  [4.5 F3] the rise rule: faster than 0.05 m/s only in the first message after a transient (sourcesDisagree, a pending tilt, a slew residual) ends and only up
+  to the range published before the transient began plus 0.05 m/s times its duration"""
   for name in RUNS:
-    _, s, rows = run(name)
+    res, s, rows = run(name)
     t_side = next(t for t, p, _, _ in rows if p.side != "unknown")
-    prev, above, top = None, False, 0.0
     for t, p, _, _ in rows:
       r = max(c.trustedRangeM for c in p.cameras)
       assert r == 0.0 if t < t_side else r <= 0.05 * (t - t_side) + 0.5, (name, t, r)
-      if prev is not None and prev[1] > 0:
-        # a measured step or a tilt seen but not applied yet lowers the published range for a while (design 7.3) while the CEILING does not follow it
-        # down (revision 4.4, E2): the range returns to what it was, to the highest value it has shown (the ceiling), not only to the highest of the
-        # last 15 s; otherwise it rises at 0.05 m/s at most
-        assert r - prev[1] <= 0.05 * (t - prev[0]) + 1e-6 or r <= top + 1e-6, (name, t, r, prev)
-      top = max(top, r)
+    msgs = [(t, max(c.trustedRangeM for c in out["P0"].cameras), fl) for (t, out), fl in zip(res.steps, TRANSIENT[name])]
+    assert len(msgs) == len(TRANSIENT[name])
+    bad = rise_violations(msgs)
+    print(f"\n{name}: rise-rule violations {len(bad)} {bad[:5]}")
+    assert not bad, (name, bad[:5])
+    above = False
+    for t, r, _ in msgs:
       above |= r > 0
       assert not (above and r == 0.0), (name, t)
-      prev = (t, r)
 
 
 def test_deterministic():

@@ -64,6 +64,20 @@ def rect_view(r):
   return a, A
 
 
+TIE_COND_MAX = 1e12
+
+
+def _inv_tie(M):
+  """np.linalg.inv, refused (LinAlgError) also when M is singular to working precision: condition number (infinity norm) above TIE_COND_MAX.  An
+  exactly singular input does not reliably raise in inv: the rounding of the elimination differs by platform (on the comma, aarch64 OpenBLAS, a
+  duplicated row left a pivot of ~1e-17 and an "inverse" of ~1e17).  Same rule as the native core (rect_tracker.cpp inv_tie)."""
+  Mi = np.linalg.inv(M)
+  c = np.abs(M).sum(axis=1).max() * np.abs(Mi).sum(axis=1).max()
+  if not (np.isfinite(c) and c <= TIE_COND_MAX):
+    raise np.linalg.LinAlgError("ill-conditioned")
+  return Mi
+
+
 def tie_fuse(pt_x, pt_P, r):
   """K2 (docs/POD_TRACKER_LATENCY_ONE_STATE.md 7): covariance-intersection fusion of the point filter's (x, y, vx, vy) with its 4x4 covariance and the
   rectangle's view of itself (`rect_view`).  Weight of the point view w = tr(B_pos) / (tr(A_pos) + tr(B_pos)) (A: point, B: rectangle; the more certain
@@ -74,8 +88,8 @@ def tie_fuse(pt_x, pt_P, r):
   ta, tb = A[0, 0] + A[1, 1], B[0, 0] + B[1, 1]
   w = tb / (ta + tb) if ta + tb > 0 else 0.5
   try:
-    Ai, Bi = np.linalg.inv(A), np.linalg.inv(B)
-    Pc = np.linalg.inv(w * Ai + (1.0 - w) * Bi)
+    Ai, Bi = _inv_tie(A), _inv_tie(B)
+    Pc = _inv_tie(w * Ai + (1.0 - w) * Bi)
   except np.linalg.LinAlgError:
     return None
   xc = Pc @ (w * Ai @ a + (1.0 - w) * Bi @ b)

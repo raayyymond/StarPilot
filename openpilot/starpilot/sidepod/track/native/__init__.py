@@ -10,6 +10,9 @@ The library `libpodtrack.so` is built by SCons (host + device builds), or standa
 `NativeTrackerUnavailable` (an ImportError) with the build instructions.
 """
 import ctypes as C
+
+from openpilot.starpilot.sidepod.release import dev_env
+import dataclasses
 import math
 import os
 from pathlib import Path
@@ -35,8 +38,8 @@ class NativeTrackerUnavailable(ImportError):
 
 def _find_lib():
   cands = []
-  if os.environ.get('PODTRACK_LIB'):
-    cands.append(Path(os.environ['PODTRACK_LIB']))
+  if dev_env('PODTRACK_LIB'):
+    cands.append(Path(dev_env('PODTRACK_LIB')))
   here = Path(__file__).parent
   cands += [here / 'libpodtrack.so', here / 'build' / 'libpodtrack.so']
   for c in cands:
@@ -188,8 +191,8 @@ class TimingStateC(C.Structure):
 
 TIMING_ABI = 1        # PT_TIMING_ABI of podtrack_timing.h: the per-frame entry points are ADDITIVE to ABI_VERSION (probed by symbol, sizes checked)
 REASONS = (None, 'camera', 'ego', 'time', 'future', 'age', 'not_newer', 'closed_bin', 'ring', 'replay_cost')
-ABI_VERSION = 4       # PT_ABI_VERSION of podtrack.h this binding was written against (2: pt_set_camera / pt_remove_camera, trusted_range_m;
-                      # 3: camera group, rect_consistency; 4: pt_track_out.rect_withheld / gate_d / gate_thr; pt_config.rect_consistency removed)
+ABI_VERSION = 5       # PT_ABI_VERSION of podtrack.h this binding was written against (2: pt_set_camera / pt_remove_camera, trusted_range_m;
+                      # 3: camera group, rect_consistency; 4: pt_track_out.rect_withheld / gate_d / gate_thr; pt_config.rect_consistency removed; 5: pt_set_zone)
 # pt_sizeof(which) order, all ten exported by the library.  A library that answers -1 (an older build) for any is rejected as stale;
 # tests/test_track_native_abi.py checks header-vs-binding for all ten at compile time.
 PT_ERR_ARG, PT_ERR_FULL = -1, -4
@@ -210,6 +213,7 @@ def lib():
     L.pt_reset.argtypes = [C.c_void_p]
     L.pt_set_camera.argtypes = [C.c_void_p, C.POINTER(CamCalib), I]
     L.pt_remove_camera.argtypes = [C.c_void_p, C.c_char_p]
+    L.pt_set_zone.argtypes = [C.c_void_p, C.POINTER(ZoneConfig)]
     L.pt_step.argtypes = [C.c_void_p, D, C.POINTER(Measurements), C.POINTER(EgoSampleC), I, C.POINTER(C.POINTER(OutputC))]
     L.pt_version.restype = C.c_char_p
     L.pt_last_error.argtypes = [C.c_void_p]
@@ -361,6 +365,17 @@ class NativePodTracker:
     self._names[rc] = calib.name
     self.cams[calib.name] = calib
     return rc
+
+  def set_zone(self, zone):
+    """as `PodTracker.set_zone`: the zone rule's configuration, between two steps; ValueError (tracker unchanged) for a non-finite value."""
+    z = ZoneConfig()
+    for f, _ in ZoneConfig._fields_:
+      setattr(z, f, float(getattr(zone, f)))
+    L = lib()
+    rc = L.pt_set_zone(self._h, C.byref(z))
+    if rc != 0:
+      raise ValueError((L.pt_last_error(self._h) or b'').decode() or 'set_zone refused')
+    self.cfg.zone = dataclasses.replace(zone)
 
   def remove_camera(self, name):
     """as `PodTracker.remove_camera`: ValueError for an unknown name (tracker unchanged)."""

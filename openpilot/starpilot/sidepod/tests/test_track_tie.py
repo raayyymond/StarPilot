@@ -200,6 +200,20 @@ def test_singular_input_changes_nothing():
   assert RT.tie_fuse(x, P, rect_obj(rx, rP)) is None
 
 
+@pytest.mark.parametrize("ulps", [1, 4, 64])
+def test_singular_to_working_precision_changes_nothing(ulps):
+  """the device case on any platform: the duplicated row of the test above, one element moved by a few ulp.  An exact-zero pivot test passes this
+  (on the comma the elimination's own rounding did the same and the "inverse" was ~1e17); the condition limit refuses it."""
+  x, P, rx, rP = rng_state(np.random.RandomState(9))
+  P[1, :] = P[0, :]
+  P[:, 1] = P[:, 0]
+  v = P[1, 1]
+  for _ in range(ulps):
+    v = np.nextafter(v, np.inf)
+  P[1, 1] = v
+  assert RT.tie_fuse(x, P, rect_obj(rx, rP)) is None
+
+
 class Captured:
   """RectTracker._tie wrapped: the states the tracker presents to it, before and after."""
 
