@@ -65,9 +65,9 @@ def feed(shadow, rec, cfg, serial="P0", fill=True, pump_every=200, args=None, un
   return n
 
 
-def scene(seed=3, seconds=1300.0, dens=0.55, **kw):
+def scene(seed=3, seconds=1300.0, dens=0.55, truth=None, **kw):
   cfg = S.make_cfg(speed_std=0.003)
-  rec = S.make_scene(np.random.default_rng(seed), cfg, S.Truth(), seconds=seconds, n_obj=int(dens * seconds), car_kind="town_var", **kw)[0]
+  rec = S.make_scene(np.random.default_rng(seed), cfg, truth or S.Truth(), seconds=seconds, n_obj=int(dens * seconds), car_kind="town_var", **kw)[0]
   return cfg, rec
 
 

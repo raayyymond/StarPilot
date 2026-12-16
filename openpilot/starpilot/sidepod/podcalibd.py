@@ -862,7 +862,7 @@ class PodCalibDaemon:
       if self.shadow is not None:
         self._shadow_lazy("offer_cal", lambda p=p, out=out, real=real: (
           p.serial, real and out.status == pm.Status.calibrated, out.side if real else "unknown", out.rpy, out.position,
-          out.mountEvents if real else None, p.physical, p.cal.lens))
+          out.mountEvents if real else None, p.physical, p.cal.lens, (p.cal.factory_source, p.cal.factory_crc)))
     self._persist_after_step(now_ns)
     return pm.PodCalibration(VERSION, self.reset_generation, bool(self.comma_ready), pods)
 

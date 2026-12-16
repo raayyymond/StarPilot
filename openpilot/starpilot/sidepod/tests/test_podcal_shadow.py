@@ -4,6 +4,7 @@ import json
 import os
 import threading
 import time
+import zlib
 from functools import lru_cache
 
 import numpy as np
@@ -21,6 +22,13 @@ SEC = 1300.0
 @lru_cache(maxsize=2)
 def _scene(seed=3):
   return U.scene(seed, SEC)
+
+
+@lru_cache(maxsize=1)
+def _scene_low_height():
+  """a drive whose TRUE camera height (0.78 m) differs from the published one (0.9 m) and that is long enough (2400 s) for the estimator's result to be
+  valid with a height_pub that differs from the published height: only then would a wire-through gated on `valid` change anything"""
+  return U.scene(3, 2400.0, truth=S.Truth(h=0.78))
 
 
 def _shadow(**kw):
@@ -321,8 +329,8 @@ def test_the_persistence_file_is_bounded(tmp_path):
 class ForcedShadow(SH.HeightShadow):
   """the daemon's pods are not calibrated in a short test: tell the shadow they are (the rest of the path is the real one)"""
 
-  def offer_cal(self, serial, calibrated, side, rpy, position, mount_events, physical, lens):
-    super().offer_cal(serial, True, "left", (0.0, 0.0, 0.0), (1.15, 1.0, 0.9), 0, physical, lens)
+  def offer_cal(self, serial, calibrated, side, rpy, position, mount_events, physical, lens, lens_id=None):
+    super().offer_cal(serial, True, "left", (0.0, 0.0, 0.0), (1.15, 1.0, 0.9), 0, physical, lens, lens_id)
 
 
 def _daemon(shadow=None, real=False, **kw):
@@ -358,27 +366,140 @@ def _drive_daemon(d, f, real, rec, cfg, seconds, pump_every=100):
 
 @pytest.mark.parametrize("real", [True, False])
 def test_the_published_calibration_is_byte_identical_with_the_estimator_on_and_off(real):
-  cfg, rec = _scene()
-  runs = []
+  """on a drive whose true height (0.78 m) differs from the published one (0.9 m) and long enough for the estimator's result to be VALID with a
+  different height_pub: the published bytes AND every Params write are identical with the shadow on and off.  A wire-through of the shadow result that is
+  gated on `valid` (or uses height_pub) would change them"""
+  cfg, rec = _scene_low_height()
+  seconds = 2400.0
+  runs, puts, logged = [], [], []
   for on in (False, True):
-    sh = ForcedShadow(emit=lambda r: None) if on else None
+    sh = ForcedShadow(emit=logged.append) if on else None
     d, f = _daemon(sh, real=real)
-    pub = _drive_daemon(d, f, real, rec, cfg, 420.0)
+    pub = _drive_daemon(d, f, real, rec, cfg, seconds)
     if on:
       sh.pump()
-      assert sh.counters["frames"] > 1000 and sh.counters["tracks"] > 50 and not sh.dead
+      assert sh.counters["frames"] > 10000 and sh.counters["tracks"] > 500 and not sh.dead
       assert sh.input_dropped == 0, "the shadow must have seen the whole drive, not only the start"
-      assert sh.counters["frames"] == sum(1 for fr in U.frames_from_rec(rec, cfg)[0] if fr[0] <= 420.0)
+      assert sh.counters["frames"] == sum(1 for fr in U.frames_from_rec(rec, cfg)[0] if fr[0] <= seconds)
       assert d.stats.get("shadowError", 0) == 0
+      res = sh.result("P0")
+      assert res.valid, res.reason                          # the case a valid-gated wire-through would act on
+      assert abs(res.height_pub - 0.9) > 0.05 and abs(res.height - 0.78) < 0.03, (res.height, res.height_pub)
     runs.append(pub)
-  assert len(runs[0]) == len(runs[1]) > 100
+    puts.append(list(d.params.puts))
+  assert len(runs[0]) == len(runs[1]) > 300
   assert runs[0] == runs[1]
+  assert puts[0] == puts[1]
   assert all(isinstance(b, bytes) and len(b) > 100 for b in runs[0])
-  # control: the comparison is sensitive: the same daemon on a different drive publishes different bytes (so equality above is not trivially constant)
-  cfg2, rec2 = _scene(4)
-  d2, f2 = _daemon(None, real=real)
-  other = _drive_daemon(d2, f2, real, rec2, cfg2, 420.0)
-  assert other != runs[0]
+  # the published stream of this harness is constant (no IMU: the pod never leaves its start state), so equality is only meaningful because a
+  # wire-through WOULD change it: `test_the_identity_scene_can_see_a_valid_gated_wire_through` proves that on the same scene
+  # item 4: every record says which lens model it was computed with (the daemon's pod here has the design record, checksum 0)
+  recs = [r for r in logged if r["k"] in ("stretch", "state", "counters")]
+  assert recs and all(r["lens"]["src"] == "design" and r["lens"]["crc"] == 0 and r["lens"]["used"] == "%08x" % (zlib.crc32(repr(U.LENS).encode()) & 0xffffffff)
+                      for r in recs)
+
+
+def test_the_lens_in_the_records_follows_the_pods_factory_record():
+  cfg, rec = _scene()
+  sh, out = _shadow()
+  sh.offer_cal("P0", *U.pod_args(cfg), ("factory", 0xABCD))
+  sh.pump()
+  U.feed(sh, rec, cfg, until=450.0, args=(*U.pod_args(cfg), ("factory", 0xABCD)))
+  recs = [r for r in out if r["k"] in ("stretch", "state", "counters")]
+  assert recs and all(r["lens"]["src"] == "factory" and r["lens"]["crc"] == 0xABCD and len(r["lens"]["used"]) == 8 for r in recs)
+  sh2, out2 = _shadow()
+  U.feed(sh2, rec, cfg, until=450.0)                         # no lens id offered: the fields exist and say so
+  assert all(r["lens"]["src"] is None and r["lens"]["crc"] is None for r in out2 if r["k"] in ("stretch", "state"))
+
+
+def test_podcalibd_touches_the_shadow_only_through_offers_dead_enabled_start_stop():
+  """structural: the daemon never READS the shadow's result / snapshot / stored state; a wire-through would have to appear here"""
+  import ast
+  import inspect
+  from openpilot.starpilot.sidepod import podcalibd as PD
+  tree = ast.parse(inspect.getsource(PD))
+  parent = {c: n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
+
+  def ok_attr(a):
+    return a.startswith("offer_") or a in ("dead", "enabled", "start", "stop")
+
+  def is_shadow_attr(n):
+    return isinstance(n, ast.Attribute) and n.attr == "shadow" and isinstance(n.value, ast.Name)
+
+  bad, seen = [], {"attr": 0, "alias": 0, "offers": 0}
+
+  def check_use(n, what):
+    """n: an expression that IS the shadow (self.shadow, daemon.shadow or a local alias)"""
+    p = parent[n]
+    if isinstance(p, ast.Attribute) and p.value is n:
+      seen["attr"] += 1
+      if not ok_attr(p.attr):
+        bad.append((p.lineno, what, p.attr))
+    elif isinstance(p, ast.Compare) and all(isinstance(o, (ast.Is, ast.IsNot)) for o in p.ops) \
+        and all(isinstance(c, ast.Constant) and c.value is None for c in p.comparators):
+      pass
+    elif isinstance(p, ast.Assign) and (n in p.targets or (n is p.value and all(isinstance(t, ast.Name) for t in p.targets))):
+      pass                                                    # a store, or an alias (checked below)
+    elif isinstance(p, ast.Tuple) and isinstance(parent[p], ast.Assign):
+      pass                                                    # self.shadow, self.x = shadow, x
+    elif isinstance(p, ast.keyword) and p.arg == "shadow":
+      pass                                                    # PodCalibDaemon(..., shadow=shadow)
+    elif isinstance(p, ast.Call) and isinstance(p.func, ast.Name) and p.func.id == "getattr" and p.args[0] is n:
+      fn = n
+      while fn in parent and not isinstance(fn, ast.FunctionDef):
+        fn = parent[fn]
+      if fn.name not in ("_shadow", "_shadow_lazy"):
+        bad.append((p.lineno, what, "getattr outside _shadow"))
+    else:
+      bad.append((p.lineno, what, type(p).__name__))
+
+  for fn in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+    aliases = {a.arg for a in fn.args.args + fn.args.kwonlyargs if a.arg == "shadow"}
+    for n in ast.walk(fn):
+      if isinstance(n, ast.Assign) and all(isinstance(t, ast.Name) for t in n.targets):
+        v = n.value
+        if is_shadow_attr(v) or (isinstance(v, ast.Call) and isinstance(v.func, ast.Attribute) and v.func.attr == "HeightShadow"):
+          aliases.update(t.id for t in n.targets)
+    for n in ast.walk(fn):
+      if is_shadow_attr(n):
+        check_use(n, "self.shadow")
+      elif isinstance(n, ast.Name) and n.id in aliases and isinstance(n.ctx, ast.Load):
+        seen["alias"] += 1
+        check_use(n, "alias " + n.id)
+  for n in ast.walk(tree):
+    if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ("_shadow", "_shadow_lazy"):
+      seen["offers"] += 1
+      a0 = n.args[0] if n.args else None
+      if not (isinstance(a0, ast.Constant) and isinstance(a0.value, str) and a0.value.startswith("offer_")):
+        bad.append((n.lineno, "_shadow call", ast.dump(a0) if a0 is not None else None))
+  assert not bad, bad
+  assert seen["attr"] >= 10 and seen["alias"] >= 4 and seen["offers"] >= 4, seen          # the walk really looked at the uses
+
+
+def test_the_identity_scene_can_see_a_valid_gated_wire_through(monkeypatch):
+  """control of the test above: the SAME scene with the shadow result wired into the published position behind `result.valid` publishes different bytes
+  (and that change appears only because the result is valid: before it, the bytes are the baseline's)"""
+  from openpilot.starpilot.sidepod import podcalibd as PD
+  cfg, rec = _scene_low_height()
+  d0, f0 = _daemon(None, real=False)
+  base = _drive_daemon(d0, f0, False, rec, cfg, 2400.0)
+  orig, box = PD.pm.PodCalibration, {}
+
+  def wired(version, generation, ready, pods):
+    for pod in pods:                                         # the published pods, as the daemon built them, then the shadow result into the height
+      r = box["sh"].result(pod.serial)
+      if r is not None and r.valid:
+        pod.position = (pod.position[0], pod.position[1], r.height_pub)
+    return orig(version, generation, ready, pods)
+  monkeypatch.setattr(PD.pm, "PodCalibration", wired)
+  sh = box["sh"] = ForcedShadow(emit=lambda r: None)
+  d1, f1 = _daemon(sh, real=False)
+  mut = _drive_daemon(d1, f1, False, rec, cfg, 2400.0)
+  sh.pump()
+  assert sh.result("P0").valid
+  assert len(mut) == len(base) and mut != base
+  first = next(i for i, (x, y) in enumerate(zip(mut, base, strict=True)) if x != y)
+  assert 0 < first < len(base) - 1                          # it starts to differ only once the result is valid, not from the first message
 
 
 def test_a_shadow_that_raises_in_the_daemon_changes_nothing_published():
@@ -445,6 +566,54 @@ def test_a_redo_and_another_car_clear_the_shadow():
   sh.offer_fingerprint("OTHER")
   sh.pump()
   assert not sh.pods["P0"].stored and any(r["why"] == "car" for r in out if r["k"] == "clear")
+
+
+def test_a_full_queue_never_drops_a_redo_or_a_car_change():
+  cfg, rec = _scene()
+  sh, out = _shadow(fingerprint="CAR")
+  U.feed(sh, rec, cfg, until=700.0)
+  assert sh.pods["P0"].stored
+  sh.queue_cap = 8
+  i = 0
+  while len(sh.q) < 8:
+    sh.offer_det("P0", 0, 1000.0 + i, [(900.0, 700.0)])
+    i += 1
+  sh.offer_det("P0", 0, 2000.0, [(900.0, 700.0)])
+  assert sh.input_dropped == 1                                # an ordinary input is dropped (and counted) when full
+  sh.offer_clear("P0", "redo")
+  sh.offer_fingerprint("OTHER")
+  assert sh.input_dropped == 1 and len(sh.q) == 10            # a clear and a fingerprint are not
+  sh.pump()
+  assert not sh.pods["P0"].stored and any(r["k"] == "clear" and r["why"] == "redo" for r in out) and sh.fingerprint == "OTHER"
+
+
+def test_stop_does_not_pump_or_persist_while_the_worker_is_still_alive():
+  sh, _out = _shadow()
+  gate, entered, calls, persisted = threading.Event(), threading.Event(), [], []
+
+  def stuck(limit=None):
+    calls.append(threading.current_thread().name)
+    entered.set()
+    gate.wait(20)
+  sh.pump = stuck
+  sh._persist = lambda force=False: persisted.append(force)
+  sh.start()
+  th = sh.thread
+  sh.offer_ego(1.0, 5.0, 0.0)
+  assert entered.wait(10)
+  t0 = time.perf_counter()
+  sh.stop(timeout=0.3)
+  assert time.perf_counter() - t0 < 5.0
+  assert calls == ["podheight"] and persisted == []           # no second consumer in the stopping thread
+  gate.set()
+  th.join(10)
+  assert not th.is_alive()
+  sh2, _o = _shadow()                                         # a worker that did end: stop() pumps the rest and persists, as before
+  last = []
+  sh2._persist = lambda force=False: last.append(force)
+  sh2.start()
+  sh2.stop()
+  assert last[-1] is True and persisted == []
 
 
 def test_the_shutdown_stops_the_worker_and_writes_the_file(tmp_path):

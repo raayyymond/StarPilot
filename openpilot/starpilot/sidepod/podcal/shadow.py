@@ -35,6 +35,7 @@ import math
 import os
 import threading
 import time
+import zlib
 from collections import deque
 from dataclasses import replace
 
@@ -170,6 +171,7 @@ class _Pod:
     self.est = None
     self.rpy = (0.0, 0.0, 0.0)
     self.lens = None
+    self.lens_rec = None                     # which lens the records were computed with, see _lens_rec
     self.physical = (0, 1)
     self.mount_events = None
     self.adopted = False
@@ -223,7 +225,7 @@ class HeightShadow:
 
   # ------------------------------------------------------------------ real-time side: enqueue only
   def _put(self, item):
-    if len(self.q) >= self.queue_cap:
+    if len(self.q) >= self.queue_cap and item[0] not in ("clear", "fp"):       # clear / fp (a redo, another car) are rare and must never be dropped
       self.input_dropped += 1
       return
     self.q.append(item)
@@ -241,10 +243,10 @@ class HeightShadow:
       return
     self._put(("det", serial, cam, t, uv))
 
-  def offer_cal(self, serial, calibrated, side, rpy, position, mount_events, physical, lens):
+  def offer_cal(self, serial, calibrated, side, rpy, position, mount_events, physical, lens, lens_id=None):
     if self.dead or not self.enabled:
       return
-    self._put(("cal", serial, calibrated, side, rpy, position, mount_events, physical, lens))
+    self._put(("cal", serial, calibrated, side, rpy, position, mount_events, physical, lens, lens_id))
 
   def offer_clear(self, serial, why):
     """serial None = every pod"""
@@ -266,9 +268,13 @@ class HeightShadow:
   def stop(self, timeout=5.0):
     self._stop.set()
     self.wake.set()
+    alive = False
     if self.thread is not None:
       self.thread.join(timeout)
+      alive = self.thread.is_alive()
       self.thread = None
+    if alive:                                # the worker is still running: a second consumer (pump / persist) would race it; the daemon is exiting anyway
+      return
     if not self.dead:
       try:
         self.pump()
@@ -375,7 +381,7 @@ class HeightShadow:
       except OSError:
         pass
 
-  def _on_cal(self, serial, calibrated, side, rpy, position, mount_events, physical, lens):
+  def _on_cal(self, serial, calibrated, side, rpy, position, mount_events, physical, lens, lens_id=None):
     p = self._pod(serial)
     if p is None:
       return
@@ -389,6 +395,7 @@ class HeightShadow:
     if sign:
       p.side = side
     p.lens, p.physical = lens, tuple(physical)
+    p.lens_rec = self._lens_rec(lens, lens_id)
     ok = bool(calibrated) and sign != 0
     if ok and not p.adopted:
       p.adopted = True
@@ -436,6 +443,13 @@ class HeightShadow:
       self.file_pods.pop(p.serial, None)
     self.counters["cleared"] += 1
     self.emit({"v": RECORD_VERSION, "k": "clear", "pod": p.serial, "why": why, "dropped_stretches": n})
+
+  @staticmethod
+  def _lens_rec(lens, lens_id):
+    """what every record says about the lens: `used` = the lens object the rays were made with (crc32 of its numbers), `src` / `crc` = the pod's factory
+    record in force (design or factory record, and its checksum).  They differ while the estimator still uses the design lens for a pod with a factory record"""
+    src, crc = (tuple(lens_id) + (None, None))[:2] if lens_id else (None, None)
+    return {"used": None if lens is None else "%08x" % (zlib.crc32(repr(lens).encode()) & 0xffffffff), "src": src, "crc": crc}
 
   def _on_clear(self, serial, why):
     self._load_file()
@@ -559,7 +573,7 @@ class HeightShadow:
       self.emit(self._state_rec(p, res))
 
   def _stretch_rec(self, p, e, res, how, raw0, raw1, ms):
-    return {"v": RECORD_VERSION, "k": "stretch", "pod": p.serial, "side": p.side, "t": _r(raw1, 2), "t0": _r(raw0, 2), "t1": _r(raw1, 2),
+    return {"v": RECORD_VERSION, "k": "stretch", "pod": p.serial, "side": p.side, "lens": p.lens_rec, "t": _r(raw1, 2), "t0": _r(raw0, 2), "t1": _r(raw1, 2),
             "tt0": _r(e.t0, 2), "tt1": _r(e.t1, 2), "closed_by": how, "ms": _r(ms, 1),
             "stored": bool(e.stored), "reason": e.reason, "h_fixed": _r(e.height), "h_sigma": _r(e.height_sigma), "q_fixed": _r(e.q), "q_fixed_sigma": _r(e.q_sigma),
             "q_free": _r(e.q_free), "q_free_sigma": _r(e.q_free_sigma), "n_eligible": e.n_eligible, "n_fit": e.n_fit, "share": _r(e.accepted_share, 3),
@@ -575,10 +589,10 @@ class HeightShadow:
             "reason": res.reason, "floor": res.floor_m}
 
   def _state_rec(self, p, res):
-    return {"v": RECORD_VERSION, "k": "state", "pod": p.serial, "side": p.side, "t": _r(p.t_latest, 2), "acc": self._acc(res)}
+    return {"v": RECORD_VERSION, "k": "state", "pod": p.serial, "side": p.side, "lens": p.lens_rec, "t": _r(p.t_latest, 2), "acc": self._acc(res)}
 
   def _counters_rec(self, p, t):
-    return {"v": RECORD_VERSION, "k": "counters", "pod": p.serial, "t": _r(t, 2), "c": dict(p.c), "shadow": self.snapshot()["counters"]}
+    return {"v": RECORD_VERSION, "k": "counters", "pod": p.serial, "lens": p.lens_rec, "t": _r(t, 2), "c": dict(p.c), "shadow": self.snapshot()["counters"]}
 
   # ---- persistence
   def _persist(self, force=False):
