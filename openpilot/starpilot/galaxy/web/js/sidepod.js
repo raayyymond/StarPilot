@@ -30,7 +30,7 @@ export const SidePodPage = {
   components: { GxNotice, GxState, SidePodCalibrationCard },
   props: { mode: { type: String, required: true }, unauthorized: { type: Function, required: true } },
   data: () => ({ routes: null, error: "", route: "", summary: null, streams: null, sync: null, t: 0, info: null, kind: "detections",
-    overlay: { dets: true, lanes: true }, notes: {}, busy: false, top: null, cams: CAMS, cursor: 0 }),
+    overlay: { dets: true, lanes: true }, notes: {}, video: null, busy: false, top: null, cams: CAMS, cursor: 0 }),
   computed: {
     duration() { return this.summary?.duration_s || 0 },
     findings() { return this.summary?.findings || [] },
@@ -38,6 +38,7 @@ export const SidePodPage = {
   async mounted() {
     this.token = {}
     this.timer = null
+    this.get("capabilities", {}).then(doc => { this.video = doc }, () => {})      // can this device decode the pod video?
     await this.loadRoutes()
   },
   beforeUnmount() { clearTimeout(this.timer); this.token = null },
@@ -96,6 +97,7 @@ export const SidePodPage = {
       CAMS.forEach(cam => {
         const canvas = this.$refs["cam_" + cam]?.[0] || this.$refs["cam_" + cam]
         if (!canvas) return
+        if (this.video && !this.video.video_decode) { this.notes[cam] = "no video decoder on this device"; return }
         const image = new Image()
         image.onload = () => {
           if (this.token?.frame !== mine) return
@@ -234,6 +236,7 @@ export const SidePodPage = {
     <p class="gx-note">Recorded pod data: link health, time sync, latency, camera frames and tracks. Local connection only.</p>
     <SidePodCalibrationCard :unauthorized="unauthorized" />
     <GxNotice v-if="error" tone="danger">{{ error }}</GxNotice>
+    <GxNotice v-if="video && !video.video_decode" tone="warn">{{ video.video_note }}</GxNotice>
     <section class="gx-card"><h3 class="gx-section__title">Routes</h3>
       <GxState v-if="!routes && !error" loading>Looking for recordings…</GxState>
       <p v-else-if="routes && !routes.length" class="gx-note">No recording with side-pod data was found.</p>

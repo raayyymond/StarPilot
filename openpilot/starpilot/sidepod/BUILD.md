@@ -129,6 +129,34 @@ receipt `prebuilt.json`, `sidepod_release.json` and the firmware slot `openpilot
 | Dry builds | go to branch `sidepod-staging`, never `sidepod-release`; the fork base for the changed-file scan is `origin/dev` (`--fork-base` overrides) |
 | Compile switch | the builder exports `SIDEPOD_RELEASE=1`; `SConstruct` turns it into `-DSIDEPOD_RELEASE`, which makes C++ `dev_getenv` inert and makes `podlinkd` refuse its test flags |
 
+## Bench first run: development switches and tools (stripped from a release)
+
+The first run of the whole chain with the real pod happens on the owner's comma from the side folder `/data/sidepod-wt`, under a private
+`OPENPILOT_PREFIX`; our stack may write only there. Environment for such a run (all four paths under `/data/sidepod-wt/`):
+`OPENPILOT_PREFIX=bench PARAMS_ROOT=$B/params LOG_ROOT=$B/realdata POD_LOG_ROOT=$B/podlog POD_CALIBRATION_DIR=$B/calibration`.
+
+| Item | What | Release |
+|---|---|---|
+| `POD_CALIBRATION_DIR` | the calibration folder (default `/data/sidepod/calibration`), read in ONE place, `preferences.calibration_dir()`; `podtrackd`, `calibration.load` and the supervisor's `podlinkd --calibration-dir` all use it | read through `release.dev_env`: a release answers the default |
+| test sessions | every pytest session gets a private pod log root AND a private calibration folder and fails at start if either effective one is the product location (`tests/podlog_guard.py`) | tests are stripped |
+| `tools/bench_ego.py` | publishes a standing car (`carState`: speed 0, yaw rate 0, standstill, park) at 100 Hz; refuses to start without a non-empty `OPENPILOT_PREFIX` and in a release. `python -m openpilot.starpilot.sidepod.tools.bench_ego [--hz 100] [--seconds N]` | `sidepod/tools/` is stripped (policy path `bench-tools`) |
+| `tools/bench_inspector.py` | the Galaxy page `#/sidepod` from a side folder on a chosen port against a chosen pod log root, no stock service touched (below) | stripped with `sidepod/tools/` |
+
+Inspector from the side folder (run on the comma, look at it from the PC):
+
+```
+. /data/sidepod-wt/env.sh
+$PY -m openpilot.starpilot.sidepod.tools.bench_inspector --port 8099 --pod-root $B/podlog --log-root $B/realdata --state-dir $B/inspector
+# PC: ssh -L 8099:127.0.0.1:8099 comma      then open  http://127.0.0.1:8099/#/sidepod   (the password is in $B/inspector/password.txt, mode 0600, never printed)
+```
+
+It listens on 127.0.0.1 only, makes its own access record, pairing folder and parameter store (`PARAMS_ROOT`) inside `--state-dir`, forces `POD_LOG_ROOT` / `LOG_ROOT`
+to the folders given, and passes stand-ins for the owners that would write to the stock `persist/starpilot` and the stock parameters (sentry notifications, FLM results,
+pairing). On the comma every folder must be under `/data/sidepod-wt` or it refuses. **Pictures are not decoded on the comma** (no PyAV, no ffmpeg): the page then shows a
+yellow note ("Camera pictures cannot be shown on this device ... open this page on the PC copy of the recording"), `GET /api/sidepod/capabilities` says
+`video_decode: false`, and `frame.jpg` answers 501 `no_video_decoder`; health, timing, plots and the top-down view work. Run the same command on the PC against a copy of
+the recording for pictures. Checked on generated data only (`tests/test_bench_inspector.py`); not yet run on the device.
+
 ## Tool gaps of the device (comma 4, found by running the build and the tests on it, 2026-12-14)
 
 The device is aarch64 with clang only and a trimmed image. What is missing, and what the tree does about it (`tests/test_device_portability.py` keeps the
