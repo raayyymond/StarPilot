@@ -309,6 +309,8 @@ def semi(front_inside=0.15, shift=0.0):
 
 def native_p(o, zone=ZB):
   import ctypes as C
+  from openpilot.starpilot.sidepod.tests.native_api import require_test_api
+  require_test_api('pt_test_p_overlap')
   from openpilot.starpilot.sidepod.track import native as N
   x = np.zeros(33)
   x[0] = o["rect"] is not None
