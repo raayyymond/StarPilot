@@ -89,6 +89,13 @@ def _python() -> str:
   return "python" if found and os.path.realpath(found) == os.path.realpath(sys.executable) else sys.executable
 
 
+def namespace_argv(launch_log: Path, command: list[str]) -> list[str]:
+  """`command` as PID 1 of a PID namespace of its own (own /proc), in a mount namespace in which /tmp/launch_log (the fixed path the bootlog binary reads) is `launch_log`.
+  --kill-child: the namespace dies with unshare (and unshare with the session: _die_with_parent)."""
+  return ["unshare", "--user", "--map-root-user", "--pid", "--fork", "--kill-child", "--mount-proc",
+          "bash", "-c", 'touch /tmp/launch_log; mount --bind "$1" /tmp/launch_log && shift && exec "$@"', "_", str(launch_log), *command]
+
+
 class Handle:
   def __init__(self, name: str, tmp: Path):
     self.name, self.tmp = name, tmp
@@ -137,9 +144,7 @@ class WorldPool:
     job = {"name": name, "tmp": str(tmp / "world"), "out": str(h.out), "prebuilt": self.prebuilt, "plant": self.plant}
     launch_log = tmp / "launch_log"
     launch_log.write_bytes(b"")
-    # own PID namespace and mount namespace; /tmp/launch_log (the fixed path the bootlog binary reads) is this world's private file. --kill-child: the namespace dies with unshare
-    argv = ["unshare", "--user", "--map-root-user", "--pid", "--fork", "--kill-child", "--mount-proc",
-            "bash", "-c", 'touch /tmp/launch_log; mount --bind "$1" /tmp/launch_log && shift && exec "$@"', "_", str(launch_log), _python(), "world_worker.py"]
+    argv = namespace_argv(launch_log, [_python(), "world_worker.py"])
     h.t_start = time.monotonic()
     h.proc = subprocess.Popen(argv, cwd=HERE, stdin=subprocess.PIPE, stdout=open(h.log, "wb"), stderr=subprocess.STDOUT, preexec_fn=_die_with_parent)
     h.proc.stdin.write(json.dumps(job).encode())
