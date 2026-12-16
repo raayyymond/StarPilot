@@ -43,6 +43,7 @@
 #include "../transport_unix.hpp"
 #include "../txq.hpp"
 #include "factory_golden.hpp"
+#include "rawboot.hpp"
 
 using namespace pl;
 
@@ -661,8 +662,8 @@ int main(int argc, char** argv) {
     if (pod.truth) {   // dense (RAW, BOOTTIME) pairs every 20 ms, each from a back-to-back reading (midpoint of the two RAW reads)
         std::thread([&pod] {
             for (;;) {
-                const int64_t r0 = pod.base.now_ns(), b = pod.boot.now_ns(), r1 = pod.base.now_ns();
-                pod.truth_line("B %lld %lld\n", static_cast<long long>(r0 + (r1 - r0) / 2), static_cast<long long>(b));
+                const rawboot::Pair pr = rawboot::best_pair([&pod] { return pod.base.now_ns(); }, [&pod] { return pod.boot.now_ns(); });
+                if (pr.ok) pod.truth_line("B %lld %lld\n", static_cast<long long>(pr.raw), static_cast<long long>(pr.boot));
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
         }).detach();

@@ -376,3 +376,28 @@ TEST(clockhealth_catches_a_slew_a_ntp_step_and_clears_after_the_window) {
         for (int i = 0; i < 100; i++) { raw.advance(100 * kMs); CHECK(!h.violated()); }
     }
 }
+
+#include "rawboot.hpp"
+TEST(rawboot_pair_selection_keeps_the_tightest_bracket_and_skips_a_loose_one) {
+    // scripted RAW reads (raw0, raw1 per try) and BOOT reads; the 3rd try has the smallest gap (200 ns)
+    const int64_t raws[] = {1000, 1900, 2000, 2800, 5000, 5200, 6000, 6700};
+    const int64_t boots[] = {10, 20, 30, 40};
+    int ri = 0, bi = 0;
+    auto rd_raw = [&] { return raws[ri++]; };
+    auto rd_boot = [&] { return boots[bi++]; };
+    rawboot::Pair p = rawboot::best_pair(rd_raw, rd_boot, 4, 500);
+    CHECK(p.ok);
+    CHECK_EQ(p.raw, 5100LL);   // midpoint of 5000 and 5200
+    CHECK_EQ(p.boot, 30LL);
+    // every bracket wider than 500 ns: no pair
+    const int64_t raws2[] = {0, 900, 1000, 1700};
+    ri = 0; bi = 0;
+    auto rd_raw2 = [&] { return raws2[ri++]; };
+    p = rawboot::best_pair(rd_raw2, rd_boot, 2, 500);
+    CHECK(!p.ok);
+    // exactly 500 ns is accepted
+    const int64_t raws3[] = {0, 500};
+    ri = 0; bi = 0;
+    auto rd_raw3 = [&] { return raws3[ri++]; };
+    CHECK(rawboot::best_pair(rd_raw3, rd_boot, 1, 500).ok);
+}

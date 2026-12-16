@@ -168,8 +168,10 @@ class Truth:
     i = bisect.bisect_left(raws, t)
     if i == 0:
       return t + offs[0]
-    if i >= len(raws):
-      return t + offs[-1]
+    if i >= len(raws):   # past the last pair: continue with the slope of the last second (the host steers BOOTTIME at tens of ppm)
+      j = bisect.bisect_left(raws, raws[-1] - 1_000_000_000)
+      slope = (offs[-1] - offs[j]) / (raws[-1] - raws[j]) if j < len(raws) - 1 else 0.0
+      return t + round(offs[-1] + slope * (t - raws[-1]))
     f = (t - raws[i - 1]) / (raws[i] - raws[i - 1])
     return t + round(offs[i - 1] + f * (offs[i] - offs[i - 1]))
 
