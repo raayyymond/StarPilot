@@ -7,12 +7,20 @@ import re
 from typing import Any
 
 from openpilot.starpilot.saved_source import read_saved
+from openpilot.starpilot.sidepod.release import dev_env
 
 
 KEY = "SidePodPreferences"
 VERSION = 1
 MAX_BYTES = 8192
-CALIBRATION_DIR = "/data/sidepod/calibration"
+CALIBRATION_DIR = "/data/sidepod/calibration"      # the product location
+CALIBRATION_DIR_ENV = "POD_CALIBRATION_DIR"        # development-only override (bench under a private prefix); a release ignores it
+
+
+def calibration_dir() -> str:
+  """The calibration folder every pod process reads (podtrackd, podlinkd via the supervisor's `--calibration-dir`): POD_CALIBRATION_DIR in a
+  development tree, else CALIBRATION_DIR.  The ONE place that reads the switch (`release.dev_env`: a release answers the product folder)."""
+  return dev_env(CALIBRATION_DIR_ENV) or CALIBRATION_DIR
 
 MODES = ("auto", "standby", "active")
 VIDEO_PRESETS = ("off", "record", "high", "max")
