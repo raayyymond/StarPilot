@@ -163,6 +163,9 @@ class World:
     for d in ("params", "realdata", "sysfs", "apport"):
       (self.tmp / d).mkdir(parents=True, exist_ok=True)
     self.log_root, self.pod_root = Paths.log_root(), str(Path(Paths.comma_home()) / "media" / "0" / "podlog")
+    # pinned explicitly, inside this world's own home: the test session's guard (podlog_session.py) sets POD_LOG_ROOT to a temp folder for the whole run, and
+    # the pods of this world inherit the environment; the scans below read exactly this folder (restored with the rest of the environment on exit)
+    os.environ["POD_LOG_ROOT"] = self.pod_root
     return self
 
   def __exit__(self, *exc):
