@@ -157,3 +157,84 @@ def test_a_restarted_supervisor_under_the_manager_is_still_found_and_a_gone_proc
     raise OSError
   assert not sc.is_supervisor(501, 2001, 1, "S", sups, cache, gone)
   assert not sc.is_supervisor(502, 2002, 1, "Z", sups, cache, lambda pid: True)
+
+
+# ---------------------------------------------------------------------------------------------------- the `./dev` runtime copy
+GENERATED = ("openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/acados_ocp_long.json",
+             "openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/c_generated_code/Makefile",
+             "openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/c_generated_code/acados_ocp_solver_pyx.c",
+             "openpilot/selfdrive/locationd/models/generated/car.cpp")
+
+
+def _make_checkout(root):
+  """A checkout with tracked stock, pod-named and GENERATED files, and (when asked) a runtime copy at the place `./dev` puts it, with its own repository."""
+  git(root, "init", "-q")
+  for name in ("stock.py", "sidepod/podlinkd.cc", *GENERATED):
+    (root / name).parent.mkdir(parents=True, exist_ok=True)
+    (root / name).write_text("original\n")
+  git(root, "add", "-A")
+  git(root, "commit", "-q", "-m", "x")
+
+
+def _make_runtime_copy(root):
+  copy = root / ".host_runtime" / "linux-x86_64" / "shared" / "worktree"
+  copy.mkdir(parents=True)
+  for name in ("stock.py", "sidepod/podlinkd.cc", *GENERATED):
+    (copy / name).parent.mkdir(parents=True, exist_ok=True)
+    (copy / name).write_text("original\n")
+  git(copy, "init", "-q")
+  git(copy, "add", "-A")
+  git(copy, "commit", "-q", "-m", "x")
+  return copy
+
+
+@pytest.fixture
+def checkout(tmp_path):
+  _make_checkout(tmp_path)
+  return tmp_path, _make_runtime_copy(tmp_path)
+
+
+def test_the_checkout_a_runtime_copy_was_synced_from_is_found_and_a_plain_checkout_has_none(checkout):
+  root, copy = checkout
+  assert world.source_worktree(copy) == root.resolve()
+  assert world.source_worktree(root) is None and world.source_worktree(root / "sidepod") is None
+
+
+def test_generated_files_rewritten_by_the_build_of_a_runtime_copy_do_not_trip_the_check_and_nothing_is_exempted_by_name(checkout):
+  root, copy = checkout
+  for name in GENERATED:
+    (copy / name).write_text("rewritten with the absolute paths of the build\n")
+  assert sorted(world.dirty_tracked_files(copy)) == sorted(GENERATED)       # the copy IS dirty by exactly these files ...
+  world.assert_clean_tree(copy)                                             # ... and the world accepts it, because the checkout it was made from is clean
+  for name in GENERATED:                                                    # the same dirt in a checkout the tests run in directly is refused, file by file
+    (root / name).write_text("rewritten\n")
+    with pytest.raises(world.DirtyTree, match=name.rsplit("/", 1)[1]):
+      world.assert_clean_tree(root)
+    git(root, "checkout", "--", name)
+  assert not any(world.is_accepted_dirty(" M", n) for n in GENERATED)
+
+
+def test_an_uncommitted_edit_in_the_checkout_of_a_runtime_copy_is_refused_with_the_path(checkout):
+  root, copy = checkout
+  (root / "stock.py").write_text("edited\n")                                # the copy still holds the committed text: the SOURCE is what the world certifies
+  assert world.dirty_tracked_files(copy) == []
+  with pytest.raises(world.DirtyTree, match=r"stock\.py"):
+    world.assert_clean_tree(copy)
+  git(root, "checkout", "--", "stock.py")
+  (root / GENERATED[0]).write_text("edited by hand\n")                      # a generated file edited in the CHECKOUT is an edit like any other
+  with pytest.raises(world.DirtyTree, match=r"acados_ocp_long\.json"):
+    world.assert_clean_tree(copy)
+
+
+def test_a_dirty_runtime_copy_path_that_carries_a_pod_word_is_refused_because_the_manager_prints_it(checkout):
+  root, copy = checkout
+  (copy / "sidepod" / "podlinkd.cc").write_text("changed in the copy\n")
+  with pytest.raises(world.DirtyTree, match=r"sidepod/podlinkd\.cc"):
+    world.assert_clean_tree(copy)
+
+
+def test_the_mutation_gate_still_may_run_on_a_dirty_runtime_copy_and_checkout(checkout, monkeypatch):
+  root, copy = checkout
+  (root / "stock.py").write_text("edited\n")
+  monkeypatch.setenv("SIDEPOD_WORLD_DIRTY_OK", "1")
+  world.assert_clean_tree(copy)
