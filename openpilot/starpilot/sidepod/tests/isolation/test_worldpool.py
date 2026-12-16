@@ -77,3 +77,58 @@ def test_a_failed_build_is_reported_by_the_tests_that_need_a_world_not_as_a_coll
   pool.start(["pods", "nopod"])                                       # does not raise: the session goes on with the tests that need no world
   with pytest.raises(AssertionError, match="could not be started: RuntimeError: scons failed: boom"):
     pool.get("pods")
+
+
+# ---------------------------------------------------------------------------------------------------------------- the gate's cases
+def _case(tmp_path):
+  tree = tmp_path / "tree"
+  tree.mkdir()
+  (tree / "f.txt").write_text("original\n")
+  case = tmp_path / "gate" / "C1"
+  for d in ("upper", "work"):
+    (case / d).mkdir(parents=True)
+  return tree, case
+
+
+def test_a_case_runs_in_an_overlay_view_and_its_edits_never_reach_the_tree(tmp_path):
+  require_pid_namespaces()
+  tree, case = _case(tmp_path)
+  code, out = mutations.run_isolated(mutations.case_argv(tree, case, ["bash", "-c", "echo changed > f.txt; echo $$ $(pwd)"]), case, 60)
+  assert code == 0, out
+  assert out.split()[0] == "1" and out.split()[1] == str(tree)             # PID 1 of its own namespace, working in the tree's path
+  assert (tree / "f.txt").read_text() == "original\n"                       # the real tree is untouched ...
+  assert (case / "upper" / "f.txt").read_text() == "changed\n"              # ... the edit is in the case's scratch folder
+
+
+def test_a_case_that_hangs_is_killed_with_its_whole_tree_and_leaves_no_process_and_no_mount(tmp_path):
+  require_pid_namespaces()
+  tree, case = _case(tmp_path)
+  # a child in its own session (what a world's manager is) that holds on, and a plain child; both carry the case path in their command line
+  script = 'setsid bash -c "sleep 600" "$1" & bash -c "sleep 600" "$1" & sleep 600'
+  t0 = __import__("time").monotonic()
+  code, why = mutations.run_isolated(mutations.case_argv(tree, case, ["bash", "-c", script, "_", str(case)]), case, 3)
+  assert code is None and "timed out" in why
+  assert __import__("time").monotonic() - t0 < 60
+  assert mutations._stragglers(str(case)) == []                              # no process of the case is left, the setsid one included
+  assert str(case) not in open("/proc/self/mountinfo").read()                # and no mount of its overlay is left in our namespace
+  mutations.rmtree_force(case)                                               # the scratch folders can go (work/work is mode 000): nothing holds them
+  assert not case.exists()
+
+
+def test_an_exception_in_one_case_is_a_gate_error_verdict_that_counts_as_not_caught(tmp_path, monkeypatch):
+  def boom(m, timeout, run_dir):
+    raise OSError("no space left on device")
+  monkeypatch.setattr(mutations, "run_case_in_private_tree", boom)
+  v = mutations.run_one(mutations.MUTATIONS[0], 10, tmp_path)
+  assert v["result"] == mutations.GATE_ERROR and v["caught"] is False and v["id"] == mutations.MUTATIONS[0].id
+  assert "OSError" in v["tail"] and "no space left" in v["tail"]
+
+
+def test_scratch_folders_of_dead_gates_are_cleared_at_the_start_and_those_of_a_live_gate_are_kept(tmp_path, monkeypatch):
+  monkeypatch.setattr(mutations, "OVERLAY_ROOT", tmp_path)
+  for name, pid in (("gate-dead", "999999999"), ("gate-live", str(os.getpid())), ("gate-nopid", None)):
+    (tmp_path / name / "C1" / "upper").mkdir(parents=True)
+    if pid:
+      (tmp_path / name / "pid").write_text(pid)
+  mutations.clear_stale_runs()
+  assert sorted(p.name for p in tmp_path.iterdir()) == ["gate-live"]
