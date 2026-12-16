@@ -213,7 +213,7 @@ class World:
     self.wait("swaglog socket", lambda: os.path.exists(Paths.swaglog_ipc()), 30)
     (self.tmp / "loggerd_cwd").mkdir(exist_ok=True)
     # as on a device (loggerd is only_onroad): loggerd starts after the manager has set IsOffroad = 0, else its initData holds a value that depends on the race
-    self.wait("IsOffroad = 0 (the manager's first onroad transition)", lambda: Params().get("IsOffroad") == b"0", 60)
+    self.wait("IsOffroad = 0 (the manager's first onroad transition)", lambda: not Params().get_bool("IsOffroad"), 60)
     loggerd = self.popen([str(self.bins["loggerd"])], env={"MANAGER_DAEMON": "loggerd"}, out=self.tmp / "loggerd.out", cwd=self.tmp / "loggerd_cwd")  # cached host copy
     try:
       self.wait("loggerd route", lambda: Params().get("CurrentRoute"), 120)
