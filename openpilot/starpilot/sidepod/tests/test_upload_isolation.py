@@ -116,6 +116,14 @@ def check_isolation(stock_root: str, services=None):
 
 
 class TestUploadIsolation(OpenpilotTestCase):
+  def setUp(self):
+    super().setUp()
+    # these tests check the DEFAULT pod log location (next to the stock root, named podlog); the session guard (podlog_session.py) points POD_LOG_ROOT at a
+    # private temp folder for every other test, so take that override away for this class
+    saved = os.environ.pop("POD_LOG_ROOT", None)
+    if saved is not None:
+      self.addCleanup(os.environ.__setitem__, "POD_LOG_ROOT", saved)
+
   def _drive(self, num_segs=3, segment_length=4):
     if COMMA_HARDWARE:      # the device encoder (V4L, VENUS) refuses 320x240 (VIDIOC_STREAMON fails and encoderd aborts, also with camerad's aligned layout;
       w, h = 640, 480       # measured on the comma 4, 2026-12-14): a size it takes, in camerad's buffer layout
