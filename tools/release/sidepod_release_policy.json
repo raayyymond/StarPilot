@@ -125,6 +125,15 @@
       ]
     },
     {
+      "id": "bench-tools",
+      "globs": [
+        "openpilot/starpilot/sidepod/tools/**"
+      ],
+      "samples": [
+        "openpilot/starpilot/sidepod/tools/bench_ego.py"
+      ]
+    },
+    {
       "id": "dev-access",
       "globs": [
         "openpilot/starpilot/sidepod/**/dev_access*",
