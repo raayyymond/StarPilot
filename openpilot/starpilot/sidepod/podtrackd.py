@@ -54,6 +54,7 @@ Delay compensation (2.8, constructor option `compensate`, on in main() unless en
 """
 # ruff: noqa: C408
 from collections import deque
+import dataclasses
 from dataclasses import dataclass, field
 from bisect import bisect_right
 import gc
@@ -68,6 +69,7 @@ from openpilot.common.transformations.orientation import rot_from_euler
 from openpilot.starpilot.sidepod import calibration as calibration_module
 from openpilot.starpilot.sidepod import calsnap
 from openpilot.starpilot.sidepod import preferences as preferences_module
+from openpilot.starpilot.sidepod.podcal import car as car_mod
 from openpilot.starpilot.sidepod.limits import (CYCLE_NS, LATENCY_BUDGET_ENV, LATENCY_BUDGET_MAX_MS, LATENCY_BUDGET_MIN_MS, LATENCY_BUDGET_S, PUBLISH_PERIOD_NS,  # noqa: F401
                                                 latency_budget_ns, valid_age_max_ns)
 from openpilot.starpilot.sidepod.track import CameraFrame, CommaLanes, EgoSample, Measurements, PodTracker, TrackerConfig
@@ -305,6 +307,18 @@ class PodTrackDaemon:
     self.valid_age_max_ns = valid_age_max_ns(self.budget_ns)
     self.publish_phase_ns = (self.budget_ns + int(round(PROC_BUDGET_S * 1e9))) % PUBLISH_PERIOD_NS
     self.config = config or TrackerConfig(frame_dt=None)      # elapsed time from the cycle ends, not a fixed 0.1 s per step (POD_TRACKER_NOISE.md)
+    # the ego car's zone (design 8.3): the generic car until the first carParams; `zone_base` keeps what is not a car dimension (hold times, margins)
+    self.car_table = car_mod.load()
+    self.car_key = None
+    self.persisted_car_unreadable = 0
+    self.zone_base = self.config.zone
+    if config is None:
+      self.config.zone = car_mod.zone_config(car_mod.priors(self.car_table, "", float("nan")), self.zone_base)      # no wheelbase yet: padded long
+    self.zone_wanted = self.config.zone     # what the snapshot is built with; the core gets it in `_sync_core`
+    self.zone_source = "genericPadded"      # live (this drive's carParams, usable wheelbase) | persisted (the stored car, widened) | genericPadded (no car known, or a live wheelbase that is unusable)
+    self.live_seen = False                  # a live carParams has arrived (whatever it made of the zone_source): the stored car is history from then on
+    self._log_zone("", float("nan"), self.zone_wanted, self.zone_source)
+    self.applied_zone = None                # the zone the core holds
     self.core_choice = core
     self.make_core = core_factory or make_core
     self.clock = clock                # the boot clock (the time base of everything inside, see the module docstring)
@@ -414,7 +428,7 @@ class PodTrackDaemon:
       rec = self.pcal.get(serial)
       cals[rec.side if rec is not None and rec.side_confirmed and rec.side in SIDES else side] = (serial, cal)
     self.cals = cals if len(cals) == len(self.file_cals) else dict(self.file_cals)       # two pods claiming one side: the preferences decide
-    snap = calsnap.build(self.snap, self.cals, self.pcal, self.config.zone, now_ns)
+    snap = calsnap.build(self.snap, self.cals, self.pcal, self.zone_wanted, now_ns)
     if snap is not self.snap:
       self.snap = snap
       self.counters.calib_time_ns = int(now_ns)
@@ -422,6 +436,64 @@ class PodTrackDaemon:
         new = snap.cams.get(name)
         if new is None or (new.usable and not cur.same(new) and calsnap.classify(cur, new)[0] == "reseat"):
           self._side_reset(name)
+
+  def on_car_params(self, msg, now_ns=None):
+    """carParams (0.02 Hz): the ego car's body edges give the zone (design 8.3).  Until the first one the generic car is used.  Only the snapshot
+    changes here (reaches, coverage, the zone): the core is told by the worker between two steps, like a calibration."""
+    cp = msg.carParams
+    self._set_car(str(cp.carFingerprint), float(cp.wheelbase), now_ns, "live")
+
+  def load_persisted_car(self, params, now_ns=None):
+    """start-up: the car the stock system persisted (`CarParamsPersistent`, READ ONLY: this never writes a stock key), so that the zone is the car's
+    own from the first frame and not the padded generic one for the up to 50 s until the next carParams message.  Anything unreadable keeps the
+    generic zone (counted)."""
+    try:
+      from opendbc.car.structs import car as car_structs
+      from openpilot.starpilot.schema_cache import inspect_cache
+      stored = params.get("CarParamsPersistent")              # a read of params.get only
+      if stored is None:
+        return False                                          # nothing stored (a new install): not an error
+      raw = inspect_cache("CarParamsPersistent", stored).payload      # the stock cache envelope, verified
+      if not raw:
+        raise ValueError("stored car parameters do not verify")
+      with car_structs.CarParams.from_bytes(raw) as cp:
+        fp, wb = str(cp.carFingerprint), float(cp.wheelbase)
+    except Exception:
+      self.persisted_car_unreadable += 1
+      return False
+    self._set_car(fp, wb, now_ns, "persisted")
+    return True
+
+  def _set_car(self, fp, wb, now_ns, source):
+    """the zone of the car (`source`: 'live' = this drive's carParams, 'persisted' = the stored car).  A persisted car may be the car of an earlier
+    drive (a device moved to another car starts with the old one until the first live message), so until a live message arrives the zone is the OUTER
+    ENVELOPE of the persisted car's and the padded generic zone, per edge; the live car alone replaces it."""
+    key = (fp, round(wb, 3) if math.isfinite(wb) else None)
+    with self.lock:
+      if source == "live":
+        if key == self.car_key and self.live_seen:
+          return
+        self.car_key = key
+        self.live_seen = True
+        if not car_mod.priors(self.car_table, fp, wb).wheelbase_known:
+          source = "genericPadded"                    # a live message with an unusable wheelbase: the padded generic dimensions are in use, so it is not "live"
+      elif self.live_seen:
+        return                                        # a live car is already known: the stored one is history
+      zone = car_mod.zone_config(car_mod.priors(self.car_table, fp, wb), self.zone_base)
+      if source == "persisted":
+        zone = car_mod.zone_envelope(zone, car_mod.zone_config(car_mod.priors(self.car_table, "", float("nan")), self.zone_base))
+      self.zone_wanted, self.zone_source = zone, source
+      self._log_zone(fp, wb, zone, source)
+      self._rekey(self.clock() if now_ns is None else now_ns)
+
+  def _log_zone(self, fp, wb, zone, source):
+    """one pod-log line (the pod log only, never a stock log) at start-up and on every change: which car the zone is for and whether it is padded, so a
+    wrong zone is never silent"""
+    from openpilot.starpilot.sidepod.podlog.log import podlog
+    known = math.isfinite(wb) and 1.5 <= wb <= 4.5
+    padded = source != "live" or not known
+    wheelbase = f"{wb:g}" if known else "unknown"
+    podlog.info(f"zone: car={fp or 'unknown'}, wheelbase={wheelbase}, front edge {zone.ego_front:.2f} m, padded {'yes' if padded else 'no'}, source={source}")
 
   def on_pod_calibration(self, msg, now_ns):
     """podCalibration (4 Hz): each pod's record is validated alone; a malformed one is counted and ignored (the previous record, and with it the
@@ -832,8 +904,10 @@ class PodTrackDaemon:
       return True
     if not self._calibrated_cameras():
       return False
+    self.config.zone = dataclasses.replace(self.zone_wanted)
     self.core, self.core_name = self.make_core(self.config, [], self._core_choice())
     self.applied = {}
+    self.applied_zone = self.config.zone
     return True
 
   def _side_reset(self, name):
@@ -847,6 +921,10 @@ class PodTrackDaemon:
     is not usable keeps what it has (its tracks coast, nothing is fed).  A refusal leaves the core unchanged and is counted; the
     camera then is not fed (it is in no `applied` entry)."""
     c, changed = self.counters, False
+    if snap.zone is not None and snap.zone != self.applied_zone and hasattr(core, "set_zone"):
+      core.set_zone(snap.zone)           # the verdicts after this step use the new zone; tracks, hold timers and the warm-up are kept
+      self.applied_zone = dataclasses.replace(snap.zone)
+      changed = True
     for name in [n for n in self.applied if n not in snap.cams]:       # the pod left, or its side changed: its names are gone
       try:
         core.remove_camera(name)
@@ -1372,6 +1450,8 @@ class PodTrackDaemon:
       h.refineCount, h.calibRejected, h.calibJumpUnannounced = c.refine_count, c.calib_rejected, c.calib_jump_unannounced
       h.lastCalibMode, h.refusedCalibration = c.calib_mode, c.refused_calibration
       h.coverageFailMask = sum(1 << i for i, s in enumerate(SIDES) if s in self.snap.cov_fail)
+      h.zoneSource = self.zone_source
+      h.persistedCarUnreadable = int(self.persisted_car_unreadable)
       h.cycleMs = float(self.proc_ms[-1]) if self.proc_ms else 0.0
       h.processMsP50, h.processMsP99 = hp[4], hp[5]
       h.podsUsed = sum(1 << i for i, s in enumerate(SIDES) if reasons[s] is None)
@@ -1562,7 +1642,7 @@ class PodTrackDaemon:
 
 # ---------------------------------------------------------------- process entry
 HANDLERS = {"podDetections": "on_detections", "podLanes": "on_lanes", "podLinkState": "on_link_state", "podImu": "on_imu",
-            "carState": "on_car_state", "gyroscope": "on_gyro", "extrinsicsCalibration": "on_extrinsics", "modelV2": "on_model",
+            "carState": "on_car_state", "carParams": "on_car_params", "gyroscope": "on_gyro", "extrinsicsCalibration": "on_extrinsics", "modelV2": "on_model",
             "podCalibration": "on_pod_calibration"}
 
 
@@ -1596,6 +1676,7 @@ def main():  # pragma: no cover - needs sockets
     prefs = preferences_module.Preferences()
   per_frame = per_frame_enabled(os.environ)
   daemon = PodTrackDaemon(prefs, per_frame=per_frame, compensate=os.environ.get(COMP_ENV, "1") != "0")
+  daemon.load_persisted_car(params)
   if per_frame:        # no cyclic garbage collection in the frame path: everything built so far is frozen, the idle part collects the young generation
     gc.collect()
     gc.freeze()

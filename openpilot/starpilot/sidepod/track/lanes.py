@@ -33,7 +33,7 @@ E_NOM = {'EL': 6.0, 'ER': -6.0}
 X_MEAS = np.arange(-20.0, 20.1, 2.0)           # stations at which the candidates are read (-20 .. +20 m every 2 m)
 COMMA_ORDER = ('L2', 'L1', 'R1', 'R2')         # outer-left, inner-left, inner-right, outer-right
 W_NOM = 3.3                                     # nominal lane width (joint_proto.W_NOM)
-ZONE_STATIONS = np.array([-8.0, -4.0, 0.0, 4.0])       # the stations that cover x in [-5.6, 2.6]
+ZONE_STATIONS = np.array([-8.0, -4.0, 0.0, 4.0])       # the stations: the strip is judged over the zone's own x extent (ZoneConfig.bsz)
 
 
 @dataclass
@@ -598,7 +598,7 @@ def lane_heading_update(tr, lm, stats, sig_deg=4.0, gate_deg=10.0, max_r=25.0, d
     stats['lane_heading_updates'] += 1
 
 
-def in_strip(poly, sd, st):
+def in_strip(poly, sd, st, x_lo=-5.6, x_hi=2.6):
   """does the footprint polygon reach into the strip (sampled along its outline)?  (joint_proto.in_strip)"""
   P = []
   for i in range(4):
@@ -610,7 +610,7 @@ def in_strip(poly, sd, st):
   yi = np.array([s[1] for s in st])
   yo = np.array([s[2] for s in st])
   for p in P:
-    if not (-5.6 <= p[0] <= 2.6):
+    if not (x_lo <= p[0] <= x_hi):
       continue
     y = p[1] * sd
     if np.interp(p[0], xs, yi) < y < np.interp(p[0], xs, yo):
@@ -648,4 +648,4 @@ def lane_zone(snap, outs, sd, zone_cfg):
   if st is None:
     x0, x1, (y0, y1) = zone_cfg.bsz(sd)
     return dict(mode='rect', occ=unknown_place or any(overlap_axis_rect(p, x0, x1, y0, y1) for p in polys), strip=None)
-  return dict(mode='lane', occ=unknown_place or any(in_strip(p, sd, st) for p in polys), strip=st)
+  return dict(mode='lane', occ=unknown_place or any(in_strip(p, sd, st, *zone_cfg.bsz(sd)[:2]) for p in polys), strip=st)

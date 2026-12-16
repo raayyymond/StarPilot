@@ -31,12 +31,13 @@ extern "C" {
 #define PT_API
 #endif
 
-#define PT_ABI_VERSION 4   /* 2: pt_set_camera / pt_remove_camera, trusted_range_m, calib_seq / reseat_retired;
+#define PT_ABI_VERSION 5   /* 2: pt_set_camera / pt_remove_camera, trusted_range_m, calib_seq / reseat_retired;
                               3: pt_camera_calib.group (camera group = pod, duplicate-merge examination), pt_config.rect_consistency
                                  (rectangle start gate + either-state zone probability); docs/POD_TRACKER_TIMING.md D, G
                               4: pt_track_out.rect_withheld / gate_d / gate_thr (publish-time gate P); pt_config.rect_consistency REMOVED (the start gate and the
                                  either-state zone rule are gone: one published estimate, one zone footprint per track);
-                                 docs/POD_TRACKER_LATENCY_ONE_STATE.md S1', S3 */
+                                 docs/POD_TRACKER_LATENCY_ONE_STATE.md S1', S3
+                              5: pt_set_zone (the per-car zone arrives after the core exists, design 8.3) */
 
 /* ---- capacities (bounded containers; the Python reference has no hard caps, these are generous) ------------------- */
 #define PT_MAX_CAMERAS 8        /* calibrated cameras in one tracker */
@@ -315,6 +316,9 @@ PT_API int pt_set_camera(pt_tracker* tr, const pt_camera_calib* calib, int mode)
 /* Remove the camera: RESEAT rules, then free the slot (a later pt_set_camera may reuse it).  PT_ERR_ARG for an unknown name
    (tracker unchanged); returns PT_OK. */
 PT_API int pt_remove_camera(pt_tracker* tr, const char* name);
+/* Replace the zone rule's configuration (ZoneConfig: edges of the car in the vehicle frame, hold times) between pt_step calls.  Tracks, hold
+   timers and warm-up are not touched.  PT_ERR_ARG for null or a non-finite value (tracker unchanged). */
+PT_API int pt_set_zone(pt_tracker* tr, const pt_zone_config* zone);
 
 PT_API const char* pt_version(void);
 PT_API int pt_abi_version(void);

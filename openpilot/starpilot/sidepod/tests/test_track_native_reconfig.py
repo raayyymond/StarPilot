@@ -41,7 +41,7 @@ def named(name):
 @needs_lib
 def test_abi_version_and_exports():
   L = N.lib()
-  assert L.pt_abi_version() == N.ABI_VERSION == 4      # 4: pt_track_out.rect_withheld / gate_d / gate_thr, pt_config.rect_consistency removed
+  assert L.pt_abi_version() == N.ABI_VERSION == 5      # 5: pt_set_zone; 4: pt_track_out.rect_withheld / gate_d / gate_thr, pt_config.rect_consistency removed
   assert hasattr(L, 'pt_set_camera') and hasattr(L, 'pt_remove_camera')
   assert L.pt_sizeof(1) == C.sizeof(N.CamCalib) and L.pt_sizeof(5) == C.sizeof(N.OutputC)
 

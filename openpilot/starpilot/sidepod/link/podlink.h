@@ -144,6 +144,8 @@ enum pl_tlv_tag {
     PL_TLV_HW = 0x000A,
     PL_TLV_SENSOR = 0x000B, /* one per camera */
     PL_TLV_MODEL = 0x000C,  /* one per model */
+    PL_TLV_FACTORY = 0x000D,       /* the 288-byte factory record, verbatim; only when the pod holds a valid copy (POD_FACTORY_CAL.md 3.1) */
+    PL_TLV_FACTORY_STATE = 0x000E, /* struct pl_tlv_factory_state; present on every pod that knows the factory store */
 };
 
 enum pl_feature {
@@ -198,6 +200,27 @@ struct pl_tlv_model {
     char name[32];
 } PL_PACKED;
 PL_STATIC_ASSERT(sizeof(struct pl_tlv_model) == 46, "pl_tlv_model size");
+
+/* ---- factory record, read side (POD_FACTORY_CAL.md sections 3.1, 5) ------------------------------------- */
+
+#define PL_FACTORY_RECORD_SIZE 288u
+#define PL_FACTORY_RECORD_VERSION 1u
+
+enum pl_factory_state { /* pl_tlv_factory_state.state */
+    PL_FACTORY_NONE = 0,    /* no record, store empty */
+    PL_FACTORY_OPEN = 1,    /* valid record, not sealed */
+    PL_FACTORY_SEALED = 2,  /* valid record, sealed (the factory-station package reports it; podd does not yet) */
+    PL_FACTORY_CORRUPT = 3, /* store not empty, no valid copy */
+};
+
+struct pl_tlv_factory_state {
+    uint8_t state;                 /* enum pl_factory_state */
+    uint8_t copies;                /* bit0 / bit1 record copy A / B valid, bit2 / bit3 seal copy A / B valid */
+    uint16_t record_version;       /* of the record served (0 when none) */
+    uint32_t record_crc;           /* the record's own crc32 (0 when none) */
+    uint8_t record_sha256_head[8]; /* first 8 bytes of sha256 of the 288 record bytes (zero when none) */
+} PL_PACKED;
+PL_STATIC_ASSERT(sizeof(struct pl_tlv_factory_state) == 16, "pl_tlv_factory_state size");
 
 /* ---- SYNC ----------------------------------------------------------------------------------------------- */
 

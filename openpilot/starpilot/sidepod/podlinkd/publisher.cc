@@ -296,6 +296,19 @@ int64_t Publisher::encode_idx(Scratch& s, const AuInfo& a, bool written, int32_t
         [&](cereal::Event::Builder& e, uint64_t t) { e.getPodEncodeIdx().setPubNs(t); });
 }
 
+// true when the record of this pod goes into the message being built now (and remembers that it did); only the publishing thread calls link_state
+bool Publisher::factory_record_due(int slot, const PodSnapshot& p, int64_t now) {
+    if (p.factory_state != 3 && p.factory_state != 4) {
+        if (slot < static_cast<int>(factory_sent_.size())) factory_sent_[static_cast<size_t>(slot)].sent = false;   // no record: the next one is new again
+        return false;
+    }
+    if (slot >= static_cast<int>(factory_sent_.size())) factory_sent_.resize(static_cast<size_t>(slot) + 1);
+    FactorySent& f = factory_sent_[static_cast<size_t>(slot)];
+    if (f.sent && f.crc == p.factory_crc && f.session == p.session_id && now - f.ns < kFactoryRepublishNs) return false;
+    f.sent = true; f.crc = p.factory_crc; f.session = p.session_id; f.ns = now;
+    return true;
+}
+
 int64_t Publisher::link_state(Scratch& s, const PodSnapshot* snaps, int n, int64_t adj) {
     int present = 0;
     for (int i = 0; i < n; i++) present += snaps[i].present;
@@ -333,6 +346,9 @@ int64_t Publisher::link_state(Scratch& s, const PodSnapshot* snaps, int n, int64
                 o.setConfigBadOffset(p.config_bad_offset);
                 o.setProtocolMismatch(p.proto_mismatch);
                 o.setDaemonProtoVersion(p.daemon_proto);
+                o.setFactoryState(static_cast<cereal::PodLinkState::Pod::FactoryState>(p.factory_state));
+                o.setFactoryCrc(p.factory_crc);
+                if (factory_record_due(i, p, now_ns())) o.setFactoryRecord(kj::arrayPtr(p.factory_record, PL_FACTORY_RECORD_SIZE));   // only a record that verified, and only when new or due (see factory_sent_)
                 {
                     auto ec = o.initEffectiveConfig();
                     ec.setValid(p.have_effective);

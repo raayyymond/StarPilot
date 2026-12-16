@@ -46,6 +46,33 @@ bool same_config(const pl_config& a, const pl_config& b) {
     return memcmp(&x, &y, sizeof x) == 0;
 }
 
+// The factory record of a pod's HELLO (POD_FACTORY_CAL.md 3.1 / 3.7): what the comma knows, as the PodLinkState.Pod.FactoryState enum value
+// (0 unknown, 1 unsupported, 2 none, 3 open, 4 sealed, 5 corrupt, 6 rejected, 7 wrongSerial). Only open / sealed fill `rec` and `crc`: a record is
+// never handed on unless magic, version, size, crc32 and the serial of THIS HELLO all agree, and the state TLV agrees with the record.
+enum FactoryEnum : uint8_t { F_UNKNOWN = 0, F_UNSUPPORTED, F_NONE, F_OPEN, F_SEALED, F_CORRUPT, F_REJECTED, F_WRONG_SERIAL };
+const char* const kFactoryName[] = {"unknown", "unsupported", "none", "open", "sealed", "corrupt", "rejected", "wrongSerial"};
+uint8_t factory_verdict(const pl::HelloInfo& h, uint32_t* crc, uint8_t* rec) {
+    *crc = 0;
+    memset(rec, 0, PL_FACTORY_RECORD_SIZE);
+    if (!h.has_factory_state) return h.has_factory ? F_REJECTED : F_UNSUPPORTED;   // a pod that does not know the store (an older build)
+    const uint8_t st = h.factory_state.state;
+    if (st == PL_FACTORY_NONE || st == PL_FACTORY_CORRUPT) {
+        if (h.has_factory) return F_REJECTED;                                       // a record the pod's own state denies
+        return st == PL_FACTORY_NONE ? F_NONE : F_CORRUPT;
+    }
+    if (st != PL_FACTORY_OPEN && st != PL_FACTORY_SEALED) return F_REJECTED;       // a state this build does not know
+    if (!h.has_factory) return F_REJECTED;                                          // "a record" with none attached
+    const pl::FactoryCheck c = pl::factory_record_check(h.factory, h.factory_len, h.serial);
+    if (c == pl::FactoryCheck::Serial) return F_WRONG_SERIAL;
+    if (c != pl::FactoryCheck::Ok) return F_REJECTED;
+    uint32_t rc;
+    memcpy(&rc, h.factory + pl::kFactoryCrcOff, 4);
+    if (rc != h.factory_state.record_crc) return F_REJECTED;                         // the two TLVs describe different records
+    *crc = rc;
+    memcpy(rec, h.factory, PL_FACTORY_RECORD_SIZE);
+    return st == PL_FACTORY_SEALED ? F_SEALED : F_OPEN;
+}
+
 }  // namespace
 
 // ---- session state: everything that belongs to one connection --------------------------------------------------
@@ -384,6 +411,16 @@ void PodLink::send_standby_best_effort() {
 }
 
 // ---- message handling ------------------------------------------------------------------------------------------
+// tmu_ held. Judge the factory record of this HELLO and put the verdict (and the record only if it verified) into the snapshot.
+void PodLink::set_factory_locked(const pl::HelloInfo& h) {
+    const uint8_t before = snap_.factory_state;
+    snap_.factory_state = factory_verdict(h, &snap_.factory_crc, snap_.factory_record);
+    if (snap_.factory_state != before) {
+        if (snap_.factory_state == F_OPEN || snap_.factory_state == F_SEALED) LOGW("podlinkd[%d]: pod %s: factory record %s, crc %08x", slot_, h.serial, kFactoryName[snap_.factory_state], snap_.factory_crc);
+        else LOGW("podlinkd[%d]: pod %s: no usable factory record (%s)", slot_, h.serial, kFactoryName[snap_.factory_state]);
+    }
+}
+
 void PodLink::new_pod_session(const pl::HelloInfo& h, int64_t now) {
     Session& s = *s_;
     s.pod = h;
@@ -444,6 +481,7 @@ void PodLink::new_pod_session(const pl::HelloInfo& h, int64_t now) {
         snap_.side = pref ? pref->side : 0;
         snap_.n_cams = h.n_sensors;
         for (unsigned i = 0; i < h.n_sensors && i < 2; i++) snap_.sensors[i] = h.sensors[i];
+        set_factory_locked(h);
         snap_.calibration = false;
         if (pref && !pref->calibration.empty()) snap_.calibration = access((opt_.calibration_dir + "/" + pref->calibration).c_str(), R_OK) == 0;
         snap_.recovery = s.recovery;
@@ -464,6 +502,10 @@ void PodLink::on_hello(const pl::RxMsg& m) {
         new_pod_session(h, m.t_rx_ns);
         s.rt_gap.observe(m.h.seq);   // adopt the sequence of this first message
         backoff_ms_ = 1000;
+    }
+    if (!fresh) {   // the same session announces itself again (a retry, or a side change): the factory record is read again, never assumed
+        std::lock_guard<std::mutex> lk(tmu_);
+        set_factory_locked(h);
     }
     // the pod announces itself again (its own restart or a retry): answer so it learns our session.  A new pod session is always answered; a
     // repeated HELLO of the same session only when our last HELLO is older than 200 ms.  The pod (podd, fakepod) answers EVERY HELLO with a
