@@ -1,8 +1,6 @@
 """The content gate of the prebuilt sidepod release (package R8, design 2.3 / 2.4 group B): an ALLOW-LIST, and for every item a test that plants it in a
 release tree and requires the gate to go red (a gate that cannot fail is worthless).  The trees are miniature (temp dirs, built by the real builder in
 `--dry` mode); nothing here needs a device.
-
-Pending follow-ups (call sites in files other branches own, patches in the R8 hand-back): see PENDING.
 """
 import copy
 import json
@@ -52,12 +50,6 @@ def test_the_built_dry_tree_passes_the_gate(tree):
   assert check(tree, with_receipt=True) == []
 
 
-# (code, file) of every read that is still raw because the file belongs to another branch in flight (sidepod-zone: podtrackd.py, track/)
-PENDING = [("ENV-UNGATED:PODTRACKD_CORE", "podtrackd.py"), ("ENV-UNGATED:PODTRACKD_PER_FRAME", "podtrackd.py"), ("ENV-UNGATED:PODTRACKD_COMP", "podtrackd.py"),
-           ("ENV-UNGATED:PODTRACK_LIB", "track/native/__init__.py"),
-           ("ENV-WHOLE", "podtrackd.py")]
-
-
 REAL_EXTRA = ["openpilot/common/pod_isolation.py", "openpilot/system/loggerd/bootlog.cc", "SConstruct"]      # files outside the sidepod folder that our branch changes
 
 
@@ -66,14 +58,10 @@ def real_problems():
   return gate.check_env(rig.REPO, POLICY, release_tree=True, files=gate.shipped_files(rig.REPO, POLICY), extra=REAL_EXTRA)
 
 
-def test_the_real_tree_has_no_unclassified_variable_and_only_the_known_pending_reads():
-  problems = real_problems()
-  unknown = [p for p in problems if not any(p.startswith(c) and f in p for c, f in PENDING)]
-  assert unknown == []
+def test_the_real_tree_has_no_unclassified_variable():
+  assert real_problems() == []
 
 
-@pytest.mark.xfail(strict=True, reason="follow-up patches for podtrackd.py and track/native/__init__.py (other branches' files) not merged yet; "
-                                       "when they are, this XPASSes: delete PENDING and this marker")
 def test_the_real_tree_passes_the_environment_gate():
   assert real_problems() == []
 
@@ -488,10 +476,9 @@ def test_update_sources_leaves_the_forks_own_origin_alone():
 
 
 # ---------------------------------------------------------------- review fixes: the real tree, whole-environment evasions, per-read gating, files outside the folder
-def test_the_real_tree_release_scan_has_nothing_unclassified_and_only_the_pending_reads():
+def test_the_real_tree_release_scan_has_nothing_unclassified():
   """MAJOR 1: the scan of what a release of the real tree ships (device-release test group included), not of the source minus tests"""
-  unknown = [p for p in real_problems() if not any(p.startswith(c) and f in p for c, f in PENDING)]
-  assert unknown == []
+  assert real_problems() == []
 
 
 @pytest.mark.slow

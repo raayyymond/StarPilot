@@ -10,6 +10,8 @@ The library `libpodtrack.so` is built by SCons (host + device builds), or standa
 `NativeTrackerUnavailable` (an ImportError) with the build instructions.
 """
 import ctypes as C
+
+from openpilot.starpilot.sidepod.release import dev_env
 import dataclasses
 import math
 import os
@@ -36,8 +38,8 @@ class NativeTrackerUnavailable(ImportError):
 
 def _find_lib():
   cands = []
-  if os.environ.get('PODTRACK_LIB'):
-    cands.append(Path(os.environ['PODTRACK_LIB']))
+  if dev_env('PODTRACK_LIB'):
+    cands.append(Path(dev_env('PODTRACK_LIB')))
   here = Path(__file__).parent
   cands += [here / 'libpodtrack.so', here / 'build' / 'libpodtrack.so']
   for c in cands:
