@@ -70,6 +70,7 @@ from openpilot.starpilot.sidepod import calibration as calibration_module
 from openpilot.starpilot.sidepod import calsnap
 from openpilot.starpilot.sidepod import preferences as preferences_module
 from openpilot.starpilot.sidepod.podcal import car as car_mod
+from openpilot.starpilot.sidepod.release import dev_env, dev_environ
 from openpilot.starpilot.sidepod.limits import (CYCLE_NS, LATENCY_BUDGET_ENV, LATENCY_BUDGET_MAX_MS, LATENCY_BUDGET_MIN_MS, LATENCY_BUDGET_S, PUBLISH_PERIOD_NS,  # noqa: F401
                                                 latency_budget_ns, valid_age_max_ns)
 from openpilot.starpilot.sidepod.track import CameraFrame, CommaLanes, EgoSample, Measurements, PodTracker, TrackerConfig
@@ -219,7 +220,7 @@ def valid_output(out, partial_zones=False):
 def make_core(config, calibs, which=None):
   """-> (core, name).  `which`: 'python', 'native' or 'auto' (default; env PODTRACKD_CORE overrides when `which` is None).
   The native core (track/native, ctypes) is used when its library is present and importable, else the Python reference."""
-  which = which or os.environ.get("PODTRACKD_CORE", "auto")
+  which = which or dev_env("PODTRACKD_CORE", "auto")
   if which in ("auto", "native"):
     try:
       from openpilot.starpilot.sidepod.track.native import NativePodTracker
@@ -1662,7 +1663,7 @@ PER_FRAME_DEFAULT = False      # OFF until the native core has the per-frame pat
 
 def per_frame_enabled(env):
   """the process's per-frame switch: PODTRACKD_PER_FRAME=1 / 0 overrides PER_FRAME_DEFAULT."""
-  v = env.get("PODTRACKD_PER_FRAME")
+  v = (dev_environ() if env is os.environ else env).get("PODTRACKD_PER_FRAME")      # a release ignores the process environment
   return PER_FRAME_DEFAULT if v is None else v == "1"
 
 
@@ -1674,8 +1675,8 @@ def main():  # pragma: no cover - needs sockets
     prefs = preferences_module.effective(params)
   except Exception:
     prefs = preferences_module.Preferences()
-  per_frame = per_frame_enabled(os.environ)
-  daemon = PodTrackDaemon(prefs, per_frame=per_frame, compensate=os.environ.get(COMP_ENV, "1") != "0")
+  per_frame = per_frame_enabled(dev_environ())
+  daemon = PodTrackDaemon(prefs, per_frame=per_frame, compensate=dev_env(COMP_ENV, "1") != "0")
   daemon.load_persisted_car(params)
   if per_frame:        # no cyclic garbage collection in the frame path: everything built so far is frozen, the idle part collects the young generation
     gc.collect()

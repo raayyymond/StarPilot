@@ -27,6 +27,7 @@
 #include "prefs.h"
 #include "publisher.h"
 #include "recorder.h"
+#include "release_args.h"
 #ifdef PL_WITH_LIBUSB
 #include "../link/transport_usb.hpp"
 #endif
@@ -43,6 +44,7 @@ bool parse_args(int argc, char** argv, Options* o) {
         const std::string a = argv[i];
         auto val = [&](std::string* out) { if (i + 1 >= argc) return false; *out = argv[++i]; return true; };
         std::string v;
+        if (refused_in_release(a)) { fprintf(stderr, "podlinkd: %s is a development option, not available in a release\n", a.c_str()); return false; }
         if (a == "--transport") { if (!val(&o->transport)) return false; }
         else if (a == "--record-dir") { if (!val(&o->record_dir)) return false; }
         else if (a == "--log-root") { if (!val(&o->log_root)) return false; }

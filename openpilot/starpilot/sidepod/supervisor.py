@@ -13,6 +13,7 @@ import time
 
 from openpilot.common import pod_isolation
 from openpilot.starpilot.sidepod import isolation_guard
+from openpilot.starpilot.sidepod.release import dev_env
 
 TICK_S = 0.5
 LINK_TRANSPORT_ENV = "SIDEPOD_LINK_TRANSPORT"      # test hook: podlinkd `--transport` (no pod on a PC); unset on a device
@@ -32,8 +33,8 @@ def table(root: str | None = None):
   from openpilot.system.manager.process import NativeProcess, PythonProcess
   root = root or pod_isolation.pod_root()
   link = ["./podlinkd", "--log-root", root]
-  if os.environ.get(LINK_TRANSPORT_ENV):
-    link += ["--transport", os.environ[LINK_TRANSPORT_ENV]]
+  if dev_env(LINK_TRANSPORT_ENV):
+    link += ["--transport", dev_env(LINK_TRANSPORT_ENV)]
   python = [PythonProcess("podlogd", "openpilot.starpilot.sidepod.podlog.podlogd", sidepod_enabled),
             PythonProcess("podtrackd", "openpilot.starpilot.sidepod.entry_podtrackd", sidepod_tracking, restart_on_exit=True),
             PythonProcess("podcalibd", "openpilot.starpilot.sidepod.entry_podcalibd", sidepod_tracking, restart_on_exit=True)]
