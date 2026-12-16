@@ -21,15 +21,61 @@ PREFS = {"version": 1, "enabled": True, "mode": "active", "video": "record", "co
          "blockLaneChange": False, "asymmetryNs": 0, "pods": {}}
 
 
-def pod_pids() -> dict[int, str]:
+TAG_ENV = "SIDEPOD_TEST_TAG"
+_TAG = {"value": None}
+
+
+def _carries_tag(pid: int, tag: str) -> bool:
+  try:
+    return f"{TAG_ENV}={tag}".encode() in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+  except OSError:
+    return False
+
+
+def pod_pids(tag: str | None = None) -> dict[int, str]:
+  """The pod processes (marker SIDEPOD_PROC) OF THIS TEST: marker AND this test's tag in the environment (the `_scope` fixture sets the tag, every
+  process the test starts inherits it). Another agent's / test's pod processes on the same machine are neither listed nor ever killed."""
+  tag = tag or _TAG["value"]
+  assert tag, "pod_pids() outside a test with a tag: it would see every pod process on the machine"
   out = {}
   for name in os.listdir("/proc"):
-    if name.isdigit() and int(name) != os.getpid() and pod_isolation.pid_is_pod(int(name)):
+    if name.isdigit() and int(name) != os.getpid() and pod_isolation.pid_is_pod(int(name)) and _carries_tag(int(name), tag):
       try:
         out[int(name)] = Path(f"/proc/{name}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
       except OSError:
         pass
   return out
+
+
+@pytest.fixture(autouse=True)
+def _scope(tmp_path, monkeypatch):
+  monkeypatch.setenv(TAG_ENV, str(tmp_path))
+  _TAG["value"] = str(tmp_path)
+  yield
+  _TAG["value"] = None
+
+
+def test_pod_pids_ignores_and_spares_a_foreign_pod_process(sandbox):
+  """A process that carries SIDEPOD_PROC but not this test's tag (another test's / another agent's pod process) is not counted and survives the teardown."""
+  tmp, _ = sandbox
+  env = {k: v for k, v in os.environ.items() if k != TAG_ENV}
+  env[pod_isolation.POD_ENV] = "1"
+  foreign = subprocess.Popen(["/bin/sleep", "300"], env=env)
+  mine = subprocess.Popen(["/bin/sleep", "300"], env={**env, TAG_ENV: str(tmp)})
+  try:
+    wait_for(lambda: pod_isolation.pid_is_pod(foreign.pid) and pod_isolation.pid_is_pod(mine.pid), 5, "both carry the marker")
+    seen = pod_pids()
+    assert mine.pid in seen and foreign.pid not in seen
+    # the teardown of this fixture kills what pod_pids() lists: replay it by hand and check the foreign one lives
+    for pid in pod_pids():
+      os.kill(pid, signal.SIGKILL)
+    mine.wait(10)
+    assert foreign.poll() is None, "the foreign pod process was killed"
+  finally:
+    foreign.kill()
+    mine.kill()
+    foreign.wait()
+    mine.wait()
 
 
 def wait_for(fn, timeout, what):
