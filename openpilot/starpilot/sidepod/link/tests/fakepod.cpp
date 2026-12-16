@@ -32,6 +32,7 @@
 #include <deque>
 #include <mutex>
 #include <string>
+#include <chrono>
 #include <thread>
 #include <vector>
 
@@ -68,7 +69,9 @@ void say(const char* s) { printf("%s\n", s); fflush(stdout); }
 
 struct Pod {
     Options opt;
-    BootClock base;
+    RawClock base;      // the pod clock is built on CLOCK_MONOTONIC_RAW, the clock the comma-side estimator runs on: BOOTTIME is steered by
+                        // the host time service (rate changes of 18 ppm/s seen), which breaks the estimator model (3 ppm/s)
+    BootClock boot;     // only for the truth file: pairs (RAW, BOOTTIME) so that a test can map the truth to the comma BOOTTIME axis
     std::unique_ptr<SkewClock> clk;
     std::mutex truth_mu;
     FILE* truth = nullptr;
@@ -651,9 +654,18 @@ int main(int argc, char** argv) {
     pod.base_jitter_ns = pod.opt.jitter_us * 1000;
     pod.down_extra_ns = pod.opt.down_delay_us * 1000;
     pod.corrupt_ppm = pod.opt.corrupt_ppm;
-    if (!pod.opt.truth_file.empty()) {  // theta(t) = offset + drift * (t - t_origin), t in comma (BOOTTIME) time
+    if (!pod.opt.truth_file.empty()) {  // theta(t) = offset + drift * (t - t_origin), t in comma CLOCK_MONOTONIC_RAW time; "B raw boot" lines map RAW to BOOTTIME
         pod.truth = fopen(pod.opt.truth_file.c_str(), "w");
         if (pod.truth) { fprintf(pod.truth, "%lld %lld %.6f\n", static_cast<long long>(origin), static_cast<long long>(pod.opt.offset_ns), pod.opt.drift_ppm); fflush(pod.truth); }
+    }
+    if (pod.truth) {   // dense (RAW, BOOTTIME) pairs every 20 ms, each from a back-to-back reading (midpoint of the two RAW reads)
+        std::thread([&pod] {
+            for (;;) {
+                const int64_t r0 = pod.base.now_ns(), b = pod.boot.now_ns(), r1 = pod.base.now_ns();
+                pod.truth_line("B %lld %lld\n", static_cast<long long>(r0 + (r1 - r0) / 2), static_cast<long long>(b));
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        }).detach();
     }
     std::thread cmd([&] {
         char line[256];

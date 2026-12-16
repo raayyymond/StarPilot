@@ -344,6 +344,53 @@ bool conv_of(const SyncEstimate& e, int64_t pod, int64_t* t, int64_t* b) {
 }
 }  // namespace
 
+// A backward pod clock step seen first as a t_tx regression (check b) must start the 60 s hold like checks a and c: without it
+// the estimate re-locks in about 0.2 s and a frame stamped BEFORE the step that arrives after the re-lock converts 3 ms wrong
+// with a bound of tens of microseconds.
+TEST(sync_check_b_starts_the_hold_and_a_pre_step_frame_is_never_converted_wrong) {
+    Link L;                                             // the pod clock as it was before the step
+    Link L2 = L; L2.step_at = 20 * kSec + 3 * kMs; L2.step_ns = -3 * kMs;
+    const std::vector<Ev> ev = make_events(L2, 40);
+    SyncEstimator est;
+    int64_t next_tick = 0;
+    size_t i = 0;
+    for (; i < ev.size() && ev[i].t_arr < 20 * kSec; i++) {
+        while (next_tick <= ev[i].t_arr) { est.tick(next_tick); next_tick += 100 * kMs; }
+        feed(est, ev[i]);
+    }
+    CHECK(est.estimate(20 * kSec).valid);
+    const int64_t pre_step_ts = 20 * kSec - 50 * kMs;   // an event just before the step; its pod stamp is on the OLD clock
+    const int64_t pre_step_pod = L.pod(pre_step_ts);
+    est.add_up(20 * kSec + 2 * kMs, L.pod(20 * kSec) + 1000);
+    est.add_up(20 * kSec + 4 * kMs, L.pod(20 * kSec) + 1000 - 2 * kMs);   // below the stamp before it: the pod clock stepped back
+    CHECK_EQ(est.estimate(20 * kSec + 4 * kMs).tx_regressions, 1);
+    long valid_in_hold = 0, wrong = 0, converted = 0;
+    for (; i < ev.size(); i++) {
+        if (ev[i].t_arr <= 20 * kSec + 4 * kMs) continue;
+        while (next_tick <= ev[i].t_arr) {
+            est.tick(next_tick);
+            if (next_tick > 20 * kSec + 4 * kMs && next_tick < 20 * kSec + 55 * kSec) {
+                const SyncEstimate e = est.estimate(next_tick);
+                if (e.valid) valid_in_hold++;
+                int64_t t, b;
+                if (conv_of(e, pre_step_pod, &t, &b)) {
+                    converted++;
+                    if (fabs(static_cast<double>(t - pre_step_ts)) > static_cast<double>(b)) {
+                        if (!wrong) printf("    first wrong: now %.3f s err %lld ns bound %lld ns\n", static_cast<double>(next_tick) / 1e9, static_cast<long long>(t - pre_step_ts), static_cast<long long>(b));
+                        wrong++;
+                    }
+                }
+            }
+            next_tick += 100 * kMs;
+        }
+        feed(est, ev[i]);
+    }
+    printf("    after a 3 ms backward step: %ld ticks with a valid estimate, %ld conversions of a pre-step stamp, %ld outside their bound\n", valid_in_hold, converted, wrong);
+    CHECK_EQ(valid_in_hold, 0L);                         // (i) no conversion is offered during the hold
+    CHECK_EQ(wrong, 0L);                                 // (ii) a pre-step stamp is never converted with an error above its bound
+    CHECK(est.estimate(20 * kSec + 4 * kMs).clock_model_violated);
+}
+
 TEST(sync_old_stamps_convert_with_a_true_bound_up_to_the_window_and_are_invalid_beyond) {
     // the reviewer's two cases: stamp 2 s old on a 10 / 10 us link (error 70.7 us, bound 11.1 us before the fix) and stamps up to 10 s old on 150 / 150
     // (error 1.21 ms, bound 0.40 ms). Every age from 0.1 s to 59 s, at every 100 ms tick from 20 s on.

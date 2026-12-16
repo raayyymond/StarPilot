@@ -14,7 +14,6 @@ def _run_two_pods(make_bench, seconds=8.0, **extra):
   b.start()
   b.wait_locked("PA")
   b.wait_locked("PB")
-  b.host_rate = HostRate()                      # the host slews BOOTTIME against MONOTONIC_RAW: bracket the reference over the run
   t0 = b.collector.count("podFrame")
   time.sleep(seconds)
   return b, t0
@@ -33,9 +32,8 @@ def test_two_pods_with_hours_of_offset_and_drift_stay_inside_the_published_bound
     # the estimator found the injected drift
     p = b.pod_state(pod.serial)
     inj = 50_000 if slot == 0 else -50_000
-    hp = b.host_rate.range()
-    print(f"drift {p.serial}: displayed {p.sync.driftPpb:.0f} ppb, injected {inj}, host rate seen {min(hp):.0f}..{max(hp):.0f}")
-    assert inj + min(hp) - 8_000 < p.sync.driftPpb < inj + max(hp) + 8_000, (p.sync.driftPpb, inj, hp)
+    print(f"drift {p.serial}: displayed {p.sync.driftPpb:.0f} ppb, injected {inj}")
+    assert inj - 8_000 < p.sync.driftPpb < inj + 8_000, (p.sync.driftPpb, inj)   # the fake pod's clock is built on RAW: the injected drift only
 
 
 def test_detections_and_lanes_use_the_same_conversion(make_bench):
@@ -97,7 +95,7 @@ def test_sync_bins_are_raw_reported_once_and_consistent(make_bench):
   b.wait_locked("PA")
   time.sleep(8.0)
   seen, acc = {}, 0
-  raw_off = host_boot_minus_raw_ns()   # the pod clock is a skewed BOOTTIME, the daemon's link clock is CLOCK_MONOTONIC_RAW
+  raw_off = 0   # the pod clock is the daemon's link clock (CLOCK_MONOTONIC_RAW) plus the injected offset
   for _, e in b.collector.events("podLinkState"):
     for p in e.podLinkState.pods:
       if p.serial != "PA":

@@ -5,6 +5,7 @@ msgq bus isolated by OPENPILOT_PREFIX, with a temporary params root and log root
 prebuilt binaries; otherwise podlinkd is built with scons in BASEDIR and fakepod with g++ from the vendored sources.
 """
 # ruff: noqa: C408
+import bisect
 import fcntl
 import itertools
 import json
@@ -132,31 +133,59 @@ def prefs_doc(pods=None, enabled=True, mode="active", video="record", codec="h26
 
 # ---------------------------------------------------------------- simulated pod
 class Truth:
-  """The simulator's clock truth: theta(t) = pod - comma = offset + drift * (t - origin) + steps."""
+  """The simulator's clock truth: theta(t) = pod - comma = offset + drift * (t - origin) + steps, with t on the comma's
+  CLOCK_MONOTONIC_RAW axis (the fake pod's clock is built on RAW, the clock the estimator runs on). The daemon publishes
+  CLOCK_BOOTTIME, so pod_to_comma maps the RAW result to BOOTTIME with the dense (RAW, BOOTTIME) pairs the fake pod writes
+  into the same file (a "B raw boot" line every 20 ms, linear in between)."""
 
   def __init__(self, path):
     self.path = Path(path)
+    self._cache = (-1, None)
+
+  def _parsed(self):
+    size = self.path.stat().st_size
+    if self._cache[0] != size:
+      lines = self.path.read_text().splitlines()
+      origin, offset, drift = lines[0].split()
+      steps, raws, offs = [], [], []
+      for ln in lines[1:]:
+        p = ln.split()
+        if len(p) == 3 and p[0] == "S":
+          steps.append((int(p[1]), int(p[2])))
+        elif len(p) == 3 and p[0] == "B":
+          raws.append(int(p[1]))
+          offs.append(int(p[2]) - int(p[1]))
+      self._cache = (size, (int(origin), int(offset), float(drift) * 1e-6, steps, raws, offs))
+    return self._cache[1]
 
   def _load(self):
-    lines = self.path.read_text().splitlines()
-    origin, offset, drift = lines[0].split()
-    steps = []
-    for ln in lines[1:]:
-      p = ln.split()
-      if len(p) == 3 and p[0] == "S":
-        steps.append((int(p[1]), int(p[2])))
-    return int(origin), int(offset), float(drift) * 1e-6, steps
+    return self._parsed()[:4]
+
+  def raw_to_boot(self, t):
+    """CLOCK_BOOTTIME reading at the CLOCK_MONOTONIC_RAW reading t (ns): linear between the pairs, the nearest pair's difference outside them."""
+    raws, offs = self._parsed()[4:]
+    assert raws, "no (RAW, BOOTTIME) pairs in the truth file"
+    i = bisect.bisect_left(raws, t)
+    if i == 0:
+      return t + offs[0]
+    if i >= len(raws):
+      return t + offs[-1]
+    f = (t - raws[i - 1]) / (raws[i] - raws[i - 1])
+    return t + round(offs[i - 1] + f * (offs[i] - offs[i - 1]))
 
   def theta(self, t):
     origin, offset, drift, steps = self._load()
     return offset + drift * (t - origin) + sum(d for ts, d in steps if t >= ts)
 
-  def pod_to_comma(self, pod):
+  def pod_to_raw(self, pod):
     origin, offset, drift, steps = self._load()
     t = pod - offset
     for _ in range(4):
       t = pod - (offset + drift * (t - origin) + sum(d for ts, d in steps if t >= ts))
     return t
+
+  def pod_to_comma(self, pod):
+    return self.raw_to_boot(self.pod_to_raw(pod))
 
 
 class SimPod:

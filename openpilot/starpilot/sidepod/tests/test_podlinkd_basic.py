@@ -121,7 +121,6 @@ def test_six_services_at_design_rates_with_every_field_populated(make_bench, tmp
   b.wait_locked("PA")
   b.wait_active("PA")
   time.sleep(1.0)
-  host_ppb = [host_boot_minus_raw_ppb(1.0)]   # the host slews BOOTTIME against MONOTONIC_RAW (WSL time sync: 0..40 ppm seen); the displayed drift is a fit over the window
   c0 = {s: b.collector.count(s) for s in SERVICES}
   t0 = time.monotonic()
   time.sleep(6.0)
@@ -164,8 +163,7 @@ def test_six_services_at_design_rates_with_every_field_populated(make_bench, tmp
   assert p.sync.mapUnconverted == 0 and p.sync.mapAmbiguous == 0 and p.sync.mapConflicts == 0
   assert p.health.valid and p.health.uptimeS >= 0 and len(p.health.camFps) == 2 and p.health.memAvailableKb > 0
   assert p.sync.state == "locked" and p.sync.exchanges >= 20 and p.sync.acceptedBins > 0 and p.sync.boundNs < 5_000_000
-  host_ppb.append(host_boot_minus_raw_ppb(1.0))
-  assert 30_000 + min(host_ppb) - 5_000 < p.sync.driftPpb < 30_000 + max(host_ppb) + 5_000 and p.sync.lastAcceptedNs > 0   # inside the host rates seen during the run, same 5 ppm
+  assert 30_000 - 5_000 < p.sync.driftPpb < 30_000 + 5_000 and p.sync.lastAcceptedNs > 0   # the fake pod's clock is built on RAW: the injected drift, no host rate in it
   assert len(p.cameras) == 2 and p.cameras[0].width == 1920 and p.cameras[0].lineTimeNs == 14800 and p.cameras[0].running
   assert len(p.streams) == 9
   video = [s for s in p.streams if s.kind == "video"]
