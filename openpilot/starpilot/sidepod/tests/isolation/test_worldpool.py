@@ -60,10 +60,11 @@ def test_every_world_gets_its_own_pid_namespace_and_its_own_launch_log(tmp_path)
 
 
 def test_the_gate_names_the_test_that_failed_first():
-  out = ("..F\n=== short test summary info ===\nFAILED openpilot/starpilot/sidepod/tests/isolation/test_sinks.py::test_x[a b] - assert 1 == 2\n"
+  out = ("..F\nERROR a/log/line: of the captured output\n=== short test summary info ===\nFAILED openpilot/starpilot/sidepod/tests/isolation/test_sinks.py::test_x[a b] - assert 1 == 2\n"
          "ERROR openpilot/starpilot/sidepod/tests/isolation/test_world.py::test_y\n1 failed, 1 error")
   assert mutations.first_failure(out) == "test_sinks.py::test_x[a b]"
-  assert mutations.first_failure("ERROR openpilot/x/test_world.py::test_y - openpilot.Err: boom\n") == "test_world.py::test_y"
+  assert mutations.first_failure("== short test summary info ==\nERROR openpilot/x/test_world.py::test_y - openpilot.Err: boom\n") == "test_world.py::test_y"
+  assert mutations.first_failure("ERROR a log line of a failing test\n== short test summary info ==\nFAILED d/test_a.py::test_b - boom") == "test_a.py::test_b"
   assert mutations.first_failure("3 passed in 1s") == ""
 
 

@@ -237,7 +237,8 @@ FAILED_LINE = re.compile(r"^(?:FAILED|ERROR) (\S.*?)(?: - .*)?$", re.M)
 
 def first_failure(output: str) -> str:
   """The test that failed first (`-x`), as `file.py::test` (pytest's short summary line), or "" when none is named."""
-  m = FAILED_LINE.search(output)
+  head, sep, summary = output.partition(" short test summary info ")       # only the summary: the captured output of a failing test may hold lines that start with ERROR too
+  m = FAILED_LINE.search(summary) if sep else None
   return re.sub(r"^.*/", "", m.group(1)) if m else ""
 
 
