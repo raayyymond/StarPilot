@@ -181,6 +181,12 @@ def encode_group(frames, codec, w, h):
 
 def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=10.0, seed=7, video=True, codec="h265",
                     defects=True, led_frames=None, width=320, height=208, hz=20, prelock_s=0.0, layout="podlog", pod_root=None):
+  if video:
+    try:
+      import av  # noqa: F401
+    except ImportError:
+      from openpilot.starpilot.sidepod.tests.strict import skip_missing_tool
+      skip_missing_tool("PyAV (av) encodes the fake route's video: the inspector and its tests are a PC tool, the comma has no av")
   rng = np.random.default_rng(seed)
   os.makedirs(root, exist_ok=True)
   D, per = n_segments * segment_s, int(round(1e9 / hz))

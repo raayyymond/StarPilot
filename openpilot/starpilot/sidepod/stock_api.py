@@ -70,3 +70,52 @@ def blindspot_sample(sm, now_ns):
   """modeld: (left, right) from podTracks or None (docs Q3). The lane-change hook is the only way pod data reaches a stock message."""
   blindspot_init()
   return _state["blindspot"].sample(sm, now_ns)
+
+
+# ---- the stock UI processes (ui, StarPort render, 3X settings): reached through ui/pod_gateway.py only, which calls these by name
+def ui_live_source(params):
+  from openpilot.starpilot.sidepod.calibration_display import LiveSource
+  return LiveSource(params)
+
+
+def ui_sides(source, sm, now_ns):
+  return source.sides(sm, now_ns)
+
+
+def ui_present(status, screen):
+  from openpilot.starpilot.sidepod.calibration_display import present
+  return present(status, screen)
+
+
+def ui_texts() -> dict:
+  """the words and keys the stock settings rows share with the Galaxy card (calibration_display is the only place they are written)"""
+  from openpilot.starpilot.sidepod import calibration_display as d
+  return {"moved_text": d.MOVED_TEXT, "moved_sentence": d.REASON_TEXTS["mountChanged"], "red": d.RED, "gray": d.GRAY, "calibrating": tuple(d.CALIBRATING),
+          "link_wording": d.LINK_WORDING}
+
+
+def ui_saved_pods(params):
+  """(serial, side) of every pod with a stored calibration; the side comes from the saved preferences, else ''.
+  The stored document is checked by its own CRC and layout (not against the car: the settings page does not know it when parked)."""
+  import json
+
+  from openpilot.starpilot.sidepod import preferences
+  from openpilot.starpilot.sidepod.podcal import store
+  try:
+    raw = params.get("SidePodCalibration")
+    if not isinstance(raw, (bytes, bytearray)):
+      return ()
+    records, _ = store.loads(raw, json.loads(bytes(raw).decode()).get("car", ""))
+    sides = {serial: entry.side for serial, entry in preferences.effective(params).pods}
+  except (OSError, ValueError, TypeError, KeyError, AttributeError):
+    return ()
+  return tuple((serial, sides.get(serial, "")) for serial in sorted(records))
+
+
+def ui_settings_input(source, sm, params, now_ns):
+  """(document, saved pods) for the 3X System page rows, or None while the preference is off"""
+  from openpilot.starpilot.sidepod import calibration_display as d
+  if not source.enabled(now_ns):
+    return None
+  link, calibration, tracks = d.read_sm(sm, now_ns)
+  return d.document(True, link, calibration, tracks, now_ns), ui_saved_pods(params)

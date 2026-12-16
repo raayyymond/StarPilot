@@ -67,3 +67,8 @@ def test_progress_is_monotone_without_moved_events_and_sigma_covers():
       bad += int(sum(abs(e) > 3 * sg for e, sg in zip(err, [x * 180 / 3.14159265 for x in p.rpyStd], strict=True)))
   print(f"\ntown_default sigma coverage {n - bad}/{n}")
   assert n > 300 and bad <= max(1, int(0.01 * n))
+
+
+from pytest import mark as _mark  # noqa: E402
+
+pytestmark = _mark.montecarlo

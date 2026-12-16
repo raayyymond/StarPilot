@@ -6,6 +6,7 @@
 //   fakepod --socket PREFIX [--serial S] [--session-id N] [--offset-ns N] [--drift-ppm P] [--delay-us N] [--jitter-us N]
 //           [--down-delay-us N] [--beat-us A --beat-ms T] [--seconds S] [--truth-file F] [--step-at-ms T --step-ns N]
 //           [--corrupt-ppm N] [--features HEX] [--det-count N] [--lane-lines N] [--lane-pts N] [--once]
+//           [--factory none|empty|valid|design|corrupt|other|badcrc|badver]
 //
 // By default the pod behaves like a real one: when the host goes away it listens again (a new ENABLE) until
 // killed; --once exits instead. Runtime faults are read from stdin, one command per line:
@@ -31,6 +32,7 @@
 #include <deque>
 #include <mutex>
 #include <string>
+#include <chrono>
 #include <thread>
 #include <vector>
 
@@ -40,6 +42,8 @@
 #include "../sync.hpp"
 #include "../transport_unix.hpp"
 #include "../txq.hpp"
+#include "factory_golden.hpp"
+#include "rawboot.hpp"
 
 using namespace pl;
 
@@ -47,6 +51,7 @@ namespace {
 
 struct Options {
     std::string socket, truth_file, serial = "FAKE0001";
+    std::string factory = "none";   // HELLO factory content, see Pod::fill_factory
     uint32_t session_id = 0xFA4E0001u;
     int64_t offset_ns = 5000ll * 1000000000ll;
     double drift_ppm = 30;
@@ -65,7 +70,9 @@ void say(const char* s) { printf("%s\n", s); fflush(stdout); }
 
 struct Pod {
     Options opt;
-    BootClock base;
+    RawClock base;      // the pod clock is built on CLOCK_MONOTONIC_RAW, the clock the comma-side estimator runs on: BOOTTIME is steered by
+                        // the host time service (rate changes of 18 ppm/s seen), which breaks the estimator model (3 ppm/s)
+    BootClock boot;     // only for the truth file: pairs (RAW, BOOTTIME) so that a test can map the truth to the comma BOOTTIME axis
     std::unique_ptr<SkewClock> clk;
     std::mutex truth_mu;
     FILE* truth = nullptr;
@@ -90,6 +97,7 @@ struct Pod {
         uint8_t state = PL_STATE_STANDBY;
         uint32_t applied_seq = 0, last_seq = 0, fault_bits = 0, host_session = 0;
         bool have_seq = false, have_host = false;
+        std::atomic<int64_t> last_hello_ns{0};   // the pod HELLO rule: a repeated HELLO of the same host session is answered at most every 200 ms; unpaired: one per second
         std::atomic<uint8_t> force_key{0};
         std::mutex sidemu;
         std::deque<std::pair<uint16_t, std::vector<uint8_t>>> side;
@@ -120,6 +128,36 @@ struct Pod {
         s.side.emplace_back(type, std::vector<uint8_t>(b, b + n));
     }
 
+    // What the HELLO says about the factory record (--factory NAME, or the stdin command "factory NAME"; read at every HELLO, so a
+    // reconnect or restart picks the new value up):
+    //   none     an old pod: neither TLV (the default)        empty    state NONE, no record
+    //   valid    OPEN, a valid record (source jig) of this serial     design   the same with source 2 (design stub)
+    //   corrupt  state CORRUPT, no record                      other    OPEN and a record whose crc is right but whose serial is another unit's
+    //   badcrc   OPEN and a record with one flipped bit (a pod that lies)    badver   OPEN and a record of version 2 (valid crc)
+    static std::vector<uint8_t> factory_record(const std::string& serial, uint8_t source, int version = 1) {
+        std::vector<uint8_t> r = pl_test::record_for(serial, source);
+        if (version != 1) { memcpy(r.data() + 4, &version, 2); pl_test::refresh_crc(&r); }
+        return r;
+    }
+    void fill_factory(HelloInfo* h) {
+        const std::string m = factory_mode();
+        if (m == "none") return;
+        h->has_factory_state = true;
+        pl_tlv_factory_state& st = h->factory_state;
+        if (m == "empty") return;
+        if (m == "corrupt") { st.state = PL_FACTORY_CORRUPT; return; }
+        std::vector<uint8_t> r = factory_record(opt.serial, m == "design" ? 2 : 1, m == "badver" ? 2 : 1);
+        if (m == "other") r = factory_record("SOMEONE-ELSE-" + opt.serial, 1);
+        if (m == "badcrc") r[100] ^= 0x10;
+        st.state = PL_FACTORY_OPEN; st.copies = 1; st.record_version = 1;
+        memcpy(&st.record_crc, r.data() + 284, 4);
+        h->has_factory = true;
+        memcpy(h->factory, r.data(), 288);
+    }
+    std::string factory_mode() { std::lock_guard<std::mutex> lk(fmu); return fmode; }
+    std::mutex fmu;
+    std::string fmode = "none";
+
     void send_hello(Session& s) {
         HelloInfo h;
         h.role = PL_ROLE_POD;
@@ -140,12 +178,14 @@ struct Pod {
             h.sensors[i].width = 1920; h.sensors[i].height = 1080; h.sensors[i].fps = 20; h.sensors[i].line_time_ns = 14800;
             h.sensors[i].sof_to_row0_ns = 1500; h.sensors[i].rows_per_output_row_q8 = 512; strcpy(h.sensors[i].name, "fake");
         }
+        fill_factory(&h);
         h.n_models = 2;
         h.models[0].kind = 0; h.models[0].in_w = 832; h.models[0].in_h = 480; strcpy(h.models[0].name, "det.fake");
         h.models[1].kind = 1; h.models[1].in_w = 512; h.models[1].in_h = 320; strcpy(h.models[1].name, "lane.fake");
         uint8_t buf[1024];
         const size_t n = build_hello(buf, sizeof buf, h);
         rt_push(s, PL_MSG_HELLO, buf, n);
+        s.last_hello_ns = base.now_ns();
     }
 
     void send_config_state(Session& s, const CfgCheck& r) {
@@ -174,14 +214,16 @@ struct Pod {
             switch (f.h.msg_type) {
                 case PL_MSG_HELLO: {
                     HelloInfo hi;
+                    bool answer = true;   // the pod rule: a HELLO of a NEW host session at once, a repeated one only when our last HELLO is older than 200 ms
                     if (parse_hello(f.payload, f.h.payload_len, &hi)) {
                         std::lock_guard<std::mutex> lk(s.mu);
+                        answer = !s.have_host || hi.session_id != s.host_session || base.now_ns() - s.last_hello_ns.load() > 200000000ll;
                         if (!s.have_host || hi.session_id != s.host_session) {  // a new host session: drop the applied config
                             s.have_host = true; s.host_session = hi.session_id;
                             s.cfg = config_default(); s.state = PL_STATE_STANDBY; s.have_seq = false; s.applied_seq = 0;
                         }
                     }
-                    send_hello(s);
+                    if (answer) send_hello(s);
                     break;
                 }
                 case PL_MSG_LOOPBACK_REQ: rt_push(s, PL_MSG_LOOPBACK_RSP, f.payload, f.h.payload_len); break;
@@ -342,7 +384,7 @@ struct Pod {
 
     void generator(Session& s) {
         pl_config c;
-        int64_t next_frame[2] = {0, 0}, next_imu = 0, next_health = 0;
+        int64_t next_frame[2] = {0, 0}, next_imu = 0, last_health = INT64_MIN;
         uint32_t frame_id[2] = {0, 0}, au_seq[2] = {0, 0}, frames_since_key[2] = {1u << 30, 1u << 30}, batch_seq = 0, tick = 1000;
         uint32_t my_epoch = epoch.load();
         int64_t active_since = 0;
@@ -442,8 +484,10 @@ struct Pod {
                     rt_push(s, PL_MSG_IMU, ib, ib_.finish());
                 }
             }
-            if (now >= next_health) {
-                next_health = now + (active ? 1000000000ll : 5000000000ll);
+            // like podd (emit_health): the period of the CURRENT state, from the last HEALTH, so the first ACTIVE HEALTH follows
+            // the switch by at most 1 s (a 5 s STANDBY gap must not outlive the comma's 4 s clock map)
+            if (last_health == INT64_MIN || now - last_health >= (active ? 1000000000ll : 5000000000ll)) {
+                last_health = now;
                 pl_health h = {};
                 h.struct_version = 1; h.state = st; h.usb_speed = 3; h.uptime_s = static_cast<uint32_t>(now / 1000000000ll);
                 h.cpu_temp_c10 = 550; h.mem_available_kb = 600000; h.cam_fps_c10[0] = h.cam_fps_c10[1] = static_cast<uint16_t>(c.cam_fps * 10);
@@ -503,6 +547,9 @@ struct Pod {
                 s.tp->faults().delay_ns = base_delay_ns.load() + extra;
                 down_extra_ns = opt.down_delay_us * 1000 + extra;
             }
+            bool unpaired;
+            { std::lock_guard<std::mutex> lk(s.mu); unpaired = !s.have_host; }
+            if (unpaired && base.now_ns() - s.last_hello_ns.load() >= 1000000000ll) send_hello(s);   // unpaired: one HELLO at least every second
             apply_faults(s);
         }
         s.stop = true;
@@ -528,6 +575,14 @@ struct Pod {
         const int n = sscanf(line.c_str(), "%31s %lli %lli %lli", cmd, &a, &b, &c);
         if (n < 1) return;
         const std::string k = cmd;
+        if (k == "factory") {   // factory MODE: what the next HELLO says (see fill_factory); then "disconnect" / "restart" to have it sent
+            char mode[32] = {};
+            if (sscanf(line.c_str(), "%*s %31s", mode) != 1) { fprintf(stderr, "fakepod: factory needs a mode\n"); return; }
+            std::lock_guard<std::mutex> lk(fmu);
+            fmode = mode;
+            say("ok factory");
+            return;
+        }
         Session* s = ss;
         if (k == "delay" && n >= 2) { base_delay_ns = a * 1000; base_jitter_ns = n >= 3 ? b * 1000 : 0; }
         else if (k == "down" && n >= 2) down_extra_ns = a * 1000;
@@ -557,6 +612,7 @@ bool parse_args(int argc, char** argv, Options* o) {
         };
         std::string v;
         if (val("--socket", &o->socket) || val("--truth-file", &o->truth_file) || val("--serial", &o->serial)) continue;
+        if (val("--factory", &o->factory)) continue;
         if (val("--session-id", &v)) { o->session_id = static_cast<uint32_t>(strtoul(v.c_str(), nullptr, 0)); continue; }
         if (val("--proto-version", &v)) { o->proto_version = static_cast<unsigned>(strtoul(v.c_str(), nullptr, 0)); continue; }
         if (val("--features", &v)) { o->features = static_cast<uint32_t>(strtoul(v.c_str(), nullptr, 16)); continue; }
@@ -594,13 +650,23 @@ int main(int argc, char** argv) {
     const int64_t origin = pod.base.now_ns();
     pod.clk.reset(new SkewClock(pod.base, origin + pod.opt.offset_ns, pod.opt.drift_ppm));
     pod.session_id = pod.opt.session_id;
+    pod.fmode = pod.opt.factory;
     pod.base_delay_ns = pod.opt.delay_us * 1000;
     pod.base_jitter_ns = pod.opt.jitter_us * 1000;
     pod.down_extra_ns = pod.opt.down_delay_us * 1000;
     pod.corrupt_ppm = pod.opt.corrupt_ppm;
-    if (!pod.opt.truth_file.empty()) {  // theta(t) = offset + drift * (t - t_origin), t in comma (BOOTTIME) time
+    if (!pod.opt.truth_file.empty()) {  // theta(t) = offset + drift * (t - t_origin), t in comma CLOCK_MONOTONIC_RAW time; "B raw boot" lines map RAW to BOOTTIME
         pod.truth = fopen(pod.opt.truth_file.c_str(), "w");
         if (pod.truth) { fprintf(pod.truth, "%lld %lld %.6f\n", static_cast<long long>(origin), static_cast<long long>(pod.opt.offset_ns), pod.opt.drift_ppm); fflush(pod.truth); }
+    }
+    if (pod.truth) {   // dense (RAW, BOOTTIME) pairs every 20 ms, each from a back-to-back reading (midpoint of the two RAW reads)
+        std::thread([&pod] {
+            for (;;) {
+                const rawboot::Pair pr = rawboot::best_pair([&pod] { return pod.base.now_ns(); }, [&pod] { return pod.boot.now_ns(); });
+                if (pr.ok) pod.truth_line("B %lld %lld\n", static_cast<long long>(pr.raw), static_cast<long long>(pr.boot));
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        }).detach();
     }
     std::thread cmd([&] {
         char line[256];

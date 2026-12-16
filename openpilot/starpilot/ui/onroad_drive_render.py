@@ -14,9 +14,9 @@ def build(fonts, ui_state):
   from openpilot.starpilot.system.starport.birds_eye_hud import BirdsEyeHud
   text = BitmapText(fonts)
   view = BirdsEyeRenderer(text=text, source=lambda: (ui_state.sm, ui_state.started_frame))
-  from openpilot.starpilot.sidepod.calibration_display import LiveSource
-  pods = LiveSource(ui_state.params)
-  hud = BirdsEyeHud(rl, text, lambda: (ui_state.sm, getattr(ui_state, 'CP', None)), pods=lambda sm, now_ns: pods.sides(sm, now_ns))
+  from openpilot.starpilot.ui import pod_gateway
+  pods = pod_gateway.live_source(ui_state.params)
+  hud = BirdsEyeHud(rl, text, lambda: (ui_state.sm, getattr(ui_state, 'CP', None)), pods=lambda sm, now_ns: pod_gateway.sides(pods, sm, now_ns))
   return view, hud
 
 

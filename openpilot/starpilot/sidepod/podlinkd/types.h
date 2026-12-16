@@ -130,19 +130,26 @@ struct PodSnapshot {
     uint16_t config_status = 0, config_bad_offset = 0;
     bool have_effective = false;     // CONFIG_STATE carried the pl_config the pod runs
     pl_config effective = {};
+    // Factory record, as podlinkd checked it at the pod's last HELLO (PodLinkState.Pod.factoryState / factoryRecord / factoryCrc).
+    // `factory_state` is the schema enum: 0 unknown, 1 unsupported, 2 none, 3 open, 4 sealed, 5 corrupt, 6 rejected, 7 wrongSerial.
+    // The record bytes are kept only for open / sealed (they verified); every other state leaves them zero and factory_crc 0.
+    uint8_t factory_state = 0;
+    uint32_t factory_crc = 0;
+    uint8_t factory_record[PL_FACTORY_RECORD_SIZE] = {};
     bool proto_mismatch = false;     // the pod speaks another protocol version: not configured, needs an update (or the comma does)
     uint8_t daemon_proto = PL_PROTO_VERSION;
     RecStatus rec;
     uint8_t recovery = REC_NONE;
     uint32_t link_up_count = 0;
-    uint64_t last_rx_ns = 0;
+    uint64_t last_rx_ns = UINT64_MAX;  // CLOCK_BOOTTIME; UINT64_MAX: none (the map refused the stamp)
     bool health_valid = false;
-    uint64_t health_rx_ns = 0;
+    uint64_t health_rx_ns = UINT64_MAX;
     pl_health health = {};
     pl::SyncEstimate sync;
     int64_t asymmetry_ns = 0;
     uint32_t sync_violations = 0;    // estimates withdrawn because a sample contradicted them (counted as steps)
     int64_t e_map_ns = 0;            // bound of the link clock -> CLOCK_BOOTTIME map in force at the snapshot (0: no map yet)
+    uint32_t map_jumps = 0, map_ambiguous = 0, map_conflicts = 0, map_unconverted = 0;   // BootMap events (5.1), cumulative
     unsigned n_cams = 0;
     pl_tlv_sensor sensors[2] = {};
     bool cam_running[2] = {};

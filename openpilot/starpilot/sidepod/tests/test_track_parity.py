@@ -27,6 +27,11 @@ FIXTURE = Path(__file__).parent / 'track_parity_t.npz'                    # inpu
 OLD_FIXTURE = Path(__file__).parent / 'track_parity.npz'                  # the same inputs, outputs of the fixed core BEFORE the noise change (estimate bounds only)
 STATES = ['tentative', 'confirmed', 'coasting']
 RTOL, ATOL = 1e-6, 1e-7
+# The ONE place where the zone probability of the extracted core differs from the recorded research outputs, since the zone quick reject is bounded by the
+# track's footprint instead of a fixed 8 m reach of its centre (zone.py, commit 6966e4ceb): (cycle, side sign) -> the probability now expected.  At cycle 224
+# on the left, the coasting rectangle of track 116 (12.2 m away, position variance 14.8) is no longer rejected by the 8 m rule; the zone stays `free`, the
+# hold flag is unchanged.  Measured with the whole fixture (210 cycles, both sides): no other cycle differs, no discrete output differs.
+ZONE_P_DEVIATIONS = {(224, 1): 0.026000000000000023}
 
 
 def load_fixture(path=FIXTURE):
@@ -150,8 +155,12 @@ def compare(F, outs_by_cycle, deviations=()):
       lz = dbg['lzone'][sd]
       assert (int(lz['mode'] == 'lane'), int(lz['occ'])) == tuple(F['e_lzone'][ci, s]), (ci, sd)
       z = dbg['zone'][sd]
-      worst['zone_p'] = max(worst['zone_p'], abs(z['p'] - F['e_zone_p'][ci, s]))
-      assert abs(z['p'] - F['e_zone_p'][ci, s]) <= 1e-9, (ci, sd, z['p'], F['e_zone_p'][ci, s])
+      want_p = F['e_zone_p'][ci, s]
+      if (ci, sd) in ZONE_P_DEVIATIONS:
+        assert want_p == 0.0, (ci, sd, want_p)         # the research tracker rejected this track by the 8 m reach of its centre: the recorded value is 0
+        want_p = ZONE_P_DEVIATIONS[(ci, sd)]
+      worst['zone_p'] = max(worst['zone_p'], abs(z['p'] - want_p))
+      assert abs(z['p'] - want_p) <= 1e-9, (ci, sd, z['p'], want_p)
       assert bool(z['on_hold']) == bool(F['e_zone_hold'][ci, s]), (ci, sd)
       side = out.zones['left' if sd > 0 else 'right']
       if side.unknown_reason is None:
@@ -219,3 +228,8 @@ def test_public_output_consistent_with_debug():
       assert np.isclose(sum(t.class_probs.values()), 1.0)
     assert [lb.key for lb in out.lanes] == ['L2', 'L1', 'R1', 'R2'] and [lb.key for lb in out.edges] == ['EL', 'ER']
     assert out.health.n_tracks_published == len(out.tracks)
+
+
+from pytest import mark as _mark  # noqa: E402
+
+pytestmark = _mark.python_reference

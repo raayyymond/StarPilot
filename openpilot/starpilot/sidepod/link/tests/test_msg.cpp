@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "../msg.hpp"
+#include "factory_golden.hpp"
 #include "test.hpp"
 
 using namespace pl;
@@ -70,6 +71,73 @@ TEST(hello_roundtrip_tlvs) {
     CHECK(!parse_hello(x.data(), x.size(), &g));
     CHECK(!parse_hello(buf, 7, &g));
     CHECK_EQ(build_hello(buf, 30, h), 0u);  // too small
+}
+
+TEST(hello_factory_tlvs_roundtrip_and_legacy_parse) {
+    const std::vector<uint8_t> rec = pl_test::golden_record();
+    CHECK_EQ(rec.size(), PL_FACTORY_RECORD_SIZE);
+    HelloInfo h;
+    h.role = PL_ROLE_POD; h.session_id = 7;
+    strcpy(h.serial, pl_test::golden_serial());
+    h.has_factory = true;
+    memcpy(h.factory, rec.data(), rec.size());
+    h.has_factory_state = true;
+    h.factory_state.state = PL_FACTORY_OPEN; h.factory_state.copies = 3; h.factory_state.record_version = 1;
+    uint8_t buf[2048];
+    const size_t n = build_hello(buf, sizeof buf, h);
+    CHECK(n > 8 + 4 + 288 + 4 + 16);
+    CHECK(n < 1024);   // the HELLO with a record still fits one RT packet group with room to spare
+    HelloInfo g;
+    CHECK(parse_hello(buf, n, &g));
+    CHECK(g.has_factory && g.factory_len == 288 && memcmp(g.factory, rec.data(), 288) == 0);
+    CHECK(g.has_factory_state && g.factory_state.state == PL_FACTORY_OPEN && g.factory_state.copies == 3);
+    CHECK_EQ(g.unknown_tlvs, 0u);
+    // a HELLO without the TLVs (an old pod) parses with both flags false
+    HelloInfo old;
+    old.role = PL_ROLE_POD; strcpy(old.serial, "X");
+    const size_t m = build_hello(buf, sizeof buf, old);
+    CHECK(parse_hello(buf, m, &g));
+    CHECK(!g.has_factory && !g.has_factory_state);
+    // a short record TLV is kept as it is (len 100) and fails the check by size; a longer one is cut to 288 and still checks
+    std::vector<uint8_t> x(buf, buf + m);
+    const uint8_t shortrec[] = {0x0D, 0x00, 100, 0};
+    x.insert(x.end(), shortrec, shortrec + 4);
+    x.insert(x.end(), 100, 0xAA);
+    CHECK(parse_hello(x.data(), x.size(), &g));
+    CHECK(g.has_factory && g.factory_len == 100);
+    CHECK(factory_record_check(g.factory, g.factory_len, "X") == FactoryCheck::Size);
+}
+
+TEST(factory_record_check_every_refusal) {
+    using pl_test::golden_record;
+    const char* sn = pl_test::golden_serial();
+    std::vector<uint8_t> r = golden_record();
+    CHECK(factory_record_check(r.data(), r.size(), sn) == FactoryCheck::Ok);
+    CHECK(factory_record_check(r.data(), 287, sn) == FactoryCheck::Size);
+    CHECK(factory_record_check(nullptr, 288, sn) == FactoryCheck::Size);
+    auto mut = [&](size_t off, uint8_t v, bool fix_crc) { std::vector<uint8_t> x = r; x[off] ^= v; if (fix_crc) pl_test::refresh_crc(&x); return x; };
+    std::vector<uint8_t> x = mut(0, 1, true);
+    CHECK(factory_record_check(x.data(), x.size(), sn) == FactoryCheck::Magic);
+    x = mut(4, 1, true);   // version 0
+    CHECK(factory_record_check(x.data(), x.size(), sn) == FactoryCheck::Version);
+    x = mut(6, 1, true);   // size 289
+    CHECK(factory_record_check(x.data(), x.size(), sn) == FactoryCheck::Version);
+    x = mut(100, 0x10, false);   // a flipped bit in a lens number: only the crc catches it
+    CHECK(factory_record_check(x.data(), x.size(), sn) == FactoryCheck::Crc);
+    x = mut(284, 1, false);
+    CHECK(factory_record_check(x.data(), x.size(), sn) == FactoryCheck::Crc);
+    // another unit's serial: valid crc, wrong owner
+    x = pl_test::record_for("OTHERUNIT");
+    CHECK(factory_record_check(x.data(), x.size(), "OTHERUNIT") == FactoryCheck::Ok);
+    CHECK(factory_record_check(x.data(), x.size(), sn) == FactoryCheck::Serial);
+    CHECK(factory_record_check(r.data(), r.size(), "0123456789ABCDE") == FactoryCheck::Serial);    // prefix of the real serial
+    CHECK(factory_record_check(r.data(), r.size(), "0123456789ABCDEFG") == FactoryCheck::Serial);  // longer than the record's
+    CHECK(factory_record_check(r.data(), r.size(), "") == FactoryCheck::Serial);
+    CHECK(factory_record_check(r.data(), r.size(), nullptr) == FactoryCheck::Serial);
+    // a 24-character serial fills the field with no NUL
+    x = pl_test::record_for("ABCDEFGHIJKLMNOPQRSTUVWX");
+    CHECK(factory_record_check(x.data(), x.size(), "ABCDEFGHIJKLMNOPQRSTUVWX") == FactoryCheck::Ok);
+    CHECK(factory_record_check(x.data(), x.size(), "ABCDEFGHIJKLMNOPQRSTUVWXY") == FactoryCheck::Serial);
 }
 
 TEST(det_build_parse_and_record_stride) {

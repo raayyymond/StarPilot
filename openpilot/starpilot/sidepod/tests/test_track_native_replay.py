@@ -6,6 +6,7 @@
   test_config_defaults_equal      pt_config_default == the Python TrackerConfig defaults, field by field
   test_sigma_literals             the pinned fit_sigma literals equal the least-squares values the reference computes at import
 """
+import math
 import os
 from pathlib import Path
 
@@ -13,6 +14,7 @@ import numpy as np
 import pytest
 
 from openpilot.starpilot.sidepod.tests import test_track_parity as TP
+from openpilot.starpilot.sidepod.tests.native_api import needs_test_api
 from openpilot.starpilot.sidepod.track import PodTracker, TrackerConfig
 
 try:
@@ -163,15 +165,56 @@ def test_config_defaults_equal():
   assert bytes(c) == bytes(mine), 'pt_config_default differs from the Python TrackerConfig defaults'
 
 
+def _pinned_sigma(name):
+  import re
+  src = (Path(__file__).parent.parent / 'track/native/src/measure.cpp').read_text()
+  m = re.search(rf'static const double {name}\[3\] = \{{([^}}]*)\}};', src)
+  assert m, f'{name} not found in measure.cpp'
+  return np.array([float(x) for x in m.group(1).split(',')])
+
+
+# the product never evaluates the model below 1 m: `covariance` clamps r = max(1.0, hypot(p)) (measure.cpp:26, measurement.py:77); the one r = 0 use
+# (s0 in `covariance`) is a difference s1^2 - s0^2 in which a0 cancels
+R_GRID = np.linspace(1.0, 70.0, 277)
+
+
+def _model_var(c, r=R_GRID):
+  return c[0] + c[1] * r ** 2 + c[2] * r ** 4
+
+
 def test_sigma_literals():
-  """the native build pins the results of the import-time least-squares fits of measurement.py (numpy lstsq); they must equal them."""
+  """the native build pins the results of the import-time least-squares fits of measurement.py (numpy lstsq on NOISE_TABLE) as literals in
+  track/native/src/measure.cpp; read them from there and require that they describe the same noise model.
+
+  What must agree is what the product uses: sigma_range(r)^2 = a0 + a2 r^2 + a4 r^4 for r >= 1 m, and B_SIGMA.  They agree to 1e-12 relative on every
+  platform.  The coefficients themselves do not: the rect_img table has 2 points for 3 unknowns, so lstsq returns the minimum-norm solution through an
+  SVD, and the small a0 (1.2e-5) is the ill-conditioned component: the PC (x86_64 OpenBLAS) and the comma (aarch64) differ in it by 3.7e-11 relative
+  (measured on the device, 2026-12-14).  a0 is about 1.5e-3 of sigma^2 at 1 m (its largest share; less farther out), so sigma^2 moves by 5.5e-14
+  relative at worst.  The coefficients are compared at 1e-6 (any change of NOISE_TABLE or of the fit moves them by orders more), the model at 1e-12
+  over r = 1 ... 70 m.  test_sigma_literals_tolerate_the_devices_a0 proves the limit holds with the device's difference."""
   from openpilot.starpilot.sidepod.track import measurement as MM
-  assert np.allclose(MM.SIGMA_COEF['plane'], [0.36311371105027473, 0.005740846110568067, 1.4918486925599717e-05], rtol=1e-12, atol=0)
-  assert np.allclose(MM.SIGMA_COEF['rect_img'], [1.212274346995006e-05, 0.007977383215981711, 1.0517864789467305e-06], rtol=1e-12, atol=0)
-  assert np.isclose(MM.B_SIGMA, 0.007531769150378477, rtol=1e-12)
+  for key, name in (('plane', 'SIGMA_PLANE'), ('rect_img', 'SIGMA_RECT_IMG')):
+    lit, ref = _pinned_sigma(name), np.array(MM.SIGMA_COEF[key])
+    assert np.allclose(lit, ref, rtol=1e-6, atol=0), (key, lit, ref)
+    assert np.allclose(_model_var(lit), _model_var(ref), rtol=1e-12, atol=0), (key, float(np.max(np.abs(_model_var(lit) / _model_var(ref) - 1))))
+  assert np.isclose(math.sqrt(_pinned_sigma('SIGMA_PLANE')[2]) * MM.H_NOM, MM.B_SIGMA, rtol=1e-12)
+
+
+@pytest.mark.parametrize('rel', [3.7e-11, -3.7e-11])
+def test_sigma_literals_tolerate_the_devices_a0(rel, name='SIGMA_RECT_IMG'):
+  """what the comma 4 measured (rect_img a0 3.7e-11 relative off the PC's) simulated on the PC: the coefficient check passes and the model check holds
+  from r = 1 m; from r = 0 (where the model is a0 alone) it could not, which is why the grid starts at 1 m."""
+  lit = _pinned_sigma(name)
+  dev = lit.copy()
+  dev[0] *= 1 + rel
+  assert np.allclose(lit, dev, rtol=1e-6, atol=0)
+  assert np.allclose(_model_var(lit), _model_var(dev), rtol=1e-12, atol=0)
+  r0 = np.linspace(0.0, 70.0, 281)
+  assert not np.allclose(_model_var(lit, r0), _model_var(dev, r0), rtol=1e-12, atol=0)
 
 
 @needs
+@needs_test_api('pt_test_switch')
 def test_native_replay_old_fixture():
   """the native core against the OLD fixture (docs/POD_TRACKER_TIMING.md B): same bounds and 0 discrete differences as the Python core."""
   if not TP.OLD_FIXTURE.exists():

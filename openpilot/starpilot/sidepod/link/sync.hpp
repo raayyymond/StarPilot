@@ -269,10 +269,14 @@ class SyncEstimator {
         add(true, t1_comma, t2_pod - t1_comma);
     }
     // Up sample u = t_tx - t_rx <= theta, taken at comma time t_rx. Only for messages of one packet (wire <= 1024).
-    // Check b: t_tx lower than that of the previous such message (one transmit thread, one endpoint) is a pod clock step.
+    // Check b: t_tx lower than that of the previous such message (one transmit thread, one endpoint) is a pod clock step; it starts the 60 s model hold.
     void add_up(int64_t t_rx_comma, int64_t t_tx_pod) {
         if (!stamp_plausible(t_rx_comma) || !stamp_plausible(t_tx_pod)) { garbage_++; return; }
-        if (have_last_tx_ && t_tx_pod < last_tx_) { tx_regressions_++; discard(); }
+        if (have_last_tx_ && t_tx_pod < last_tx_) {   // a pod clock step: discard AND hold, like checks a and c (frames stamped before the
+            tx_regressions_++;                       // step must not convert after a quick re-lock)
+            model_until_ = std::max(model_until_, t_rx_comma + p_.model_flag_ns);
+            discard();
+        }
         last_tx_ = t_tx_pod; have_last_tx_ = true;
         add(false, t_rx_comma, t_tx_pod - t_rx_comma);
     }

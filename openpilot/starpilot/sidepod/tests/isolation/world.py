@@ -9,6 +9,7 @@ pod service no daemon publishes. Stock side: STOCKCANARY_* in every stock channe
 """
 import json
 import os
+import re
 import signal
 import shutil
 import subprocess
@@ -23,6 +24,62 @@ from openpilot.common.prefix import OpenpilotPrefix
 from openpilot.starpilot.sidepod.tests.isolation import hostbin
 from openpilot.starpilot.sidepod.tests.isolation.stockroot import make_stock_root
 from openpilot.starpilot.sidepod.tests.isolation.tokens import SERIALS, STOCK_CANARY, USB_PRODUCT, USB_VENDOR, VALUE_MARK
+
+class DirtyTree(AssertionError):
+    pass
+
+
+# Tracked BUILD PRODUCTS that the host build of `./dev` overwrites in the runtime copy (the committed device .so / .a / .o files): the only dirty paths accepted.
+BUILD_PRODUCT = re.compile(r"\.(so(\.\d+)*|a|o)$")
+
+
+# The one tracked native executable (no extension) that the host build of `./dev` removes from the runtime copy (seen: `D openpilot/tools/replay/replay`).
+BUILD_PRODUCT_PATHS = frozenset({"openpilot/tools/replay/replay"})
+
+
+def is_build_product(path: str) -> bool:
+    return BUILD_PRODUCT.search(path) is not None or path in BUILD_PRODUCT_PATHS
+
+
+def dirty_tracked_entries(repo=BASEDIR) -> list[tuple[str, str]]:
+    """(two-letter status, path) of every tracked file of `repo` that differs from the index or HEAD (untracked files left out).
+    `--no-renames`: a staged rename `uploader.py -> x.so` is reported as a deletion of uploader.py plus an addition of x.so, so the stock file cannot hide behind the build-product name of its new path."""
+    r = subprocess.run(["git", "-C", str(repo), "status", "--porcelain", "--no-renames", "--untracked-files=no"], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise DirtyTree(f"git status failed in {repo}: {r.stderr.strip()}")
+    return [(ln[:2], ln[3:]) for ln in r.stdout.splitlines() if ln.strip()]
+
+
+def dirty_tracked_files(repo=BASEDIR) -> list[str]:
+    """tracked files of `repo` whose content differs from the index or HEAD (`git status --porcelain --no-renames`, untracked files left out)"""
+    return [p for _, p in dirty_tracked_entries(repo)]
+
+
+def is_accepted_dirty(status: str, path: str) -> bool:
+    """A dirty path the world accepts: a tracked build product by name, or the replay binary only when it is DELETED."""
+    if path in BUILD_PRODUCT_PATHS:
+        return "D" in status
+    return BUILD_PRODUCT.search(path) is not None
+
+
+def assert_clean_tree(repo=BASEDIR) -> None:
+    """The world runs the stock manager in the REAL work tree (cwd = BASEDIR), and the manager's start (`get_build_metadata` -> `common/version.py is_dirty`)
+    runs `git update-index --refresh`, which prints `<path>: needs update` for every tracked file that was edited and not committed; that text goes to the
+    manager's terminal, the launch log and the boot log, which is an UPLOADED channel.  So with an uncommitted edit of a file whose path carries a pod word
+    every world fails the boot-log scan for a reason that is the work tree's, not the code's; and an uncommitted edit of any other file means the world
+    certifies code that is not committed.  Both are refused here, with the paths.  `SIDEPOD_WORLD_DIRTY_OK=1` is set by the mutation gate, which edits tracked files on purpose, one at a time."""
+    if os.environ.get("SIDEPOD_WORLD_DIRTY_OK") == "1":
+        return
+    # Every dirty tracked file is refused except a tracked build product (.so, .so.*, .a, .o): `./dev` runs the world in a runtime COPY whose index is the
+    # source HEAD and whose committed device libraries the host build overwrites, so those paths are always dirty there and are not the code under test.
+    # Any other dirty file (above all the stock upload and log sinks the proof is about: uploader.py, athenad.py, loggerd, swaglog, log.capnp,
+    # services.py), pod-named or not, means the world would certify code that is not committed.
+    dirty = [p for s, p in dirty_tracked_entries(repo) if not is_accepted_dirty(s, p)]
+    if dirty:
+        shown = "\n  ".join(dirty[:12]) + (f"\n  ... and {len(dirty) - 12} more" if len(dirty) > 12 else "")
+        raise DirtyTree(f"the work tree has {len(dirty)} uncommitted tracked file(s); the manager of the world would print their paths into the boot log:\n  {shown}\n"
+                        "commit or stash them (or run the world from a clean checkout) and run again")
+
 
 HELPERS = Path(__file__).parent / "helpers"
 SEG_S = 2
@@ -66,6 +123,7 @@ class World:
   def __init__(self, tmp: Path, *, pods: bool, branch: str = "release-stock", origin: str = "github.com/x/stock-fork", block_lane_change: bool = False,
                missing: bool = False, words: bool = False, nofilter: bool = False, duration: float = 3 * SEG_S + 2, live_hook=None):
     self.live_hook = live_hook
+    duration += float(os.environ.get("SIDEPOD_WORLD_EXTRA_S", "0"))        # the proof that the result does not depend on the number of samples lengthens the steady phase
     self.tmp, self.pods, self.branch, self.origin = Path(tmp), pods, branch, origin
     self.block_lane_change, self.missing, self.words, self.duration = block_lane_change, missing, words, duration
     self.nofilter = nofilter
@@ -75,9 +133,12 @@ class World:
     self.athena: dict[str, object] = {}
     self.tombstone_expected = 0
     self.ps_snapshot = ""
+    self.t_sigterm_ns = 0
+    self.route = ""
 
   # ------------------------------------------------------------------------------------------------------------ environment
   def __enter__(self):
+    assert_clean_tree()
     self.prefix = OpenpilotPrefix()
     self.prefix.__enter__()
     self.saved_env = dict(os.environ)
@@ -101,7 +162,11 @@ class World:
       os.environ["PYTHONPATH"] = f"{shim}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
     for d in ("params", "realdata", "sysfs", "apport"):
       (self.tmp / d).mkdir(parents=True, exist_ok=True)
-    self.log_root, self.pod_root = Paths.log_root(), str(Path(Paths.comma_home()) / "media" / "0" / "podlog")
+    # pinned explicitly, inside this world's own home: the test session's guard (podlog_session.py) sets POD_LOG_ROOT to a temp folder for the whole run, and
+    # the pods of this world inherit the environment; the scans below read exactly this folder (restored with the rest of the environment on exit).
+    # Its name is NOT `podlog`: the stock manager logs its environment, and `/podlog` is a forbidden token in anything uploadable.
+    self.log_root, self.pod_root = Paths.log_root(), str(Path(Paths.comma_home()) / "media" / "0" / "world_pod_tree")
+    os.environ["POD_LOG_ROOT"] = self.pod_root
     return self
 
   def __exit__(self, *exc):
@@ -205,25 +270,37 @@ class World:
     self.watch = self.helper("procwatch.py", str(self.tmp / "procwatch.json"), str(self.tmp / "procwatch_stop"))
     self.helper("devicestate_pub.py", str(self.tmp / "sysfs"), str(started), str(stop))
     manager = self.popen([sys.executable, str(self.helpers_dir() / "manager_driver.py")], env=env, out=self.tmp / "terminal.out")
-    (self.tmp / "loggerd_cwd").mkdir(exist_ok=True)
-    self.popen([str(self.bins["loggerd"])], env={"MANAGER_DAEMON": "loggerd"}, out=self.tmp / "loggerd.out", cwd=self.tmp / "loggerd_cwd")  # cached host copy
-    self.wait("loggerd route", lambda: Params().get("CurrentRoute"), 120)
+    # loggerd logs "logging to ..." at its start: logmessaged must be listening on the swaglog socket BEFORE that, else the line is lost in about one world
+    # in ten and the with / without a pod text compare sees a difference that is only this start-up race
     self.wait("swaglog socket", lambda: os.path.exists(Paths.swaglog_ipc()), 30)
+    (self.tmp / "loggerd_cwd").mkdir(exist_ok=True)
+    # as on a device (loggerd is only_onroad): loggerd starts after the manager has set IsOffroad = 0, else its initData holds a value that depends on the race
+    self.wait("IsOffroad = 0 (the manager's first onroad transition)", lambda: not Params().get_bool("IsOffroad"), 60)
+    loggerd = self.popen([str(self.bins["loggerd"])], env={"MANAGER_DAEMON": "loggerd"}, out=self.tmp / "loggerd.out", cwd=self.tmp / "loggerd_cwd")  # cached host copy
+    try:
+      self.wait("loggerd route", lambda: Params().get("CurrentRoute"), 120)
+    except AssertionError as e:
+      out = (self.tmp / "loggerd.out").read_bytes()[-1500:].decode(errors="replace") if (self.tmp / "loggerd.out").exists() else "<no loggerd.out>"
+      state = subprocess.run(["ps", "-o", "pid,stat,wchan:20,etime,args", "-p", str(loggerd.pid)], capture_output=True, text=True).stdout
+      raise AssertionError(f"{e}: loggerd exit code {loggerd.poll()}; process state:\n{state}\nend of loggerd.out:\n{out}") from None
+    route = Params().get("CurrentRoute") or ""
+    self.route = route.decode() if isinstance(route, bytes) else str(route)
     self.helper("tombstone_driver.py", str(self.tmp / "apport"), '100000', str(self.tmp / "sdk_tombstone.jsonl"), str(self.tmp / "tombstone_ready"))
     self.wait("tombstoned started", lambda: (self.tmp / "tombstone_ready").exists(), 120)    # it clears the apport folder at start and ignores what was there
     self.write_apport()
     stim = ["--stock"] + (["--pods"] if self.pods else []) + (["--words"] if self.words else [])
     self.helper("stimulus.py", str(self.duration), *stim)
     if self.pods:
-      for i, serial in enumerate(SERIALS):
-        # fakepod stands for the pod HARDWARE, which is not a process of the comma: it carries the marker so the sandbox's own procLog (the host's /proc)
-        # does not list it
-        self.popen(["stdbuf", "-oL", str(self.fakepod), "--socket", f"{self.tmp}/pod{i}", "--serial", serial, "--truth-file", str(self.tmp / f"truth{i}")],
-                   out=self.tmp / f"fakepod{i}.out", stdin=subprocess.PIPE, env={"SIDEPOD_PROC": "1"})
       # Re-check 3, item 5c: a datagram sent before podlogd has bound the pod log socket is lost (sendto, MSG_DONTWAIT, no listener), so on a
       # loaded machine (podlogd started late) the canaries' lines never reached the pod log. Start them only once the socket exists.
       from openpilot.common import pod_isolation
       self.wait("the pod log socket (podlogd)", lambda: os.path.exists(pod_isolation.pod_log_ipc()), 240)
+      # The fake pods start only now. They carry the pod marker and are children of PID 1 here (pytest is PID 1 of the world's namespace), and the
+      # supervisor's reap_orphans() kills every marked child of PID 1 once, at its start, BEFORE it starts podlogd: so by the time the pod log socket
+      # exists the reap is over (supervisor.main(): reap_orphans() comes before ensure_running). Started earlier, a fake pod is killed whenever the
+      # supervisor starts after it (exit -9 after 0.03 s), no link ever comes up, and nothing noticed.
+      self._start_fakepods()
+      self._wait_pods_linked()
       self.helper("pod_helper.py", str(self.duration), env={"SIDEPOD_PROC": "1"})
       # a C++ pod process that logs through common/swaglog.cc, the path podlinkd uses (mutant X5): built here, podlinkd is not touched
       self.popen([str(self.cpp_canary), str(self.duration)], env={"SIDEPOD_PROC": "1"}, out=self.tmp / "cpp_canary.out")
@@ -246,6 +323,9 @@ class World:
     if self.live_hook is not None:
       self.live_hook(self)                                # the publishers are still up: athenad answers are collected now
     self.ps_snapshot = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout
+    if self.pods:
+      self._check_fakepods_alive()
+    self.t_sigterm_ns = time.monotonic_ns()               # CLOCK_MONOTONIC like the logMonoTime of the procLog samples: what follows is the manager's teardown
     manager.send_signal(signal.SIGTERM)
     manager.wait(60)
     (self.tmp / "stop").write_text("1")
@@ -259,6 +339,42 @@ class World:
     self._bootlog()
     self._collect_sdk()
     return self
+
+  def _start_fakepods(self):
+    self.fakepods = []
+    for i, serial in enumerate(SERIALS):
+      # fakepod stands for the pod HARDWARE, which is not a process of the comma: it carries the marker so the sandbox's own procLog (the host's /proc)
+      # does not list it
+      self.fakepods.append(self.popen(["stdbuf", "-oL", str(self.fakepod), "--socket", f"{self.tmp}/pod{i}", "--serial", serial, "--truth-file", str(self.tmp / f"truth{i}"),
+                                      "--factory", "valid"],     # the pod serves its factory record in HELLO: it flows through podlinkd into podLinkState
+                                      out=self.tmp / f"fakepod{i}.out", stdin=subprocess.PIPE, env={"SIDEPOD_PROC": "1"}))
+
+  def _fakepod_out(self, i: int) -> str:
+    f = self.tmp / f"fakepod{i}.out"
+    return f.read_text(errors="replace") if f.exists() else ""
+
+  def _wait_pods_linked(self, timeout: float = 60.0):
+    """SETUP check: podlinkd really connected to BOTH fake pods (fakepod prints CONNECTED), else nothing later in the world means anything."""
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout:
+      for i, p in enumerate(self.fakepods):
+        if p.poll() is not None and "CONNECTED" not in self._fakepod_out(i):
+          raise AssertionError(f"SETUP: fake pod {i} (serial {SERIALS[i]}) exited with code {p.returncode} before podlinkd linked to it; its output: {self._fakepod_out(i)!r}")
+      if all("CONNECTED" in self._fakepod_out(i) for i in range(len(SERIALS))):
+        return
+      time.sleep(0.1)
+    missing = [i for i in range(len(SERIALS)) if "CONNECTED" not in self._fakepod_out(i)]
+    raise AssertionError(f"SETUP: podlinkd did not link to fake pod(s) {missing} within {timeout:.0f} s (no CONNECTED in fakepod<i>.out); output: "
+                         f"{[self._fakepod_out(i) for i in missing]!r}")
+
+  def _check_fakepods_alive(self):
+    for i, p in enumerate(self.fakepods):
+      if p.poll() is not None:
+        raise AssertionError(f"fake pod {i} (serial {SERIALS[i]}) died during the run with exit code {p.returncode}: the world ran without it; output: {self._fakepod_out(i)!r}")
+    for i in range(len(SERIALS)):
+      out = self._fakepod_out(i)
+      print(f"LINKEVID fakepod{i} serial={SERIALS[i]} connected={out.count('CONNECTED') - out.count('DISCONNECTED')} connect_lines={out.count('CONNECTED')} "
+            f"config_lines={out.count('config seq')} lines={len(out.splitlines())}", flush=True)
 
   def _manager_process_names(self) -> list[str]:
     out = subprocess.run([sys.executable, "-c", "from openpilot.system.manager.process_config import managed_processes as m; print(' '.join(m))"],

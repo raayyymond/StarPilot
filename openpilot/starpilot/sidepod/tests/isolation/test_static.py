@@ -99,7 +99,7 @@ def test_svc_pod_code_publishes_only_registered_services():
 # ----------------------------------------------------------------------------------------------------------------- T-PARAM
 PARAM_METHODS = {"get", "put", "get_bool", "put_bool", "remove", "get_int", "put_int", "get_float", "put_nonblocking", "put_bool_nonblocking",
                  "check_key", "get_default_value", "get_key_type", "get_key_flag"}
-STOCK_KEYS_POD_MAY_READ = {"IsOffroad", "CurrentRoute", "IsMetric", "DongleId"}
+STOCK_KEYS_POD_MAY_READ = {"IsOffroad", "CurrentRoute", "IsMetric", "DongleId", "CarParamsPersistent"}      # CarParamsPersistent: start-up read of the car (podtrackd zone)
 
 
 def param_keys_in(p: Path) -> set[str]:
@@ -174,7 +174,12 @@ def test_proc_podlinkd_main_checks_the_marker():
 
 
 # ---------------------------------------------------------------------------------------------------------------- T-IMPORT
-IMPORT_EXEMPT = {"starpilot/galaxy/sidepod_http.py"}    # the pod's own local web UI (fork file, not a stock process); loaded lazily by server.py
+IMPORT_EXEMPT = {"starpilot/galaxy/sidepod_http.py",    # the pod's own local web UI (fork file, not a stock process); loaded lazily by server.py
+                 # Display-only UI / starport files (commits 9cad2803a8, 785b5e1960): they read the pod's calibration / link state to DRAW it. Checked 2026-12-15:
+                 # none is in the import closure of any stock upload / log program (uploader, athenad, logmessaged, proclogd, swaglog, tombstoned, sentry, deleter,
+                 # hardwared, manager, process_config), and their importers are only the UI process (selfdrive/ui, starpilot/ui) and tools/simhil.
+                 "starpilot/ui/onroad_pod_calibration.py", "starpilot/ui/sidepod_owner.py", "starpilot/ui/onroad_drive_render.py",
+                 "starpilot/system/starport/birds_eye_hud.py", "starpilot/system/starport/projection_onroad.py"}
 
 
 def imports_of(p: Path) -> set[str]:
@@ -308,6 +313,7 @@ def test_proctitle_pod_python_processes_use_the_pod_launcher():
 POD_AWARE_FILES = {
   "cereal/services.py": ("the pod service table", "service list (never logged)"),
   "common/hardware/hw.h": ("the pod log socket (C++)", "pod processes' log datagrams"),
+  "common/sidepod_release.h": ("release switch dev_getenv", "none: compiles a development env read to its default in a release"),
   "system/loggerd/logger.cc": ("is_pod_param", "erases SidePod* keys from the initData of rlog / qlog"),
   "system/loggerd/bootlog.cc": ("scrub", "pod lines / identity removed from the bootlog text and pstore"),
   "selfdrive/controls/lib/desire_helper.py": ("pod_blindspot input", "adds a lane-change block only (design Q3)"),
@@ -325,6 +331,19 @@ POD_AWARE_FILES = {
   "starpilot/galaxy/sidepod_http.py": ("the pod inspector", "local Galaxy only"),
   "starpilot/galaxy/server.py": ("sidepod_http", "local Galaxy only"),
   "starpilot/analytics/settings.py": ("Params with a settings row", "skips the SidePod prefix (design Q4)"),
+  # reviewed 2026-12-14 (cfix item 9): the UI side of the pod display.  None of these imports the pod package (test_import_...): the stock UI processes
+  # reach it only through starpilot/ui/pod_gateway.py -> pod_isolation.resolve -> sidepod.stock_api, which answers a default on ANY failure.
+  "starpilot/ui/pod_gateway.py": ("pod_isolation.resolve of stock_api.ui_*", "default on any failure; failures go to the pod log only; draws nothing itself"),
+  "starpilot/ui/sidepod_owner.py": ("pod status document (dict) from the gateway", "rows of the 3X System page on screen; writes nothing"),
+  "starpilot/ui/runtime_app.py": ("builds SidePodOwner lazily", "adds the read-only Side pods rows to the System page"),
+  "starpilot/system/starport/birds_eye_hud.py": ("pod statuses from the gateway (PodGeometry)", "draws the pod icon pair on screen"),
+  "selfdrive/ui/ui_state.py": ("subscribes podLinkState / podCalibration / podTracks", "SubMaster of the UI process: receive-only, a missing service is just not received"),
+  "tools/simhil/pods.py": ("PC simulator: publishes scripted pod messages", "dev tool, never on a device"),
+  "tools/simhil/publisher.py": ("PC simulator: the pod service list", "dev tool, never on a device"),
+  # display-only UI files added by the sidepod branch (not in the import closure of any stock upload / log program: see IMPORT_EXEMPT)
+  "starpilot/ui/onroad_pod_calibration.py": ("pod calibration display", "drawn on screen only"),
+  "starpilot/ui/onroad_drive_render.py": ("calibration_display", "drawn on screen only"),
+  "starpilot/system/starport/projection_onroad.py": ("calibration_display", "drawn on screen only"),
 }
 FLOW_PATTERN = re.compile(r"sidepod|podlog|pod_isolation|POD_SERVICES|\bpod[A-Z][A-Za-z]+|SidePod|PodBlindspot", re.IGNORECASE)
 FLOW_PATTERN_CASED = re.compile(r"\bpod[A-Z][A-Za-z]+|SidePod|POD_SERVICES|pod_isolation|[Pp]od[Bb]lindspot")

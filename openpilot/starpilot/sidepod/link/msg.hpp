@@ -119,7 +119,42 @@ struct HelloInfo {
     pl_tlv_sensor sensors[kHelloMaxSensors] = {};
     pl_tlv_model models[kHelloMaxModels] = {};
     unsigned unknown_tlvs = 0;  // TLVs with an unknown tag, ignored
+    // Factory record (POD_FACTORY_CAL.md 3.1): both are absent on a pod that does not know the factory store.
+    bool has_factory_state = false;
+    pl_tlv_factory_state factory_state = {};
+    bool has_factory = false;       // PL_TLV_FACTORY present (built when set; the first 288 bytes of `factory` go out)
+    uint16_t factory_len = 0;       // parsed: length of the TLV value (a record is 288), `factory` holds min(len, 288) bytes
+    uint8_t factory[PL_FACTORY_RECORD_SIZE] = {};
 };
+
+// ---- factory record check (the one implementation: the pod checks what it reads, the comma what it received) -------
+// Layout (POD_FACTORY_CAL.md 5): "PFCR", u16 version, u16 size, char serial[24] (NUL padded), ..., u32 crc32 of bytes 0..283 at 284.
+enum class FactoryCheck : uint8_t { Ok = 0, Size, Magic, Version, Crc, Serial };
+constexpr size_t kFactorySerialOff = 8, kFactorySerialLen = 24, kFactoryCrcOff = 284;
+inline const char* factory_check_name(FactoryCheck c) {
+    switch (c) {
+        case FactoryCheck::Ok: return "ok"; case FactoryCheck::Size: return "size"; case FactoryCheck::Magic: return "magic";
+        case FactoryCheck::Version: return "version"; case FactoryCheck::Crc: return "crc"; case FactoryCheck::Serial: return "serial";
+    }
+    return "?";
+}
+// n = bytes available (at least 288 for a record); serial = the unit's own serial (NUL terminated): the record is bound to it.
+inline FactoryCheck factory_record_check(const uint8_t* p, size_t n, const char* serial) {
+    if (!p || n < PL_FACTORY_RECORD_SIZE) return FactoryCheck::Size;
+    if (memcmp(p, "PFCR", 4) != 0) return FactoryCheck::Magic;
+    uint16_t ver, size;
+    memcpy(&ver, p + 4, 2); memcpy(&size, p + 6, 2);
+    if (ver != PL_FACTORY_RECORD_VERSION || size != PL_FACTORY_RECORD_SIZE) return FactoryCheck::Version;
+    uint32_t crc;
+    memcpy(&crc, p + kFactoryCrcOff, 4);
+    if (crc != crc32(p, kFactoryCrcOff)) return FactoryCheck::Crc;
+    const size_t sl = serial ? strnlen(serial, kFactorySerialLen + 1) : 0;
+    if (sl == 0 || sl > kFactorySerialLen) return FactoryCheck::Serial;
+    if (memcmp(p + kFactorySerialOff, serial, sl) != 0) return FactoryCheck::Serial;
+    for (size_t i = sl; i < kFactorySerialLen; i++)
+        if (p[kFactorySerialOff + i] != 0) return FactoryCheck::Serial;
+    return FactoryCheck::Ok;
+}
 
 // Build a HELLO payload (8-byte header + TLVs in tag order).
 inline size_t build_hello(uint8_t* out, size_t cap, const HelloInfo& h) {
@@ -140,6 +175,8 @@ inline size_t build_hello(uint8_t* out, size_t cap, const HelloInfo& h) {
     if (h.has_hw) tlv_put(w, PL_TLV_HW, &h.hw, sizeof h.hw);
     for (unsigned i = 0; i < h.n_sensors && i < kHelloMaxSensors; i++) tlv_put(w, PL_TLV_SENSOR, &h.sensors[i], sizeof h.sensors[i]);
     for (unsigned i = 0; i < h.n_models && i < kHelloMaxModels; i++) tlv_put(w, PL_TLV_MODEL, &h.models[i], sizeof h.models[i]);
+    if (h.has_factory) tlv_put(w, PL_TLV_FACTORY, h.factory, PL_FACTORY_RECORD_SIZE);
+    if (h.has_factory_state) tlv_put(w, PL_TLV_FACTORY_STATE, &h.factory_state, sizeof h.factory_state);
     return w.ok() ? w.size() : 0;
 }
 
@@ -175,6 +212,14 @@ inline bool parse_hello(const uint8_t* p, size_t n, HelloInfo* h) {
                 break;
             case PL_TLV_MODEL:
                 if (len >= sizeof(pl_tlv_model) && h->n_models < kHelloMaxModels) h->models[h->n_models++] = rd_struct<pl_tlv_model>(v);
+                break;
+            case PL_TLV_FACTORY:
+                h->has_factory = true;
+                h->factory_len = static_cast<uint16_t>(len);
+                memcpy(h->factory, v, len < PL_FACTORY_RECORD_SIZE ? len : PL_FACTORY_RECORD_SIZE);
+                break;
+            case PL_TLV_FACTORY_STATE:
+                if (len >= sizeof(pl_tlv_factory_state)) { h->factory_state = rd_struct<pl_tlv_factory_state>(v); h->has_factory_state = true; }
                 break;
             default: h->unknown_tlvs++; break;
         }

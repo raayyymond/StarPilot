@@ -110,3 +110,38 @@ NOT shown, because there is no aarch64 toolchain and no device:
 - Running the guard on a real `AGNOS` `/proc` and the 11 s / 29 s grant overshoot are device-only (see UPLOADS.md D1-D16).
 - The `world` tests (`tests/isolation/run_world.sh`) are timing sensitive: on a loaded shared machine (load average 12) a few of them (procLog row comparison, ancestry sampler,
   canaries) fail on one run and pass on the next; the failures seen did not repeat in isolation.
+
+## The prebuilt release (package R8)
+
+`sidepod` stays the source-build branch. A generated, squashed branch `sidepod-release` (or `sidepod-staging`) carries the compiled products, `prebuilt`, the
+receipt `prebuilt.json`, `sidepod_release.json` and the firmware slot `openpilot/starpilot/sidepod/firmware/`.
+
+| Item | Rule |
+|---|---|
+| Build | on the bench comma, from a tag: `tools/release/build_sidepod_release.sh --tag sidepod-vX.Y.Z --out <empty dir> [--firmware-dir D] [--panda-cert F]`; any machine: add `--dry` (skips scons, mapd staging, vendor checks, device facts; a dry output is never publishable) |
+| Release switch | `sidepod_release.json` (`sidepod/release.py: is_release()`), NOT `prebuilt` (`starpilot_build_flow.sh:45` also creates it on development builds). It records the release tag, source commit, build id, build facts, the pinned (placeholder until R1/R6) pod application and pod OS versions and the sha256 of the products and of `pod_versions.json` |
+| Development switches | read only through `release.dev_env()` / `dev_environ()`; ignored whenever the file is present (valid or not). The allow-list with classes is `tools/release/sidepod_release_policy.json`; `tests/isolation/test_release_content.py` plants every item and requires the gate to fail |
+| Message-library products | the two `.a` stay tracked as the fork has them (fork base tracks only those) and the release deletes them; the two `.so` (our stale binaries) are untracked and the release ships freshly built ones. A device checkout that already has `prebuilt` skips the build (`launch_chffrplus.sh:183`): rebuild once by hand after pulling |
+| Firmware slot | `firmware/pod_versions.json` (placeholder until `--firmware-dir` supplies `podapp.pab`, `podos.json`, ...); the gate checks the bundle against its manifest and the receipt covers every file |
+| Install | users install from the OWNER'S FORK URL: `starpilot/software/update_sources.py` rewrites only the official StarPilot origins (tested in `test_release_content.py`); the stock updater is not changed |
+| Not done by the builder | pushing (it prints the command), anything on the Aura or the pod |
+| Scanner scope | the gate catches the direct env-read forms used in reviewed code (aliases, `getattr`, copies, `dict()`, `**`, `.pyx`, per-read gating); it is not a defence against code written to hide a read |
+| Dry builds | go to branch `sidepod-staging`, never `sidepod-release`; the fork base for the changed-file scan is `origin/dev` (`--fork-base` overrides) |
+| Compile switch | the builder exports `SIDEPOD_RELEASE=1`; `SConstruct` turns it into `-DSIDEPOD_RELEASE`, which makes C++ `dev_getenv` inert and makes `podlinkd` refuse its test flags |
+
+## Tool gaps of the device (comma 4, found by running the build and the tests on it, 2026-12-14)
+
+The device is aarch64 with clang only and a trimmed image. What is missing, and what the tree does about it (`tests/test_device_portability.py` keeps the
+test code honest about the first three; the device round proves the rest):
+
+| Missing on the comma 4 | What it broke | Handling |
+|---|---|---|
+| `g++` (only `clang++`; `c++` may be absent) | tests that compiled helper binaries with a literal `g++` (`tests/isolation/hostbin.py`: `test_scrub`, part of `test_world`) | every test compiles through `tests/cxx.py:cxx_command()` (`$CXX`, else `c++`, `g++`, `clang++`); a scan test fails on a hard-coded compiler name |
+| PyAV (`av`; `pyproject.toml` excludes it on aarch64) | the inspector's video decode and the fake-route video encoder of `test_inspect_engine`, `test_inspect_http`, `test_inspect_podlog` | the inspector is a PC tool; nothing on the comma imports `av` (scan test); fixtures that need video skip with a reason (`make_fake_route`: `importorskip("av")`) |
+| unprivileged PID namespaces (`unshare --user --map-root-user --pid --fork --mount-proc`: "Invalid argument") | the world tests and `test_reap_orphans...` run inside one (`run_world.sh`) | `tests/isolation/pidns.py` probes once and the tests skip with the reason; the product's `supervisor.reap_orphans` uses `/proc/<pid>/stat` and the marker only (scan test); the mutation gate (`mutations.py`) needs namespaces and is a PC tool |
+| `perf` | no profile of the tracker / podlinkd on the device | measure with `time.process_time`, `/proc/<pid>/stat` and the daemons' own counters (the `bench_*` scripts do); sampling profiles are a PC job |
+| `/proc/<pid>/task/<tid>/children` (kernel built without `CONFIG_PROC_CHILDREN`) | `tests/isolation/test_registry.py` reads it to list a process's children | open item (not in the `cfix` branch): read children by scanning `/proc/*/stat` parents instead |
+| `PODTRACK_TEST_API` in `libpodtrack.so` (not a missing tool: the device build omits it on purpose, `track/native/SConscript`) | tests calling `pt_test_*` symbols raised AttributeError | `tests/native_api.py` skips them with a reason; a scan test fails on an unguarded `pt_test_*` call |
+
+Speed: the Python reference tracker core takes 5-8 s per cycle on the device, so files that run it long hit a per-file time cap. Markers `python_reference` and
+`montecarlo` (tests/conftest.py) let a run select or deselect those files; nothing is deselected by default.

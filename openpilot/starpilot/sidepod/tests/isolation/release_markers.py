@@ -30,4 +30,9 @@ UNTRACKED_ON_THIS_BRANCH = [
   "openpilot/common/libparams_c.so",
   "openpilot/cereal/libcereal.a",
   "openpilot/cereal/libsocketmaster.a",
+  # the two message-library .so of the device round (R8; our own stale binaries, the fork tracks only the two .a files, which stay as the fork has them): the
+  # release build rebuilds them and ships them; the release deletes the .a files (build_release.sh:70)
+  "msgq_repo/msgq/_ipc.so",
+  "msgq_repo/msgq/visionipc/_visionipc.so",
+  "sidepod_release.json",
 ]

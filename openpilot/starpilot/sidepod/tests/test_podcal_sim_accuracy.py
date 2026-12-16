@@ -156,3 +156,8 @@ def test_deterministic():
     res = ps.drive(scn, {"P0": PodCalibrator("P0")})
     return [(t, o["P0"].status, o["P0"].rpy, o["P0"].progress) for t, o in res.steps]
   assert one() == one()
+
+
+from pytest import mark as _mark  # noqa: E402
+
+pytestmark = _mark.montecarlo

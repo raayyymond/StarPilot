@@ -1,0 +1,212 @@
+{
+  "_about": "Allow-list of the sidepod release (package R8). Read by tools/release/sidepod_gate.py. Every environment variable the sidepod code names must be listed; development-only ones must be read through release.dev_env / dev_environ only; test-only ones may exist only where allowed_in says.",
+  "scan_root": "openpilot/starpilot/sidepod",
+  "name_prefixes": [
+    "SIDEPOD_",
+    "PODTRACK",
+    "PODCALIB",
+    "PODLINK",
+    "PODLOG",
+    "POD_LOG",
+    "PODFLASH",
+    "PODUPDATE",
+    "PL_"
+  ],
+  "non_env_tokens": [
+    "PL_WITH_LIBUSB",
+    "PODTRACK_TEST_API"
+  ],
+  "cxx_symbols": {
+    "pod_isolation_gen::kEnv": "SIDEPOD_PROC"
+  },
+  "env": {
+    "SIDEPOD_PROC": {
+      "class": "ships",
+      "why": "isolation marker: the supervisor's exec sets it, podlinkd refuses to start without it (supervisor.py:4, podlinkd/main.cc:78)"
+    },
+    "SIDEPOD_STOCK_ROOT": {
+      "class": "development-only",
+      "why": "isolation_guard: points the guard at another stock tree (test worlds)"
+    },
+    "SIDEPOD_LINK_TRANSPORT": {
+      "class": "development-only",
+      "why": "supervisor: podlinkd --transport, no pod on a PC"
+    },
+    "PODTRACKD_CORE": {
+      "class": "development-only",
+      "why": "podtrackd: python or native tracker core"
+    },
+    "PODTRACKD_PER_FRAME": {
+      "class": "development-only",
+      "why": "podtrackd: per-frame path on/off"
+    },
+    "PODTRACKD_COMP": {
+      "class": "development-only",
+      "why": "podtrackd: delay compensation on/off"
+    },
+    "PODTRACKD_LATENCY_BUDGET_MS": {
+      "class": "development-only",
+      "why": "limits: latency budget override (4K boards)"
+    },
+    "PODTRACK_LIB": {
+      "class": "development-only",
+      "why": "track/native: explicit libpodtrack.so path"
+    },
+    "POD_LOG_ROOT": {
+      "class": "development-only",
+      "why": "one rule in every reader: podlog/paths.py and common/pod_isolation.py (dev_env), loggerd/bootlog.cc (dev_getenv)"
+    },
+    "SIDEPOD_DEVICE_RELEASE": {
+      "class": "test-only",
+      "allowed_in": [
+        "openpilot/starpilot/sidepod/tests/isolation/conftest.py",
+        "openpilot/starpilot/sidepod/tests/isolation/device_release/**"
+      ],
+      "why": "turns the device-release test group on; that group ships (design 2.3)"
+    },
+    "PL_VECTORS": {
+      "class": "test-only",
+      "allowed_in": [],
+      "why": "link conformance test: vector directory"
+    },
+    "PL_ORACLE_SEED": {
+      "class": "test-only",
+      "allowed_in": [],
+      "why": "link sync-oracle test: extra jitter seed"
+    },
+    "PYTHONPATH": {
+      "class": "ships",
+      "why": "inherited path handed on to a child process by the device-release test group (stock name, not a switch)"
+    },
+    "PSTORE_PATH": {
+      "class": "development-only",
+      "why": "loggerd/bootlog.cc: moves the pstore directory (our addition, for the real-binary test); read through sidepod_release::dev_getenv"
+    },
+    "SIDEPOD_RELEASE": {
+      "class": "build-only",
+      "allowed_in": [
+        "SConstruct"
+      ],
+      "why": "set by the release builder for scons: defines SIDEPOD_RELEASE (C++ test switches refused, dev_getenv inert); never read at run time"
+    }
+  },
+  "keep_tests": [
+    "openpilot/starpilot/sidepod/tests/__init__.py",
+    "openpilot/starpilot/sidepod/tests/isolation/__init__.py",
+    "openpilot/starpilot/sidepod/tests/isolation/conftest.py",
+    "openpilot/starpilot/sidepod/tests/isolation/release_markers.py",
+    "openpilot/starpilot/sidepod/tests/isolation/device_release/**"
+  ],
+  "forbidden_paths": [
+    {
+      "id": "tests",
+      "globs": [
+        "openpilot/starpilot/sidepod/**/tests/**"
+      ],
+      "except": "keep_tests",
+      "samples": [
+        "openpilot/starpilot/sidepod/tests/test_planted.py",
+        "openpilot/starpilot/sidepod/link/tests/planted.cpp",
+        "openpilot/starpilot/sidepod/tests/isolation/helpers/x.py"
+      ]
+    },
+    {
+      "id": "examples",
+      "globs": [
+        "openpilot/starpilot/sidepod/examples/**"
+      ],
+      "samples": [
+        "openpilot/starpilot/sidepod/examples/dev_rig_left.json"
+      ]
+    },
+    {
+      "id": "dev-access",
+      "globs": [
+        "openpilot/starpilot/sidepod/**/dev_access*",
+        "tools/dev_access/**",
+        "**/aura_dev_*"
+      ],
+      "samples": [
+        "tools/dev_access/aura_forward.sh"
+      ]
+    },
+    {
+      "id": "factory-stub",
+      "globs": [
+        "**/*factory_stub*"
+      ],
+      "samples": [
+        "openpilot/starpilot/sidepod/podcal/factory_stub.py"
+      ]
+    },
+    {
+      "id": "dev-gadget",
+      "globs": [
+        "**/dev_gadget*",
+        "**/*adbd*"
+      ],
+      "samples": [
+        "openpilot/starpilot/sidepod/podlinkd/dev_gadget.sh"
+      ]
+    },
+    {
+      "id": "dev-deploy",
+      "globs": [
+        "**/deploy.sh",
+        "openpilot/starpilot/sidepod/**/podupdate*"
+      ],
+      "samples": [
+        "openpilot/starpilot/sidepod/deploy.sh"
+      ]
+    },
+    {
+      "id": "build-leftovers",
+      "globs": [
+        "**/*.o",
+        "**/*.os",
+        "**/*.pyc",
+        "**/__pycache__/**",
+        ".sconsign.dblite",
+        "Jenkinsfile",
+        "tools/release/**"
+      ],
+      "samples": [
+        "openpilot/starpilot/sidepod/podlinkd/main.o"
+      ]
+    }
+  ],
+  "binary_tokens": [
+    "PODTRACK_TEST_API",
+    "pt_test_"
+  ],
+  "experimental_symbol": {
+    "token": "PL_MSG_EXPERIMENTAL",
+    "defined_in": "openpilot/starpilot/sidepod/link/podlink.h"
+  },
+  "message_library_products": {
+    "removed": [
+      "msgq_repo/libmsgq.a",
+      "msgq_repo/libvisionipc.a"
+    ],
+    "shipped": [
+      "msgq_repo/msgq/_ipc.so",
+      "msgq_repo/msgq/visionipc/_visionipc.so"
+    ]
+  },
+  "required_binaries": [
+    "openpilot/starpilot/sidepod/podlinkd/podlinkd",
+    "openpilot/starpilot/sidepod/track/native/libpodtrack.so",
+    "openpilot/system/loggerd/loggerd",
+    "openpilot/system/loggerd/bootlog"
+  ],
+  "optional_binaries": [
+    "openpilot/starpilot/sidepod/podflash/podflash"
+  ],
+  "firmware_dir": "openpilot/starpilot/sidepod/firmware",
+  "max_blob_bytes": 99614720,
+  "whole_environ_allowed": [
+    "openpilot/starpilot/sidepod/stock_api.py",
+    "openpilot/starpilot/sidepod/tests/isolation/device_release/test_device_release.py"
+  ],
+  "fork_base_ref": "origin/dev"
+}

@@ -1,4 +1,6 @@
 """The podcal simulator itself (no library): artefacts the Monte-Carlo review found in it."""
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -137,16 +139,88 @@ def test_a_creep_ends_at_its_stated_angle_and_the_pods_gyro_carries_it():
   assert 0.17 < np.linalg.norm(extra) / ps.DEG < 0.23
 
 
-# [4.4] E0: re-recorded once for H3 (the heading in lane now fades between 2 and 1 m/s: body rate, hence the gyro streams, differ in the pull-aways; no random draw changed)
-@pytest.mark.parametrize("profile,seed,digest", [("town", 21, "e36c2357ccf8fcd5314a46ee"), ("stopgo", 22, "99900eadd60b704b47de28c9")])
-def test_the_streams_of_an_existing_scenario_are_byte_identical_to_before_r4d(profile, seed, digest):
+# [4.4] E0 (re-recorded for the cfix review, item 6).  The old test hashed the float BYTES of the streams: those differ between processor types
+# (aarch64 against x86_64: accumulated sums and libm), so it was red on the comma.  Two checks replace it, each on what is portable:
+#   (a) an exact hash of the RANDOM DRAWS only (NumPy's generators give the same draws on every platform): "no random draw changed".  The draws are recorded
+#       by wrapping `numpy.random.default_rng` while the scenario is built and streamed; each is cast to float32 first (a draw that went through the
+#       libm tail of the normal sampler may differ in the last bit between platforms; float32 hides that and still sees any change of a draw);
+#   (b) the streams themselves against a checked-in reference (podcal_sim_world_ref.npz, every STRIDE-th row, float64) with np.allclose, rtol 1e-9.
+# Regenerate both after an intended change of the simulator:  python -m openpilot.starpilot.sidepod.tests.test_podcal_sim_world --regen
+STRIDE = 97
+REF = Path(__file__).parent / "podcal_sim_world_ref.npz"
+CASES = [("town", 21, "TOWN_DRAWS"), ("stopgo", 22, "STOPGO_DRAWS")]
+DRAW_DIGESTS = {"town": "3b0cd33bc95634fc289c17e4", "stopgo": "b9dcba46bb57e4146f30b3d2"}
+
+
+class _Recorder:
+  """a numpy Generator that hashes every draw it hands out"""
+
+  def __init__(self, gen, h):
+    self._gen, self._h = gen, h
+
+  def __getattr__(self, name):
+    f = getattr(self._gen, name)
+    if not callable(f):
+      return f
+
+    def draw(*args, **kwargs):
+      out = f(*args, **kwargs)
+      a = np.asarray(out)
+      self._h.update(name.encode() + (a.astype(np.float32) if a.dtype.kind == "f" else a.astype(np.int64)).tobytes())
+      return out
+    return draw
+
+
+def _world_streams(profile, seed):
+  """(sha256 of the random draws, [stream arrays]) of the E0 scenario"""
   import hashlib
-  w = ps.World(ps.Scenario(profile=profile, duration_s=120, seed=seed, pods=(ps.PodSpec("P0", "left", dev_deg=(1.0, -0.5, 2.0)),),
-                           inject=ps.Inject(knocks=((60.0, (0.5, 0.2, 1.0)),))))
   h = hashlib.sha256()
-  for arr in (*w.comma_stream()[1:], *w.pod_stream(w.scn.pods[0])[1:], w.v, w.w):
-    h.update(np.ascontiguousarray(arr).tobytes())
-  assert h.hexdigest()[:24] == digest
+  real = np.random.default_rng
+  np.random.default_rng = lambda *a, **k: _Recorder(real(*a, **k), h)
+  try:
+    w = ps.World(ps.Scenario(profile=profile, duration_s=120, seed=seed, pods=(ps.PodSpec("P0", "left", dev_deg=(1.0, -0.5, 2.0)),),
+                             inject=ps.Inject(knocks=((60.0, (0.5, 0.2, 1.0)),))))
+    arrays = [*w.comma_stream()[1:], *w.pod_stream(w.scn.pods[0])[1:], w.v, w.w]
+  finally:
+    np.random.default_rng = real
+  return h.hexdigest()[:24], [np.ascontiguousarray(a) for a in arrays]
+
+
+@pytest.mark.parametrize("profile,seed,_name", CASES)
+def test_no_random_draw_of_an_existing_scenario_changed(profile, seed, _name):
+  digest, _ = _world_streams(profile, seed)
+  assert digest == DRAW_DIGESTS[profile]
+
+
+@pytest.mark.parametrize("profile,seed,_name", CASES)
+def test_the_streams_of_an_existing_scenario_match_the_checked_in_reference(profile, seed, _name):
+  _, arrays = _world_streams(profile, seed)
+  ref = np.load(REF)
+  assert int(ref[f"{profile}_n"]) == len(arrays)
+  for i, a in enumerate(arrays):
+    r = ref[f"{profile}_{i}"]
+    got = a[::STRIDE] if a.ndim else a
+    assert got.shape == r.shape, (i, got.shape, r.shape)
+    scale = max(float(np.max(np.abs(r))), 1e-300)
+    assert np.allclose(got, r, rtol=1e-9, atol=1e-9 * scale), (i, float(np.max(np.abs(got - r))))
+
+
+def _regen():
+  out, digests = {}, {}
+  for profile, seed, _ in CASES:
+    digest, arrays = _world_streams(profile, seed)
+    digests[profile] = digest
+    out[f"{profile}_n"] = np.array(len(arrays))
+    for i, a in enumerate(arrays):
+      out[f"{profile}_{i}"] = a[::STRIDE] if a.ndim else a
+  np.savez_compressed(REF, **out)
+  print("DRAW_DIGESTS =", digests, "| reference bytes:", REF.stat().st_size)
+
+
+if __name__ == "__main__":
+  import sys
+  if "--regen" in sys.argv:
+    _regen()
 
 
 # ---- revision 4.4, package R4e E0: H3, the heading in lane fades between 2 and 1 m/s (it stepped at 1.0 m/s and gave body-rate spikes)

@@ -124,7 +124,7 @@ def test_a_clock_step_is_flagged_and_published_converted_outside_the_bound_only_
     assert not bad, (step_ns, len(bad), len(errs), bad[:3])
   else:
     assert len(bad) <= 6, (len(bad), bad[:3])                      # at most the messages of one SYNC period
-    t_step = [ts for ts, d in pod.truth._load()[3] if d == step_ns][0]
+    t_step = pod.truth.raw_to_boot([ts for ts, d in pod.truth._load()[3] if d == step_ns][0])
     for _, e in b.collector.events("podFrame", n0):
       m = e.podFrame
       if m.timesConverted and abs(m.txNs - pod.truth.pod_to_comma(m.txPodNs)) > m.syncBoundNs:
@@ -409,6 +409,11 @@ def test_asymmetry_uncalibrated_follows_the_calibration_record_not_the_value(mak
   b.start()
   b.wait_locked("PA")
   time.sleep(2.0)
-  flags = _frame_flags(b)
-  assert flags
+  frames = [e.podFrame for _, e in b.collector.events("podFrame")]
+  conv = [f for f in frames if f.timesConverted]
+  # ALMOST ALL frames convert, not just one: a pod stamp the asymmetry allowance moves past the map's last reading is converted
+  # (BootMap::convert ahead_ns); without that only ~1 % of frames converted (measured 0-2 % over 20 runs), so "any converted frame"
+  # let the regression through half of the time. With the fix 112 of 112 converted in every run.
+  assert frames and len(conv) >= 0.8 * len(frames), (len(conv), len(frames))
+  flags = {f.timeFlags for f in conv}
   assert all(bool(f & 1) == expect_flag for f in flags), flags   # timeFlags bit 0 = asymmetryUncalibrated

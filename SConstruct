@@ -213,6 +213,9 @@ _extra_cc = shlex.split(GetOption('ccflags') or '')
 if _extra_cc:
   env.Append(CCFLAGS=_extra_cc)
 
+if os.environ.get("SIDEPOD_RELEASE") == "1":    # set by tools/release/build_sidepod_release.py: the sidepod C++ development switches are compiled out
+  env.Append(CCFLAGS=["-DSIDEPOD_RELEASE"])
+
 # no --as-needed on mac linker
 if arch != "Darwin":
   env.Append(LINKFLAGS=["-Wl,--as-needed", "-Wl,--no-undefined"])

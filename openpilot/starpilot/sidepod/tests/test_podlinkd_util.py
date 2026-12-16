@@ -5,6 +5,7 @@ msgq bus isolated by OPENPILOT_PREFIX, with a temporary params root and log root
 prebuilt binaries; otherwise podlinkd is built with scons in BASEDIR and fakepod with g++ from the vendored sources.
 """
 # ruff: noqa: C408
+import bisect
 import fcntl
 import itertools
 import json
@@ -132,31 +133,61 @@ def prefs_doc(pods=None, enabled=True, mode="active", video="record", codec="h26
 
 # ---------------------------------------------------------------- simulated pod
 class Truth:
-  """The simulator's clock truth: theta(t) = pod - comma = offset + drift * (t - origin) + steps."""
+  """The simulator's clock truth: theta(t) = pod - comma = offset + drift * (t - origin) + steps, with t on the comma's
+  CLOCK_MONOTONIC_RAW axis (the fake pod's clock is built on RAW, the clock the estimator runs on). The daemon publishes
+  CLOCK_BOOTTIME, so pod_to_comma maps the RAW result to BOOTTIME with the dense (RAW, BOOTTIME) pairs the fake pod writes
+  into the same file (a "B raw boot" line every 20 ms, linear in between)."""
 
   def __init__(self, path):
     self.path = Path(path)
+    self._cache = (-1, None)
+
+  def _parsed(self):
+    size = self.path.stat().st_size
+    if self._cache[0] != size:
+      lines = self.path.read_text().splitlines()
+      origin, offset, drift = lines[0].split()
+      steps, raws, offs = [], [], []
+      for ln in lines[1:]:
+        p = ln.split()
+        if len(p) == 3 and p[0] == "S":
+          steps.append((int(p[1]), int(p[2])))
+        elif len(p) == 3 and p[0] == "B":
+          raws.append(int(p[1]))
+          offs.append(int(p[2]) - int(p[1]))
+      self._cache = (size, (int(origin), int(offset), float(drift) * 1e-6, steps, raws, offs))
+    return self._cache[1]
 
   def _load(self):
-    lines = self.path.read_text().splitlines()
-    origin, offset, drift = lines[0].split()
-    steps = []
-    for ln in lines[1:]:
-      p = ln.split()
-      if len(p) == 3 and p[0] == "S":
-        steps.append((int(p[1]), int(p[2])))
-    return int(origin), int(offset), float(drift) * 1e-6, steps
+    return self._parsed()[:4]
+
+  def raw_to_boot(self, t):
+    """CLOCK_BOOTTIME reading at the CLOCK_MONOTONIC_RAW reading t (ns): linear between the pairs, the nearest pair's difference outside them."""
+    raws, offs = self._parsed()[4:]
+    assert raws, "no (RAW, BOOTTIME) pairs in the truth file"
+    i = bisect.bisect_left(raws, t)
+    if i == 0:
+      return t + offs[0]
+    if i >= len(raws):   # past the last pair: continue with the slope of the last second (the host steers BOOTTIME at tens of ppm)
+      j = bisect.bisect_left(raws, raws[-1] - 1_000_000_000)
+      slope = (offs[-1] - offs[j]) / (raws[-1] - raws[j]) if j < len(raws) - 1 else 0.0
+      return t + round(offs[-1] + slope * (t - raws[-1]))
+    f = (t - raws[i - 1]) / (raws[i] - raws[i - 1])
+    return t + round(offs[i - 1] + f * (offs[i] - offs[i - 1]))
 
   def theta(self, t):
     origin, offset, drift, steps = self._load()
     return offset + drift * (t - origin) + sum(d for ts, d in steps if t >= ts)
 
-  def pod_to_comma(self, pod):
+  def pod_to_raw(self, pod):
     origin, offset, drift, steps = self._load()
     t = pod - offset
     for _ in range(4):
       t = pod - (offset + drift * (t - origin) + sum(d for ts, d in steps if t >= ts))
     return t
+
+  def pod_to_comma(self, pod):
+    return self.raw_to_boot(self.pod_to_raw(pod))
 
 
 class SimPod:
@@ -316,10 +347,30 @@ class Daemon:
     prefixes = ",".join(f"unix:{p.prefix}" for p in b.pods)
     args = [b.podlinkd_bin, "--transport", prefixes, "--log-root", str(b.logroot), "--calibration-dir", str(b.dir / "cal"), *extra, *b.daemon_args]
     self.log = open(b.dir / "daemon.log", "ab")
+    self.stopped_by_us = False
     self.proc = subprocess.Popen(args, stdout=self.log, stderr=subprocess.STDOUT, env=dict(os.environ, **b.daemon_env))
+
+  def status_text(self):
+    """what became of the daemon process: still running, exit status, or the signal that killed it"""
+    if self.proc is None:
+      return "never started"
+    rc = self.proc.poll()
+    if rc is None:
+      return f"still running (pid {self.proc.pid})"
+    if rc < 0:
+      try:
+        name = signal.Signals(-rc).name
+      except ValueError:
+        name = "?"
+      return f"killed by signal {name} ({-rc}), pid {self.proc.pid}" + (" (sent by the test)" if getattr(self, "stopped_by_us", False) else "")
+    return f"exit status {rc}, pid {self.proc.pid}"
+
+  def died_unexpectedly(self):
+    return self.proc is not None and self.proc.poll() is not None and not getattr(self, "stopped_by_us", False)
 
   def stop(self, sig=signal.SIGTERM, timeout=10):
     if self.proc and self.proc.poll() is None:
+      self.stopped_by_us = True
       self.proc.send_signal(sig)
       try:
         self.proc.wait(timeout)
@@ -425,8 +476,23 @@ class Bench:
   def settle(self, seconds):
     time.sleep(seconds)
 
+  def keep_evidence(self, why):
+    """copy the daemon's log and what became of the process (exit status / signal) into a kept folder that outlives the bench:
+    $SIDEPOD_TEST_KEEP, else /tmp/podlinkd_kept.  Returns the folder."""
+    root = Path(os.environ.get("SIDEPOD_TEST_KEEP") or "/tmp/podlinkd_kept")
+    dest = root / self.dir.name
+    dest.mkdir(parents=True, exist_ok=True)
+    log = self.dir / "daemon.log"
+    if log.exists():
+      shutil.copy2(log, dest / "daemon.log")
+    (dest / "status.txt").write_text(f"reason: {why}\ndaemon: {self.daemon.status_text()}\n")
+    return dest
+
   def close(self):
     self.grant.stop_ev.set()
+    if self.daemon.died_unexpectedly():
+      import sys
+      print(f"podlinkd bench: the daemon died on its own ({self.daemon.status_text()}); evidence kept in {self.keep_evidence('daemon found dead at close')}", file=sys.stderr)
     self.daemon.stop()
     for p in self.pods:
       p.stop()
@@ -441,8 +507,9 @@ class Bench:
 
 
 @pytest.fixture
-def make_bench(podlinkd_bin, fakepod_bin):
+def make_bench(podlinkd_bin, fakepod_bin, request):
   made = []
+  request.node._podlinkd_benches = made          # read by pytest_runtest_makereport below (a failing test keeps its evidence)
 
   def factory():
     b = Bench(podlinkd_bin, fakepod_bin)

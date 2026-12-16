@@ -7,6 +7,7 @@
 #include "openpilot/cereal/messaging/messaging.h"
 #include "common/params.h"
 #include "common/pod_isolation.h"  // SIDEPOD
+#include "common/sidepod_release.h"  // SIDEPOD
 #include "common/swaglog.h"
 #include "system/loggerd/logger.h"
 #include "system/loggerd/zstd_writer.h"
@@ -18,9 +19,9 @@ static kj::Array<capnp::word> build_boot_log() {
   boot.setWallTimeNanos(nanos_since_epoch());
 
   // SIDEPOD: the serials the pod side has seen (<pod root>/known_serials, written by podlogd) are pod lines in the text below
-  const auto pod_serials = pod_isolation::read_known_serials(util::getenv("POD_LOG_ROOT", Hardware::PC() ? Path::comma_home() + "/media/0/podlog" : std::string("/data/media/0/podlog")));
+  const auto pod_serials = pod_isolation::read_known_serials(sidepod_release::dev_getenv("POD_LOG_ROOT", Hardware::PC() ? Path::comma_home() + "/media/0/podlog" : std::string("/data/media/0/podlog")));
 
-  std::string pstore = util::getenv("PSTORE_PATH", "/sys/fs/pstore");  // SIDEPOD: overridable so the real binary can be tested
+  std::string pstore = sidepod_release::dev_getenv("PSTORE_PATH", "/sys/fs/pstore");  // SIDEPOD: overridable so the real binary can be tested (not in a release)
   std::map<std::string, std::string> pstore_map = util::read_files_in_dir(pstore);
 
   int i = 0;

@@ -18,6 +18,7 @@ import numpy as np
 import pytest
 
 from openpilot.starpilot.sidepod.tests import test_track_scene as S
+from openpilot.starpilot.sidepod.tests.native_api import needs_test_api
 from openpilot.starpilot.sidepod.track import PodTracker
 from openpilot.starpilot.sidepod.track import rect_tracker as RT
 
@@ -29,7 +30,7 @@ except ImportError:
   N, NATIVE = None, False
 
 CORES = ['python', pytest.param('native', marks=pytest.mark.skipif(not NATIVE, reason='libpodtrack.so not built'))]
-needs_leaf = pytest.mark.skipif(not NATIVE or not hasattr(N.lib(), 'pt_test_tie'), reason='libpodtrack.so (with the test API and pt_test_tie) not built')
+needs_leaf = needs_test_api('pt_test_tie')
 TOL_COAST = 1e-9           # m and m/s: the two states after the tie (they move by the same arithmetic up to rounding)
 TOL_TIE = dict(rtol=1e-9, atol=1e-11)   # fused values, Python against native (measured worst relative difference 1.5e-12 on 302 cases: see the printout of test_cross_core_fusion)
 
@@ -196,6 +197,20 @@ def test_singular_input_changes_nothing():
   x, P, rx, rP = rng_state(np.random.RandomState(9))
   P[1, :] = P[0, :]
   P[:, 1] = P[:, 0]
+  assert RT.tie_fuse(x, P, rect_obj(rx, rP)) is None
+
+
+@pytest.mark.parametrize("ulps", [1, 4, 64])
+def test_singular_to_working_precision_changes_nothing(ulps):
+  """the device case on any platform: the duplicated row of the test above, one element moved by a few ulp.  An exact-zero pivot test passes this
+  (on the comma the elimination's own rounding did the same and the "inverse" was ~1e17); the condition limit refuses it."""
+  x, P, rx, rP = rng_state(np.random.RandomState(9))
+  P[1, :] = P[0, :]
+  P[:, 1] = P[:, 0]
+  v = P[1, 1]
+  for _ in range(ulps):
+    v = np.nextafter(v, np.inf)
+  P[1, 1] = v
   assert RT.tie_fuse(x, P, rect_obj(rx, rP)) is None
 
 

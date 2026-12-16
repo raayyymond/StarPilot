@@ -16,6 +16,7 @@ import time
 
 from openpilot.common import pod_isolation
 from openpilot.common.basedir import BASEDIR
+from openpilot.starpilot.sidepod.release import dev_env
 
 ROOT_ENV = "SIDEPOD_STOCK_ROOT"
 REFUSAL_FILE = "supervisor_refused.log"          # in <pod root>/log: podlogd, which owns podlog.txt, is not running when the supervisor refuses
@@ -28,7 +29,7 @@ REQUIRED_MARKERS: dict[str, tuple[str, ...]] = {
 
 
 def stock_root() -> str:
-  return os.environ.get(ROOT_ENV) or os.path.join(BASEDIR, "openpilot")
+  return dev_env(ROOT_ENV) or os.path.join(BASEDIR, "openpilot")
 
 
 def problems(root: str | None = None) -> list[str]:

@@ -15,6 +15,7 @@ import tempfile
 from pathlib import Path
 
 from openpilot.common.basedir import BASEDIR
+from openpilot.starpilot.sidepod.tests.cxx import cxx_command
 
 OP = Path(BASEDIR) / "openpilot"
 LOGGERD_SOURCES = ("system/loggerd/loggerd.cc", "system/loggerd/logger.cc", "system/loggerd/logger.h", "system/loggerd/bootlog.cc",
@@ -30,6 +31,13 @@ def source_hash(rels) -> str:
     p = OP / rel
     h.update(rel.encode() + b"\0" + (p.read_bytes() if p.exists() else b"<missing>"))
   return h.hexdigest()[:16]
+
+
+def _cxx():
+  """the C++ compiler (c++, g++ or clang++, or $CXX): the comma 4 has clang++ only"""
+  cxx = cxx_command()
+  assert cxx, "no C++ compiler on PATH (c++, g++, clang++) and CXX is not set"
+  return cxx
 
 
 def _lock():
@@ -88,7 +96,7 @@ def podscrub_binary() -> Path:
   try:
     if not out.exists():
       out.parent.mkdir(parents=True, exist_ok=True)
-      r = subprocess.run(["g++", "-std=c++17", "-O1", "-I", str(OP), "-I", str(OP.parent), "-o", str(out), str(src)], capture_output=True, text=True)
+      r = subprocess.run([*_cxx(), "-std=c++17", "-O1", "-I", str(OP), "-I", str(OP.parent), "-o", str(out), str(src)], capture_output=True, text=True)
       assert r.returncode == 0, f"podscrub build failed:\n{r.stderr[-3000:]}"
     return out
   finally:
@@ -102,7 +110,7 @@ def fakepod_binary() -> Path:
   try:
     if not out.exists():
       out.parent.mkdir(parents=True, exist_ok=True)
-      r = subprocess.run(["g++", "-std=c++17", "-O2", "-pthread", "-o", str(out), str(src)], capture_output=True, text=True)
+      r = subprocess.run([*_cxx(), "-std=c++17", "-O2", "-pthread", "-o", str(out), str(src)], capture_output=True, text=True)
       assert r.returncode == 0, f"fakepod build failed:\n{r.stderr[-3000:]}"
     return out
   finally:
@@ -133,7 +141,7 @@ def cpp_canary_binary() -> Path:
   try:
     if not out.exists():
       out.parent.mkdir(parents=True, exist_ok=True)
-      r = subprocess.run(["g++", "-std=c++17", "-O1", "-I", str(OP), "-I", str(OP.parent), "-I", json11.INCLUDE_DIR, "-I", capnproto.INCLUDE_DIR, "-I", str(OP / "cereal/gen/cpp"), "-o", str(out), str(src),
+      r = subprocess.run([*_cxx(), "-std=c++17", "-O1", "-I", str(OP), "-I", str(OP.parent), "-I", json11.INCLUDE_DIR, "-I", capnproto.INCLUDE_DIR, "-I", str(OP / "cereal/gen/cpp"), "-o", str(out), str(src),
                           str(OP / "common/swaglog.cc"), str(OP / "common/util.cc"), f"-L{json11.LIB_DIR}", "-ljson11", f"-L{capnproto.LIB_DIR}", "-lcapnp", "-lkj",
                           "-pthread", f"-Wl,-rpath,{json11.LIB_DIR}", f"-Wl,-rpath,{capnproto.LIB_DIR}"],
                          capture_output=True, text=True)

@@ -46,6 +46,33 @@ bool same_config(const pl_config& a, const pl_config& b) {
     return memcmp(&x, &y, sizeof x) == 0;
 }
 
+// The factory record of a pod's HELLO (POD_FACTORY_CAL.md 3.1 / 3.7): what the comma knows, as the PodLinkState.Pod.FactoryState enum value
+// (0 unknown, 1 unsupported, 2 none, 3 open, 4 sealed, 5 corrupt, 6 rejected, 7 wrongSerial). Only open / sealed fill `rec` and `crc`: a record is
+// never handed on unless magic, version, size, crc32 and the serial of THIS HELLO all agree, and the state TLV agrees with the record.
+enum FactoryEnum : uint8_t { F_UNKNOWN = 0, F_UNSUPPORTED, F_NONE, F_OPEN, F_SEALED, F_CORRUPT, F_REJECTED, F_WRONG_SERIAL };
+const char* const kFactoryName[] = {"unknown", "unsupported", "none", "open", "sealed", "corrupt", "rejected", "wrongSerial"};
+uint8_t factory_verdict(const pl::HelloInfo& h, uint32_t* crc, uint8_t* rec) {
+    *crc = 0;
+    memset(rec, 0, PL_FACTORY_RECORD_SIZE);
+    if (!h.has_factory_state) return h.has_factory ? F_REJECTED : F_UNSUPPORTED;   // a pod that does not know the store (an older build)
+    const uint8_t st = h.factory_state.state;
+    if (st == PL_FACTORY_NONE || st == PL_FACTORY_CORRUPT) {
+        if (h.has_factory) return F_REJECTED;                                       // a record the pod's own state denies
+        return st == PL_FACTORY_NONE ? F_NONE : F_CORRUPT;
+    }
+    if (st != PL_FACTORY_OPEN && st != PL_FACTORY_SEALED) return F_REJECTED;       // a state this build does not know
+    if (!h.has_factory) return F_REJECTED;                                          // "a record" with none attached
+    const pl::FactoryCheck c = pl::factory_record_check(h.factory, h.factory_len, h.serial);
+    if (c == pl::FactoryCheck::Serial) return F_WRONG_SERIAL;
+    if (c != pl::FactoryCheck::Ok) return F_REJECTED;
+    uint32_t rc;
+    memcpy(&rc, h.factory + pl::kFactoryCrcOff, 4);
+    if (rc != h.factory_state.record_crc) return F_REJECTED;                         // the two TLVs describe different records
+    *crc = rc;
+    memcpy(rec, h.factory, PL_FACTORY_RECORD_SIZE);
+    return st == PL_FACTORY_SEALED ? F_SEALED : F_OPEN;
+}
+
 }  // namespace
 
 // ---- session state: everything that belongs to one connection --------------------------------------------------
@@ -167,6 +194,7 @@ std::unique_ptr<pl::Transport> PodLink::open_transport() {
 
 void PodLink::thread_main() {
     while (!stop_) {
+        sample_map();   // a map reading older than any stamp the transport's receive thread takes once it is open (see run_session)
         std::unique_ptr<pl::Transport> t = open_transport();
         if (!t) {
             if (down_since_ == 0) down_since_ = clk_.now_ns();
@@ -235,6 +263,7 @@ bool PodLink::run_session(pl::Transport& t) {
     (void)t;
     s_.reset(new Session());
     Session& s = *s_;
+    sample_map();   // the map must hold a reading older than the session's first stamp (t_connect), or that stamp is never convertible
     const int64_t now = clk_.now_ns();
     s.t_connect = s.last_rt_in = now;
     s.settings_ver = ~0ull;
@@ -382,6 +411,16 @@ void PodLink::send_standby_best_effort() {
 }
 
 // ---- message handling ------------------------------------------------------------------------------------------
+// tmu_ held. Judge the factory record of this HELLO and put the verdict (and the record only if it verified) into the snapshot.
+void PodLink::set_factory_locked(const pl::HelloInfo& h) {
+    const uint8_t before = snap_.factory_state;
+    snap_.factory_state = factory_verdict(h, &snap_.factory_crc, snap_.factory_record);
+    if (snap_.factory_state != before) {
+        if (snap_.factory_state == F_OPEN || snap_.factory_state == F_SEALED) LOGW("podlinkd[%d]: pod %s: factory record %s, crc %08x", slot_, h.serial, kFactoryName[snap_.factory_state], snap_.factory_crc);
+        else LOGW("podlinkd[%d]: pod %s: no usable factory record (%s)", slot_, h.serial, kFactoryName[snap_.factory_state]);
+    }
+}
+
 void PodLink::new_pod_session(const pl::HelloInfo& h, int64_t now) {
     Session& s = *s_;
     s.pod = h;
@@ -442,6 +481,7 @@ void PodLink::new_pod_session(const pl::HelloInfo& h, int64_t now) {
         snap_.side = pref ? pref->side : 0;
         snap_.n_cams = h.n_sensors;
         for (unsigned i = 0; i < h.n_sensors && i < 2; i++) snap_.sensors[i] = h.sensors[i];
+        set_factory_locked(h);
         snap_.calibration = false;
         if (pref && !pref->calibration.empty()) snap_.calibration = access((opt_.calibration_dir + "/" + pref->calibration).c_str(), R_OK) == 0;
         snap_.recovery = s.recovery;
@@ -463,8 +503,15 @@ void PodLink::on_hello(const pl::RxMsg& m) {
         s.rt_gap.observe(m.h.seq);   // adopt the sequence of this first message
         backoff_ms_ = 1000;
     }
-    // the pod announces itself again (its own restart or a retry): answer so it learns our session
-    if (!fresh || m.t_rx_ns - s.last_hello_sent > 200 * kMs) send_hello();
+    if (!fresh) {   // the same session announces itself again (a retry, or a side change): the factory record is read again, never assumed
+        std::lock_guard<std::mutex> lk(tmu_);
+        set_factory_locked(h);
+    }
+    // the pod announces itself again (its own restart or a retry): answer so it learns our session.  A new pod session is always answered; a
+    // repeated HELLO of the same session only when our last HELLO is older than 200 ms.  The pod (podd, fakepod) answers EVERY HELLO with a
+    // HELLO: answering every one here too made a HELLO ping-pong at the link round-trip rate (measured with fakepod: ~1,480 HELLO/s each way
+    // per pod, 20 wake-ups per published message, 41 % of a core on the comma); the 200 ms limit ends the exchange after one round.
+    if (fresh || m.t_rx_ns - s.last_hello_sent > 200 * kMs) send_hello();
 }
 
 Times PodLink::make_times(int64_t t_rx) {
@@ -913,7 +960,7 @@ bool PodLink::stream_expected(int k) const {
 
 void PodLink::sample_map() {
     const int64_t n = clk_.now_ns();
-    if (n - map_last_ >= kMs) { map_.sample(); map_last_ = n; }   // once per 1 ms tick at the most: RAW, BOOTTIME, RAW
+    if (n - map_last_ >= kMs) { map_.sample(); map_last_ = n; }   // once per 1 ms tick at the most: RAW, MONO, RAW, REALTIME, RAW (vDSO)
 }
 
 void PodLink::service(int64_t now) {
@@ -954,19 +1001,26 @@ void PodLink::build_snapshot(int64_t now) {
     p.config_bad_offset = s.cfg_bad_offset;
     p.recovery = s.recovery;
     p.link_up_count = link_ups_;
-    // CLOCK_BOOTTIME where the map reaches (it covers the last 4 s), the link clock otherwise (a pod silent for longer)
-    auto boot_of = [&](int64_t t) -> uint64_t {
+    // CLOCK_BOOTTIME where the map converts the stamp (it covers the last 4 s); otherwise NO value (UINT64_MAX, as rxNs of
+    // every message), counted once per stamp: a refused conversion never publishes the raw link-clock time in its place.
+    auto boot_of = [&](int64_t t, int field) -> uint64_t {
         int64_t b = 0, e = 0;
-        return static_cast<uint64_t>(std::max<int64_t>(0, map_.to_boot(t, &b, &e) ? b : t));
+        if (map_.convert(t, &b, &e)) return b > 0 ? static_cast<uint64_t>(b) : 0;
+        if (unconv_last_[field] != t) { unconv_last_[field] = t; map_unconverted_++; }
+        return UINT64_MAX;
     };
-    p.last_rx_ns = boot_of(s.last_rt_in);
+    p.last_rx_ns = boot_of(s.last_rt_in, 0);
     {
         int64_t b = 0, e = 0;
-        p.e_map_ns = map_.to_boot(now, &b, &e) ? e : 0;
+        p.e_map_ns = map_.convert(now, &b, &e) ? e : 0;   // 0: no map for this moment (eMapNs' documented "none")
     }
+    p.map_jumps = map_.jumps();
+    p.map_ambiguous = map_.ambiguous();
+    p.map_conflicts = map_.conflicts();
+    p.map_unconverted = map_unconverted_;
     p.health_valid = s.health_valid;
     p.health = s.health;
-    p.health_rx_ns = boot_of(s.health_rx);
+    p.health_rx_ns = s.health_valid ? boot_of(s.health_rx, 1) : UINT64_MAX;
     p.sync = s.sync.estimate(now);
     pl::SyncEstimator::BinRecord fresh[kMaxBins];   // bins closed since the last snapshot
     int n_fresh = 0;
