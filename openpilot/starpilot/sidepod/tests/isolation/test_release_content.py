@@ -15,6 +15,17 @@ from openpilot.starpilot.sidepod import release
 from openpilot.starpilot.sidepod.tests.isolation import release_rig as rig
 from openpilot.starpilot.sidepod.tests.isolation.release_rig import S, git, load, make_source, write
 
+from openpilot.starpilot.sidepod.tests.cxx import cxx_command
+from openpilot.starpilot.sidepod.tests.strict import skip_missing_tool
+
+
+def _cxx():
+  cmd = cxx_command()
+  if cmd is None:
+    skip_missing_tool("no C++ compiler on PATH")
+  return cmd
+
+
 gate = load("sidepod_gate")
 POLICY = gate.load_policy()
 ENV = POLICY["env"]
@@ -602,7 +613,7 @@ def test_the_release_build_compiles_the_switch_in_and_the_helper_is_inert(tmp_pa
   src = tmp_path / "t.cc"
   src.write_text('#include "common/sidepod_release.h"\n#include <cstdio>\nint main(){ printf("%s\\n", sidepod_release::dev_getenv("R8_PROBE", "unset").c_str()); }\n')
   for define, expect in (([], "set"), (["-DSIDEPOD_RELEASE"], "unset")):
-    subprocess.run(["g++", "-std=c++17", *define, f"-I{rig.REPO / 'openpilot'}", str(src), "-o", str(tmp_path / "t")], check=True)
+    subprocess.run([*_cxx(), "-std=c++17", *define, f"-I{rig.REPO / 'openpilot'}", str(src), "-o", str(tmp_path / "t")], check=True)
     out = subprocess.run([str(tmp_path / "t")], capture_output=True, text=True, env={"R8_PROBE": "set"}).stdout.strip()
     assert out == expect
 
@@ -623,7 +634,7 @@ def test_podlinkd_refuses_its_test_options_in_a_release_build(tmp_path):
   assert sorted(refused + kept) == accepted, f"main.cc accepts an unclassified option (or lost one): {sorted(set(accepted) ^ set(refused + kept))}: add it to release_args.h or to the kept list"
   flags = refused + kept
   for define, expect in (([], " ".join("0" for _ in flags)), (["-DSIDEPOD_RELEASE"], " ".join(["1"] * len(refused) + ["0"] * len(kept)))):
-    subprocess.run(["g++", "-std=c++17", *define, f"-I{rig.REPO / S / 'podlinkd'}", str(src), "-o", str(tmp_path / "t")], check=True)
+    subprocess.run([*_cxx(), "-std=c++17", *define, f"-I{rig.REPO / S / 'podlinkd'}", str(src), "-o", str(tmp_path / "t")], check=True)
     assert subprocess.run([str(tmp_path / "t"), *flags], capture_output=True, text=True).stdout.strip() == expect
 
 
