@@ -68,6 +68,39 @@ def test_the_named_tracked_executable_the_host_build_removes_is_allowed_but_a_st
   assert not world.is_build_product("openpilot/system/loggerd/loggerd") and not world.is_build_product("openpilot/system/loggerd/bootlog")
 
 
+def test_a_staged_only_edit_of_a_stock_file_is_refused(repo):
+  (repo / "stock.py").write_text("a = 3\n")
+  git(repo, "add", "stock.py")                                     # in the index, work tree equals the index: status "M "
+  with pytest.raises(world.DirtyTree, match=r"stock\.py"):
+    world.assert_clean_tree(repo)
+
+
+def test_a_deleted_stock_file_is_refused(repo):
+  (repo / "stock.py").unlink()
+  with pytest.raises(world.DirtyTree, match=r"stock\.py"):
+    world.assert_clean_tree(repo)
+
+
+def test_a_staged_rename_of_a_stock_file_to_a_build_product_name_is_refused(repo):
+  git(repo, "mv", "stock.py", "x.so")
+  assert "stock.py" in world.dirty_tracked_files(repo)             # --no-renames: the old path is listed as a deletion
+  with pytest.raises(world.DirtyTree, match=r"stock\.py"):
+    world.assert_clean_tree(repo)
+
+
+def test_the_replay_binary_is_accepted_only_when_deleted(repo):
+  p = repo / "openpilot" / "tools" / "replay"
+  p.mkdir(parents=True)
+  (p / "replay").write_text("elf\n")
+  git(repo, "add", "-A")
+  git(repo, "commit", "-q", "-m", "replay")
+  (p / "replay").unlink()
+  world.assert_clean_tree(repo)                                    # deleted: what the host build of ./dev does
+  (p / "replay").write_text("changed\n")
+  with pytest.raises(world.DirtyTree, match=r"tools/replay/replay"):
+    world.assert_clean_tree(repo)                                  # modified: refused
+
+
 def test_a_file_whose_name_only_resembles_a_build_product_is_refused(repo):
   (repo / "notes.so.txt").write_text("x\n")
   (repo / "also.sox").write_text("x\n")

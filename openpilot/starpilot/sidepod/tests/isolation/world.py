@@ -41,12 +41,25 @@ def is_build_product(path: str) -> bool:
     return BUILD_PRODUCT.search(path) is not None or path in BUILD_PRODUCT_PATHS
 
 
-def dirty_tracked_files(repo=BASEDIR) -> list[str]:
-    """tracked files of `repo` whose content differs from the index or HEAD (`git status --porcelain`, untracked files left out)"""
-    r = subprocess.run(["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True)
+def dirty_tracked_entries(repo=BASEDIR) -> list[tuple[str, str]]:
+    """(two-letter status, path) of every tracked file of `repo` that differs from the index or HEAD (untracked files left out).
+    `--no-renames`: a staged rename `uploader.py -> x.so` is reported as a deletion of uploader.py plus an addition of x.so, so the stock file cannot hide behind the build-product name of its new path."""
+    r = subprocess.run(["git", "-C", str(repo), "status", "--porcelain", "--no-renames", "--untracked-files=no"], capture_output=True, text=True)
     if r.returncode != 0:
         raise DirtyTree(f"git status failed in {repo}: {r.stderr.strip()}")
-    return [ln[3:] for ln in r.stdout.splitlines() if ln.strip()]
+    return [(ln[:2], ln[3:]) for ln in r.stdout.splitlines() if ln.strip()]
+
+
+def dirty_tracked_files(repo=BASEDIR) -> list[str]:
+    """tracked files of `repo` whose content differs from the index or HEAD (`git status --porcelain --no-renames`, untracked files left out)"""
+    return [p for _, p in dirty_tracked_entries(repo)]
+
+
+def is_accepted_dirty(status: str, path: str) -> bool:
+    """A dirty path the world accepts: a tracked build product by name, or the replay binary only when it is DELETED."""
+    if path in BUILD_PRODUCT_PATHS:
+        return "D" in status
+    return BUILD_PRODUCT.search(path) is not None
 
 
 def assert_clean_tree(repo=BASEDIR) -> None:
@@ -61,7 +74,7 @@ def assert_clean_tree(repo=BASEDIR) -> None:
     # source HEAD and whose committed device libraries the host build overwrites, so those paths are always dirty there and are not the code under test.
     # Any other dirty file (above all the stock upload and log sinks the proof is about: uploader.py, athenad.py, loggerd, swaglog, log.capnp,
     # services.py), pod-named or not, means the world would certify code that is not committed.
-    dirty = [p for p in dirty_tracked_files(repo) if not is_build_product(p)]
+    dirty = [p for s, p in dirty_tracked_entries(repo) if not is_accepted_dirty(s, p)]
     if dirty:
         shown = "\n  ".join(dirty[:12]) + (f"\n  ... and {len(dirty) - 12} more" if len(dirty) > 12 else "")
         raise DirtyTree(f"the work tree has {len(dirty)} uncommitted tracked file(s); the manager of the world would print their paths into the boot log:\n  {shown}\n"
