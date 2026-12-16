@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Development-only: the Galaxy page `#/sidepod` (the pod inspector) served from a side folder, on a port you choose, against a pod log root you
-choose.  No stock service is started or touched: it is `galaxy.server.make_server` with its own access owner (a password it makes in
-<state-dir>), the log roots and the parameter store (PARAMS_ROOT) forced to the folders you name, and no drive-history thread, no cloud, no hotspot,
-no stock Galaxy credential, no stock sentry / pairing state.
+choose.  It is `galaxy.server.make_server` with its own access owner (a password it makes in <state-dir>), the log roots and the parameter store
+(PARAMS_ROOT) forced to the folders you name, stand-ins for the owners that write stock state, and NO `EvidenceSource` (that one subscribes to ten stock
+services).  It requires a private OPENPILOT_PREFIX (as bench_ego does) and serves ONLY the inspector: the page and its static files, `/api/sidepod/*` and
+the three sign-in calls; every other Galaxy route answers 404 from this tool, whatever the server would do with it (`guard`).
 
   python -m openpilot.starpilot.sidepod.tools.bench_inspector --port 8099 --pod-root DIR --log-root DIR --state-dir DIR
 
@@ -10,9 +11,9 @@ no stock Galaxy credential, no stock sentry / pairing state.
   --log-root   the stock-style log root the route list is read against (`LOG_ROOT`; the recorder's empty `<route>--<n>` folders)
   --state-dir  where this server keeps its access record, pairing folder, private parameter store and `password.txt` (mode 0600; the password is never printed)
 
-Listens on 127.0.0.1 only (the page answers local connections only; from a PC reach the comma with `ssh -L PORT:127.0.0.1:PORT`).
-On the comma it refuses any folder outside /data/sidepod-wt.  Pictures need a video decoder (ffmpeg / PyAV): without one the page says so (the
-comma has none); run it on the PC copy of the recording for pictures.  The release builder strips this folder.
+Listens on 127.0.0.1 only (from a PC reach the comma with `ssh -L PORT:127.0.0.1:PORT`).  On the comma it refuses any folder outside /data/sidepod-wt.
+Pictures need a video decoder (ffmpeg / PyAV): without one the page says so (the comma has none); run it on the PC copy of the recording for pictures.
+The release builder strips this folder.
 """
 import argparse
 import os
@@ -28,8 +29,11 @@ def on_device() -> bool:
   return os.path.isfile("/AGNOS")
 
 
-def refusal(pod_root, log_root, state_dir, device=None) -> str | None:
+def refusal(pod_root, log_root, state_dir, device=None, env=None) -> str | None:
   """Why this must not start, or None."""
+  from openpilot.starpilot.sidepod.tools.bench_ego import private_prefix
+  if not private_prefix(env):
+    return "bench_inspector: refusing to start: OPENPILOT_PREFIX is not set to a private prefix (the default prefix is the car's own message bus)"
   from openpilot.starpilot.sidepod import release
   if release.is_release() or release.release_file_present():
     return "bench_inspector: refusing to start: this is a release build (a development tool)"
@@ -63,6 +67,71 @@ class _Unavailable:
     raise OSError("not available on a bench inspector")
 
 
+API_ANY = "/api/sidepod/"                                          # GET and POST (the calibration card's redo writes one key of the private parameter store)
+API_GET = ("/api/auth/session",)
+API_POST = ("/api/auth/login", "/api/auth/logout")
+
+
+def route_allowed(method, path, web_root) -> bool:
+  """Only the inspector: its page and static files, /api/sidepod/*, and the sign-in calls.  Everything else, including a route added to the server later, is refused."""
+  if path.startswith(API_ANY):
+    return method in ("GET", "HEAD", "POST")
+  if method == "POST":
+    return path in API_POST
+  if method not in ("GET", "HEAD"):
+    return False
+  if path in API_GET:
+    return True
+  if path.startswith("/api/") or "\\" in path or "\0" in path:
+    return False
+  if path == "/" or path.startswith("/_assets/"):
+    return True
+  from urllib.parse import unquote
+  try:
+    target = (Path(web_root) / unquote(path).lstrip("/")).resolve()
+    return target.is_file() and target.is_relative_to(Path(web_root).resolve())
+  except (OSError, ValueError):
+    return False
+
+
+def guard(server):
+  """Put the route filter in front of the server's handler (every other route answers 404 before the server's own code looks at it)."""
+  from urllib.parse import urlsplit
+
+  from openpilot.starpilot.galaxy.server import WEB
+  base = server.RequestHandlerClass
+
+  class Guarded(base):
+    def _allowed(self, method):
+      if route_allowed(method, urlsplit(self.path).path, WEB):
+        return True
+      self.json(404, {"error": "Not found"})
+      return False
+
+    def do_GET(self):
+      if self._allowed("GET"):
+        super().do_GET()
+
+    def do_HEAD(self):
+      if self._allowed("HEAD"):
+        super().do_HEAD()
+
+    def do_POST(self):
+      if self._allowed("POST"):
+        super().do_POST()
+
+    def do_DELETE(self):
+      self._allowed("DELETE")
+
+    def do_rejected_method(self):
+      self._allowed("OTHER")
+
+    do_PUT = do_PATCH = do_OPTIONS = do_rejected_method
+
+  server.RequestHandlerClass = Guarded
+  return server
+
+
 def make(pod_root, log_root, state_dir, port):
   """-> (server, password file).  Sets POD_LOG_ROOT / LOG_ROOT for this process (the readers of the inspector take them from there)."""
   os.environ["POD_LOG_ROOT"] = os.path.realpath(pod_root)
@@ -83,8 +152,10 @@ def make(pod_root, log_root, state_dir, port):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
       f.write(password + "\n")
-  return make_server(port=port, host="127.0.0.1", owner=owner,
-                     remote_pairing=RemotePairing(Path(state_dir) / "pairing"), notifications=_Unavailable(), training_results=_Unavailable()), path
+  # parked=...: with `parked` None make_server builds EvidenceSource, which subscribes to ten stock services on the process's message prefix
+  server = make_server(port=port, host="127.0.0.1", owner=owner, parked=lambda: False,
+                     remote_pairing=RemotePairing(Path(state_dir) / "pairing"), notifications=_Unavailable(), training_results=_Unavailable())
+  return guard(server), path
 
 
 def main(argv=None) -> int:

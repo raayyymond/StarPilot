@@ -99,6 +99,8 @@ def test_svc_bench_tools_are_stripped_and_publish_only_a_standing_car():
   policy = json.loads((Path(__file__).resolve().parents[5] / "tools/release/sidepod_release_policy.json").read_text())
   assert any(i["id"] == "bench-tools" and "openpilot/starpilot/sidepod/tools/**" in i["globs"] for i in policy["forbidden_paths"])
   tools = [p for p in pod_files() if rel(p).startswith(BENCH_TOOLS) and p.suffix == ".py"]
+  others = [p for p in (Path(__file__).resolve().parents[2] / "tools").rglob("*") if p.is_file() and p.suffix not in (".py", ".pyc") and "__pycache__" not in p.parts]
+  assert not others, f"non-Python files in sidepod/tools/ are not scanned here: {others}"
   assert tools, "no bench tool found: the scan is broken"
   names = set()
   for p in tools:

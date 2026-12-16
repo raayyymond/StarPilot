@@ -21,11 +21,15 @@ DEFAULT_HZ = 100.0                      # carState's nominal rate (podcalibd.py 
 MAX_HZ = 200.0
 
 
+def private_prefix(env=None) -> bool:
+  """OPENPILOT_PREFIX names a private message bus: non-empty, no "/" (the stock bus has no prefix: /dev/shm/msgq_<service>)"""
+  prefix = (os.environ if env is None else env).get("OPENPILOT_PREFIX", "")
+  return bool(prefix.strip()) and "/" not in prefix
+
+
 def refusal(env=None) -> str | None:
   """Why this must not start, or None.  The message prefix must be set (a private bus); a release build is refused."""
-  env = os.environ if env is None else env
-  prefix = env.get("OPENPILOT_PREFIX", "")
-  if not prefix.strip() or "/" in prefix:
+  if not private_prefix(env):
     return ("bench_ego: refusing to start: OPENPILOT_PREFIX is not set to a private prefix (the default prefix is the car's own message bus, "
             "where a fake standing car must never be published)")
   from openpilot.starpilot.sidepod import release

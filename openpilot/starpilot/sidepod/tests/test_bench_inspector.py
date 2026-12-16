@@ -18,17 +18,23 @@ def fake(tmp_path_factory, pod_root_env):
   return make_fake_route(tmp_path_factory.mktemp("bench_insp") / "root", n_segments=2, segment_s=6.0)
 
 
+PRIVATE = {"OPENPILOT_PREFIX": "bench"}
+
+
 def test_refusals(fake, tmp_path, monkeypatch):
   state = str(tmp_path / "state")
-  assert B.refusal(fake.pod_root, fake.root, state, device=False) is None
-  assert "not a folder" in B.refusal(str(tmp_path / "nope"), fake.root, state, device=False)
-  assert "different folders" in B.refusal(fake.root, fake.root, state, device=False)
+  monkeypatch.setenv("OPENPILOT_PREFIX", "bench")
+  assert B.refusal(fake.pod_root, fake.root, state, device=False, env=PRIVATE) is None
+  for env in ({}, {"OPENPILOT_PREFIX": ""}, {"OPENPILOT_PREFIX": " "}, {"OPENPILOT_PREFIX": "a/b"}):          # the stock bus has no prefix
+    assert "OPENPILOT_PREFIX" in B.refusal(fake.pod_root, fake.root, state, device=False, env=env)
+  assert "not a folder" in B.refusal(str(tmp_path / "nope"), fake.root, state, device=False, env=PRIVATE)
+  assert "different folders" in B.refusal(fake.root, fake.root, state, device=False, env=PRIVATE)
   # on the device everything must lie in the side folder
-  assert "outside /data/sidepod-wt" in B.refusal(fake.pod_root, fake.root, state, device=True)
+  assert "outside /data/sidepod-wt" in B.refusal(fake.pod_root, fake.root, state, device=True, env=PRIVATE)
   # a release build refuses
   (tmp_path / release.RELEASE_FILE).write_text("{}")
   monkeypatch.setattr(release, "DEFAULT_ROOT", tmp_path)
-  assert "release" in B.refusal(fake.pod_root, fake.root, state, device=False)
+  assert "release" in B.refusal(fake.pod_root, fake.root, state, device=False, env=PRIVATE)
   assert B.main(["--port", "0", "--pod-root", fake.pod_root, "--log-root", fake.root, "--state-dir", state]) == 2
 
 
@@ -116,3 +122,83 @@ def test_the_decoder_check_answers_with_a_plain_note_when_neither_exists(monkeyp
   monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None)
   ok, note = sidepod_http.video_decoder()
   assert not ok and "PC" in note and "no ffmpeg" in note
+
+
+def test_it_opens_no_subscriber_on_a_stock_service(fake, tmp_path, monkeypatch):
+  """make_server builds EvidenceSource (ten stock services) unless it is parked; this tool must never subscribe to a stock service, before or while serving"""
+  from openpilot.cereal import messaging as m2
+  from openpilot.starpilot.galaxy import evidence
+  opened = []
+
+  def record(orig):
+    def wrapper(services, *a, **k):
+      opened.extend([services] if isinstance(services, str) else list(services))
+      return orig(services, *a, **k)
+    return wrapper
+  for mod in (m2,):
+    for fn in ("SubMaster", "sub_sock"):
+      monkeypatch.setattr(mod, fn, record(getattr(mod, fn)))
+
+  def refuse(*a, **k):
+    raise AssertionError("EvidenceSource was built")
+  monkeypatch.setattr(evidence, "EvidenceSource", refuse)
+  server, pw_file = _serve(fake, tmp_path, monkeypatch)
+  try:
+    _, _, headers = _request(server, "POST", "/api/auth/login", body={"password": open(pw_file).read().strip()})
+    cookie = headers["Set-Cookie"].split(";", 1)[0]
+    for path in ("/", "/api/sidepod/routes", "/api/sidepod/calibration", "/api/auth/session"):
+      _request(server, "GET", path, cookie)
+  finally:
+    server.shutdown()
+    server.server_close()
+  assert all(n.startswith("pod") for n in opened), f"stock services subscribed: {[n for n in opened if not n.startswith('pod')]}"
+
+
+def _server_routes():
+  """every path literal of the server's own routing code (`path == '/x'`, `startswith('/x')`, tuples of them)"""
+  import re
+  text = open(os.path.join(os.path.dirname(sidepod_http.__file__), "server.py")).read()
+  lit = set(re.findall(r"'(/[A-Za-z0-9_./-]*)'", text))
+  return sorted(p for p in lit if p != "/" and len(p) > 1)
+
+
+def test_only_the_inspector_is_served_every_other_route_is_404(fake, tmp_path, monkeypatch):
+  routes = _server_routes()
+  assert len(routes) > 100 and "/api/sidepod/" in routes, "the route scan is broken"
+  allowed = lambda method, p: B.route_allowed(method, p, __import__("openpilot.starpilot.galaxy.server", fromlist=["WEB"]).WEB)
+  server, pw_file = _serve(fake, tmp_path, monkeypatch)
+  try:
+    _, _, headers = _request(server, "POST", "/api/auth/login", body={"password": open(pw_file).read().strip()})
+    cookie = headers["Set-Cookie"].split(";", 1)[0]
+    refused = 0
+    for p in routes:
+      for method in ("GET", "POST"):
+        for path in {p, p.rstrip("/") + "/x"}:
+          if allowed(method, path):
+            continue
+          status, _, _ = _request(server, method, path, cookie, body={} if method == "POST" else None)
+          assert status == 404, (method, path, status)
+          refused += 1
+    assert refused > 300
+    for method in ("DELETE", "PUT", "PATCH"):
+      assert _request(server, method, "/api/sidepod/routes", cookie)[0] == 404
+    # what the inspector needs still works
+    assert _request(server, "GET", "/", cookie)[0] == 200
+    assert _request(server, "GET", "/api/sidepod/capabilities", cookie)[0] == 200
+    assert _request(server, "GET", "/js/sidepod.js", cookie)[0] == 200
+    assert _request(server, "GET", "/api/auth/session", cookie)[0] == 200
+    assert _request(server, "GET", "/js/../server.py", cookie)[0] == 404
+  finally:
+    server.shutdown()
+    server.server_close()
+
+
+def test_the_route_filter_by_rule(tmp_path):
+  web = tmp_path
+  (web / "js").mkdir()
+  (web / "js" / "a.js").write_text("x")
+  ok = lambda m, p: B.route_allowed(m, p, web)
+  assert ok("GET", "/") and ok("GET", "/js/a.js") and ok("GET", "/api/sidepod/routes") and ok("POST", "/api/sidepod/calibration/redo")
+  assert ok("POST", "/api/auth/login") and ok("GET", "/api/auth/session")
+  assert not ok("GET", "/js/missing.js") and not ok("GET", "/api/software/update") and not ok("POST", "/api/hotspot")
+  assert not ok("DELETE", "/api/sidepod/routes") and not ok("GET", "/api/sidepod") and not ok("GET", "/../etc/passwd")
