@@ -65,10 +65,15 @@ def test_svc_pod_services_are_never_logged():
     assert not SERVICE_LIST[name].should_log and SERVICE_LIST[name].decimation is None, f"{name} would reach rlog / qlog"
 
 
+BENCH_TOOLS = "starpilot/sidepod/tools/"
+
+
 def published_services() -> dict[str, set[str]]:
   """{service: {files}} that pod code publishes: PubMaster([...]) / pub_sock(...) / new_message(...) in Python, PubMaster({...}) in C++."""
   found: dict[str, set[str]] = {}
   for p in pod_files():
+    if rel(p).startswith(BENCH_TOOLS):       # development-only tools, stripped from a release: judged by test_svc_bench_tools_are_stripped_and_publish_only_a_standing_car
+      continue
     text = p.read_text(errors="replace")
     names: set[str] = set()
     if p.suffix == ".py":
@@ -86,6 +91,21 @@ def published_services() -> dict[str, set[str]]:
       if re.fullmatch(r"[a-z][A-Za-z0-9]*", n) and n not in ("pods",):
         found.setdefault(n, set()).add(rel(p))
   return found
+
+
+def test_svc_bench_tools_are_stripped_and_publish_only_a_standing_car():
+  """sidepod/tools/ is development-only: the release policy lists it as a forbidden path, and the one stock service it publishes is carState (a parked car)"""
+  import json
+  policy = json.loads((Path(__file__).resolve().parents[5] / "tools/release/sidepod_release_policy.json").read_text())
+  assert any(i["id"] == "bench-tools" and "openpilot/starpilot/sidepod/tools/**" in i["globs"] for i in policy["forbidden_paths"])
+  tools = [p for p in pod_files() if rel(p).startswith(BENCH_TOOLS) and p.suffix == ".py"]
+  assert tools, "no bench tool found: the scan is broken"
+  names = set()
+  for p in tools:
+    for node in ast.walk(ast.parse(p.read_text())):
+      if isinstance(node, ast.Call) and (node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")) in ("PubMaster", "pub_sock", "new_message") and node.args:
+        names |= {sub.value for sub in ast.walk(node.args[0]) if isinstance(sub, ast.Constant) and isinstance(sub.value, str)}
+  assert names == {"carState"}, names
 
 
 def test_svc_pod_code_publishes_only_registered_services():
