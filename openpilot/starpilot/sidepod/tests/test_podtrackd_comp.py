@@ -191,5 +191,5 @@ def test_the_cross_pod_residual_statistics_reach_health():
 
 def test_main_turns_it_on_unless_the_environment_says_off():
   src = open(podtrackd.__file__).read()
-  assert 'PodTrackDaemon(prefs, per_frame=per_frame, compensate=os.environ.get(COMP_ENV, "1") != "0")' in src and podtrackd.COMP_ENV == "PODTRACKD_COMP"
+  assert 'PodTrackDaemon(prefs, per_frame=per_frame, compensate=dev_env(COMP_ENV, "1") != "0")' in src and podtrackd.COMP_ENV == "PODTRACKD_COMP"
   assert TrackerOutput is not None
