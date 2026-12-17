@@ -8,6 +8,7 @@ recorder opens new files at the next keyframe with parameter sets (it asks the p
 Test default (tests/test_podlinkd_util.py): every Bench starts a GrantKeeper that refreshes the grant like podlogd does.
 """
 import os
+import re
 import subprocess
 import time
 
@@ -39,7 +40,11 @@ def test_marker_absent_exits_2_and_opens_nothing(podlinkd_bin, tmp_path):
       assert time.monotonic() - t0 < 2.0
   assert sorted(os.listdir(tmp_path)) == ["logs"], os.listdir(tmp_path)            # no record dir, no params, no socket, no file
   assert os.listdir(logroot) == []
-  assert set(os.listdir("/dev/shm")) == before                                      # no msgq files
+  # no msgq files of this daemon (it runs with the prefix plmk<pid>). Other test workers on the machine create their own msgq_plb<pid>x<n> entries in
+  # /dev/shm at any time: those are not ours and are ignored; anything else new, and any entry of this worker's own bench prefix, fails the test.
+  new = set(os.listdir("/dev/shm")) - before
+  assert not [n for n in new if not re.fullmatch(r"msgq_plb\d+x\d+", n) or n.startswith(f"msgq_plb{os.getpid()}x")], new
+  assert not os.path.exists(f"/dev/shm/msgq_plmk{os.getpid()}")
   assert not [n for n in os.listdir("/tmp") if n.startswith(f"plmk{os.getpid()}") or f"plmk{os.getpid()}" in n]    # no unix socket
 
 
