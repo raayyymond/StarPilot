@@ -145,3 +145,19 @@ test code honest about the first three; the device round proves the rest):
 
 Speed: the Python reference tracker core takes 5-8 s per cycle on the device, so files that run it long hit a per-file time cap. Markers `python_reference` and
 `montecarlo` (tests/conftest.py) let a run select or deselect those files; nothing is deselected by default.
+
+## Running the pod tests: namespace wrapper and merge proof (no lock)
+
+- `tools/sidepod_test_ns.sh <command...>` runs the command in its own user + PID + mount namespace (`unshare --user --map-root-user --pid --mount --fork --kill-child
+  --mount-proc`) with a private `/tmp` and `/dev/shm`, as your own uid (not root), with the `/mnt/*` entries removed from `PATH`. Inside it `supervisor.reap_orphans`
+  (`supervisor.py:63-77`) sees only the run's own processes, the `/dev/shm` comparison of `test_podlinkd_grant.py` sees only the run's own files, the fixed `/tmp` paths are
+  private, and everything (processes, mounts) is gone when the wrapper exits.
+  **A wrapped run needs no `/tmp/sidepod_link.lock` and no `/tmp/sidepod_world.lock`**; several wrapped runs (also from different worktrees) may run at the same time.
+  Proven 2026-12-16 (`rv_review_experiments/test-speed/`): the link files, `review_fixes`, `tests/isolation` without the world and the full pod package give the same counts
+  inside as outside; two wrapped link-file runs side by side from two worktrees were both green and a planted pod orphan of one was neither seen nor killed by the
+  other's `reap_orphans`.
+- What the namespace does NOT isolate is CPU. The timing-sensitive steps (`test_podlinkd_review_fixes.py` at `-n0`, the link files, the soak) must not run beside
+  another CPU-heavy job of your own proof; `tools/sidepod_merge_proof.sh` runs them first and alone and records the machine load.
+- `tools/sidepod_merge_proof.sh` is the merge proof: clean environment, refuses a dirty tree, fixed steps (build; review_fixes; link files; full pod package; release tests
+  and dry release build; isolation without the world; world twice; gate), one `proof_<head>.txt` whose last line is `PROOF PASS <head>` or `PROOF FAIL <head> <steps>`.
+  A failed step is never rerun by it.
