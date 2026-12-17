@@ -20,9 +20,14 @@
 //                            (the video unit overtakes its metadata: bulk and real-time endpoints have no common order)
 //   skip-det N, skip-lane N  do not produce the next N DET / LANE messages (no seq gap: a model that skipped a frame)
 //   reject N [STATUS [OFF]]  answer the next N CONFIG_SET with that error (default BAD_ARG at offset 12)
+//   pairstats                print "PAIRSTATS written=N skipped=N min_ns=N max_ns=N" (the (RAW, BOOTTIME) pairs of the truth file)
 //   quit
 // stdout: READY (listening), CONNECTED, DISCONNECTED, and one line per command that was understood.
-// The truth file holds "origin_ns offset_ns drift_ppm" then one "S comma_ns delta_ns" line per clock step / restart.
+// The truth file (format version 2, see rawboot.hpp) holds "origin_ns offset_ns drift_ppm v2", one "P raw_ns boot_ns width_ns" pair every 20 ms
+// (the narrowest of 16 readings, written with its bracket width) and one "S comma_ns delta_ns" line per clock step / restart.
+// Test rig only: the environment variable FAKEPOD_INFLATE_BRACKET_NS="LO,HI" (e.g. "520,2000") makes every clock reading of the pair thread
+// take a random LO..HI ns longer (half before, half after the BOOTTIME read), so that a PC behaves like the comma 4, where the narrowest
+// (RAW, BOOTTIME, RAW) bracket is 520 ns. Unset = no change.
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -110,6 +115,13 @@ struct Pod {
     Session* ss = nullptr;
     Caps caps;
 
+    rawboot::Counters pair_counters;
+    void truth_raw(const char* s) {
+        std::lock_guard<std::mutex> lk(truth_mu);
+        if (!truth) return;
+        fputs(s, truth);
+        fflush(truth);
+    }
     void truth_line(const char* fmt, long long a, long long b) {
         std::lock_guard<std::mutex> lk(truth_mu);
         if (!truth) return;
@@ -597,6 +609,13 @@ struct Pod {
         else if (k == "rt-late" && n >= 2) rt_late_ms = static_cast<int>(a);
         else if (k == "skip-lane" && n >= 2) skip_lane = static_cast<int>(a);
         else if (k == "reject" && n >= 2) { reject_status = n >= 3 ? static_cast<int>(b) : PL_ST_BAD_ARG; reject_off = n >= 4 ? static_cast<int>(c) : 12; reject_left = static_cast<int>(a); }
+        else if (k == "pairstats") {
+            const int64_t mn = pair_counters.min_width.load();
+            printf("PAIRSTATS written=%llu skipped=%llu min_ns=%lld max_ns=%lld\n", static_cast<unsigned long long>(pair_counters.written.load()),
+                   static_cast<unsigned long long>(pair_counters.skipped.load()), static_cast<long long>(mn == INT64_MAX ? -1 : mn),
+                   static_cast<long long>(pair_counters.max_width.load()));
+            fflush(stdout);
+        }
         else if (k == "quit") { quit = true; if (s) s->tp->close(); }
         else { fprintf(stderr, "fakepod: bad command '%s'\n", line.c_str()); return; }
         say(("ok " + k).c_str());
@@ -655,15 +674,44 @@ int main(int argc, char** argv) {
     pod.base_jitter_ns = pod.opt.jitter_us * 1000;
     pod.down_extra_ns = pod.opt.down_delay_us * 1000;
     pod.corrupt_ppm = pod.opt.corrupt_ppm;
-    if (!pod.opt.truth_file.empty()) {  // theta(t) = offset + drift * (t - t_origin), t in comma CLOCK_MONOTONIC_RAW time; "B raw boot" lines map RAW to BOOTTIME
+    if (!pod.opt.truth_file.empty()) {  // theta(t) = offset + drift * (t - t_origin), t in comma CLOCK_MONOTONIC_RAW time; "P raw boot width" lines map RAW to BOOTTIME
         pod.truth = fopen(pod.opt.truth_file.c_str(), "w");
-        if (pod.truth) { fprintf(pod.truth, "%lld %lld %.6f\n", static_cast<long long>(origin), static_cast<long long>(pod.opt.offset_ns), pod.opt.drift_ppm); fflush(pod.truth); }
+        if (pod.truth) {
+            char hdr[128];
+            rawboot::format_header(hdr, sizeof hdr, static_cast<long long>(origin), static_cast<long long>(pod.opt.offset_ns), pod.opt.drift_ppm);
+            pod.truth_raw(hdr);
+        }
     }
-    if (pod.truth) {   // dense (RAW, BOOTTIME) pairs every 20 ms, each from a back-to-back reading (midpoint of the two RAW reads)
-        std::thread([&pod] {
+    if (pod.truth) {   // dense (RAW, BOOTTIME) pairs every 20 ms: the narrowest bracket of 16 readings, written with its width (rawboot.hpp)
+        long long infl_lo = 0, infl_hi = 0;   // test rig only: FAKEPOD_INFLATE_BRACKET_NS="LO,HI" emulates a slow clock source (the comma 4)
+        if (const char* e = getenv("FAKEPOD_INFLATE_BRACKET_NS")) {
+            if (sscanf(e, "%lld,%lld", &infl_lo, &infl_hi) != 2 || infl_lo < 0 || infl_hi < infl_lo) {
+                fprintf(stderr, "fakepod: bad FAKEPOD_INFLATE_BRACKET_NS '%s' (want LO,HI in ns)\n", e);
+                return 2;
+            }
+        }
+        std::thread([&pod, infl_lo, infl_hi] {
+            uint64_t rng = 0x9E3779B97F4A7C15ull;
+            auto spin = [&pod](int64_t ns) { const int64_t t0 = pod.base.now_ns(); while (pod.base.now_ns() - t0 < ns) {} };
+            auto extra = [&]() -> int64_t {
+                if (infl_hi <= 0) return 0;
+                rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+                return infl_lo + static_cast<int64_t>(rng % static_cast<uint64_t>(infl_hi - infl_lo + 1));
+            };
             for (;;) {
-                const rawboot::Pair pr = rawboot::best_pair([&pod] { return pod.base.now_ns(); }, [&pod] { return pod.boot.now_ns(); });
-                if (pr.ok) pod.truth_line("B %lld %lld\n", static_cast<long long>(pr.raw), static_cast<long long>(pr.boot));
+                const rawboot::Pair pr = rawboot::best_pair([&pod] { return pod.base.now_ns(); }, [&] {
+                    const int64_t d = extra();
+                    spin(d / 2);
+                    const int64_t b = pod.boot.now_ns();
+                    spin(d - d / 2);
+                    return b;
+                });
+                pod.pair_counters.note(pr);
+                if (pr.ok) {
+                    char ln[128];
+                    rawboot::format_pair(ln, sizeof ln, pr);
+                    pod.truth_raw(ln);
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
         }).detach();

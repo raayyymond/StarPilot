@@ -136,7 +136,12 @@ class Truth:
   """The simulator's clock truth: theta(t) = pod - comma = offset + drift * (t - origin) + steps, with t on the comma's
   CLOCK_MONOTONIC_RAW axis (the fake pod's clock is built on RAW, the clock the estimator runs on). The daemon publishes
   CLOCK_BOOTTIME, so pod_to_comma maps the RAW result to BOOTTIME with the dense (RAW, BOOTTIME) pairs the fake pod writes
-  into the same file (a "B raw boot" line every 20 ms, linear in between)."""
+  into the same file (a "P raw boot width" line every 20 ms, linear in between).
+
+  Truth file format version 2 (link/tests/rawboot.hpp): header "origin offset drift v2", then "P raw boot width" and "S comma_raw delta" lines.
+  `width` is the bracket (ns) of the RAW-BOOTTIME-RAW reading the pair was made from: the pair's time is only known to within it. Everything that
+  compares a converted time with the truth adds `tol_*` (the width of the pairs a lookup used) to the bound it allows. A file of the old format
+  (3-token header, "B" lines) is refused with an error, not misread."""
 
   def __init__(self, path):
     self.path = Path(path)
@@ -146,16 +151,22 @@ class Truth:
     size = self.path.stat().st_size
     if self._cache[0] != size:
       lines = self.path.read_text().splitlines()
-      origin, offset, drift = lines[0].split()
-      steps, raws, offs = [], [], []
+      head = lines[0].split()
+      if len(head) != 4 or head[3] != "v2":
+        raise ValueError(f"truth file {self.path}: header {lines[0]!r} is not the version 2 format 'origin offset drift v2' (an old fake pod wrote it)")
+      origin, offset, drift = head[:3]
+      steps, raws, offs, widths = [], [], [], []
       for ln in lines[1:]:
         p = ln.split()
         if len(p) == 3 and p[0] == "S":
           steps.append((int(p[1]), int(p[2])))
-        elif len(p) == 3 and p[0] == "B":
+        elif len(p) == 4 and p[0] == "P":
           raws.append(int(p[1]))
           offs.append(int(p[2]) - int(p[1]))
-      self._cache = (size, (int(origin), int(offset), float(drift) * 1e-6, steps, raws, offs))
+          widths.append(int(p[3]))
+        elif p and p[0] == "B":
+          raise ValueError(f"truth file {self.path}: old-format pair line {ln!r} in a version 2 file")
+      self._cache = (size, (int(origin), int(offset), float(drift) * 1e-6, steps, raws, offs, widths))
     return self._cache[1]
 
   def _load(self):
@@ -163,7 +174,7 @@ class Truth:
 
   def raw_to_boot(self, t):
     """CLOCK_BOOTTIME reading at the CLOCK_MONOTONIC_RAW reading t (ns): linear between the pairs, the nearest pair's difference outside them."""
-    raws, offs = self._parsed()[4:]
+    raws, offs = self._parsed()[4:6]
     assert raws, "no (RAW, BOOTTIME) pairs in the truth file"
     i = bisect.bisect_left(raws, t)
     if i == 0:
@@ -174,6 +185,23 @@ class Truth:
       return t + round(offs[-1] + slope * (t - raws[-1]))
     f = (t - raws[i - 1]) / (raws[i] - raws[i - 1])
     return t + round(offs[i - 1] + f * (offs[i] - offs[i - 1]))
+
+  def tol_raw_to_boot(self, t):
+    """The uncertainty (ns) of raw_to_boot(t): the bracket widths of the pairs that answer used. Both pairs of an interpolation; for an
+    extrapolation the last pair and the one a second earlier that gives the slope; the first pair before the first. A pair's time is off by at
+    most half its width, so the full widths are never tighter than the pairs allow."""
+    raws, widths = self._parsed()[4], self._parsed()[6]
+    assert raws, "no (RAW, BOOTTIME) pairs in the truth file"
+    i = bisect.bisect_left(raws, t)
+    if i == 0:
+      return widths[0]
+    if i >= len(raws):
+      j = bisect.bisect_left(raws, raws[-1] - 1_000_000_000)
+      return widths[-1] + (widths[j] if j < len(raws) - 1 else 0)
+    return widths[i - 1] + widths[i]
+
+  def tol_pod_to_comma(self, pod):
+    return self.tol_raw_to_boot(self.pod_to_raw(pod))
 
   def theta(self, t):
     origin, offset, drift, steps = self._load()
@@ -523,7 +551,8 @@ def make_bench(podlinkd_bin, fakepod_bin, request):
 
 # ---------------------------------------------------------------- checks shared by several test files
 def conversion_errors(bench, truth, serial_slot, service="podFrame", fields=("sof",), start=0):
-  """For every message of one pod with timesConverted: (field, error_ns, bound_ns) against the simulator's truth."""
+  """For every message of one pod with timesConverted: (field, error_ns, allowed_ns) against the simulator's truth. allowed_ns = the
+  message's published bound plus the truth's own uncertainty at that instant (the bracket widths of its (RAW, BOOTTIME) pairs)."""
   res = []
   for _, e in bench.collector.events(service, start):
     m = getattr(e, service)
@@ -532,7 +561,7 @@ def conversion_errors(bench, truth, serial_slot, service="podFrame", fields=("so
     for f in fields:
       raw = getattr(m, f"{f}PodNs")
       conv = getattr(m, f"{f}Ns")
-      res.append((f, conv - truth.pod_to_comma(raw), m.syncBoundNs))
+      res.append((f, conv - truth.pod_to_comma(raw), m.syncBoundNs + truth.tol_pod_to_comma(raw)))
   return res
 
 
@@ -595,12 +624,13 @@ def audit_video_units(bench, truth, serial_slot=0, start_idx=0, start_frame=0):
       r["meta_late_ms"] = (fm.rxNs - x.rxNs) / 1e6
     if x.timesConverted:
       errs = [abs(getattr(x, f"{f}Ns") - truth.pod_to_comma(getattr(x, f"{f}PodNs"))) for f in ("sof", "enc", "tx")]
+      tol = max(truth.tol_pod_to_comma(getattr(x, f"{f}PodNs")) for f in ("sof", "enc", "tx"))   # the truth's own width (see Truth)
       r["err_ns"] = max(errs)
-      r["wrong"] = r["err_ns"] > x.syncBoundNs
+      r["wrong"] = r["err_ns"] > x.syncBoundNs + tol
       if x.midExposureValid and fm is not None and fm.timesConverted and fm.midExposureValid:
         k = fm.midExposureNs - fm.sofNs                       # the pod-time offset of the mid-exposure from sof (same stamp set, same clock)
         r["mid_err_ns"] = abs(x.midExposureNs - truth.pod_to_comma(x.sofPodNs + k))
-        r["wrong"] = r["wrong"] or r["mid_err_ns"] > 2 * x.syncBoundNs   # the reference k is itself converted: two bounds
+        r["wrong"] = r["wrong"] or r["mid_err_ns"] > 2 * x.syncBoundNs + 2 * truth.tol_pod_to_comma(x.sofPodNs + k)   # the reference k is itself converted: two bounds
     rows.append(r)
   return rows
 
