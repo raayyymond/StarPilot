@@ -10,10 +10,10 @@
 set -u
 SELF="$(readlink -f "$0")"
 REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
-if [ -z "${SIDEPOD_PROOF_CLEAN:-}" ]; then            # no debug variable of the caller (PODTRACK_SLOW, PODTRACK_LIB, LD_PRELOAD, PYTHONPATH ...) gets into the proof
+if [ -z "${MPROOF_CLEAN:-}" ]; then            # no debug variable of the caller (PODTRACK_SLOW, PODTRACK_LIB, LD_PRELOAD, PYTHONPATH ...) gets into the proof
   exec env -i HOME="$HOME" USER="${USER:-$(id -un)}" LOGNAME="${LOGNAME:-$(id -un)}" LANG=C.UTF-8 TERM=dumb \
     PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PROOF_EXTRA_PATH:+:$PROOF_EXTRA_PATH}" \
-    PROOF_DIR="${PROOF_DIR:-}" PROOF_STEPS="${PROOF_STEPS:-}" SIDEPOD_PROOF_CLEAN=1 bash "$SELF" "$@"
+    PROOF_DIR="${PROOF_DIR:-}" PROOF_STEPS="${PROOF_STEPS:-}" MPROOF_CLEAN=1 bash "$SELF" "$@"
 fi
 cd "$REPO" || exit 2
 if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
