@@ -150,7 +150,7 @@ struct PodSnapshot {
     uint32_t sync_violations = 0;    // estimates withdrawn because a sample contradicted them (counted as steps)
     int64_t e_map_ns = 0;            // bound of the link clock -> CLOCK_BOOTTIME map in force at the snapshot (0: no map yet)
     uint32_t map_jumps = 0, map_ambiguous = 0, map_conflicts = 0, map_unconverted = 0;   // BootMap events (5.1), cumulative
-    uint32_t map_readings_dropped = 0, map_convert_refused = 0, rx_stamp_missing = 0;
+    uint32_t map_readings_dropped = 0, map_convert_refused = 0, rx_stamp_missing = 0, map_arrival_conversions = 0;
     unsigned n_cams = 0;
     pl_tlv_sensor sensors[2] = {};
     bool cam_running[2] = {};

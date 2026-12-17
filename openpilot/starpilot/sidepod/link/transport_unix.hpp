@@ -196,12 +196,13 @@ class UnixTransport : public Transport {
             const ssize_t n = ::recv(fd_[i], buf.data(), buf.size(), ep_is_rt(ep) ? MSG_TRUNC : 0);
             const int64_t t_rx = clk_.now_ns();
             const int64_t t_rx_boot = boot_.now_checked_ns();   // back to back with t_rx
+            const int64_t t_rx_end = clk_.now_ns();             // closes the arrival pair (raw, boot, raw)
             if (n == 0) break;
             if (n < 0) { if (errno == EAGAIN || errno == EINTR) continue; hub_.add_error(ep); break; }
             if (ep_is_rt(ep)) {
                 if (static_cast<size_t>(n) > ep_max_message(ep)) hub_.add_error(ep);  // truncated: message lost
-                else hub_.on_message(ep, buf.data(), static_cast<size_t>(n), t_rx, t_rx_boot);
-            } else hub_.on_stream(ep, buf.data(), static_cast<size_t>(n), t_rx, t_rx_boot);
+                else hub_.on_message(ep, buf.data(), static_cast<size_t>(n), t_rx, t_rx_boot, t_rx_end);
+            } else hub_.on_stream(ep, buf.data(), static_cast<size_t>(n), t_rx, t_rx_boot, t_rx_end);
         }
         up_ = false;
         hub_.set_disconnected();

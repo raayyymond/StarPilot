@@ -52,6 +52,7 @@ struct RxMsg {
     Ep ep = Ep::RtIn;
     int64_t t_rx_ns = 0;          // reference clock, first statement after the completing transfer / read
     int64_t t_rx_boot_ns = -1;    // CLOCK_BOOTTIME read back to back with t_rx_ns; -1 only if the clock call failed
+    int64_t t_rx_end_ns = -1;     // the link clock read once more right after the BOOTTIME reading: (t_rx_ns, boot, t_rx_end_ns) is the arrival pair; -1: none
     FrameHdr h;                   // decoded header (msg_type, seq, payload_len, t_tx_ns, ...)
     const uint8_t* payload = nullptr;
     size_t wire_len = 0;          // header + payload + pad, as on the wire
@@ -78,15 +79,15 @@ class RxHub {
 
     // ---- producer side ----
     // One whole RT message (data, n bytes). Counted as bad and dropped if it is not exactly one valid frame.
-    void on_message(Ep ep, const uint8_t* data, size_t n, int64_t t_rx, int64_t t_rx_boot = -1) {
+    void on_message(Ep ep, const uint8_t* data, size_t n, int64_t t_rx, int64_t t_rx_boot = -1, int64_t t_rx_end = -1) {
         Frame f;
         if (frame_parse(data, n, &f, ep_max_message(ep)) != Parse::Ok || f.wire_len != n) { bump(st_[idx(ep)].bad, 1); return; }
-        push(ep, data, n, t_rx, t_rx_boot);
+        push(ep, data, n, t_rx, t_rx_boot, t_rx_end);
     }
     // Bytes of a bulk stream; every frame completed by these bytes is delivered with t_rx.
-    void on_stream(Ep ep, const uint8_t* data, size_t n, int64_t t_rx, int64_t t_rx_boot = -1) {
+    void on_stream(Ep ep, const uint8_t* data, size_t n, int64_t t_rx, int64_t t_rx_boot = -1, int64_t t_rx_end = -1) {
         FrameParser& p = ep == Ep::BulkIn ? *parser_in_ : *parser_out_;
-        p.feed(data, n, [&](const Frame& f) { push(ep, f.payload - PL_HDR_SIZE, f.wire_len, t_rx, t_rx_boot); });
+        p.feed(data, n, [&](const Frame& f) { push(ep, f.payload - PL_HDR_SIZE, f.wire_len, t_rx, t_rx_boot, t_rx_end); });
         const ParserStats& s = p.stats();
         st_[idx(ep)].bad.store(s.hdr_crc_errors + s.payload_crc_errors, std::memory_order_relaxed);
         st_[idx(ep)].skipped.store(s.skipped_bytes, std::memory_order_relaxed);
@@ -125,6 +126,7 @@ class RxHub {
         m->ep = static_cast<Ep>(s.ep);
         m->t_rx_ns = s.t_rx;
         m->t_rx_boot_ns = s.t_rx_boot;
+        m->t_rx_end_ns = s.t_rx_end;
         m->h = hdr_decode(buf);
         m->payload = buf + PL_HDR_SIZE;
         m->wire_len = s.len;
@@ -141,12 +143,12 @@ class RxHub {
 
  private:
     static constexpr size_t kSlots = 4096;
-    struct Slot { uint8_t ep = 0; int64_t t_rx = 0, t_rx_boot = -1; size_t off = 0, len = 0, need = 0; };
+    struct Slot { uint8_t ep = 0; int64_t t_rx = 0, t_rx_boot = -1, t_rx_end = -1; size_t off = 0, len = 0, need = 0; };
     struct Counters { std::atomic<uint64_t> msgs{0}, bytes{0}, bad{0}, skipped{0}, dropped{0}, err{0}; };
     static size_t idx(Ep e) { return static_cast<size_t>(e); }
     static void bump(std::atomic<uint64_t>& a, uint64_t v) { a.fetch_add(v, std::memory_order_relaxed); }
 
-    void push(Ep ep, const uint8_t* wire, size_t n, int64_t t_rx, int64_t t_rx_boot) {
+    void push(Ep ep, const uint8_t* wire, size_t n, int64_t t_rx, int64_t t_rx_boot, int64_t t_rx_end) {
         const size_t need = (n + 7) & ~size_t(7);
         MutexLock lk(mu_);
         const size_t limit = ep_is_rt(ep) ? cap_ : (cap_ > reserve_ ? cap_ - reserve_ : 0);
@@ -154,7 +156,7 @@ class RxHub {
         if (count_ == kSlots || used_ + need > limit || !alloc(need, &off)) { bump(st_[idx(ep)].dropped, 1); return; }
         memcpy(ring_.get() + off, wire, n);
         Slot& s = slots_[(head_ + count_) % kSlots];
-        s.ep = static_cast<uint8_t>(ep); s.t_rx = t_rx; s.t_rx_boot = t_rx_boot; s.off = off; s.len = n; s.need = need;
+        s.ep = static_cast<uint8_t>(ep); s.t_rx = t_rx; s.t_rx_boot = t_rx_boot; s.t_rx_end = t_rx_end; s.off = off; s.len = n; s.need = need;
         count_++;
         used_ += need;
         bump(st_[idx(ep)].msgs, 1);

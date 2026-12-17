@@ -25,6 +25,7 @@ struct Times {
     pl::SyncEstimate est;
     bool ok = false;                 // pod stamps may be converted (estimate valid; a contradicted estimate is discarded at once)
     int64_t t_rx = 0;                // receive time of the message, link clock
+    int64_t t_rx_end = -1;           // the link clock read right after t_rx_boot: with t_rx it brackets the BOOTTIME reading (the arrival pair); -1: none
     int64_t t_rx_boot = -1;          // the same arrival read on CLOCK_BOOTTIME back to back with t_rx (published as rxNs); -1 only if that clock call failed
     pl::BootMap* map = nullptr;      // link thread only; convert() may take a reading on demand
     int64_t stamp_bound_ns = 0;      // stampBoundNs: calibrated terms of the stamps' code points (IMU: envelope slack + tick [+ INT1 half-range])
@@ -42,10 +43,11 @@ struct Times {
     bool convert_all(const int64_t* pod, size_t n, int64_t* boot_out) const {
         max_bound = 0; max_emap = 0; failed = false;
         int64_t b = 0, e = 0;
-        if (!ok || !map || !map->convert(t_rx, &b, &e)) { failed = true; return false; }
+        if (!ok || !map) { failed = true; return false; }
+        map->refresh(t_rx);   // an on-demand reading first (does not count as a refusal)
         for (size_t i = 0; i < n; i++) {
             const pl::SyncEstimate::Conversion c = est.convert(pod[i]);
-            if (!c.ok || c.bound_ns == pl::kBoundInvalid || !map->convert(c.t_comma, &b, &e, c.bound_ns)) { failed = true; max_bound = 0; max_emap = 0; return false; }
+            if (!c.ok || c.bound_ns == pl::kBoundInvalid || (!map->convert(c.t_comma, &b, &e, c.bound_ns) && !map->convert_from_arrival(c.t_comma, t_rx, t_rx_boot, t_rx_end, &b, &e))) { failed = true; max_bound = 0; max_emap = 0; return false; }
             boot_out[i] = b;
             max_bound = std::max(max_bound, c.bound_ns);
             max_emap = std::max(max_emap, e);

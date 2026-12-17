@@ -51,50 +51,101 @@ TEST(rxstamp_receive_time_is_the_arrival_reading_whatever_the_map_does) {
     CHECK_EQ(BootClock::kNoStamp, -1);
 }
 
-TEST(rxstamp_readings_thrown_out_for_timing_are_retried_within_a_bound) {
+namespace {
+// One arrival: the pair (raw t0, BOOTTIME, raw t1) read back to back with a spread of `spread` ns (virtual clocks do not move while it is read).
+struct Arrival { int64_t t0, boot, t1; };
+Arrival arrive(Kernel& k, int64_t spread = 300) { return {k.v.now_ns(), k.boot.now_ns(), k.v.now_ns() + spread}; }
+}  // namespace
+
+TEST(rxstamp_arrival_pair_converts_during_a_40ms_window_of_bad_readings_with_the_stated_bound) {
     Kernel k;
     BootMap m(k.raw, k.mono, k.real, k.boot);
     for (int i = 0; i < 50; i++) { k.v.advance(kMs); CHECK(m.sample()); }
-    const uint32_t d0 = m.readings_dropped();
-    k.v.advance(kMs);
-    const int64_t stamp = k.v.now_ns() + 1 * kMs;   // newer than the last reading: convert() must take readings
-    k.slow_reads = 15;                              // the next 5 checks (3 readings each) are thrown out, the 6th is fine
+    k.slow_until = k.v.now_ns() + 40 * kMs;          // readings 3 us apart: every bracket is thrown out
+    k.v.advance(10 * kMs);                           // inside the window, the ring's newest entry is 10 ms old
+    int refused_by_map = 0, via_arrival = 0;
+    for (int i = 0; i < 20; i++) {
+        k.v.advance(500 * kUs);
+        const Arrival a = arrive(k);
+        const int64_t stamp = a.t0 - kMs;            // a pod stamp taken 1 ms before the message arrived
+        int64_t b = 0, e = 0;
+        if (m.convert(stamp, &b, &e)) continue;      // (the first ones may still lie in the ring)
+        refused_by_map++;
+        CHECK(m.convert_from_arrival(stamp, a.t0, a.boot, a.t1, &b, &e));
+        via_arrival++;
+        CHECK_EQ(e, 300 / 2 + kMs / 2000 + 1000 + BootMap::kWallJumpNs);   // spread / 2 + |t0 - t| / 2000 + 1 us + 10 us
+        CHECK(std::llabs(b - k.truth_boot(stamp)) <= e);
+    }
+    CHECK(refused_by_map >= 10);
+    CHECK_EQ(m.arrival_used(), static_cast<uint32_t>(via_arrival));
+    CHECK_EQ(m.convert_refused(), static_cast<uint32_t>(refused_by_map));
+    CHECK(m.readings_dropped() > 0);                 // the thrown-out readings are counted
+    k.v.set(k.slow_until + 5 * kMs);                 // the window is over: the map converts again, no fallback needed
     int64_t b = 0, e = 0;
-    k.v.advance(2 * kMs);
-    CHECK(m.convert(stamp, &b, &e));                // 3 tries (the old bound) would have refused it
-    CHECK(m.readings_dropped() >= d0 + 5);
-    CHECK_EQ(m.convert_refused(), 0u);
-    CHECK(std::llabs(b - k.truth_boot(stamp)) <= e);
+    const int64_t t = k.v.now_ns();
+    CHECK(m.convert(t, &b, &e));
+    CHECK(std::llabs(b - k.truth_boot(t)) <= e);
+    CHECK_EQ(m.arrival_used(), static_cast<uint32_t>(via_arrival));
 }
 
-TEST(rxstamp_readings_3us_apart_for_40ms_refuse_the_conversion_and_it_recovers_after) {
+TEST(rxstamp_arrival_pair_is_refused_for_an_unseen_suspend_in_the_window) {
     Kernel k;
     BootMap m(k.raw, k.mono, k.real, k.boot);
     for (int i = 0; i < 50; i++) { k.v.advance(kMs); CHECK(m.sample()); }
     k.slow_until = k.v.now_ns() + 40 * kMs;
-    // the link thread is busy: stamps arrive during the window; the arrival BOOTTIME readings are direct and never missing
-    int refused = 0, taken = 0;
-    uint32_t last_dropped = m.readings_dropped();
-    for (int i = 0; i < 20; i++) {
-        k.v.advance(500 * kUs);
-        podlinkd::Times tm;
-        tm.map = &m;
-        tm.t_rx = k.v.now_ns();
-        tm.t_rx_boot = k.boot.now_ns();
-        CHECK(tm.rx_boot_ns() != UINT64_MAX);       // never missing
-        int64_t b, e;
-        if (!m.convert(tm.t_rx, &b, &e)) refused++;
-        taken++;
-    }
-    CHECK(refused > 0);                             // the pod-time conversions of the window fail (the tracker drops those messages)
-    CHECK_EQ(m.convert_refused(), static_cast<uint32_t>(refused));
-    CHECK(m.readings_dropped() > last_dropped);     // the counter shows the thrown-out readings
-    CHECK_EQ(taken, 20);
-    k.v.set(k.slow_until + 5 * kMs);                // the window is over
+    k.v.advance(10 * kMs);
+    k.offs_boot += 5 * kSec;                         // a suspend while no reading is accepted: the map cannot have seen it
+    k.offs_real += 5 * kSec;
+    const Arrival a = arrive(k);
     int64_t b = 0, e = 0;
-    const int64_t t = k.v.now_ns();
-    CHECK(m.convert(t, &b, &e));                    // conversion recovers
-    CHECK(std::llabs(b - k.truth_boot(t)) <= e);
+    CHECK(!m.convert(a.t0 - kMs, &b, &e));
+    CHECK(!m.convert_from_arrival(a.t0 - kMs, a.t0, a.boot, a.t1, &b, &e));   // the arrival offset contradicts the epoch's: refused
+    CHECK_EQ(m.arrival_used(), 0u);
+    CHECK_EQ(m.convert_refused(), 1u);
+}
+
+TEST(rxstamp_arrival_pair_is_refused_for_a_seen_jump_a_missing_boot_reading_a_wide_spread_and_no_epoch) {
+    {   // a seen jump: stamps before the new epoch are ambiguous, never converted from the arrival pair
+        Kernel k;
+        BootMap m(k.raw, k.mono, k.real, k.boot);
+        for (int i = 0; i < 100; i++) { k.v.advance(kMs); m.sample(); }
+        k.v.advance(300 * kUs);
+        const int64_t pre = k.v.now_ns();
+        k.offs_boot += 5 * kSec; k.offs_real += 5 * kSec;
+        k.v.advance(300 * kUs);
+        const Arrival a = arrive(k);
+        int64_t b, e;
+        CHECK(!m.convert(a.t0, &b, &e));             // the on-demand reading sees the jump
+        CHECK_EQ(m.jumps(), 1u);
+        CHECK(!m.convert_from_arrival(pre, a.t0, a.boot, a.t1, &b, &e));   // before the new epoch's start
+        CHECK_EQ(m.arrival_used(), 0u);
+        CHECK(m.convert_refused() >= 1u);
+    }
+    {   // a missing boot reading and a wide spread
+        Kernel k;
+        BootMap m(k.raw, k.mono, k.real, k.boot);
+        for (int i = 0; i < 50; i++) { k.v.advance(kMs); m.sample(); }
+        k.slow_until = k.v.now_ns() + 40 * kMs;
+        k.v.advance(10 * kMs);
+        const Arrival a = arrive(k);
+        const int64_t stamp = a.t0 - kMs;
+        int64_t b, e;
+        CHECK(!m.convert(stamp, &b, &e));
+        CHECK(!m.convert_from_arrival(stamp, a.t0, BootClock::kNoStamp, a.t1, &b, &e));
+        const Arrival w = arrive(k, 60 * kUs);       // 60 us >= the 50 us limit
+        CHECK(!m.convert_from_arrival(stamp, w.t0, w.boot, w.t1, &b, &e));
+        CHECK(m.convert_from_arrival(stamp, a.t0, a.boot, a.t1, &b, &e));   // the same stamp with a good pair does convert
+        CHECK_EQ(m.arrival_used(), 1u);
+        CHECK_EQ(m.convert_refused(), 1u);
+    }
+    {   // no epoch at all (a map that never had a reading)
+        Kernel k;
+        BootMap m(k.raw, k.mono, k.real, k.boot);
+        const Arrival a = arrive(k);
+        int64_t b, e;
+        CHECK(!m.convert_from_arrival(a.t0, a.t0, a.boot, a.t1, &b, &e));
+        CHECK_EQ(m.arrival_used(), 0u);
+    }
 }
 
 TEST(rxstamp_a_real_clock_jump_still_refuses_and_is_counted) {

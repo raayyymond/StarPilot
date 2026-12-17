@@ -1816,11 +1816,12 @@ struct PodLinkState @0x84af66a5a77e60f1 {
       mapJumps @16 :UInt32;              # REALTIME - MONO jumps (a suspend or a wall-clock step): new epochs
       mapAmbiguous @17 :UInt32;          # distinct stamps refused because they fell between two epochs
       mapConflicts @18 :UInt32;          # offset readings that contradicted the epoch (a suspend under the 10 us test): both epochs dropped
-      mapUnconverted @19 :UInt32;        # lastRxNs / health.rxNs published as none because the map refused the stamp (once per stamp)
+      mapUnconverted @19 :UInt32;        # kept for the old layout; always 0 now (lastRxNs / health.rxNs are read at arrival, no longer through the map)
       # Appended with the receive-time fix (a message was once published with no receive time when the map refused it):
       mapReadingsDropped @20 :UInt32;    # map readings thrown out for timing (bracket or whole check too wide), cumulative
       mapConvertRefused @21 :UInt32;     # map conversions refused (every call, a retry counts again)
       rxStampMissing @22 :UInt32;        # messages whose arrival CLOCK_BOOTTIME reading failed (rxNs published as none); 0 expected
+      mapArrivalConversions @23 :UInt32; # pod-time conversions made from the message's own arrival pair (raw, BOOTTIME, raw) because the map had no fresh reading
 
       struct Bin {
         tBinNs @0 :UInt64;               # comma time of the start of the bin

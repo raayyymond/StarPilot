@@ -325,7 +325,8 @@ class UsbTransport : public Transport {
         if (!x->self) return;   // leaked by a teardown that gave up on it: its transport is gone
         const int64_t t_rx = x->self->clk_.now_ns();
         const int64_t t_rx_boot = x->self->boot_.now_checked_ns();   // CLOCK_BOOTTIME back to back with t_rx: the published receive time
-        x->self->complete(x, t, t_rx, t_rx_boot);
+        const int64_t t_rx_end = x->self->clk_.now_ns();   // closes the arrival pair (raw, boot, raw)
+        x->self->complete(x, t, t_rx, t_rx_boot, t_rx_end);
     }
     void finish(Xfer* x) {
         const int i = static_cast<int>(x->ep);
@@ -337,7 +338,7 @@ class UsbTransport : public Transport {
         }
         inflight_--;
     }
-    void complete(Xfer* x, libusb_transfer* t, int64_t t_rx, int64_t t_rx_boot) {
+    void complete(Xfer* x, libusb_transfer* t, int64_t t_rx, int64_t t_rx_boot, int64_t t_rx_end) {
         const Ep ep = x->ep;
         const int st = t->status;
         if (st == LIBUSB_TRANSFER_NO_DEVICE) { mark_gone(); finish(x); return; }
@@ -350,8 +351,8 @@ class UsbTransport : public Transport {
         if (st == LIBUSB_TRANSFER_COMPLETED) {
             x->err_run = 0;
             if (t->actual_length > 0) {
-                if (ep_is_rt(ep)) hub_.on_message(ep, x->buf.get(), static_cast<size_t>(t->actual_length), t_rx, t_rx_boot);
-                else hub_.on_stream(ep, x->buf.get(), static_cast<size_t>(t->actual_length), t_rx, t_rx_boot);
+                if (ep_is_rt(ep)) hub_.on_message(ep, x->buf.get(), static_cast<size_t>(t->actual_length), t_rx, t_rx_boot, t_rx_end);
+                else hub_.on_stream(ep, x->buf.get(), static_cast<size_t>(t->actual_length), t_rx, t_rx_boot, t_rx_end);
             }
         } else {
             hub_.add_error(ep);  // STALL, ERROR, OVERFLOW, TIMED_OUT

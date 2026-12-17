@@ -200,7 +200,8 @@ class BootMap {
     static constexpr int64_t kMaxOffBracketNs = 20000;      // MONO, BOOT, MONO: a wider reading is not used
     static constexpr int kOffReads = 4;                     // offset readings at the start of an epoch
     static constexpr int kTries = 3;
-    static constexpr int kConvertTries = 20;                // on-demand readings of convert(): a bounded retry, no sleeping
+    static constexpr int64_t kArrivalMaxSpreadNs = 50000;   // convert_from_arrival(): the arrival pair (raw, boot, raw) may be this wide at the most
+    static constexpr int64_t kArrivalMaxAgeNs = 1000000000; // ... and a stamp at most this far from the arrival
     BootMap() : raw_(&own_raw_), mono_(&own_mono_), real_(&own_real_), boot_(&own_boot_) {}
     BootMap(const Clock& raw, const Clock& mono, const Clock& real, const Clock& boot) : raw_(&raw), mono_(&mono), real_(&real), boot_(&boot) {}
     BootMap(const BootMap&) = delete;
@@ -236,7 +237,7 @@ class BootMap {
     // map. The map's own error (e_map) is what is returned; the caller's bound covers the excess. No extrapolation beyond
     // `ahead_ns` and kMaxExtrapolateNs; nothing changes for stamps at or before the last reading.
     bool convert(int64_t t_link, int64_t* boot_ns, int64_t* e_map_ns, int64_t ahead_ns = 0) {
-        for (int i = 0; i < kConvertTries && (n_ == 0 || !cur_.have_off || t_link > cur_.end); i++) sample();   // a reading thrown out for timing is retried at once
+        refresh(t_link);
         if (to_boot(t_link, boot_ns, e_map_ns)) return true;
         if (ahead_ns > 0 && cur_.started && cur_.have_off && t_link >= cur_.start && t_link > cur_.end && t_link - cur_.end <= ahead_ns &&
             to_boot_in(cur_, t_link, boot_ns, e_map_ns))
@@ -245,6 +246,35 @@ class BootMap {
         convert_refused_++;
         return false;
     }
+    // The on-demand readings convert() takes when the stamp is newer than the last verified time (a few tries, no sleeping).
+    void refresh(int64_t t_link) {
+        for (int i = 0; i < kTries && (n_ == 0 || !cur_.have_off || t_link > cur_.end); i++) sample();
+    }
+    // The fallback for ONE case of refusal: the map holds no fresh reading (every on-demand reading was thrown out for timing, a long
+    // window of a busy link thread) while nothing else is wrong. The message's own arrival pair (raw t0, BOOTTIME boot, raw t1; the
+    // spread t1 - t0 bounds its error) gives the offset BOOTTIME - RAW at that moment; the stamp is converted with it. Used only when
+    //  - the current epoch is started and has its offset, and the stamp is at or after the epoch's start (a seen jump, an ambiguous stamp
+    //    and a conflict reset all leave the stamp before that start, or the epoch not started: still refused),
+    //  - boot >= 0 (the clock call worked), the spread is under kArrivalMaxSpreadNs, the stamp is within kArrivalMaxAgeNs of the arrival,
+    //  - the arrival offset AGREES with the epoch's own offset at its newest ring entry (within the epoch's width, the pair's spread, 10 us
+    //    and 1000 ppm of the time between): a suspend inside the window that no reading could see would show here, and is refused.
+    // *e_map_ns = spread / 2 + |t0 - stamp| / 2000 (500 ppm slew) + 1 us + 10 us (the residual of an unseen short suspend).
+    bool convert_from_arrival(int64_t t_link, int64_t t0, int64_t boot, int64_t t1, int64_t* boot_ns, int64_t* e_map_ns) {
+        const int64_t spread = t1 - t0;
+        if (boot < 0 || t0 < 0 || spread < 0 || spread >= kArrivalMaxSpreadNs) return false;
+        if (!cur_.started || !cur_.have_off || t_link < cur_.start || n_ == 0) return false;
+        if (iabs(t_link - t0) > kArrivalMaxAgeNs) return false;
+        const int64_t off_arr = boot - (t0 + spread / 2);
+        const Entry& nw = at(n_ - 1);
+        const int64_t off_map = (nw.mono - nw.link) + cur_.lo + (cur_.hi - cur_.lo) / 2;
+        const int64_t dt = iabs(t0 - nw.link);
+        if (iabs(off_arr - off_map) > spread / 2 + cur_.max_len + kWallJumpNs + nw.err + 1000 + dt / 1000) return false;
+        *boot_ns = t_link + off_arr;
+        *e_map_ns = spread / 2 + iabs(t0 - t_link) / 2000 + 1000 + kWallJumpNs;
+        arrival_used_++;
+        return true;
+    }
+    uint32_t arrival_used() const { return arrival_used_; }   // conversions made from an arrival pair
     // Convert a link-clock stamp to CLOCK_BOOTTIME; *e_map_ns = the error bound of the conversion (ns). False if the
     // stamp cannot be converted (see above). Does not read the clocks (see convert()).
     bool to_boot(int64_t t_link, int64_t* boot_ns, int64_t* e_map_ns) const {
@@ -378,7 +408,7 @@ class BootMap {
     size_t head_ = 0, n_ = 0;
     Epoch cur_, prev_;
     uint32_t dropped_ = 0, check_dropped_ = 0, jumps_ = 0, ring_resets_ = 0, conflicts_ = 0, off_dropped_ = 0;
-    uint32_t ambiguous_ = 0, convert_refused_ = 0;
+    uint32_t ambiguous_ = 0, convert_refused_ = 0, arrival_used_ = 0;
     int64_t amb_seen_[8] = {};                // the last refused stamps: a stamp refused again (a consumer retrying) counts once
     unsigned amb_next_ = 0;
 };

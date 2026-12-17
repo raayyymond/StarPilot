@@ -266,7 +266,7 @@ bool PodLink::run_session(pl::Transport& t) {
     sample_map();   // the map must hold a reading older than the session's first stamp (t_connect), or that stamp is never convertible
     const int64_t now = clk_.now_ns();
     s.t_connect = s.last_rt_in = now;
-    s.last_rt_in_boot = boot_clk_.now_checked_ns();
+    s.last_rt_in_boot = boot_.now_checked_ns();
     s.settings_ver = ~0ull;
     s.sync.set_asymmetry_ns(0);
     down_since_ = 0;
@@ -515,12 +515,13 @@ void PodLink::on_hello(const pl::RxMsg& m) {
     if (fresh || m.t_rx_ns - s.last_hello_sent > 200 * kMs) send_hello();
 }
 
-Times PodLink::make_times(int64_t t_rx, int64_t t_rx_boot) {
+Times PodLink::make_times(int64_t t_rx, int64_t t_rx_boot, int64_t t_rx_end) {
     Times tm;
     tm.est = s_->sync.estimate(t_rx);
     tm.ok = tm.est.valid;
     tm.t_rx = t_rx;
     tm.t_rx_boot = t_rx_boot;
+    tm.t_rx_end = t_rx_end;
     if (t_rx_boot < 0) rx_missing_++;
     tm.map = &map_;
     // timeFlags (design 5.7) that hold for every message of this pod: the asymmetry is the per-host preference (uncalibrated
@@ -597,7 +598,7 @@ void PodLink::on_frame_meta(const pl::RxMsg& m) {
     Session& s = *s_;
     pl_frame_meta fm;
     if (!pl::parse_frame_meta(m.payload, m.h.payload_len, &fm) || fm.cam > 1) return;
-    Times tm = make_times(m.t_rx_ns, m.t_rx_boot_ns);
+    Times tm = make_times(m.t_rx_ns, m.t_rx_boot_ns, m.t_rx_end_ns);
     const uint32_t lost = s.frame_gap[fm.cam].observe(fm.frame_id);
     s.last_meta_id[fm.cam] = fm.frame_id;
     s.last_meta_rx[fm.cam] = m.t_rx_ns;
@@ -634,7 +635,7 @@ void PodLink::on_list(const pl::RxMsg& m, bool lane) {
     pl::ListView v;
     const bool ok = lane ? pl::parse_list_hdr(m.payload, m.h.payload_len, &v) : pl::parse_det(m.payload, m.h.payload_len, &v);
     if (!ok || v.h.cam > 1) return;
-    Times tm = make_times(m.t_rx_ns, m.t_rx_boot_ns);
+    Times tm = make_times(m.t_rx_ns, m.t_rx_boot_ns, m.t_rx_end_ns);
     pl::MlCoverage& cov = s.cov[v.h.cam][lane ? 1 : 0];
     const uint64_t before = cov.missing();
     cov.on_result(v.h.frame_id);
@@ -654,7 +655,7 @@ void PodLink::on_imu(const pl::RxMsg& m) {
     Session& s = *s_;
     pl::ImuView v;
     if (!pl::parse_imu(m.payload, m.h.payload_len, &v)) return;
-    Times tm = make_times(m.t_rx_ns, m.t_rx_boot_ns);
+    Times tm = make_times(m.t_rx_ns, m.t_rx_boot_ns, m.t_rx_end_ns);
     const uint32_t lost = s.batch_gap.observe(v.h.batch_seq);
     if (v.h.tick_period_ps) {
         const unsigned odr = s.have_effective && s.effective.imu_odr_hz ? s.effective.imu_odr_hz : 240;
@@ -784,7 +785,7 @@ void PodLink::process_video(const pl::RxMsg& m) {
     if (!pl::parse_video_au(m.payload, m.h.payload_len, &v) || v.h.cam > 1) return;
     const unsigned cam = v.h.cam;
     const uint32_t lost = s.au_gap[cam].observe(v.h.au_seq);
-    Times tm = make_times(m.t_rx_ns, m.t_rx_boot_ns);
+    Times tm = make_times(m.t_rx_ns, m.t_rx_boot_ns, m.t_rx_end_ns);
     bool mid_ok = false, exp_ok = false;
     const int64_t mid_pod = no_mid_ ? 0 : mid_lookup(static_cast<int>(cam), v.h.frame_id, &mid_ok, &exp_ok);
     AuInfo a;
@@ -1019,6 +1020,7 @@ void PodLink::build_snapshot(int64_t now) {
     p.map_unconverted = map_unconverted_;
     p.map_readings_dropped = map_.readings_dropped();
     p.map_convert_refused = map_.convert_refused();
+    p.map_arrival_conversions = map_.arrival_used();
     p.rx_stamp_missing = rx_missing_;
     p.health_valid = s.health_valid;
     p.health = s.health;

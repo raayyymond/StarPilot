@@ -420,6 +420,7 @@ int64_t Publisher::link_state(Scratch& s, const PodSnapshot* snaps, int n, int64
                 sy.setMapReadingsDropped(p.map_readings_dropped);
                 sy.setMapConvertRefused(p.map_convert_refused);
                 sy.setRxStampMissing(p.rx_stamp_missing);
+                sy.setMapArrivalConversions(p.map_arrival_conversions);
                 auto bl = sy.initBins(static_cast<unsigned>(p.n_bins));
                 for (int b = 0; b < p.n_bins; b++) {
                     const auto& r = p.bins[b];
