@@ -133,6 +133,8 @@ MUTATIONS = [
     [RG + "::test_a_pod_zombie_never_seen_alive_is_pod_by_its_parent"], design="review 2 item 2"),
   M("M27", "a live process with an empty environment is stock again (the rule before check 3 item 2)", [("common/pod_isolation.py", "      try:\n        _proc_stat(pid)\n      except Exception:\n        return True\n", "      try:\n        _proc_stat(pid)\n        return False\n      except Exception:\n        return True\n")],
     [RG + "::test_an_empty_live_environment_is_judged_by_parent_chain_or_name"], design="check 3 item 2"),
+  M("M27b", "a pod process caught inside execve is judged by name and parent again (no re-read, no pod answer for the empty image)", [("common/pod_isolation.py", "for _ in range(_EXEC_REREADS if no_cmdline else 2):", "for _ in range(0):"), ("common/pod_isolation.py", "        if marked is None and no_cmdline:\n          return True\n", "")],
+    [RG + "::test_a_pod_process_is_pod_the_moment_popen_returns_even_inside_execve"], design="flaky-fix A"),
   M("M28", "native library and executable names are not derived from the pod tree", [("common/pod_isolation.py", "  return tuple(sorted(n.lower() for n in names if len(n) >= 6))", "  return POD_EXE_NAMES")],
     [ST + "::test_native_names_are_derived_from_the_pod_tree_and_cover_every_built_artifact", SC], design="review 2 item 3"),
   M("M29", "scrub: an orphan identity line is dropped without pod evidence (the old rule)", [("common/pod_isolation.h", "      if (evidence) drop[i] = true;\n", "      drop[i] = true;\n")],
