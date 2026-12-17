@@ -91,8 +91,8 @@ def prefs_on(tmp):
   from openpilot.common.params import Params
   from openpilot.starpilot.sidepod.tests.isolation.test_supervisor import PREFS
   p = Params()
-  p.put("SidePodPreferences", PREFS)
-  p.put_bool("IsOffroad", True)
+  p.put("SidePodPreferences", PREFS, block=True)
+  p.put_bool("IsOffroad", True, block=True)
 
 
 @pytest.fixture

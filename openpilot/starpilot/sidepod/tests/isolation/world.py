@@ -303,20 +303,20 @@ class World:
 
   def make_params(self):
     p = Params()
-    p.put("GitBranch", self.branch)
-    p.put("GitRemote", self.origin)
-    p.put("GitCommit", "0123456789abcdef0123456789abcdef01234567")
-    p.put("GitCommitDate", f"{STOCK_CANARY}param")             # a stock Param value in initData
-    p.put("DongleId", "0000000000000000")
+    p.put("GitBranch", self.branch, block=True)
+    p.put("GitRemote", self.origin, block=True)
+    p.put("GitCommit", "0123456789abcdef0123456789abcdef01234567", block=True)
+    p.put("GitCommitDate", f"{STOCK_CANARY}param", block=True)             # a stock Param value in initData
+    p.put("DongleId", "0000000000000000", block=True)
     if self.pods:
       prefs = {"version": 1, "enabled": True, "mode": "active", "video": "record", "codec": "h265", "ml": True, "imu": True,
                "linkBudgetKbps": 120000, "blockLaneChange": self.block_lane_change, "asymmetryNs": 0,
                "pods": {SERIALS[0]: {"side": "left", "calibration": None}, SERIALS[1]: {"side": "right", "calibration": None}}}
-      p.put("SidePodPreferences", prefs)
-      p.put("SidePodCalibration", (VALUE_MARK + "SidePodCalibration").encode())
-      p.put("SidePodCalibrationReset", VALUE_MARK + "SidePodCalibrationReset")
-      p.put("SidePodMountOverride", {"note": VALUE_MARK + "SidePodMountOverride"})
-      p.put_bool("SidePodImuOnlyZones", True)
+      p.put("SidePodPreferences", prefs, block=True)
+      p.put("SidePodCalibration", (VALUE_MARK + "SidePodCalibration").encode(), block=True)
+      p.put("SidePodCalibrationReset", VALUE_MARK + "SidePodCalibrationReset", block=True)
+      p.put("SidePodMountOverride", {"note": VALUE_MARK + "SidePodMountOverride"}, block=True)
+      p.put_bool("SidePodImuOnlyZones", True, block=True)
 
   def write_apport(self):
     for fn, (exe, cmd, maps, is_pod) in APPORT_REPORTS.items():

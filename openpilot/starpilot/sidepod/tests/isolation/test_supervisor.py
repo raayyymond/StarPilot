@@ -102,7 +102,7 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.delenv(pod_isolation.POD_ENV, raising=False)
     monkeypatch.setenv(isolation_guard.ROOT_ENV, make_stock_root(tmp_path / "stock"))   # the build guard: the work tree's device binaries are stale by design
     params = Params()
-    params.put_bool("IsOffroad", True)             # offroad: podtrackd (tracking) does not run, podlinkd / podlogd do
+    params.put_bool("IsOffroad", True, block=True)             # offroad: podtrackd (tracking) does not run, podlinkd / podlogd do
     yield tmp_path, params
     subprocess.run(["pkill", "-9", "-f", str(tmp_path)], check=False)
     for pid in pod_pids():
@@ -124,14 +124,14 @@ def test_supervisor_carries_the_marker_from_exec_and_follows_the_preference(sand
   try:
     time.sleep(1)
     assert supervisor_pids() == [], "the pod preference is off: no supervisor"
-    params.put("SidePodPreferences", PREFS)
+    params.put("SidePodPreferences", PREFS, block=True)
     sup = wait_for(supervisor_pids, 15, "supervisor started after the preference went on")[0]
     environ = Path(f"/proc/{sup}/environ").read_bytes().split(b"\0")
     assert b"SIDEPOD_PROC=1" in environ, "the marker must be in the environment of the exec"
     assert os.getsid(sup) == sup, "own session: the manager's process group is not the pod's"
     assert os.readlink(f"/proc/{sup}/fd/1").endswith("/log/stdout.log"), "supervisor output goes to the pod log, not to the manager's terminal / launch log"
     wait_for(lambda: len(pod_pids()) > 1, 20, "supervisor children (every descendant carries the marker)")
-    params.put("SidePodPreferences", {**PREFS, "enabled": False})
+    params.put("SidePodPreferences", {**PREFS, "enabled": False}, block=True)
     wait_for(lambda: pod_pids() == {}, 20, "the preference went off: every pod process is gone")
   finally:
     mgr.kill()
@@ -140,7 +140,7 @@ def test_supervisor_carries_the_marker_from_exec_and_follows_the_preference(sand
 
 def test_a_killed_supervisor_is_restarted_after_the_delay(sandbox):
   tmp, params = sandbox
-  params.put("SidePodPreferences", PREFS)
+  params.put("SidePodPreferences", PREFS, block=True)
   mgr = start_manager(tmp)
   try:
     first = wait_for(supervisor_pids, 15, "supervisor")[0]
@@ -155,7 +155,7 @@ def test_a_killed_supervisor_is_restarted_after_the_delay(sandbox):
 
 def test_a_killed_manager_leaves_no_pod_process_within_two_seconds(sandbox):
   tmp, params = sandbox
-  params.put("SidePodPreferences", PREFS)
+  params.put("SidePodPreferences", PREFS, block=True)
   mgr = start_manager(tmp)
   wait_for(supervisor_pids, 15, "supervisor")
   wait_for(lambda: len(pod_pids()) > 1, 20, "children")

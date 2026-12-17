@@ -27,7 +27,7 @@ from openpilot.starpilot.lateral.lane_change_status_wire import (Direction, Lane
 
 PREFS = {"version": 1, "enabled": True, "mode": "active", "video": "record", "codec": "h265", "ml": True, "imu": True, "linkBudgetKbps": 120000,
          "blockLaneChange": mode.startswith("on"), "asymmetryNs": 0, "pods": {}}
-Params().put("SidePodPreferences", PREFS)
+Params().put("SidePodPreferences", PREFS, block=True)
 
 hook = pod_isolation.resolve("blindspot_sample", None, warm="blindspot_init")        # as modeld does at its initialisation
 DH = DesireHelper(LaneChangePolicy(enabled=True, auto_lane_change=True, auto_delay_s=1.0, one_per_signal=True, turn_signal_guidance=True))
