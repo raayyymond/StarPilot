@@ -1,8 +1,8 @@
 """podlinkd's conversion context (Times, podlinkd/times.h), compiled alone against the vendored link core.
 
 The rule under test (design 5.3 "Conversion"): a message converts ALL its pod stamps with a valid bound, or none; timesConverted
-is true exactly when syncBoundNs is a number; the receive time published as rxNs is invalid (UINT64_MAX), not 0, when the BOOTTIME
-map does not reach it.
+is true exactly when syncBoundNs is a number; the receive time published as rxNs is the BOOTTIME reading taken at arrival (UINT64_MAX only when that clock call failed, never 0,
+never a map refusal).
 """
 import subprocess
 
@@ -19,6 +19,7 @@ SOURCE = r'''
 #include "TIMES_H"
 
 using namespace podlinkd;
+static int64_t boot_now() { timespec ts; clock_gettime(CLOCK_BOOTTIME, &ts); return int64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec; }
 static int64_t raw_now() { timespec ts; clock_gettime(CLOCK_MONOTONIC_RAW, &ts); return int64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec; }
 static const int64_t kUs = 1000, kMs = 1000000, kSec = 1000000000, kTheta = 5 * kSec + 123456;
 
@@ -37,6 +38,8 @@ int main() {
     tm.est = est.estimate(now - 200 * kMs);
     tm.ok = tm.est.valid;
     tm.t_rx = now - 150 * kMs;
+    tm.t_rx_boot = boot_now() - 150 * kMs;   // the arrival reading (150 ms ago)
+    tm.t_rx_end = tm.t_rx + 1000;
     tm.map = &map;
     printf("valid valid %d\n", tm.ok);
     int64_t pod[4], boot[4];
@@ -68,12 +71,15 @@ int main() {
     none.t_rx = now;
     none.map = &map;
     { const bool r = none.convert_all(pod, 3, boot); printf("empty ok %d bound %llu\n", r, (unsigned long long)none.bound()); }
-    // the receive time: reachable -> a BOOTTIME number; a receive time 30 s back is beyond the 4 s of the map -> invalid, not 0
+    // the receive time is the arrival reading: a BOOTTIME number whatever the map reaches (30 s back too); invalid (UINT64_MAX) only without a reading
     printf("rx_reach rx_reach %d\n", tm.rx_boot_ns() != UINT64_MAX && tm.rx_boot_ns() != 0);
     Times far = tm;
     far.t_rx = now - 30 * kSec;
     printf("rx_far_is_invalid rx_far_is_invalid %d is_zero %d\n", far.rx_boot_ns() == UINT64_MAX, far.rx_boot_ns() == 0);
-    // a message whose receive time is outside the map is not converted either
+    Times norx = tm;
+    norx.t_rx_boot = -1;
+    printf("norx norx %d\n", norx.rx_boot_ns() == UINT64_MAX);
+    // a receive time far from the map no longer refuses the message: the pod stamps are what the map has to reach
     { const bool r = far.convert_all(pod, 3, boot); printf("far ok %d bound %llu\n", r, (unsigned long long)far.bound()); }
     Times nomap = tm;
     nomap.map = nullptr;
@@ -107,15 +113,17 @@ def test_message_converts_all_stamps_with_a_valid_bound_or_none(tmp_path):
   assert o["good"]["ok"] == "1" and int(o["good"]["bound"]) not in (0, u64)
   assert abs(int(o["good_err"]["sof_err_ns"])) < 2_000_000                       # converted to the right BOOTTIME instant (loose: a real clock)
   # a stamp the estimate cannot convert takes the whole message with it, wherever it sits in the message
-  for case in ("old_last", "old_first", "invalid", "empty", "far", "nomap"):
+  for case in ("old_last", "old_first", "invalid", "empty", "nomap"):
     assert o[case]["ok"] == "0", case
-  for case in ("old_last", "old_first", "invalid", "empty", "far"):
+  for case in ("old_last", "old_first", "invalid", "empty"):
     assert int(o[case]["bound"]) == u64, case                                 # never a converted message with an invalid bound
   assert o["again"]["ok"] == "1" and o["again"]["bound_is_number"] == "1"
+  assert o["far"]["ok"] == "1" and int(o["far"]["bound"]) != u64        # a receive time the map no longer reaches does not refuse a message whose pod stamps convert
 
 
-def test_receive_time_the_map_does_not_reach_is_invalid_not_zero(tmp_path):
+def test_receive_time_is_the_arrival_reading_invalid_only_without_one_never_zero(tmp_path):
   o = _run(tmp_path)
   assert o["rx_reach"]["rx_reach"] == "1"
-  assert o["rx_far_is_invalid"]["rx_far_is_invalid"] == "1" and o["rx_far_is_invalid"]["is_zero"] == "0"
-  assert int(o["nomap"]["rx"]) == 2**64 - 1
+  assert o["rx_far_is_invalid"]["rx_far_is_invalid"] == "0" and o["rx_far_is_invalid"]["is_zero"] == "0"   # still the arrival number
+  assert o["norx"]["norx"] == "1"                                                                        # no arrival reading: invalid, not 0
+  assert int(o["nomap"]["rx"]) not in (0, 2**64 - 1)                                                      # no map at all: the receive time is still there
