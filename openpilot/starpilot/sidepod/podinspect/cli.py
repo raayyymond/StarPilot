@@ -54,6 +54,18 @@ def _parser():
   return p
 
 
+def _temp_line(t):
+  ch = [(c["t"], c["from"], c["to"]) for c in t["level_changes"]]
+  return (f"  temperature C: min={t['min_c']} median={t['median_c']} max={t['max_c']} ({t['readings']} readings, no reading {t['no_reading_s']} s)"
+          f" seconds at or above {t['time_at_or_above_s']}; max protection level {t['max_level']}; level changes (t, from, to) {ch}")
+
+
+def _temp_find(f):
+  if f["code"] == "pod_overtemp_protection":
+    return f" level={f['level']} at t={f['times']}"
+  return f" temp={f['temp_c']} C" if f["code"] == "pod_temp_near_limit" else ""
+
+
 def _text(doc):
   c = doc["command"]
   out = []
@@ -68,13 +80,14 @@ def _text(doc):
     out.append(f"route {doc['route']} segments {doc['segments'][0]}..{doc['segments'][-1]} duration {doc['duration_s']} s")
     for p in doc["pods"]:
       out.append(f"pod {p['pod']} {p['side']} serial={p['serial']} sw={p['sw_version']} sessions={p['sessions']} share={p['state_share']}")
+      out.append(_temp_line(p["temperature"]))
       for s in p["streams"]:
         out.append(f"  {s['kind']:<11} {s['cam'] or '-':<3} n={s['count']:<6} {s['rate_hz']} Hz lost={s['lost']}")
         if s.get("replaced_by_design", {}).get("count"):
           r = s["replaced_by_design"]
           out.append(f"    replaced: {r['count']} ({100 * r['share']:.2f} % of the frames; by design, the pod's mlReplaced counter says {r['counter']})")
     out += [f"  segment {h['segment']}: {h['health']} {h['counts']}" for h in doc["segment_health"]]
-    out += [f"FINDING {f['severity']} {f['code']} pod={f['pod']} cam={f.get('camera')} count={f['count']} first t={f['first_t']}s{' (' + f['note'] + ')' if f.get('note') else ''}" for f in doc["findings"]]
+    out += [f"FINDING {f['severity']} {f['code']} pod={f['pod']} cam={f.get('camera')} count={f['count']} first t={f['first_t']}s{' (' + f['note'] + ')' if f.get('note') else ''}{_temp_find(f)}" for f in doc["findings"]]
   elif c == "streams":
     for s in doc["streams"]:
       tot = s["latency_ms"].get("total", {})

@@ -181,12 +181,13 @@ def encode_group(frames, codec, w, h):
 
 def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=10.0, seed=7, video=True, codec="h265",
                     defects=True, led_frames=None, width=320, height=208, hz=20, prelock_s=0.0, layout="podlog", pod_root=None,
-                    boot_ppm=0.0, sync_bins=False, online_noise=1.0, online_step=None, online_drift_error_ppb=0.0, drop_ids=None, ml_replaced=None, disc_same_session=False):
+                    boot_ppm=0.0, sync_bins=False, online_noise=1.0, online_step=None, online_drift_error_ppb=0.0, drop_ids=None, ml_replaced=None, disc_same_session=False, pod_temp=None):
   """Timing-fix options (all off by default): `boot_ppm` writes the frame / IMU receive stamps on a BOOTTIME clock that runs this many ppm
   off the link clock the estimator works in (the real comma: the system corrects BOOTTIME's rate); `sync_bins` records the estimator's own
   up-sample bins (link clock) in podLinkState; `online_noise` scales the online estimate's random error; `online_step=(pod, t_s, ns)`
   is a real sync error: the online offset jumps by ns at t_s; `drop_ids={(pod, cam, "det"|"lane"): {frame ids}}` adds missing model
-  outputs; `ml_replaced={(pod, cam, "det"|"lane"): total}` is the pod's mlReplaced counter, 0 for the first third of the route, then total."""
+  outputs; `ml_replaced={(pod, cam, "det"|"lane"): total}` is the pod's mlReplaced counter, 0 for the first third of the route, then total; `pod_temp(pod, t_s) -> (cpuTempC, throttleLevel, valid)`
+  sets the health temperature and protection level of the link-state rows."""
   if video:
     try:
       import av  # noqa: F401
@@ -606,6 +607,8 @@ def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=
       q.recoveryStep = "resendConfig" if (pod == 1 and defects and S["disc"][0] + 1.0 <= ts < S["disc"][1]) else "none"
       q.lastRxNs = te
       q.health.valid, q.health.camFps = conn, [20.0, 20.0]
+      if pod_temp:   # (pod, route second) -> (cpuTempC, throttleLevel, valid); without it the health block has no temperature (0 C = no reading)
+        q.health.cpuTempC, q.health.throttleLevel, q.health.valid = pod_temp(pod, ts)
       if ml_replaced:
         def repl(v):   # an int: 0 for the first third of the route, then v; a list of (from second, value) steps: the counter at that time
           return v if isinstance(v, int) and ts >= D / 3 else 0 if isinstance(v, int) else max([x for t_, x in v if ts >= t_], default=0)

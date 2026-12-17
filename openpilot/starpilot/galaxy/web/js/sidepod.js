@@ -187,8 +187,27 @@ export const SidePodPage = {
       }
       this.plot("syncplot", lines, "us offset +- bound", band)
     },
+    tempText(p) {   // the number: min / median / max of the readings (never a missing reading as 0), the protection level, seconds without a reading
+      const t = p.temperature
+      if (!t) return ""
+      const c = v => (v == null ? "-" : rounded(v, 1))
+      return `pod ${p.pod} ${p.side}: chip ${c(t.min_c)} / ${c(t.median_c)} / ${c(t.max_c)} C (min / median / max), protection level up to ${t.max_level}` +
+        (t.no_reading_s ? `, no reading for ${rounded(t.no_reading_s, 0)} s` : "")
+    },
+    drawTemp() {   // the course of the chip temperature per pod (maximum per bin) with the protection limits as faint lines
+      const lines = [], colors = ["#4aa3ff", "#ff9f43"]
+      for (const p of this.summary?.pods || []) {
+        const e = p.temperature?.series
+        if (!e) continue
+        lines.push({ t: e.temp_max_c.map((_, i) => e.t0 + (i + 0.5) * e.bin_s), y: e.temp_max_c, color: colors[p.pod % 2] })
+      }
+      const t0 = this.summary?.pods?.[0]?.temperature, hot = (this.summary?.pods || []).some(p => (p.temperature?.max_c ?? 0) >= t0.limits_c[0] - t0.near_margin_c)
+      if (lines.length && hot) for (const x of t0.limits_c) lines.push({ t: [0, this.duration], y: [x, x], color: "#ff4757", alpha: 0.3 })
+      this.plot("tempplot", lines, "C pod chip temperature")
+    },
     drawAll() {
       this.drawPresence()
+      this.drawTemp()
       this.plot("latplot", this.series("total_p50_ms").concat(this.series("total_max_ms")), "ms glass to comma")
       this.plot("jitplot", this.series("jitter_max_us"), "us arrival jitter")
       this.drawSync()
@@ -249,9 +268,10 @@ export const SidePodPage = {
     <template v-if="summary">
       <section class="gx-card"><h3 class="gx-section__title">Health</h3>
         <p v-for="n in summary.notes || []" :key="n" class="gx-note">{{ n }}</p>
+        <p v-for="p in summary.pods || []" :key="'temp' + p.pod" class="gx-note">{{ tempText(p) }}</p>
         <p v-if="!findings.length" class="gx-note">No findings in {{ rounded(duration, 1) }} s.</p>
         <div v-for="(f, i) in findings" :key="i" class="sp-find" :class="f.severity === 'error' ? 'sp-bad' : 'sp-warn'">
-          {{ f.code }} · pod {{ f.pod }}<span v-if="f.camera"> {{ f.camera }}</span> · {{ f.count }} (first at {{ rounded(f.first_t, 1) }} s)</div>
+          {{ f.code }} · pod {{ f.pod }}<span v-if="f.camera"> {{ f.camera }}</span> · {{ f.count }} (first at {{ rounded(f.first_t, 1) }} s)<span v-if="f.level"> · protection level {{ f.level }}</span><span v-if="f.temp_c"> · {{ f.temp_c }} C</span></div>
       </section>
       <section class="gx-card"><h3 class="gx-section__title">Timeline <span class="gx-note">click to seek · {{ rounded(t, 2) }} s</span></h3>
         <canvas ref="presence" class="sp-plot" @click="click"></canvas>
@@ -260,6 +280,8 @@ export const SidePodPage = {
           <span v-for="(c, i) in cams" :key="c" class="gx-note"><span class="sp-seg" :style="{background: ['#4aa3ff','#ff9f43','#2ed573','#ff6b81'][i]}"></span>{{ c }}</span></div>
         <canvas ref="latplot" class="sp-plot" @click="click"></canvas>
         <canvas ref="jitplot" class="sp-plot" @click="click"></canvas>
+        <p class="gx-note">Pod chip temperature (faint lines: the 95 / 100 / 105 C protection limits)</p>
+        <canvas ref="tempplot" class="sp-plot" @click="click"></canvas>
         <p class="gx-note">Sync offset of the online estimate (relative to its first value), band = bound</p>
         <canvas ref="syncplot" class="sp-plot" @click="click"></canvas>
       </section>

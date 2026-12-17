@@ -17,7 +17,11 @@ Commands
   routes [--route R] [--health] [--all]    routes and segments with pod data: cameras, files, per-segment health badge
                                            (ok / warn / bad, with --health)
   summary ROUTE                            per pod: versions, sessions, state timeline and share, faults, recovery steps,
-                                           per-stream counts and losses, sync; findings and a health badge per segment
+                                           per-stream counts and losses, sync; findings and a health badge per segment;
+                                           per pod the chip temperature (min / median / max, seconds at or above the
+                                           95 / 100 / 105 C protection limits, protection level changes with their time,
+                                           seconds without a valid reading, the course over time) and a finding when the
+                                           protection stepped in or the maximum came within 10 C of the first limit
   streams ROUTE [--pod N --cam lf --stream K]
                                            per stream: rate, loss by cause (design 3.5: frame_id gaps, frames without DET /
                                            LANE, au_seq gaps, unwritten video, IMU batch gaps and tick discontinuities,

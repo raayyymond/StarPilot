@@ -20,10 +20,27 @@ RESOLVE_NS = 5_000_000_000      # a frame older than this (log time) without its
 SEVERITY = {"sync_never_locked": "error", "frame_id_gap": "error", "missing_detections": "error", "missing_lanes": "error", "au_seq_gap": "error",
             "batch_seq_gap": "error", "tick_discontinuity": "error", "rt_seq_gap": "error", "crc_errors": "error",
             "pod_disconnect": "error", "stream_stale": "error", "fault": "error", "sync_lost": "error",
-            "sync_holdover": "warn", "sync_step": "warn", "video_not_written": "warn", "writer_dropped": "warn",
+            "pod_overtemp_protection": "warn", "pod_temp_near_limit": "warn", "sync_holdover": "warn", "sync_step": "warn", "video_not_written": "warn", "writer_dropped": "warn",
             "video_before_keyframe": "warn", "resyncs": "warn", "times_not_converted": "warn", "recovery": "warn"}
 LOSS_DELTAS = {"rtSeqGaps": "rt_seq_gap", "crcErrors": "crc_errors", "resyncs": "resyncs", "writerDropped": "writer_dropped",
                "videoBeforeKeyframe": "video_before_keyframe"}
+# Pod chip temperature (health.cpuTempC) and its over-temperature protection (health.throttleLevel 0..3). THE one place for the numbers:
+# the protection steps in at the three limits below (deg C); a pod within NEAR_MARGIN_C of the first one is reported.
+PROTECTION_LIMITS_C = (95.0, 100.0, 105.0)
+NEAR_MARGIN_C = 10.0
+TEMP_BINS = 120                 # points of the temperature course (for the page's plot)
+ROW_CAP_NS = 2_000_000_000      # a link-state row stands for at most this long (the same cap as the state shares)
+T_NONE, T_OK, T_DISC = 0, 1, 2  # row kind: connected without a reading / with a reading / pod not connected
+
+
+def temp_reading(health):
+  """THE no-reading rule: a health block with `valid` false, or with a temperature of exactly 0 (the pod sends 0 when it cannot read its
+  sensor; the first rows of a session are not valid), has NO reading: never 0 C, never in the minimum / median / maximum.
+  -> the temperature in deg C, or None."""
+  t = health.get("cpuTempC") or 0
+  return float(t) if health.get("valid") and t != 0 else None
+
+
 STAGES = ("capture", "ml_det", "ml_lane", "ml_link_det", "ml_link_lane", "encode", "video_link", "publish", "link", "total")
 
 
@@ -102,6 +119,11 @@ class Pod:
     self.replaced = defaultdict(int)   # (cam, model 0 detector / 1 lane) -> frames the pod replaced by design (health.mlReplaced, summed over sessions)
     self.repl_prev = {}       # counter index -> last value of this session
     self.repl_baseline = False   # the first health of the data is a baseline (the counter's earlier part is not this route's)
+    self.tt, self.tc, self.tl, self.tk = array("q"), array("f"), array("b"), array("b")   # temperature rows: time, deg C, level, kind
+    self.level = None         # last protection level of a valid health block
+    self.max_level = 0
+    self.level_changes = []   # (t, from, to); the first valid level is a change only when it is above 0 (from None)
+    self.near_seen = False
     self.last_row = None
     self.connected = None
     self.disc_since = None
@@ -364,6 +386,7 @@ class Analysis:
       if conn:   # the estimator's own up-sample bins: the same clock as the live estimate (rows above are in the log's time, bins in the link clock)
         self._rbins(p, sync)
       health = q.get("health") or {}
+      self._temp_row(p, t, seg, conn, health)
       if conn and health.get("valid") and health.get("mlReplaced"):
         for i, v in enumerate(health["mlReplaced"]):
           p.replaced[(i // 2, i % 2)] += counter_delta(p.repl_prev.get(i), v, p.repl_baseline)
@@ -406,6 +429,56 @@ class Analysis:
         p.loss_total[name] += d
         if d and name in LOSS_DELTAS:
           self.event(LOSS_DELTAS[name], p.slot, None, seg, t, d, source="podLinkState")
+
+  def _temp_row(self, p, t, seg, conn, health):
+    temp = temp_reading(health) if conn else None
+    level = int(health.get("throttleLevel") or 0)
+    p.tt.append(t), p.tc.append(temp or 0.0), p.tl.append(level if conn and health.get("valid") else 0)
+    p.tk.append(T_DISC if not conn else T_OK if temp is not None else T_NONE)
+    if conn and health.get("valid"):
+      if level != (p.level or 0):
+        p.level_changes.append((t, p.level, level))
+        if level > (p.level or 0):
+          self.event("pod_overtemp_protection", p.slot, None, seg, t, 1, level=level)
+      p.level = level
+      p.max_level = max(p.max_level, level)
+    if temp is not None and temp >= PROTECTION_LIMITS_C[0] - NEAR_MARGIN_C and not p.near_seen:
+      p.near_seen = True
+      self.event("pod_temp_near_limit", p.slot, None, seg, t, 1, temp_c=round(temp, 1))
+
+  def temperature(self, slot, limit=0):
+    """The pod's temperature document: summary of the rows with a reading (see temp_reading), time at or above each protection limit,
+    protection level changes, seconds of connected rows without a reading, and the course binned to TEMP_BINS (maximum per bin)."""
+    p = self.pods[slot]
+    changes = [{"t": self.rel(t), "from": a, "to": b} for t, a, b in p.level_changes]
+    doc = {"limits_c": list(PROTECTION_LIMITS_C), "near_margin_c": NEAR_MARGIN_C, "readings": 0, "no_reading_s": 0.0, "min_c": None,
+           "median_c": None, "max_c": None, "time_at_or_above_s": {f"{x:g}": 0.0 for x in PROTECTION_LIMITS_C}, "max_level": p.max_level,
+           "level_changes": changes[:limit] if limit else changes, "series": None}
+    if not len(p.tt):
+      return doc
+    t = np.frombuffer(p.tt, dtype=np.int64)
+    temp = np.frombuffer(p.tc, dtype=np.float32).astype(np.float64)
+    kind, level = np.frombuffer(p.tk, dtype=np.int8), np.frombuffer(p.tl, dtype=np.int8)
+    dt = np.minimum(np.diff(t, append=t[-1]), ROW_CAP_NS) / 1e9
+    ok = kind == T_OK
+    doc["no_reading_s"] = round(float(dt[kind == T_NONE].sum()), 3)
+    if ok.any():
+      v = temp[ok]
+      doc.update(readings=int(ok.sum()), min_c=round(float(v.min()), 1), median_c=round(float(np.median(v)), 1), max_c=round(float(v.max()), 1))
+      for x in PROTECTION_LIMITS_C:
+        doc["time_at_or_above_s"][f"{x:g}"] = round(float(dt[ok & (temp >= x)].sum()), 3)
+    if t[-1] > t[0]:
+      width = (t[-1] - t[0]) / TEMP_BINS
+      b = np.minimum(((t - t[0]) // width).astype(int), TEMP_BINS - 1)
+      course, lv = [None] * TEMP_BINS, [None] * TEMP_BINS
+      for i in np.unique(b):
+        m = b == i
+        if (m & ok).any():
+          course[i] = round(float(temp[m & ok].max()), 1)
+        if (m & (kind != T_DISC)).any():
+          lv[i] = int(level[m & (kind != T_DISC)].max())
+      doc["series"] = {"t0": self.rel(int(t[0])), "bin_s": round(width / 1e9, 6), "temp_max_c": course, "level_max": lv}
+    return doc
 
   def _episode(self, p, attr, active, code, seg, t):
     since = getattr(p, attr)
@@ -512,6 +585,11 @@ class Analysis:
                                "count": 0, "occurrences": 0, "first_t": self.rel(e["t"]), "segments": set()})
       if e.get("stream"):
         a["stream"] = e["stream"]
+      if "level" in e:   # pod_overtemp_protection: the highest level reached and when each rise happened
+        a["level"] = max(a.get("level", 0), e["level"])
+        a.setdefault("times", []).append(self.rel(e["t"]))
+      if "temp_c" in e:
+        a["temp_c"] = e["temp_c"]
       if e.get("untimed"):
         a["first_t"] = None
         a["note"] = f"{e['n']} of {e['of']} not separable in time (replaced frames are not recorded)"
