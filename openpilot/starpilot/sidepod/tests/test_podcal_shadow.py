@@ -60,6 +60,20 @@ def test_pixels_round_trip_to_the_simulators_rays():
   tick = np.round(rec.t / S.DT).astype(int)
   o = np.lexsort((np.arange(len(rec)), rec.cam, tick))        # the frames' order: tick, cam, then record order
   assert np.abs(got - rec.ray[o]).max() < 1e-6
+  # Lens.rays stops its Newton loop once every element is in the 1-ulp cycle: for a lens WITH distortion (the one above has none: it converges at
+  # once) the result must be the very bits of the full 30 iterations
+  from openpilot.starpilot.sidepod.podcal.lens import Lens
+  lens = Lens(k=(-0.04, 0.01, -0.002, 0.0003))
+  for pts in (uv, uv[::7] * 0.8 + 100.0, uv[:5]):
+    xd, yd = (pts[:, 0] - lens.cx) / lens.fx, (pts[:, 1] - lens.cy) / lens.fy
+    rd = np.hypot(xd, yd)
+    t = rd.copy()
+    for _ in range(30):
+      slope = lens._dtheta_d(t)
+      t = t - (lens._theta_d(t) - rd) / np.where(slope > 1e-6, slope, 1.0)
+    _r, t_fast, ok_fast = lens.rays(pts)
+    ok = np.isfinite(t) & (np.abs(lens._theta_d(t) - rd) < 1e-7) & (t >= 0) & (t < np.radians(lens.max_field_deg))
+    assert ok.any() and np.array_equal(ok, ok_fast) and t_fast.tobytes() == np.where(ok, t, 0.0).tobytes()
 
 
 def test_the_worker_reproduces_the_batch_estimator_on_the_same_drive():
