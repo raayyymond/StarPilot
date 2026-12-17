@@ -2,7 +2,7 @@
 // midpoint of the two RAW reads, so it is wrong by at most half the bracket width. Per pair the NARROWEST bracket of `tries` consecutive readings is
 // kept and WRITTEN WITH ITS WIDTH, and the readers of the truth file add that width to the tolerance they allow. There is no fixed gate: on a clock
 // source that cannot read faster than ~1 us (the comma 4: bracket never under 520 ns) a gate of 500 ns left the file without a single pair. Only a
-// sanity ceiling remains: a bracket wider than kCeilingNs (a preemption in every try) is skipped and counted.
+// sanity ceiling remains: a bracket wider than kCeilingNs (a preemption in every try) is skipped and counted, and the readers refuse it.
 // Header-only so that a unit test can drive the selection and the file format.
 //
 // Truth file format, version 2 (self-describing; a reader of the old format fails loudly on the header):
@@ -20,7 +20,9 @@
 namespace rawboot {
 
 constexpr int kTries = 16;                    // readings per pair
-constexpr int64_t kCeilingNs = 50000;         // sanity ceiling of a bracket, 50 us
+constexpr int64_t kCeilingNs = 5000;          // ceiling of a bracket, 5 us (the comma 4 reads single brackets of 520 ns min, 989 ns median: the narrowest of 16 sits near 1 us).
+                                              // The readers of the truth file REFUSE a pair wider than this; the writer skips and counts it.
+constexpr int64_t kMinSlopeSpanNs = 200000000;  // an extrapolation uses a slope only if the two pairs that give it are at least 200 ms apart
 constexpr int kFormatVersion = 2;
 
 struct Pair { bool ok = false; int64_t raw = 0, boot = 0, width = 0; };
@@ -53,6 +55,17 @@ struct Counters {
         while (p.width > m && !max_width.compare_exchange_weak(m, p.width)) {}
     }
 };
+
+// Uncertainty (ns) of the truth read at one instant, from the bracket widths of the pairs the answer used. A pair's time is the midpoint of its bracket,
+// so it is off by at most width / 2.
+//  - between two pairs: the answer is a convex combination of the two, so it is off by at most max(w0, w1) / 2;
+//  - before the first pair: its offset, off by at most w0 / 2;
+//  - past the last pair (width w_last), d ns beyond it, with the slope of the pair w_j that lies D ns before it: w_last / 2 + d * (w_last + w_j) / (2 D)
+//    (the slope is off by at most (w_last + w_j) / 2 / D); without a slope (D < kMinSlopeSpanNs, or no second pair) it is flat: w_last / 2.
+inline double interp_tolerance(double w0, double w1) { return (w0 > w1 ? w0 : w1) / 2.0; }
+inline double extrap_tolerance(double w_last, double w_j, double d, double D) {
+    return D >= static_cast<double>(kMinSlopeSpanNs) ? w_last / 2.0 + d * (w_last + w_j) / (2.0 * D) : w_last / 2.0;
+}
 
 // The two kinds of truth-file line this header defines (one place, so that the writer and the unit test cannot drift apart).
 inline int format_header(char* buf, size_t n, long long origin, long long offset, double drift_ppm) {

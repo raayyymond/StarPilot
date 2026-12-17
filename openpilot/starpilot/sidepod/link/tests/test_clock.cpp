@@ -453,7 +453,7 @@ TEST(rawboot_slow_clock_source_still_yields_pairs_with_honest_widths) {
 TEST(rawboot_bracket_above_the_ceiling_is_skipped_and_counted) {
     rawboot::Counters cnt;
     SlowClock c;
-    c.lo = 30000; c.hi = 40000;                                    // every bracket 60-80 us: above the 50 us ceiling in every try
+    c.lo = 30000; c.hi = 40000;                                    // every bracket 60-80 us: above the 5 us ceiling in every try
     for (int i = 0; i < 5; i++) cnt.note(rawboot::best_pair([&] { return c.rd_raw(); }, [&] { return c.rd_boot(); }));
     CHECK_EQ(cnt.written.load(), 0ULL);
     CHECK_EQ(cnt.skipped.load(), 5ULL);
@@ -480,6 +480,18 @@ TEST(rawboot_bracket_above_the_ceiling_is_skipped_and_counted) {
     }
     CHECK_EQ(ok, 100);
     CHECK_EQ(cnt.written.load(), 100ULL);
+}
+
+TEST(rawboot_tolerance_formulas_hand_computed) {
+    CHECK_NEAR(rawboot::interp_tolerance(600.0, 1000.0), 500.0, 1e-9);          // max(w0, w1) / 2
+    CHECK_NEAR(rawboot::interp_tolerance(1000.0, 600.0), 500.0, 1e-9);
+    // extrapolation: w_last 800, w_j 400, d = 50 ms past the last pair, D = 1 s: 800/2 + 5e7 * 1200 / (2 * 1e9) = 400 + 30
+    CHECK_NEAR(rawboot::extrap_tolerance(800.0, 400.0, 5e7, 1e9), 430.0, 1e-9);
+    // D = 200 ms is the shortest span that gives a slope: 400 + 1e8 * 1200 / (2 * 2e8) = 400 + 300
+    CHECK_NEAR(rawboot::extrap_tolerance(800.0, 400.0, 1e8, 2e8), 700.0, 1e-9);
+    // D below 200 ms: flat, w_last / 2 only
+    CHECK_NEAR(rawboot::extrap_tolerance(800.0, 400.0, 1e8, 1.99e8), 400.0, 1e-9);
+    CHECK_EQ(rawboot::kCeilingNs, 5000LL);
 }
 
 TEST(rawboot_truth_file_lines_are_versioned) {
