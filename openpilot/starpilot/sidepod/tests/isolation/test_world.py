@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from openpilot.starpilot.sidepod.tests.isolation import scan
+from openpilot.starpilot.sidepod.tests.isolation import scan, worldpool
 from openpilot.starpilot.sidepod.tests.isolation.pidns import require_pid_namespaces
 from openpilot.starpilot.sidepod.tests.isolation.tokens import FACTORY_JIG, FACTORY_MAGIC, FORBIDDEN, SERIALS, STOCK_CANARY
 from openpilot.starpilot.sidepod.tests.isolation.world import World
@@ -178,16 +178,16 @@ def collect_uploads(w: World, res: Result):
   res.athena["uploader"] = [(n, k) for n, k, _ in up.list_upload_files(False)]
 
 
-RUN_WORLD = "cd openpilot/starpilot/sidepod/tests/isolation && ./run_world.sh python -m pytest test_world.py -q   (from ./dev shell)"
+RUN_WORLD = "cd openpilot/starpilot/sidepod/tests/isolation && python -m pytest test_world.py -q   (from ./dev shell; the worlds start themselves in their own PID namespaces: worldpool.py)"
 
 
 def isolation_problem() -> str | None:
-  """None when this runner is PID 1 of its own PID namespace with its own /proc (run_world.sh, mutations.py) and its command line names no pod
-  word. proclogd reports EVERY process it can see and the C-NOPOD check reads `ps`: outside such a namespace both read the HOST (other sessions'
-  pytest runs, whose paths name this package, and this runner's own command line), so the scan and the with / without pod comparison would be
-  red for the wrong reason, or green only because the host happened to be quiet."""
+  """None when this runner is PID 1 of its own PID namespace with its own /proc (worldpool.py starts every world's worker so, as `run_world.sh` did for the whole
+  session) and its command line names no pod word. proclogd reports EVERY process it can see and the C-NOPOD check reads `ps`: outside such a namespace both read
+  the HOST (other sessions' pytest runs, whose paths name this package, and this runner's own command line), so the scan and the with / without pod comparison
+  would be red for the wrong reason, or green only because the host happened to be quiet."""
   if os.getpid() != 1:
-    return f"this pytest is pid {os.getpid()}, not PID 1 of its own PID namespace"
+    return f"this runner is pid {os.getpid()}, not PID 1 of its own PID namespace"
   try:
     if os.readlink("/proc/self") != "1":
       return "/proc is not the namespace's own (unshare without --mount-proc)"
@@ -199,15 +199,19 @@ def isolation_problem() -> str | None:
   return None
 
 
-def build(tmp_path_factory, name, **kw) -> Result:
-  require_pid_namespaces()       # a host that cannot make one (the comma 4) skips; a host that can still fails loudly when not run inside one
+PLANT = b"planted by the cross-talk check: podlinkd SidePodPreferences PODSN7F3A91C2"
+
+
+def run_world(tmp: Path, name: str, prebuilt: dict | None = None, plant: str | None = None) -> Result:
+  """One world, to its Result: runs in the worker process of worldpool.py (PID 1 of the world's own PID namespace). `plant` (the cross-talk check, SIDEPOD_WORLD_PLANT):
+  when it names this configuration, pod tokens are written into a stock path of this sandbox before the scan."""
   problem = isolation_problem()
   if problem:
-    pytest.fail(f"the world test must run in its own PID namespace: {problem}.\n  {RUN_WORLD}", pytrace=False)
-  tmp = tmp_path_factory.mktemp(name)
+    raise AssertionError(f"the world must run in its own PID namespace: {problem}.\n  {RUN_WORLD}")
+  kw = worldpool.CONFIGS[name]
   shim = None
   res = Result(items={})
-  with World(tmp, live_hook=lambda w: collect_athena(w, res), **kw) as w:
+  with World(tmp, live_hook=lambda w: collect_athena(w, res), prebuilt=prebuilt, **kw) as w:
     if kw.get("missing"):
       from openpilot.starpilot.sidepod.tests.isolation.helpers import block_import  # installs the finder in this process too
       shim = block_import
@@ -216,6 +220,8 @@ def build(tmp_path_factory, name, **kw) -> Result:
       summarize(w, res)
       collect_uploads(w, res)
       w.athena.update(res.athena)                           # the athenad answers are part of the scanned set
+      if plant == name:
+        (Path(w.log_root) / "planted_by_the_cross_talk_check.txt").write_bytes(PLANT)
       res.items = scan.scan_set(w.scan_roots(), w.blobs())
       if (Path(w.pod_root)).exists():
         res.pod_root_files = sorted(str(p.relative_to(w.pod_root)) for p in Path(w.pod_root).rglob("*") if p.is_file())
@@ -226,31 +232,38 @@ def build(tmp_path_factory, name, **kw) -> Result:
         importlib.invalidate_caches()
 
 
-@pytest.fixture(scope="session")
-def w_pods(tmp_path_factory):
-  return build(tmp_path_factory, "pods", pods=True)
+def world_result(request, name: str) -> Result:
+  """The Result of one configuration of the session's pool (worldpool.py): the worlds were started at collection time and run side by side."""
+  require_pid_namespaces()       # a host that cannot make a PID namespace (the comma 4) skips
+  pool = worldpool.session_pool(request.config)
+  return Result(**pool.get(name))
 
 
 @pytest.fixture(scope="session")
-def w_nopod(tmp_path_factory):
-  return build(tmp_path_factory, "nopod", pods=False)
+def w_pods(request):
+  return world_result(request, "pods")
 
 
 @pytest.fixture(scope="session")
-def w_branch(tmp_path_factory):
-  return build(tmp_path_factory, "branch", pods=True, branch="sidepod", origin="github.com/x/sp-sidepod", words=True)
+def w_nopod(request):
+  return world_result(request, "nopod")
 
 
 @pytest.fixture(scope="session")
-def w_nofilter(tmp_path_factory):
+def w_branch(request):
+  return world_result(request, "branch")
+
+
+@pytest.fixture(scope="session")
+def w_nofilter(request):
   """The pods world with the proclogd identity check answering "stock" for every process (the row filter removed, by a sitecustomize shim of the
   harness; no stock file is touched): the reference for what the filter takes out."""
-  return build(tmp_path_factory, "nofilter", pods=True, nofilter=True)
+  return world_result(request, "nofilter")
 
 
 @pytest.fixture(scope="session")
-def w_missing(tmp_path_factory):
-  return build(tmp_path_factory, "missing", pods=False, missing=True)
+def w_missing(request):
+  return world_result(request, "missing")
 
 
 def hits_text(hits, items=None):

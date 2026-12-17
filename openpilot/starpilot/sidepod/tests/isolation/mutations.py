@@ -8,15 +8,25 @@ failure (or, for `expect="pass"`, requires that the tests still pass), restores 
   --world    only the others (a world run each: minutes; the C++ ones rebuild one host binary)
   --only M1a,M4   run these ids
   --write-hashes  write sink_hashes.json from the current tree (without running anything)
+  --jobs N   run N cases at once (default 6, never more than 6 worlds on the machine: worldpool.py); each case runs in a private copy-on-write view of the tree (an overlay
+             mount in a user namespace of its own), so the mutations of different cases never meet and the real tree is never edited. `--jobs 1` is the serial gate: one case at a
+             time, edited in place, as before.
+  --verdicts FILE  write {id: result, test that caught it} as JSON (the comparison of a parallel and a serial run)
 
 Exit status 0 when every mutation behaves as expected. Uncaught mutations are listed with the reason; nothing is weakened to get green.
 """
 import argparse
+import concurrent.futures
+import ctypes
 import hashlib
 import json
 import os
+import re
+import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -224,19 +234,22 @@ def write_hashes():
     json.dumps({f: hashlib.sha256((OP / f).read_bytes()).hexdigest() for f in SINK_FILES}, indent=1, sort_keys=True) + "\n")
 
 
+FAILED_LINE = re.compile(r"^(?:FAILED|ERROR) (\S.*?)(?: - .*)?$", re.M)
+
+
+def first_failure(output: str) -> str:
+  """The test that failed first (`-x`), as `file.py::test` (pytest's short summary line), or "" when none is named."""
+  head, sep, summary = output.partition(" short test summary info ")       # only the summary: the captured output of a failing test may hold lines that start with ERROR too
+  m = FAILED_LINE.search(summary) if sep else None
+  return re.sub(r"^.*/", "", m.group(1)) if m else ""
+
+
 def run_tests(args, timeout):
-  """Tests that run the world go through the PID-namespace rules of run_world.sh (see UPLOADS.md): started inside the tests folder with relative
-  names, otherwise the runner's own command line, which names the pod package, is in the world's procLog and the scan fails for the wrong reason."""
-  here = Path(__file__).parent
-  if any(a.split("::")[0] == WD for a in args):
-    rel = [os.path.relpath(Path(BASEDIR) / a.split("::")[0], here) + ("::" + a.split("::", 1)[1] if "::" in a else "") for a in args]
-    cmd = ["unshare", "--user", "--map-root-user", "--pid", "--fork", "--mount-proc", sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", *rel]
-    cwd = str(here)
-  else:
-    cmd = [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", *args]
-    cwd = BASEDIR
-  r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env={**os.environ, "SIDEPOD_WORLD_DIRTY_OK": "1"})   # a mutation is an uncommitted edit by design
-  return r.returncode, (r.stdout + r.stderr)[-1500:]
+  """-> (exit code, the whole output). The tests run in this process's tree. A test that needs a world starts its worlds itself, each in a PID namespace of its own
+  (worldpool.py), so the runner's own command line, which names the pod package, is not in any world's procLog."""
+  cmd = [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", *args]
+  r = subprocess.run(cmd, cwd=BASEDIR, capture_output=True, text=True, timeout=timeout, env={**os.environ, "SIDEPOD_WORLD_DIRTY_OK": "1"})   # a mutation is an uncommitted edit by design
+  return r.returncode, r.stdout + r.stderr
 
 
 def apply(m: M):
@@ -254,6 +267,142 @@ def apply(m: M):
   return saved
 
 
+def run_case(m: M, timeout: int) -> dict:
+  """One mutation, in this process's tree: apply, run the mapped tests, restore. -> the verdict as a dict."""
+  t0 = time.monotonic()
+  saved = {}
+  try:
+    saved = apply(m)
+    code, out = run_tests(m.tests, timeout)
+  except Exception as e:  # noqa: BLE001
+    code, out = -1, f"gate error: {type(e).__name__}: {e}"
+  finally:
+    for rel, data in saved.items():
+      (OP / rel).write_bytes(data)
+  caught = code == 1 if m.expect == "fail" else code == 0
+  broken = m.expect == "fail" and code not in (0, 1)
+  result = GATE_ERROR if out.startswith("gate error") else "CAUGHT" if caught else ("BROKEN-BY-MUTATION (not a proof)" if broken else "SURVIVED" if m.expect == "fail" else "FAILED")
+  if result == GATE_ERROR:
+    caught = False
+  return {"id": m.id, "result": result, "caught": caught, "code": code, "seconds": time.monotonic() - t0, "by": first_failure(out), "tail": out[-1500:]}
+
+
+OVERLAY_ROOT = Path.home() / ".cache" / "sidepod_gate"
+
+
+GATE_ERROR = "GATE ERROR"
+
+
+def gate_error(case_id: str, seconds: float, why: str) -> dict:
+  """A case that produced no verdict (timeout, crash of the case process, exception in the runner): NOT caught, so the gate is red, and the other cases are still reported."""
+  return {"id": case_id, "result": GATE_ERROR, "caught": False, "code": -1, "seconds": seconds, "by": "", "tail": f"gate error: {why}"}
+
+
+def case_argv(tree, case: Path, inner: list[str]) -> list[str]:
+  """`inner` in an overlay view of `tree` (copy-on-write: its edits and builds land in `case`/upper and vanish with it), mounted at the same path in a mount namespace
+  of its own, and as PID 1 of a PID namespace of its own: when this process is killed (--kill-child) the whole tree of the case goes with it, pytest and its worlds included."""
+  script = f'mount -t overlay overlay -o lowerdir={tree},upperdir={case}/upper,workdir={case}/work {tree} && cd {tree} && exec "$@"'
+  return ["unshare", "--user", "--map-root-user", "--mount", "--pid", "--fork", "--kill-child", "--mount-proc", "bash", "-c", script, "_", *inner]
+
+
+def _die_with_parent():
+  ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL)       # PR_SET_PDEATHSIG: a case must not outlive the gate that started it
+
+
+def _stragglers(marker: str) -> list[int]:
+  """pids (any namespace below ours) whose command line carries `marker`"""
+  mine, found = os.getpid(), []
+  for d in os.listdir("/proc"):
+    if d.isdigit() and int(d) != mine:
+      try:
+        if marker in open(f"/proc/{d}/cmdline", "rb").read().decode(errors="replace"):
+          found.append(int(d))
+      except OSError:
+        pass
+  return found
+
+
+def run_isolated(argv: list[str], case: Path, timeout: float) -> tuple[int | None, str]:
+  """Run `argv` (built by case_argv) in a session of its own. -> (exit code, output); (None, why) on a timeout, after the case's whole process tree is dead."""
+  p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True, preexec_fn=_die_with_parent)
+  try:
+    out, _ = p.communicate(timeout=timeout)
+    return p.returncode, out
+  except subprocess.TimeoutExpired:
+    try:
+      os.killpg(p.pid, signal.SIGKILL)                              # unshare and everything it started that we can see ...
+    except OSError:
+      pass
+    p.kill()                                                         # ... and --kill-child takes the namespace's PID 1, so the kernel ends every process inside, setsid ones too
+    p.communicate()
+    deadline = time.monotonic() + 60
+    while _stragglers(str(case)) and time.monotonic() < deadline:
+      time.sleep(0.2)
+    return None, f"the case process timed out after {timeout:.0f} s and its process tree was killed"
+
+
+def rmtree_force(path: Path):
+  """shutil.rmtree that also removes an overlay's `work/work` folder (the kernel makes it mode 000): every folder is made accessible before it is listed."""
+  path = Path(path)
+  if not path.exists():
+    return
+  stack = [path]
+  while stack:
+    d = stack.pop()
+    try:
+      os.chmod(d, 0o700)
+      stack.extend(c for c in d.iterdir() if c.is_dir() and not c.is_symlink())
+    except OSError:
+      pass
+  shutil.rmtree(path)
+
+
+def run_case_in_private_tree(m: M, timeout: int, run_dir: Path) -> dict:
+  """The same case in a child process whose view of the tree is an overlay of the real one (case_argv). -> the verdict (a gate error when the child produced none)."""
+  case = run_dir / m.id
+  for d in ("upper", "work"):
+    (case / d).mkdir(parents=True)
+  result = case / "verdict.json"
+  inner = [sys.executable, "-m", "openpilot.starpilot.sidepod.tests.isolation.mutations", "--run-case", m.id, "--verdict-file", str(result), "--timeout", str(timeout)]
+  t0 = time.monotonic()
+  try:
+    code, out = run_isolated(case_argv(str(Path(BASEDIR)), case, inner), case, timeout + 900)
+    if result.exists():
+      return json.loads(result.read_text())
+    if code is None:
+      return gate_error(m.id, time.monotonic() - t0, out)
+    return gate_error(m.id, time.monotonic() - t0, f"no verdict from the case process (exit {code})\n{out[-1200:]}")
+  finally:
+    rmtree_force(case)
+
+
+def run_one(m: M, timeout: int, run_dir: Path) -> dict:
+  """One case of the parallel gate; an exception of any kind is the case's gate error (counts as NOT caught: the gate is red), never the end of the reporting of the others."""
+  t0 = time.monotonic()
+  try:
+    return run_case_in_private_tree(m, timeout, run_dir)
+  except Exception as e:  # noqa: BLE001
+    return gate_error(m.id, time.monotonic() - t0, f"{type(e).__name__}: {e}")
+
+
+def clear_stale_runs():
+  """Scratch folders of gates that died (killed, power loss): each run folder holds the pid of its gate; one whose gate is gone is removed."""
+  for d in OVERLAY_ROOT.glob("gate-*"):
+    try:
+      pid = int((d / "pid").read_text())
+      os.kill(pid, 0)
+      continue                                                       # its gate is alive (another gate of this user): leave it
+    except (OSError, ValueError):
+      rmtree_force(d)
+
+
+def mem_available_gb() -> float:
+  for line in open("/proc/meminfo"):
+    if line.startswith("MemAvailable:"):
+      return int(line.split()[1]) / 1048576
+  return 1e9
+
+
 def main():
   ap = argparse.ArgumentParser()
   ap.add_argument("--fast", action="store_true")
@@ -261,31 +410,54 @@ def main():
   ap.add_argument("--only", default="")
   ap.add_argument("--write-hashes", action="store_true")
   ap.add_argument("--timeout", type=int, default=1500)
+  ap.add_argument("--jobs", type=int, default=6)
+  ap.add_argument("--verdicts", default="")
+  ap.add_argument("--run-case", default="", help="internal: run this one case in this process's tree and write --verdict-file")
+  ap.add_argument("--verdict-file", default="")
   args = ap.parse_args()
   if args.write_hashes:
     write_hashes()
     return 0
+  if args.run_case:
+    m = next(x for x in MUTATIONS if x.id == args.run_case)
+    Path(args.verdict_file).write_text(json.dumps(run_case(m, args.timeout)))
+    return 0
   chosen = [m for m in MUTATIONS if (not args.only or m.id in args.only.split(",")) and (not args.fast or not m.world) and (not args.world or m.world)]
-  bad = []
-  for m in chosen:
-    t0 = time.monotonic()
-    saved = {}
+  verdicts: dict[str, dict] = {}
+
+  def report(m: M, v: dict):
+    m.result = v["result"]
+    verdicts[m.id] = v
+    print(f"{m.id:5} {m.result:10} {v['seconds']:6.1f}s  {m.what}  [{m.design}]" + (f"  caught by {v['by']}" if v["by"] else ""), flush=True)
+    if not v["caught"]:
+      print(v["tail"], flush=True)
+
+  t_all = time.monotonic()
+  if args.jobs <= 1:
+    for m in chosen:
+      report(m, run_case(m, args.timeout))
+  else:
+    OVERLAY_ROOT.mkdir(parents=True, exist_ok=True)
+    clear_stale_runs()
+    run_dir = Path(tempfile.mkdtemp(prefix="gate-", dir=OVERLAY_ROOT))
+    (run_dir / "pid").write_text(str(os.getpid()))
+    order = sorted(chosen, key=lambda m: not m.world)              # the cases that boot worlds are the long ones: first
+
+    def task(m: M) -> tuple[M, dict]:
+      while mem_available_gb() < 10:                              # the machine keeps 10 GB free
+        time.sleep(2)
+      return m, run_one(m, args.timeout, run_dir)
+
     try:
-      saved = apply(m)
-      code, tail = run_tests(m.tests, args.timeout)
-    except Exception as e:  # noqa: BLE001
-      code, tail = -1, f"gate error: {type(e).__name__}: {e}"
+      with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        for fut in concurrent.futures.as_completed([pool.submit(task, m) for m in order]):
+          report(*fut.result())
     finally:
-      for rel, data in saved.items():
-        (OP / rel).write_bytes(data)
-    caught = code == 1 if m.expect == "fail" else code == 0
-    broken = m.expect == "fail" and code not in (0, 1)
-    m.result = "CAUGHT" if caught else ("BROKEN-BY-MUTATION (not a proof)" if broken else "SURVIVED" if m.expect == "fail" else "FAILED")
-    print(f"{m.id:5} {m.result:10} {time.monotonic() - t0:6.1f}s  {m.what}  [{m.design}]", flush=True)
-    if not caught:
-      bad.append(m)
-      print(tail, flush=True)
-  print(f"\n{len(chosen) - len(bad)} of {len(chosen)} behave as expected; not caught: {[m.id for m in bad]}")
+      rmtree_force(run_dir)
+  bad = [m for m in chosen if not verdicts[m.id]["caught"]]
+  print(f"\n{len(chosen) - len(bad)} of {len(chosen)} behave as expected; not caught: {[m.id for m in bad]}   (wall time {time.monotonic() - t_all:.0f} s, jobs {max(1, args.jobs)})")
+  if args.verdicts:
+    Path(args.verdicts).write_text(json.dumps({m.id: {"result": verdicts[m.id]["result"], "by": verdicts[m.id]["by"]} for m in chosen}, indent=1, sort_keys=True) + "\n")
   if not args.only and not args.fast and not args.world and not bad:
     write_hashes()
   return 1 if bad else 0
