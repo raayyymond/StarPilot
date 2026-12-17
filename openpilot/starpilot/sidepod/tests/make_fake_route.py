@@ -181,9 +181,12 @@ def encode_group(frames, codec, w, h):
 
 def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=10.0, seed=7, video=True, codec="h265",
                     defects=True, led_frames=None, width=320, height=208, hz=20, prelock_s=0.0, layout="podlog", pod_root=None,
-                    drop_ids=None, ml_replaced=None):
-  """`drop_ids={(pod, cam, "det"|"lane"): {frame ids}}` adds missing model outputs; `ml_replaced={(pod, cam, "det"|"lane"): total}` is the
-  pod's mlReplaced counter, 0 for the first third of the route, then total."""
+                    boot_ppm=0.0, sync_bins=False, online_noise=1.0, online_step=None, drop_ids=None, ml_replaced=None):
+  """Timing-fix options (all off by default): `boot_ppm` writes the frame / IMU receive stamps on a BOOTTIME clock that runs this many ppm
+  off the link clock the estimator works in (the real comma: the system corrects BOOTTIME's rate); `sync_bins` records the estimator's own
+  up-sample bins (link clock) in podLinkState; `online_noise` scales the online estimate's random error; `online_step=(pod, t_s, ns)`
+  is a real sync error: the online offset jumps by ns at t_s; `drop_ids={(pod, cam, "det"|"lane"): {frame ids}}` adds missing model
+  outputs; `ml_replaced={(pod, cam, "det"|"lane"): total}` is the pod's mlReplaced counter, 0 for the first third of the route, then total."""
   if video:
     try:
       import av  # noqa: F401
@@ -192,6 +195,7 @@ def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=
       skip_missing_tool("PyAV (av) encodes the fake route's video: the inspector and its tests are a PC tool, the comma has no av")
   rng = np.random.default_rng(seed)
   os.makedirs(root, exist_ok=True)
+  boot = lambda t: T0 + int(round((t - T0) * (1 + boot_ppm * 1e-6)))   # noqa: E731
   D, per = n_segments * segment_s, int(round(1e9 / hz))
   N = int(D * hz)
   seg_ns = int(segment_s * 1e9)
@@ -238,8 +242,9 @@ def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=
       elif hold:
         models[(pod, j)] = {**last, "state": "holdover", "bound": last["bound"] + int(20_000 * (ts - S["holdover"][0] + 0.5)), "conv": True}
       else:
-        b_ppb = CLOCK[pod]["B"] + 2 * CLOCK[pod]["C"] * xs + ONLINE_DRIFT_SIGMA_PPB * noise[j, pod, 1]
-        last = {"state": "locked", "a": int(round(theta(pod, te) + ONLINE_BIAS_NS[pod] + ONLINE_SIGMA_NS * noise[j, pod, 0])), "b": b_ppb,
+        b_ppb = CLOCK[pod]["B"] + 2 * CLOCK[pod]["C"] * xs + online_noise * ONLINE_DRIFT_SIGMA_PPB * noise[j, pod, 1]
+        last = {"state": "locked", "a": int(round(theta(pod, te) + ONLINE_BIAS_NS[pod] + online_noise * ONLINE_SIGMA_NS * noise[j, pod, 0]
+                                                                      + (online_step[2] if online_step and online_step[0] == pod and xs >= online_step[1] else 0))), "b": b_ppb,
                 "tref": te, "bound": 90_000 + int(5_000 * abs(noise[j, pod, 1])), "sigma": 25_000.0, "conv": True}
         models[(pod, j)] = last
 
@@ -347,7 +352,7 @@ def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=
         f.timesConverted = tconv
         if tconv:
           f.sofNs, f.ispNs, f.txNs, f.midExposureNs = stamp(sof), stamp(isp), stamp(ftx), stamp(mid)
-        f.rxNs, f.pubNs = frx, fpub
+        f.rxNs, f.pubNs = boot(frx), fpub
         f.exposureUs, f.gain, f.width, f.height = exp_ns // 1000, 4.0, width, height
         f.syncState, f.syncBoundNs = sync_state, bound
         add(fpub, m)
@@ -528,7 +533,7 @@ def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=
       if tconv:
         f.intNs, f.txNs = conv(pod, pod_time(pod, tx - 100_000), rx), conv(pod, pod_time(pod, tx), rx)
         f.sampleNs = [conv(pod, pod_time(pod, t), rx) for t in times]
-      f.rxNs, f.pubNs, f.syncState, f.syncBoundNs = rx, pub, model_at(pod, rx)["state"], model_at(pod, rx)["bound"]
+      f.rxNs, f.pubNs, f.syncState, f.syncBoundNs = boot(rx), pub, model_at(pod, rx)["state"], model_at(pod, rx)["bound"]
       f.sampleTicks = ticks
       f.gyro = [float(0.01 * r[j, i % 3]) for i in range(12)]
       f.accel = [float(9.81 if i % 3 == 2 else 0.0) for i in range(12)]
@@ -606,6 +611,11 @@ def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=
       s = q.sync
       s.state, s.offsetNs, s.driftPpb, s.tRefNs, s.boundNs, s.sigmaNs = mod["state"], mod["a"], float(mod["b"]), mod["tref"], mod["bound"], float(mod["sigma"])
       s.exchanges = 1000
+      if sync_bins and conn and mod["conv"]:   # one raw up-sample bin per link state, link clock: u = t_tx(pod) - t_rx(comma)
+        tu = te - 300_000_000
+        b = s.init("bins", 1)[0]
+        b.tBinNs, b.hasUp, b.upCount, b.accepted = tu - 100_000_000, True, 10, True
+        b.upMaxNs, b.upRxNs = int(theta(pod, tu)) - UP_MIN_NS - (j * 7919 % 5) * 1000, tu
       cams = q.init("cameras", 2)
       for ci, cm in enumerate(cams):
         cm.cam, cm.position, cm.running, cm.width, cm.height, cm.fps = ci, "forward" if ci == 0 else "rear", True, width, height, hz

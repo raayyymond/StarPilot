@@ -276,11 +276,17 @@ def cmd_sync(spec, root=None, window_s=10.0, limit=DEFAULT_LIMIT):
     sigma = np.array([r[6] for r in good_rows], float)
     drift = np.array([r[3] for r in good_rows], float)
     # bins of raw up-samples -> refit
-    ks = sorted(p.bins)
+    # ONE clock: the live estimate runs on the comma's raw monotonic link clock, and so do the estimator's own recorded up-sample bins
+    # (podLinkState.sync.bins), so the refit uses those when the recording has them. The receive stamps of the messages are CLOCK_BOOTTIME,
+    # whose rate the system corrects (about 19 ppm against the link clock on the real comma): a refit on them disagrees with the live
+    # estimate by that rate, which is no sync error. They are the fallback for a recording without bins.
+    raw = bool(p.rbins)
+    bins = p.rbins if raw else p.bins
+    ks = sorted(bins)
     xs = np.array([(k * BIN_NS + BIN_NS // 2 - a.t0) / 1e9 for k in ks])
-    ys = np.array([p.bins[k][0] for k in ks], float)
-    ses = np.array([p.bins[k][2] for k in ks])
-    good = np.array([p.bins[k][1] >= 2 for k in ks], bool) if ks else np.zeros(0, bool)
+    ys = np.array([bins[k][0] for k in ks], float)
+    ses = np.array([bins[k][2] for k in ks])
+    good = np.array([bins[k][1] >= 2 for k in ks], bool) if ks else np.zeros(0, bool)
     sessions = []
     for si, sid in enumerate(p.sessions):
       m = (ses == si) & good
@@ -294,10 +300,12 @@ def cmd_sync(spec, root=None, window_s=10.0, limit=DEFAULT_LIMIT):
                          "residual_rms_ns": round(rms, 1), "online_drift_ppb_mean": round(float(np.mean([r[3] for r in srows])), 1),
                          "online_offset_ns_at_route_t0": int(online0)})
     series, diffs = [], []
-    first_online = rows[0][2] + rows[0][3] * 1e-9 * (rows[0][0] - rows[0][4])
+    # a row's own time: in the link clock (its estimate's reference time) when the refit is in that clock, else the log time
+    when = (lambda r: r[4] or r[0]) if raw else (lambda r: r[0])
+    first_online = rows[0][2] + rows[0][3] * 1e-9 * (when(rows[0]) - rows[0][4])
     for r in rows:
-      xt = (r[0] - a.t0) / 1e9
-      online = r[2] + r[3] * 1e-9 * (r[0] - r[4])
+      xt = (when(r) - a.t0) / 1e9
+      online = r[2] + r[3] * 1e-9 * (when(r) - r[4])
       lo, hi = np.searchsorted(xs, xt - window_s), np.searchsorted(xs, xt + window_s)
       m = (ses[lo:hi] == r[7]) & good[lo:hi]
       f = _fit(xs[lo:hi][m], ys[lo:hi][m]) if m.sum() >= 6 else None
@@ -308,7 +316,9 @@ def cmd_sync(spec, root=None, window_s=10.0, limit=DEFAULT_LIMIT):
       series.append({"t": round(xt, 3), "state": r[1], "offset_us": round((online - first_online) / 1e3, 2),
                      "bound_us": round(r[5] / 1e3, 1) if r[5] != SYNC_SENTINEL else None, "sigma_us": round(r[6] / 1e3, 1),
                      "refit_minus_online_us": None if diff is None else round(diff / 1e3, 2)})
-    refit = {"window_s": window_s, "sessions": sessions, "bins": len(ks)}
+    refit = {"window_s": window_s, "sessions": sessions, "bins": len(ks),
+             "clock": "link clock (the estimator's recorded bins: the clock of the live estimate)" if raw else
+             "receive stamps (CLOCK_BOOTTIME: its rate differs from the live estimate's clock by the system's correction; no bins recorded)"}
     if diffs:
       d = np.array([x[1] for x in diffs])
       c = d - np.median(d)

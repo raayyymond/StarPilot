@@ -98,6 +98,7 @@ class Pod:
     self.loss_prev = {}
     self.loss_total = defaultdict(int)
     self.bins = {}            # bin -> [max up-sample (ns, detrended to the bin centre), n, session index]; from the receive stamps (BOOTTIME)
+    self.rbins = {}           # the same from the estimator's own recorded bins (link clock = the clock of the live estimate); preferred when present
     self.replaced = defaultdict(int)   # (cam, model 0 detector / 1 lane) -> frames the pod replaced by design (health.mlReplaced, summed over sessions)
     self.repl_prev = {}       # counter index -> last value of this session
     self.repl_baseline = False   # the first health of the data is a baseline (the counter's earlier part is not this route's)
@@ -172,6 +173,20 @@ class Analysis:
     else:
       cur[0] = max(cur[0], u)
       cur[1] += 1
+
+  def _rbins(self, p, sync):
+    b = sync.get("driftPpb", 0.0) * 1e-9
+    for e in sync.get("bins", []):
+      if not e.get("hasUp") or not e.get("upRxNs"):
+        continue
+      tu, k = e["upRxNs"], e["upRxNs"] // BIN_NS
+      u = e["upMaxNs"] - b * (tu - (k * BIN_NS + BIN_NS // 2))
+      cur = p.rbins.get(k)
+      if cur is None:
+        p.rbins[k] = [u, max(1, e.get("upCount", 1)), len(p.sessions) - 1]
+      else:
+        cur[0] = max(cur[0], u)
+        cur[1] += max(1, e.get("upCount", 1))
 
   def _unconverted(self, s, r):
     s.unconverted += 1
@@ -346,6 +361,8 @@ class Analysis:
           p.rows_unconverted += 1
         if sstate == "locked" and p.first_lock is None:
           p.first_lock = t
+      if conn:   # the estimator's own up-sample bins: the same clock as the live estimate (rows above are in the log's time, bins in the link clock)
+        self._rbins(p, sync)
       health = q.get("health") or {}
       if conn and health.get("valid") and health.get("mlReplaced"):
         for i, v in enumerate(health["mlReplaced"]):

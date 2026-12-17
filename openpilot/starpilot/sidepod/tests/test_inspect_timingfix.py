@@ -5,6 +5,7 @@
 2. The clock check compared the live estimate (comma raw monotonic link clock) with a refit on receive stamps taken on CLOCK_BOOTTIME,
    whose rate the system corrects: a rate difference of about 19 ppm showed as a disagreement of hundreds of microseconds.
 """
+import numpy as np
 import pytest
 
 from openpilot.starpilot.sidepod.podinspect import analyze as A
@@ -79,3 +80,39 @@ def test_counter_delta_handles_reset_and_baseline():
   assert d(None, 5, False) == 5          # first reading of a new session: the counter started at zero
   assert d(5, 9, False) == 4
   assert d(9, 2, False) == 2             # a counter that goes down: reset, the new value is the increase since
+
+
+# ---- item 2: one clock ----------------------------------------------------------------------------------------------
+
+def _clock_route(tmp_path_factory, name, boot_ppm, step=None, bins=True):
+  return make_fake_route(tmp_path_factory.mktemp(name) / "root", route="0000002a--" + name, n_segments=1, segment_s=40.0, defects=False, video=False,
+                         boot_ppm=boot_ppm, sync_bins=bins, online_noise=0.1, online_step=step)
+
+
+def _diff(doc, pod=0):
+  p = next(p for p in doc["pods"] if p["pod"] == pod)
+  return p["refit"]["diff_vs_online"], p
+
+
+def test_boottime_rate_is_not_a_sync_error(tmp_path_factory, pod_root_env):   # noqa: F811
+  fk = _clock_route(tmp_path_factory, "boot20", 20.0)
+  d, p = _diff(C.cmd_sync(fk.route, fk.root))
+  assert "link clock" in p["refit"]["clock"]
+  assert d["centred_max_abs_us"] < 20, d
+
+
+def test_the_old_comparison_of_two_clocks_is_visible_without_bins(tmp_path_factory, pod_root_env):   # noqa: F811
+  fk = _clock_route(tmp_path_factory, "boot20old", 20.0, bins=False)
+  d, p = _diff(C.cmd_sync(fk.route, fk.root))
+  assert "BOOTTIME" in p["refit"]["clock"] and d["centred_max_abs_us"] > 100     # what the report showed on the real data
+
+
+def test_a_real_sync_error_is_still_reported(tmp_path_factory, pod_root_env):   # noqa: F811
+  fk = _clock_route(tmp_path_factory, "step", 20.0, step=(0, 20.0, 300_000))
+  doc = C.cmd_sync(fk.route, fk.root)
+  d, p = _diff(doc)
+  assert d["centred_max_abs_us"] > 100, d
+  ser = [x for x in p["series"] if x.get("refit_minus_online_us") is not None]
+  before = np.median([x["refit_minus_online_us"] for x in ser if x["t"] < 8])
+  after = np.median([x["refit_minus_online_us"] for x in ser if x["t"] > 32])
+  assert before - after == pytest.approx(300.0, abs=40)    # the refit sees the pod clock where it was; the online estimate stepped by 300 us
