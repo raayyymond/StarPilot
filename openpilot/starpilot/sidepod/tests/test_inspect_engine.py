@@ -249,7 +249,7 @@ def test_tracks_export_and_bounded_output(fake, tmp_path):
   assert code == 0 and text.splitlines()[0].startswith("t,left_zone")
 
 
-def test_routes_listing(fake, clean):
+def test_routes_listing(fake, clean, led, h264):
   doc = C.cmd_routes(fake.root, limit=0)       # the module's pod log root holds the routes of all its fixtures
   assert {r["route"] for r in doc["routes"]} == {fake.route, clean.route, "0000002a--led", "0000002a--h264"}
   entry = next(r for r in doc["routes"] if r["route"] == fake.route)
