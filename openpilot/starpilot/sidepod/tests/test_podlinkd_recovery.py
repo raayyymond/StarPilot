@@ -85,10 +85,13 @@ def test_a_receive_time_older_than_the_map_is_still_published_as_a_real_boottime
   for _, e in b.collector.events("podLinkState", n0):
     for p in e.podLinkState.pods:
       if p.serial == "PA":
-        seen.append((p.lastRxNs, p.sync.mapUnconverted, p.sync.rxStampMissing))
-        assert p.lastRxNs != UINT64_MAX and p.lastRxNs > 0
+        seen.append((p.lastRxNs, e.logMonoTime, p.sync.mapUnconverted, p.sync.rxStampMissing))
+        assert p.lastRxNs != UINT64_MAX and 0 < p.lastRxNs <= e.logMonoTime
   assert seen
-  assert all(u == 0 and m == 0 for _, u, m in seen), seen
+  assert all(u == 0 and m == 0 for _, _, u, m in seen), seen
+  # frozen during the stall: the pod sends nothing, so lastRxNs stands still while the log time runs on, past the map's 4 s
+  old = [rx for rx, t, _, _ in seen if t - rx > 4_500_000_000]
+  assert len(old) >= 2 and len(set(old)) == 1, old
   assert b.pod_state("PA").lastRxNs != UINT64_MAX
 
 

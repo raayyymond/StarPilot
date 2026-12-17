@@ -181,7 +181,7 @@ def encode_group(frames, codec, w, h):
 
 def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=10.0, seed=7, video=True, codec="h265",
                     defects=True, led_frames=None, width=320, height=208, hz=20, prelock_s=0.0, layout="podlog", pod_root=None,
-                    boot_ppm=0.0, sync_bins=False, online_noise=1.0, online_step=None, online_drift_error_ppb=0.0, drop_ids=None, ml_replaced=None, disc_same_session=False, pod_temp=None):
+                    boot_ppm=0.0, sync_bins=False, online_noise=1.0, online_step=None, online_drift_error_ppb=0.0, drop_ids=None, ml_replaced=None, disc_same_session=False, pod_temp=None, link_map_counters=None):
   """Timing-fix options (all off by default): `boot_ppm` writes the frame / IMU receive stamps on a BOOTTIME clock that runs this many ppm
   off the link clock the estimator works in (the real comma: the system corrects BOOTTIME's rate); `sync_bins` records the estimator's own
   up-sample bins (link clock) in podLinkState; `online_noise` scales the online estimate's random error; `online_step=(pod, t_s, ns)`
@@ -618,6 +618,8 @@ def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=
       s = q.sync
       s.state, s.offsetNs, s.driftPpb, s.tRefNs, s.boundNs, s.sigmaNs = mod["state"], mod["a"], float(mod["b"]), mod["tref"], mod["bound"], float(mod["sigma"])
       s.exchanges = 1000
+      for nm_, v in (link_map_counters or {}).items():   # sync.mapReadingsDropped etc. (cumulative, constant here)
+        setattr(s, nm_, v)
       if sync_bins and conn and mod["conv"]:   # one raw up-sample bin per link state, link clock: u = t_tx(pod) - t_rx(comma)
         tu = te - 300_000_000
         b = s.init("bins", 1)[0]

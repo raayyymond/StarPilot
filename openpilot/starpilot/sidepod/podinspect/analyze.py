@@ -34,7 +34,7 @@ HEALTH_STALE_NS = 12_000_000_000   # a health reading older than this (row log t
                                 # the pod sends one per second, one per 5 s in low power
 NO_RX = (0, (1 << 64) - 1)       # rxNs without a value (the link program's arrival clock call failed; earlier builds: the map refused the stamp)
 
-MAP_COUNTERS = ("mapReadingsDropped", "mapConvertRefused", "rxStampMissing", "mapUnconverted")   # sync counters of the receive-time fix
+MAP_COUNTERS = ("mapReadingsDropped", "mapConvertRefused", "rxStampMissing", "mapArrivalConversions", "mapUnconverted")   # sync counters of the receive-time fix
 
 
 def rx_valid(rx):
