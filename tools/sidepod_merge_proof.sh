@@ -13,7 +13,7 @@ REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
 if [ -z "${MPROOF_CLEAN:-}" ]; then            # no debug variable of the caller (PODTRACK_SLOW, PODTRACK_LIB, LD_PRELOAD, PYTHONPATH ...) gets into the proof
   exec env -i HOME="$HOME" USER="${USER:-$(id -un)}" LOGNAME="${LOGNAME:-$(id -un)}" LANG=C.UTF-8 TERM=dumb \
     PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PROOF_EXTRA_PATH:+:$PROOF_EXTRA_PATH}" \
-    PROOF_DIR="${PROOF_DIR:-}" PROOF_STEPS="${PROOF_STEPS:-}" MPROOF_CLEAN=1 bash "$SELF" "$@"
+    PROOF_DIR="${PROOF_DIR:-}" PROOF_STEPS="${PROOF_STEPS:-}" PROOF_WORKERS="${PROOF_WORKERS:-}" MPROOF_CLEAN=1 bash "$SELF" "$@"
 fi
 cd "$REPO" || exit 2
 if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
@@ -31,6 +31,9 @@ LINKS="$(ls $T/test_podlinkd_*.py | grep -v test_podlinkd_review_fixes | grep -v
 FULLARGS="$T --ignore=$T/isolation --ignore-glob=*test_podlinkd_* $U/test_pod_gateway.py $U/test_pod_gateway_faults.py $U/test_sidepod_settings.py $U/test_onroad_pod_calibration.py openpilot/starpilot/system/starport/tests/test_birds_eye_hud_pods.py"
 FORK_BASE="$(git rev-parse origin/dev 2>/dev/null || git rev-parse HEAD~0)"
 T0=$(date +%s)
+# worker counts: ONE place. Default min(6, cores this process may use per nproc), so a CPU pinning is followed and a lifted limit goes back to 6.
+NC=$(nproc); W=${PROOF_WORKERS:-$(( NC < 6 ? NC : 6 ))}; [ "$W" -ge 1 ] || W=1
+W3=$(( W < 3 ? W : 3 ))
 : > "$OUT"
 say() { echo "$*" >> "$OUT"; }
 loadnow() { cut -d' ' -f1 /proc/loadavg; }
@@ -39,14 +42,14 @@ loadnow() { cut -d' ' -f1 /proc/loadavg; }
 stepcmd() {
   case "$1" in
     build)    echo "$NS env OPENPILOT_PREFIX=$PFX ./dev python -c 'print(\"built\")'" ;;
-    full)     echo "$NS env OPENPILOT_PREFIX=$PFX PODTRACK_SLOW=1 ./dev pytest -p no:cacheprovider -q -n 6 -rs $FULLARGS" ;;
-    link)     echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n 3 -rs $LINKS" ;;
+    full)     echo "$NS env OPENPILOT_PREFIX=$PFX PODTRACK_SLOW=1 ./dev pytest -p no:cacheprovider -q -n $W -rs $FULLARGS" ;;
+    link)     echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n $W3 -rs $LINKS" ;;
     rf)       echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n 0 -rs $T/test_podlinkd_review_fixes.py" ;;
-    release)  echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n 3 -rs $T/isolation/test_release_content.py tools/release/tests" ;;
+    release)  echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n $W3 -rs $T/isolation/test_release_content.py tools/release/tests" ;;
     drybuild) echo "$NS env OPENPILOT_PREFIX=$PFX FORK_BASE=$FORK_BASE REPO=$REPO bash $REPO/tools/sidepod_proof_drybuild.sh" ;;
     isolation) echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n 0 -rs $T/isolation --ignore=$T/isolation/test_world.py" ;;
     world1|world2) echo "$NS env OPENPILOT_PREFIX=$PFX ./dev shell -c 'cd $T/isolation && python -m pytest test_world.py -q -p no:cacheprovider -rs'" ;;
-    gate)     echo "$NS env OPENPILOT_PREFIX=$PFX ./dev python -m openpilot.starpilot.sidepod.tests.isolation.mutations" ;;
+    gate)     echo "$NS env OPENPILOT_PREFIX=$PFX ./dev python -m openpilot.starpilot.sidepod.tests.isolation.mutations --jobs $W" ;;
   esac
 }
 want() { [ -z "$PROOF_STEPS" ] && return 0; case ",$PROOF_STEPS," in *",$1,"*) return 0;; esac; return 1; }
@@ -75,9 +78,9 @@ if [ "$(cat "$WORK/build.rc" 2>/dev/null || echo 0)" = 0 ]; then
   # phase 1, alone: the timing-sensitive files
   runstep rf 1800
   runstep link 1800
-  # phase 2, side by side (the CPU-heavy full package with the steps that only compile / read files; measured to give identical counts)
-  runstep full 3300 & runstep release 1800 & runstep drybuild 1800 &
-  wait
+  # phase 2, one after the other 
+  # one CPU job at a time (owner rule 2026-12-16: 2 cores); steps run one after the other
+  runstep full 3300; runstep release 1800; runstep drybuild 1800
   # phase 3, alone: isolation tests are timing-sensitive too (two named flaky tests under load)
   runstep isolation 1800
   runstep world1 3000
@@ -95,7 +98,7 @@ echo 0 > "$WORK/tree.wall"
 ORDER="build rf link full release drybuild isolation world1 world2 gate tree"
 FAILED=""; RAN=""
 say "merge proof of $(git rev-parse HEAD)  ($(git log -1 --format=%s | cut -c1-90))"
-say "started $(date '+%F %T'), load at start $LOAD_START (1 min average), quiet before timing steps: $QUIET, nproc $(nproc), free $(free -g | awk 'NR==2{print $7}') GB"
+say "started $(date '+%F %T'), load at start $LOAD_START (1 min average), quiet before timing steps: $QUIET, nproc $(nproc), workers $W (link/release $W3), free $(free -g | awk 'NR==2{print $7}') GB"
 say "environment: env -i + HOME USER LOGNAME LANG TERM PATH only; every step in tools/sidepod_test_ns.sh (no lock); PODTRACK_SLOW=1 only for step full"
 say ""
 for n in $ORDER; do
