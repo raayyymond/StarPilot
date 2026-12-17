@@ -51,7 +51,8 @@ def test_budget_too_small_for_the_encoder_minimum_gives_no_video(make_bench):
   b.start()
   for p in (pa, pb):
     b.wait_for(lambda p=p: (last_ok(p) or {}).get("mode") == 1, 15, "ACTIVE")
-  assert last_ok(pa)["kbps0"] == last_ok(pb)["kbps0"] == 250
+  # PA was ACTIVE alone first (share 1500); its re-division to 250 follows PB's connection by a service tick plus a round trip, so wait for it
+  b.wait_for(lambda: all((last_ok(p) or {}).get("kbps0") == 250 for p in (pa, pb)), 15, "both 250")
   b.set_prefs(prefs_doc({"PA": "left", "PB": "right"}, video="max", budget=4800))   # 200 < the minimum: no video, ML and IMU only
   b.wait_for(lambda: all((last_ok(p) or {}).get("streams") == 4 | 8 | 16 for p in (pa, pb)), 15, "no video")
 
@@ -127,7 +128,7 @@ def test_a_clock_step_is_flagged_and_published_converted_outside_the_bound_only_
     t_step = pod.truth.raw_to_boot([ts for ts, d in pod.truth._load()[3] if d == step_ns][0])
     for _, e in b.collector.events("podFrame", n0):
       m = e.podFrame
-      if m.timesConverted and abs(m.txNs - pod.truth.pod_to_comma(m.txPodNs)) > m.syncBoundNs:
+      if m.timesConverted and abs(m.txNs - pod.truth.pod_to_comma(m.txPodNs)) > m.syncBoundNs + pod.truth.tol_pod_to_comma(m.txPodNs):
         assert pod.truth.pod_to_comma(m.txPodNs) - t_step < 150_000_000
   for svc, m in _all_stamped(b, n0):
     assert m.timesConverted == (m.syncBoundNs != U64_MAX)

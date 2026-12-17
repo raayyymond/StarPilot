@@ -223,6 +223,121 @@ def test_a_pod_process_that_crashes_stays_pod_after_it_was_seen_alive():
     pod.wait()
 
 
+def test_a_pod_process_is_pod_the_moment_popen_returns_even_inside_execve():
+  """Popen returns while the child is still inside execve: for a moment /proc/<pid>/environ AND cmdline read empty, the parent is the stock test
+  process, and the old rule answered "stock" for a pod process (proclogd then listed the pod supervisor's own start in the STOCK process log).
+  Measured before the fix: 74-80 of 2000 wrong on an idle machine, 90-190 under 8 busy loops; after: 0 and 0."""
+  fresh()
+  env = {**os.environ, iso.POD_ENV: "1"}
+  wrong = []
+  for i in range(2000):
+    pod = subprocess.Popen(["sleep", "30"], env=env)
+    try:
+      if not iso.pid_is_pod(pod.pid):
+        wrong.append(i)
+    finally:
+      pod.kill()
+      pod.wait()
+  assert not wrong, f"{len(wrong)} of 2000 freshly started pod processes were classified as stock"
+
+
+def test_a_pod_process_whose_cmdline_is_set_but_whose_environment_is_not_yet_is_pod(monkeypatch):
+  """Seen under load (probe, 2 of 20000): environ empty twice in a row while the cmdline already reads non-empty (argv done, environment still
+  being set up): the old rule sent the process to name / parent (stock manager) -> stock. /proc/<pid>/stat shows it (argument area set, env_end 0)."""
+  fresh()
+  pod = subprocess.Popen(["sleep", "30"], env={**os.environ, iso.POD_ENV: "1"})
+  try:
+    time.sleep(0.3)
+    real, left = iso.carries_marker, {"n": 4}
+    def flaky(pid):
+      if int(pid) == pod.pid and left["n"] > 0:
+        left["n"] -= 1
+        return None
+      return real(pid)
+    monkeypatch.setattr(iso, "carries_marker", flaky)
+    monkeypatch.setattr(iso, "_env_unset", lambda pid: int(pid) == pod.pid and left["n"] > 0)
+    assert iso.pid_is_pod(pod.pid), "environment not yet set up, cmdline already there: wait, then read the marker"
+    assert iso._POD_PIDS, "the marker was read, so the answer is sure and remembered"
+  finally:
+    pod.kill()
+    pod.wait()
+
+
+def test_env_unset_is_false_for_a_settled_process_with_an_empty_environment():
+  bare = subprocess.Popen(["env", "-i", "/bin/sleep", "30"])
+  try:
+    time.sleep(0.3)
+    assert iso.carries_marker(bare.pid) is None and not iso._env_unset(bare.pid)
+    assert not iso._env_unset(os.getpid()) and not iso._env_unset(99999999)
+  finally:
+    bare.kill()
+    bare.wait()
+
+
+def test_a_stock_child_of_a_stock_parent_caught_inside_execve_is_not_remembered_as_pod(monkeypatch):
+  """The transient "pod for this sample" answer for a process caught inside execve must not leak into the child's verdict as a remembered one: a
+  stock `env -i` child (no readable environment, judged by its parent) would otherwise vanish from the stock process log for its whole life."""
+  fresh()
+  env = {k: v for k, v in os.environ.items() if k != iso.POD_ENV}
+  parent = subprocess.Popen([sys.executable, "-c", "import subprocess, time; subprocess.Popen(['env', '-i', '/bin/sleep', '30']); time.sleep(30)"], env=env)
+  try:
+    kids = []
+    t0 = time.monotonic()
+    while not kids and time.monotonic() - t0 < 10:
+      time.sleep(0.05)
+      kids = children_of(parent.pid)
+    child = kids[0]
+    time.sleep(0.3)
+    real_marker, real_cmd = iso.carries_marker, iso._cmdline_empty
+    with monkeypatch.context() as mp:                       # the parent looks like a process inside execve: no environment, no cmdline
+      mp.setattr(iso, "carries_marker", lambda pid: None if int(pid) == parent.pid else real_marker(pid))
+      mp.setattr(iso, "_cmdline_empty", lambda pid: True if int(pid) == parent.pid else real_cmd(pid))
+      assert iso.pid_is_pod(child), "this sample: unsure parent, pod (left out of one sample, the safe direction)"
+      assert not iso._POD_PIDS, "an unsure verdict is never remembered"
+    assert not iso.pid_is_pod(child), "next sample: the stock parent is classified correctly, so is its child"
+    assert child in proc_log_rows()
+  finally:
+    parent.kill()
+    parent.wait()
+
+
+def test_a_kernel_thread_is_classified_as_before_and_not_re_read(monkeypatch):
+  """A kernel thread (stat flag PF_KTHREAD) has no environment and no cmdline but is not inside execve: the old rule (name, parent) decides at
+  once. A WSL2 / container machine shows no kernel threads, so the flag is put on an `env -i` process (empty environment, parent = stock)."""
+  fresh()
+  proc = subprocess.Popen(["env", "-i", "/bin/sleep", "30"])
+  try:
+    time.sleep(0.3)
+    real_stat, real = iso._proc_stat, iso.carries_marker
+    calls = []
+    monkeypatch.setattr(iso, "_proc_stat", lambda pid: (lambda t: t[:4] + (t[4] | iso.PF_KTHREAD,))(real_stat(pid)) if pid == proc.pid else real_stat(pid))
+    monkeypatch.setattr(iso, "carries_marker", lambda pid: (calls.append(pid) if pid == proc.pid else None, real(pid))[1])
+    monkeypatch.setattr(iso, "_cmdline_empty", lambda pid: True)
+    t0 = time.monotonic()
+    assert not iso.pid_is_pod(proc.pid), "a kernel thread is stock, as before"
+    assert time.monotonic() - t0 < 0.005 and calls == [proc.pid], "a kernel thread is read once, not waited for"
+    assert not iso._POD_PIDS
+  finally:
+    proc.kill()
+    proc.wait()
+
+
+def test_a_zombie_is_classified_as_before_and_not_re_read(tmp_path, monkeypatch):
+  calls = []
+  real = iso.carries_marker
+  monkeypatch.setattr(iso, "carries_marker", lambda pid: calls.append(pid) or real(pid))
+  for marked in (False, True):
+    fresh()
+    parent, zombie = zombie_of(tmp_path, "plain", marked=marked, name=f"status{marked}")
+    try:
+      assert stat_of(zombie)[0] == "Z"
+      assert iso.pid_is_pod(zombie) is marked
+      assert zombie not in calls, "a zombie's environment is not read, let alone waited for"
+    finally:
+      parent.kill()
+      parent.wait()
+
+
 def test_a_pod_zombie_never_seen_alive_is_pod_by_its_parent(tmp_path):
   fresh()
   parent, zombie = zombie_of(tmp_path, "plain", marked=True)

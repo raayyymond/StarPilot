@@ -150,30 +150,62 @@ def prefs_doc(pods=None, enabled=True, mode="active", video="record", codec="h26
 
 
 # ---------------------------------------------------------------- simulated pod
+PAIR_CEILING_NS = 5000            # rawboot.hpp kCeilingNs: a (RAW, BOOTTIME) pair with a wider bracket is refused by every reader
+MIN_SLOPE_SPAN_NS = 200_000_000   # rawboot.hpp kMinSlopeSpanNs
+
+
+def interp_tolerance(w0, w1):
+  return max(w0, w1) / 2
+
+
+def extrap_tolerance(w_last, w_j, d, big_d):
+  return w_last / 2 + d * (w_last + w_j) / (2 * big_d) if big_d >= MIN_SLOPE_SPAN_NS else w_last / 2
+
+
+def check_pair_stats(written, skipped):
+  """The fake pod's truth pairs: none written, or more than 5 % skipped (bracket above the ceiling) = the truth is not trustworthy."""
+  assert written > 0, f"fake pod wrote no (RAW, BOOTTIME) pairs ({skipped} skipped above {PAIR_CEILING_NS} ns)"
+  assert skipped * 20 <= written + skipped, f"fake pod skipped {skipped} of {written + skipped} (RAW, BOOTTIME) pairs (above {PAIR_CEILING_NS} ns): more than 5 %"
+
+
 class Truth:
   """The simulator's clock truth: theta(t) = pod - comma = offset + drift * (t - origin) + steps, with t on the comma's
   CLOCK_MONOTONIC_RAW axis (the fake pod's clock is built on RAW, the clock the estimator runs on). The daemon publishes
   CLOCK_BOOTTIME, so pod_to_comma maps the RAW result to BOOTTIME with the dense (RAW, BOOTTIME) pairs the fake pod writes
-  into the same file (a "B raw boot" line every 20 ms, linear in between)."""
+  into the same file (a "P raw boot width" line every 20 ms, linear in between).
+
+  Truth file format version 2 (link/tests/rawboot.hpp): header "origin offset drift v2", then "P raw boot width" and "S comma_raw delta" lines.
+  `width` is the bracket (ns) of the RAW-BOOTTIME-RAW reading the pair was made from: the pair's time is only known to within it. Everything that
+  compares a converted time with the truth adds `tol_*` (the width of the pairs a lookup used) to the bound it allows. A file of the old format
+  (3-token header, "B" lines) is refused with an error, not misread."""
 
   def __init__(self, path):
     self.path = Path(path)
     self._cache = (-1, None)
+    self.stats_hook = None        # SimPod sets it: () -> (written, skipped) from the fake pod's pairstats command
 
   def _parsed(self):
     size = self.path.stat().st_size
     if self._cache[0] != size:
       lines = self.path.read_text().splitlines()
-      origin, offset, drift = lines[0].split()
-      steps, raws, offs = [], [], []
+      head = lines[0].split()
+      if len(head) != 4 or head[3] != "v2":
+        raise ValueError(f"truth file {self.path}: header {lines[0]!r} is not the version 2 format 'origin offset drift v2' (an old fake pod wrote it)")
+      origin, offset, drift = head[:3]
+      steps, raws, offs, widths = [], [], [], []
       for ln in lines[1:]:
         p = ln.split()
         if len(p) == 3 and p[0] == "S":
           steps.append((int(p[1]), int(p[2])))
-        elif len(p) == 3 and p[0] == "B":
+        elif len(p) == 4 and p[0] == "P":
           raws.append(int(p[1]))
           offs.append(int(p[2]) - int(p[1]))
-      self._cache = (size, (int(origin), int(offset), float(drift) * 1e-6, steps, raws, offs))
+          if not 0 <= int(p[3]) <= PAIR_CEILING_NS:
+            raise ValueError(f"truth file {self.path}: pair {ln!r} has a bracket width above the {PAIR_CEILING_NS} ns ceiling; refusing it")
+          widths.append(int(p[3]))
+        elif p and p[0] == "B":
+          raise ValueError(f"truth file {self.path}: old-format pair line {ln!r} in a version 2 file")
+      self._cache = (size, (int(origin), int(offset), float(drift) * 1e-6, steps, raws, offs, widths))
     return self._cache[1]
 
   def _load(self):
@@ -181,17 +213,42 @@ class Truth:
 
   def raw_to_boot(self, t):
     """CLOCK_BOOTTIME reading at the CLOCK_MONOTONIC_RAW reading t (ns): linear between the pairs, the nearest pair's difference outside them."""
-    raws, offs = self._parsed()[4:]
+    raws, offs = self._parsed()[4:6]
     assert raws, "no (RAW, BOOTTIME) pairs in the truth file"
     i = bisect.bisect_left(raws, t)
     if i == 0:
       return t + offs[0]
     if i >= len(raws):   # past the last pair: continue with the slope of the last second (the host steers BOOTTIME at tens of ppm)
       j = bisect.bisect_left(raws, raws[-1] - 1_000_000_000)
-      slope = (offs[-1] - offs[j]) / (raws[-1] - raws[j]) if j < len(raws) - 1 else 0.0
+      span = raws[-1] - raws[j]
+      slope = (offs[-1] - offs[j]) / span if j < len(raws) - 1 and span >= MIN_SLOPE_SPAN_NS else 0.0   # a slope from pairs < 200 ms apart is noise: flat
       return t + round(offs[-1] + slope * (t - raws[-1]))
     f = (t - raws[i - 1]) / (raws[i] - raws[i - 1])
     return t + round(offs[i - 1] + f * (offs[i] - offs[i - 1]))
+
+  def tol_raw_to_boot(self, t):
+    """The uncertainty (ns) of raw_to_boot(t) from the bracket widths of the pairs the answer used (same formulas as rawboot.hpp). A pair's time is
+    the midpoint of its bracket: off by at most width / 2. Between two pairs: max(w0, w1) / 2 (a convex combination). Before the first: w0 / 2.
+    Past the last pair d ns, with the slope of the pair w_j that is D ns before it: w_last / 2 + d * (w_last + w_j) / (2 D); flat (w_last / 2)
+    when there is no such pair or D < 200 ms."""
+    raws, widths = self._parsed()[4], self._parsed()[6]
+    assert raws, "no (RAW, BOOTTIME) pairs in the truth file"
+    i = bisect.bisect_left(raws, t)
+    if i == 0:
+      return widths[0] / 2
+    if i >= len(raws):
+      j = bisect.bisect_left(raws, raws[-1] - 1_000_000_000)
+      big_d = raws[-1] - raws[j]
+      return extrap_tolerance(widths[-1], widths[j], t - raws[-1], big_d if j < len(raws) - 1 else 0)
+    return interp_tolerance(widths[i - 1], widths[i])
+
+  def check_pairs(self):
+    """Fail loudly when the fake pod skipped more than 5 % of its pairs (it reports written / skipped via the pairstats command) or wrote none."""
+    if self.stats_hook is not None:
+      check_pair_stats(*self.stats_hook())
+
+  def tol_pod_to_comma(self, pod):
+    return self.tol_raw_to_boot(self.pod_to_raw(pod))
 
   def theta(self, t):
     origin, offset, drift, steps = self._load()
@@ -217,6 +274,7 @@ class SimPod:
     self.proc = None
     self.out = []
     self.truth = Truth(self.truth_path)
+    self.truth.stats_hook = self.pair_stats
 
   def start(self):
     args = ["stdbuf", "-oL", self.bench.fakepod_bin, "--socket", self.prefix, "--serial", self.serial, "--truth-file", str(self.truth_path)]
@@ -229,6 +287,14 @@ class SimPod:
   def _read(self):
     for ln in self.proc.stdout:
       self.out.append(ln.strip())
+
+  def pair_stats(self):
+    """(written, skipped) of the fake pod's (RAW, BOOTTIME) pairs, from its pairstats command."""
+    n = len(self.out)
+    self.cmd("pairstats")
+    line = next(ln for ln in self.out[n:] if ln.startswith("PAIRSTATS"))
+    kv = dict(x.split("=") for x in line.split()[1:])
+    return int(kv["written"]), int(kv["skipped"])
 
   def wait_out(self, word, timeout=10.0, start=0):
     t0 = time.monotonic()
@@ -541,7 +607,9 @@ def make_bench(podlinkd_bin, fakepod_bin, request):
 
 # ---------------------------------------------------------------- checks shared by several test files
 def conversion_errors(bench, truth, serial_slot, service="podFrame", fields=("sof",), start=0):
-  """For every message of one pod with timesConverted: (field, error_ns, bound_ns) against the simulator's truth."""
+  """For every message of one pod with timesConverted: (field, error_ns, allowed_ns) against the simulator's truth. allowed_ns = the
+  message's published bound plus the truth's own uncertainty at that instant (the bracket widths of its (RAW, BOOTTIME) pairs)."""
+  truth.check_pairs()
   res = []
   for _, e in bench.collector.events(service, start):
     m = getattr(e, service)
@@ -550,7 +618,7 @@ def conversion_errors(bench, truth, serial_slot, service="podFrame", fields=("so
     for f in fields:
       raw = getattr(m, f"{f}PodNs")
       conv = getattr(m, f"{f}Ns")
-      res.append((f, conv - truth.pod_to_comma(raw), m.syncBoundNs))
+      res.append((f, conv - truth.pod_to_comma(raw), m.syncBoundNs + truth.tol_pod_to_comma(raw)))
   return res
 
 
@@ -595,6 +663,7 @@ def audit_video_units(bench, truth, serial_slot=0, start_idx=0, start_frame=0):
   time minus the unit's own, None if no PodFrame of that frame was seen), err_ns (worst |converted - true| over sof/enc/tx),
   mid_err_ns (|published mid - true mid|, None unless mid_valid; the true mid is the truth conversion of the PodFrame's pod-time
   mid-exposure offset from sof). `wrong` = a time outside its published bound while the unit says it is converted / valid."""
+  truth.check_pairs()
   metas = {}
   for _, e in bench.collector.events("podFrame", start_frame):
     m = e.podFrame
@@ -613,12 +682,13 @@ def audit_video_units(bench, truth, serial_slot=0, start_idx=0, start_frame=0):
       r["meta_late_ms"] = (fm.rxNs - x.rxNs) / 1e6
     if x.timesConverted:
       errs = [abs(getattr(x, f"{f}Ns") - truth.pod_to_comma(getattr(x, f"{f}PodNs"))) for f in ("sof", "enc", "tx")]
+      tol = max(truth.tol_pod_to_comma(getattr(x, f"{f}PodNs")) for f in ("sof", "enc", "tx"))   # the truth's own width (see Truth)
       r["err_ns"] = max(errs)
-      r["wrong"] = r["err_ns"] > x.syncBoundNs
+      r["wrong"] = r["err_ns"] > x.syncBoundNs + tol
       if x.midExposureValid and fm is not None and fm.timesConverted and fm.midExposureValid:
         k = fm.midExposureNs - fm.sofNs                       # the pod-time offset of the mid-exposure from sof (same stamp set, same clock)
         r["mid_err_ns"] = abs(x.midExposureNs - truth.pod_to_comma(x.sofPodNs + k))
-        r["wrong"] = r["wrong"] or r["mid_err_ns"] > 2 * x.syncBoundNs   # the reference k is itself converted: two bounds
+        r["wrong"] = r["wrong"] or r["mid_err_ns"] > 2 * x.syncBoundNs + 2 * truth.tol_pod_to_comma(x.sofPodNs + k)   # the reference k is itself converted: two bounds
     rows.append(r)
   return rows
 
