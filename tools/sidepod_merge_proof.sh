@@ -44,17 +44,32 @@ loadnow() { cut -d' ' -f1 /proc/loadavg; }
 stepcmd() {
   case "$1" in
     build)    echo "$NS env OPENPILOT_PREFIX=$PFX ./dev python -c 'print(\"built\")'" ;;
-    full)     echo "$NS env OPENPILOT_PREFIX=$PFX PODTRACK_SLOW=1 ./dev pytest -p no:cacheprovider -q -n $W -rs $FULLARGS" ;;
-    link)     echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n $W3 -rs $LINKS" ;;
-    rf)       echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n 0 -rs $T/test_podlinkd_review_fixes.py" ;;
-    release)  echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n $W3 -rs $T/isolation/test_release_content.py tools/release/tests" ;;
+    full)     echo "$NS env OPENPILOT_PREFIX=$PFX PODTRACK_SLOW=1 ./dev pytest -p no:cacheprovider -q -n $W -rs --junitxml=$WORK/full.xml $FULLARGS" ;;
+    link)     echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n $W3 -rs --junitxml=$WORK/link.xml $LINKS" ;;
+    rf)       echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n 0 -rs --junitxml=$WORK/rf.xml $T/test_podlinkd_review_fixes.py" ;;
+    release)  echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n $W3 -rs --junitxml=$WORK/release.xml $T/isolation/test_release_content.py $T/isolation/test_release_switch.py tools/release/tests" ;;
     drybuild) echo "$NS env OPENPILOT_PREFIX=$PFX FORK_BASE=$FORK_BASE REPO=$REPO bash $REPO/tools/sidepod_proof_drybuild.sh" ;;
-    isolation) echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n 0 -rs $T/isolation --ignore=$T/isolation/test_world.py" ;;
-    world1|world2) echo "$LOCKED env OPENPILOT_PREFIX=$PFX ./dev shell -c 'cd $T/isolation && python -m pytest test_world.py -q -p no:cacheprovider -rs'" ;;
+    isolation) echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n 0 -rs --junitxml=$WORK/isolation.xml $T/isolation --ignore=$T/isolation/test_world.py" ;;
+    world1|world2) echo "$LOCKED env OPENPILOT_PREFIX=$PFX ./dev shell -c 'cd $T/isolation && python -m pytest test_world.py -q -p no:cacheprovider -rs --junitxml=$WORK/$1.xml'" ;;
     gate)     echo "$LOCKED env OPENPILOT_PREFIX=$PFX ./dev python -m openpilot.starpilot.sidepod.tests.isolation.mutations --jobs $W" ;;
   esac
 }
 want() { [ -z "$PROOF_STEPS" ] && return 0; case ",$PROOF_STEPS," in *",$1,"*) return 0;; esac; return 1; }
+BASE=tools/sidepod_proof_baseline.json; CNT="python3 $REPO/tools/sidepod_proof_count.py"
+# the set of a step may never shrink silently: files and tests are counted from the step's own result file and compared with the committed baseline
+setcheck() {
+  local n=$1 f t
+  case "$n" in
+    rf|link|full|release|isolation|world1|world2)
+      if [ -f "$WORK/$n.xml" ]; then
+        read -r f t < <($CNT count "$WORK/$n.xml"); echo "$f files, $t tests" > "$WORK/$n.set"
+        $CNT check "$BASE" "$n" "$WORK/$n.xml" > "$WORK/$n.setbad" 2>&1 || echo 1 > "$WORK/$n.setfail"
+      else echo "no result file" > "$WORK/$n.set"; echo "$n: no junit result file, the set cannot be counted" > "$WORK/$n.setbad"; echo 1 > "$WORK/$n.setfail"; fi ;;
+    gate)
+      t=$(grep -oE '[0-9]+ of [0-9]+ behave' "$WORK/gate.log" | tail -1 | awk '{print $3}'); echo "${t:-0} cases" > "$WORK/gate.set"
+      $CNT checkn "$BASE" gate "${t:-0}" > "$WORK/gate.setbad" 2>&1 || echo 1 > "$WORK/gate.setfail" ;;
+  esac
+}
 runstep() {   # runstep <name> <timeout s>
   local n=$1 to=$2 t0 c
   want "$n" || return 0
@@ -67,6 +82,7 @@ runstep() {   # runstep <name> <timeout s>
     gate) grep -E 'behave as expected' "$WORK/$n.log" | tail -1 > "$WORK/$n.count" ;;
     *) grep -E '[0-9]+ passed|[0-9]+ failed|no tests ran|error' "$WORK/$n.log" | tail -1 > "$WORK/$n.count" ;;
   esac
+  [ "$(cat "$WORK/$n.rc")" = 0 ] && setcheck "$n"
 }
 phase_wait() { wait; }
 
@@ -108,9 +124,13 @@ for n in $ORDER; do
   if [ ! -f "$WORK/$n.rc" ]; then say "$(printf '%-10s' $n) NOT RUN (an earlier step failed)"; FAILED="$FAILED $n"; continue; fi
   rc=$(cat "$WORK/$n.rc"); RAN="$RAN $n"
   [ "$rc" = 0 ] || FAILED="$FAILED $n"
-  say "$(printf '%-10s' $n) rc=$rc wall $(printf '%5s' "$(cat "$WORK/$n.wall")") s  load@start $(cat "$WORK/$n.load" 2>/dev/null)  $(cat "$WORK/$n.count" 2>/dev/null)"
+  say "$(printf '%-10s' $n) rc=$rc wall $(printf '%5s' "$(cat "$WORK/$n.wall")") s  load@start $(cat "$WORK/$n.load" 2>/dev/null)  $(cat "$WORK/$n.count" 2>/dev/null)  [set: $(cat "$WORK/$n.set" 2>/dev/null)]"
+  if [ -f "$WORK/$n.setfail" ]; then FAILED="$FAILED $n:set"; sed 's/^/    SET SHRUNK: /' "$WORK/$n.setbad" >> "$OUT"; fi
 done
 [ -f "$WORK/tree.note" ] && cat "$WORK/tree.note" >> "$OUT"
+say ""
+say "baseline tools/sidepod_proof_baseline.json: its change against sidepod (a lowered set is only legitimate when it is visible here):"
+if git rev-parse -q --verify sidepod >/dev/null; then git diff "$(git merge-base HEAD sidepod)" -- "$BASE" | sed 's/^/    /' >> "$OUT"; [ -n "$(git diff "$(git merge-base HEAD sidepod)" --stat -- "$BASE")" ] || say "    (unchanged)"; else say "    (no sidepod ref here)"; fi
 say ""
 say "total wall $(( $(date +%s) - T0 )) s; logs in $WORK"
 # a PASS needs EVERY step of the fixed set to have run and succeeded (a step missing from the files is a failure, whatever the cause)
