@@ -72,12 +72,12 @@ def test_stall_climbs_the_ladder_in_order_and_returns_to_none(make_bench):
   assert seq[-1] == "none"
 
 
-def test_a_receive_time_the_map_no_longer_reaches_is_published_as_none_not_as_link_time(make_bench):
-  # Review: lastRxNs fell back to the raw link-clock time when the BOOTTIME map refused the stamp (a pod silent for
-  # longer than the map's 4 s), a value that looks converted. It must be "none" (UINT64_MAX) and counted.
+def test_a_receive_time_older_than_the_map_is_still_published_as_a_real_boottime_reading(make_bench):
+  # Replaces the earlier "published as none when the 4 s map refuses it" test: the receive time is now CLOCK_BOOTTIME read at the
+  # message's arrival and never goes through the map, so a pod silent for longer than the map's 4 s still has a real, old
+  # lastRxNs (never UINT64_MAX, never the link-clock time), and nothing is counted as unconverted.
   b, pod = _start(make_bench)
   n0 = b.collector.count("podLinkState")
-  u0 = b.pod_state("PA").sync.mapUnconverted
   pod.cmd("stall 5500", wait=False)    # under the ladder's USB-reset step (6 s): still the same session
   time.sleep(5.0)
   b.wait_for(lambda: b.pod_state("PA").recoveryStep == "none" and b.pod_state("PA").state == "active", 20, "recovered")
@@ -85,16 +85,11 @@ def test_a_receive_time_the_map_no_longer_reaches_is_published_as_none_not_as_li
   for _, e in b.collector.events("podLinkState", n0):
     for p in e.podLinkState.pods:
       if p.serial == "PA":
-        seen.append((p.lastRxNs, p.sync.mapUnconverted))
-        assert p.lastRxNs == UINT64_MAX or 0 < p.lastRxNs <= e.logMonoTime
-  assert any(rx == UINT64_MAX for rx, _ in seen), "the 4 s map never refused lastRxNs during a 5.5 s stall"
-  stall_refusals = [u for rx, u in seen if rx == UINT64_MAX]
-  assert min(stall_refusals) >= u0 + 1             # counted
-  # once per stamp, not once per snapshot: during the stall exactly two stamps age past the map's 4 s - the last receive time
-  # and the last HEALTH receive time (the pod sends nothing) - each refused in several snapshots but counted once
-  assert u0 == 0, "a refused receive time before the stall"
-  assert len(stall_refusals) >= 2 and max(stall_refusals) - u0 == 2, stall_refusals
-  b.wait_for(lambda: b.pod_state("PA").lastRxNs != UINT64_MAX, 5, "lastRxNs converted again after the stall")
+        seen.append((p.lastRxNs, p.sync.mapUnconverted, p.sync.rxStampMissing))
+        assert p.lastRxNs != UINT64_MAX and p.lastRxNs > 0
+  assert seen
+  assert all(u == 0 and m == 0 for _, u, m in seen), seen
+  assert b.pod_state("PA").lastRxNs != UINT64_MAX
 
 
 def test_disconnect_is_reported_and_the_link_returns(make_bench):
