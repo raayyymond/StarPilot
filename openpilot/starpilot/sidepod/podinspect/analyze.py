@@ -30,15 +30,21 @@ PROTECTION_LIMITS_C = (95.0, 100.0, 105.0)
 NEAR_MARGIN_C = 10.0
 TEMP_BINS = 120                 # points of the temperature course (for the page's plot)
 ROW_CAP_NS = 2_000_000_000      # a link-state row stands for at most this long (the same cap as the state shares)
+HEALTH_STALE_NS = 12_000_000_000   # a health reading older than this (row log time - health.rxNs, both CLOCK_BOOTTIME of the comma) is no reading;
+                                # the pod sends one per second, one per 5 s in low power
+NO_RX = (0, (1 << 64) - 1)       # rxNs without a value (the link program could not convert the stamp)
 T_NONE, T_OK, T_DISC = 0, 1, 2  # row kind: connected without a reading / with a reading / pod not connected
 
 
-def temp_reading(health):
-  """THE no-reading rule: a health block with `valid` false, or with a temperature of exactly 0 (the pod sends 0 when it cannot read its
-  sensor; the first rows of a session are not valid), has NO reading: never 0 C, never in the minimum / median / maximum.
+def temp_reading(health, age_ns=0):
+  """THE no-reading rule. A row has NO reading when its health block has `valid` false, or a temperature of exactly 0 (the pod sends 0 when
+  it cannot read its sensor; the first rows of a session are not valid), or the reading is older than HEALTH_STALE_NS (`age_ns`: the link
+  program keeps the last health valid until a disconnect, so a pod that stops sending health would show its last value forever).
+  No reading is never 0 C and never in the minimum / median / maximum. Seconds are counted on the row's log time (a row stands for the gap
+  to the next row, at most ROW_CAP_NS); between two readings the last reading is held (up to the stale limit: low power sends one per 5 s).
   -> the temperature in deg C, or None."""
   t = health.get("cpuTempC") or 0
-  return float(t) if health.get("valid") and t != 0 else None
+  return float(t) if health.get("valid") and t != 0 and age_ns <= HEALTH_STALE_NS else None
 
 
 STAGES = ("capture", "ml_det", "ml_lane", "ml_link_det", "ml_link_lane", "encode", "video_link", "publish", "link", "total")
@@ -124,6 +130,8 @@ class Pod:
     self.max_level = 0
     self.level_changes = []   # (t, from, to); the first valid level is a change only when it is above 0 (from None)
     self.near_seen = False
+    self.health_tok, self.health_tok_t = None, 0   # (rxNs, uptimeS) of the last health message and the row time it first appeared
+    self.n_readings = 0       # distinct health messages with a reading (the link-state message repeats each one)
     self.last_row = None
     self.connected = None
     self.disc_since = None
@@ -431,11 +439,26 @@ class Analysis:
           self.event(LOSS_DELTAS[name], p.slot, None, seg, t, d, source="podLinkState")
 
   def _temp_row(self, p, t, seg, conn, health):
-    temp = temp_reading(health) if conn else None
-    level = int(health.get("throttleLevel") or 0)
-    p.tt.append(t), p.tc.append(temp or 0.0), p.tl.append(level if conn and health.get("valid") else 0)
-    p.tk.append(T_DISC if not conn else T_OK if temp is not None else T_NONE)
+    fresh = False
     if conn and health.get("valid"):
+      rx, tok = health.get("rxNs", 0), (health.get("rxNs", 0), health.get("uptimeS", 0))   # one token per health message
+      if tok != p.health_tok:
+        p.health_tok, p.health_tok_t = tok, t
+        fresh = True
+      # rxNs and the row's log time are both the comma's CLOCK_BOOTTIME; without an rxNs the age is the time since the token last changed
+      age = t - rx if rx not in NO_RX else t - p.health_tok_t
+    else:
+      age = 0
+      if not conn:
+        p.health_tok = None
+    temp = temp_reading(health, age) if conn else None
+    if temp is not None and fresh:
+      p.n_readings += 1
+    level = int(health.get("throttleLevel") or 0)
+    live = conn and health.get("valid") and age <= HEALTH_STALE_NS
+    p.tt.append(t), p.tc.append(temp or 0.0), p.tl.append(level if live else 0)
+    p.tk.append(T_DISC if not conn else T_OK if temp is not None else T_NONE)
+    if live:
       if level != (p.level or 0):
         p.level_changes.append((t, p.level, level))
         if level > (p.level or 0):
@@ -464,7 +487,7 @@ class Analysis:
     doc["no_reading_s"] = round(float(dt[kind == T_NONE].sum()), 3)
     if ok.any():
       v = temp[ok]
-      doc.update(readings=int(ok.sum()), min_c=round(float(v.min()), 1), median_c=round(float(np.median(v)), 1), max_c=round(float(v.max()), 1))
+      doc.update(readings=p.n_readings, min_c=round(float(v.min()), 1), median_c=round(float(np.median(v)), 1), max_c=round(float(v.max()), 1))
       for x in PROTECTION_LIMITS_C:
         doc["time_at_or_above_s"][f"{x:g}"] = round(float(dt[ok & (temp >= x)].sum()), 3)
     if t[-1] > t[0]:

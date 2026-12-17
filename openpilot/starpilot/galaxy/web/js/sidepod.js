@@ -201,9 +201,19 @@ export const SidePodPage = {
         if (!e) continue
         lines.push({ t: e.temp_max_c.map((_, i) => e.t0 + (i + 0.5) * e.bin_s), y: e.temp_max_c, color: colors[p.pod % 2] })
       }
-      const t0 = this.summary?.pods?.[0]?.temperature, hot = (this.summary?.pods || []).some(p => (p.temperature?.max_c ?? 0) >= t0.limits_c[0] - t0.near_margin_c)
-      if (lines.length && hot) for (const x of t0.limits_c) lines.push({ t: [0, this.duration], y: [x, x], color: "#ff4757", alpha: 0.3 })
+      const lim = this.tempLimits()
+      if (lines.length && lim) for (const x of lim) lines.push({ t: [0, this.duration], y: [x, x], color: "#ff4757", alpha: 0.3 })
       this.plot("tempplot", lines, "C pod chip temperature")
+    },
+    tempLimits() {   // the protection limits (from the data) when some pod came near the first one, else null: then no limit lines and no note
+      const t0 = (this.summary?.pods || []).find(p => p.temperature)?.temperature
+      if (!t0) return null
+      const hot = (this.summary.pods || []).some(p => (p.temperature?.max_c ?? 0) >= t0.limits_c[0] - t0.near_margin_c)
+      return hot ? t0.limits_c : null
+    },
+    tempCaption() {
+      const lim = this.tempLimits()
+      return "Pod chip temperature" + (lim ? ` (faint lines: the ${lim.join(" / ")} C protection limits)` : "")
     },
     drawAll() {
       this.drawPresence()
@@ -280,7 +290,7 @@ export const SidePodPage = {
           <span v-for="(c, i) in cams" :key="c" class="gx-note"><span class="sp-seg" :style="{background: ['#4aa3ff','#ff9f43','#2ed573','#ff6b81'][i]}"></span>{{ c }}</span></div>
         <canvas ref="latplot" class="sp-plot" @click="click"></canvas>
         <canvas ref="jitplot" class="sp-plot" @click="click"></canvas>
-        <p class="gx-note">Pod chip temperature (faint lines: the 95 / 100 / 105 C protection limits)</p>
+        <p class="gx-note">{{ tempCaption() }}</p>
         <canvas ref="tempplot" class="sp-plot" @click="click"></canvas>
         <p class="gx-note">Sync offset of the online estimate (relative to its first value), band = bound</p>
         <canvas ref="syncplot" class="sp-plot" @click="click"></canvas>

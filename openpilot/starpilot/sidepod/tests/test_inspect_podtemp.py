@@ -115,3 +115,41 @@ def test_the_pages_data_call_returns_the_series(hot, monkeypatch):
   assert len(s["temp_max_c"]) == len(s["level_max"]) == analyze.TEMP_BINS and s["bin_s"] > 0 and s["t0"] is not None
   assert json.dumps(doc, allow_nan=False)
   assert any(f["code"] == "pod_overtemp_protection" for f in doc["findings"])
+
+
+def test_one_hz_health_over_two_hz_rows_with_a_disconnect(tmp_path_factory, pod_root_env):
+  # a health message per second (rxNs = whole second), link-state rows every 0.5 s; pod 1 is disconnected for the rows 14.25 .. 16.25
+  fake = make_fake_route(tmp_path_factory.mktemp("onehz") / "root", route="0000002a--onehz", n_segments=1, segment_s=20.0, defects=True,
+                         video=False, pod_temp=lambda p, ts: (96.0 if p == 1 else 50.0, 0, True, float(int(ts))))
+  doc = C.cmd_summary(fake.route, fake.root)
+  t0, t1 = pod(doc, 0)["temperature"], pod(doc, 1)["temperature"]
+  assert t0["readings"] == 20                                          # distinct messages, not the 40 rows
+  assert t1["readings"] == 18                                          # messages 14 and 15 only arrive during the disconnect
+  assert t1["no_reading_s"] == 0.0                                     # a disconnected pod is the disconnect finding, not no reading
+  assert t1["time_at_or_above_s"]["95"] == 17.0                        # 34 connected rows of 0.5 s (the last row stands for 0), none twice
+
+
+def test_low_power_one_reading_per_five_seconds_is_valid(tmp_path_factory, pod_root_env):
+  fake = make_fake_route(tmp_path_factory.mktemp("lowpower2") / "root", route="0000002a--lowpower2", n_segments=1, segment_s=20.0, defects=False,
+                         video=False, pod_temp=lambda p, ts: (60.0, 0, True, 5.0 * int(ts / 5)))
+  t = pod(C.cmd_summary(fake.route, fake.root), 0)["temperature"]
+  assert t["no_reading_s"] == 0.0 and t["readings"] == 4 and t["median_c"] == 60.0
+
+
+def test_a_connected_pod_whose_health_stops_has_no_reading_after_twelve_seconds(tmp_path_factory, pod_root_env):
+  fake = make_fake_route(tmp_path_factory.mktemp("stale") / "root", route="0000002a--stale", n_segments=1, segment_s=20.0, defects=False,
+                         video=False, pod_temp=lambda p, ts: (96.0, 1, True, min(ts, 3.0)))   # the last message arrives at 3.0 s, then the pod goes quiet
+  t = pod(C.cmd_summary(fake.route, fake.root), 0)["temperature"]
+  assert analyze.HEALTH_STALE_NS == 12_000_000_000
+  assert t["no_reading_s"] == 4.5                                      # rows 15.25 .. 19.75 (age above 12 s); the last row stands for 0
+  assert t["readings"] == 7 and t["max_c"] == 96.0
+  assert t["time_at_or_above_s"]["95"] == 15.0                   # rows 0.25 .. 14.75 only: the stale last value is not held forever
+  assert t["series"]["temp_max_c"][-1] is None and t["series"]["level_max"][-1] == 0
+
+
+def test_a_summary_with_a_pod_without_a_reading_is_still_a_valid_data_call(tmp_path_factory, pod_root_env, monkeypatch):
+  fake = build(tmp_path_factory, "firstquiet", lambda p, ts: (0.0, 0, False) if p == 0 else (55.0, 0, True))
+  monkeypatch.setattr(store.Paths, "log_root", lambda: fake.root)
+  doc = H.answer("summary", {"route": [fake.route]})[0]
+  assert json.dumps(doc, allow_nan=False)
+  assert pod(doc, 0)["temperature"]["max_c"] is None and pod(doc, 1)["temperature"]["max_c"] == 55.0

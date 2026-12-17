@@ -608,7 +608,9 @@ def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=
       q.lastRxNs = te
       q.health.valid, q.health.camFps = conn, [20.0, 20.0]
       if pod_temp:   # (pod, route second) -> (cpuTempC, throttleLevel, valid); without it the health block has no temperature (0 C = no reading)
-        q.health.cpuTempC, q.health.throttleLevel, q.health.valid = pod_temp(pod, ts)
+        temp, lvl, ok, *rx = pod_temp(pod, ts)   # optional 4th value: route second the health message arrived (default: now, a new message per row)
+        q.health.cpuTempC, q.health.throttleLevel, q.health.valid = temp, lvl, ok
+        q.health.rxNs = T0 + int(round((rx[0] if rx else ts) * 1e9))
       if ml_replaced:
         def repl(v):   # an int: 0 for the first third of the route, then v; a list of (from second, value) steps: the counter at that time
           return v if isinstance(v, int) and ts >= D / 3 else 0 if isinstance(v, int) else max([x for t_, x in v if ts >= t_], default=0)
