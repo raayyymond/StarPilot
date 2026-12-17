@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import signal
 import socket
@@ -59,6 +60,16 @@ BUCKET_ALIASES = dict.fromkeys(('shared', 'default', 'ui', 'c3', 'c4', 'onroad',
 BUCKET_ALIASES['cabana'] = 'cabana'
 VENDORS = ('msgq_repo', 'opendbc_repo', 'rednose_repo', 'teleoprtc_repo', 'tinygrad_repo', 'jetlink_repo')
 # Never inherit a device/cross compiler or another project's editable imports.
+# WSL appends the Windows PATH (`/mnt/c/...`, drvfs, every lookup a 9p round trip).  scons probes PATH ~18 times per `Environment()` (panda/SConscript makes 18), which made
+# every build step spend 70-90 s on lookups.  Nothing the build needs lives there (the toolchain is under /usr and the venv), so those entries are dropped from the PATH of
+# the runtime's own commands.  Only Windows drive mounts (`/mnt/<letter>`) and only on Linux; the caller's own environment is not changed.
+WINDOWS_DRIVE_PATH = re.compile(r'^/mnt/[a-zA-Z](/|$)')
+
+
+def without_windows_drives(path: str) -> str:
+  return os.pathsep.join(entry for entry in path.split(os.pathsep) if not WINDOWS_DRIVE_PATH.match(entry))
+
+
 REMOVE_ENV = ('PYTHONPATH', 'PYTHONHOME', 'VIRTUAL_ENV', 'CC', 'CXX', 'CFLAGS', 'CXXFLAGS', 'CPPFLAGS', 'LDFLAGS',
               'LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH', 'PKG_CONFIG_PATH', 'CPATH', 'LIBRARY_PATH',
               'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'SP_HOST_PARKED')
@@ -299,7 +310,7 @@ class HostRuntime:
     env = {key: value for key, value in os.environ.items() if key not in REMOVE_ENV}
     paths = [self.work, *(self.work / name for name in VENDORS)]
     env.update(PYTHONPATH=os.pathsep.join(map(str, paths)), PYTHONNOUSERSITE='1',
-               PATH=f'{self.venv}/bin' + os.pathsep + env.get('PATH', ''), VIRTUAL_ENV=str(self.venv),
+               PATH=f'{self.venv}/bin' + os.pathsep + (without_windows_drives(env.get('PATH', '')) if self.system == 'Linux' else env.get('PATH', '')), VIRTUAL_ENV=str(self.venv),
                BASEDIR=str(self.work), PWD=str(self.work), PARAMS_ROOT=str(inside(self.cache / 'params', self.cache)),
                OPENPILOT_PREFIX=self.prefix, SP_HOST_PREFIX=self.prefix,
                SP_HOST_PARAMS_ROOT=str(self.cache / 'params'), SP_HOST_RUNTIME='1',

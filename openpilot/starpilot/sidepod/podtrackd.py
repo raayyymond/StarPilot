@@ -280,7 +280,7 @@ class Counters:
 
 
 class PodTrackDaemon:
-  def __init__(self, prefs=None, load_calibration=None, core=None, core_factory=None, config=None, clock=boot_ns, directory=preferences_module.CALIBRATION_DIR,
+  def __init__(self, prefs=None, load_calibration=None, core=None, core_factory=None, config=None, clock=boot_ns, directory=None,
                mono_clock=time.monotonic_ns, latency_budget_ms=None, per_frame=False, compensate=False):
     self.prefs = prefs or preferences_module.Preferences()
     self.compensate = bool(compensate)   # delay compensation of the output (docs/POD_TRACKER_LATENCY_ONE_STATE.md 2.8): off = the output is at the measurement time, as before
@@ -336,7 +336,7 @@ class PodTrackDaemon:
     self.cal_reject = {}              # side -> why a loaded calibration was refused
     self.faulted = False              # the last cycle raised: unknown / fault until a cycle succeeds
     self.worker = None                # the worker thread, when the main loop watches it
-    self.directory = directory
+    self.directory = directory or preferences_module.calibration_dir()      # None: the product folder, or POD_CALIBRATION_DIR in a development tree
     self.load_calibration = load_calibration or (lambda name, serial: calibration_module.load(name, serial, self.directory))
     self.lock = threading.RLock()
     self.cals = {}                   # side -> PodCalibration | None

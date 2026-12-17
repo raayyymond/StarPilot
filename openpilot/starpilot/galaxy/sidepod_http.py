@@ -22,11 +22,23 @@ NAME = re.compile(r'[A-Za-z]{1,16}\Z')
 OVERLAYS = {'dets', 'lanes', 'tracks'}
 _LOCK = threading.Lock()
 HEALTH_BUDGET = 3     # routes analysed per `routes?health=1` request; the rest report health_pending and fill in on later requests
-STATUS = {'route_not_found': 404, 'no_logs': 404, 'no_frames': 404, 'no_video': 404, 'no_root': 404, 'no_pod_data': 404, 'pod_tree_mismatch': 409}
+STATUS = {'route_not_found': 404, 'no_logs': 404, 'no_frames': 404, 'no_video': 404, 'no_root': 404, 'no_pod_data': 404, 'pod_tree_mismatch': 409,
+          'no_video_decoder': 501}
 
 
 class BadRequest(Exception):
   pass
+
+
+def video_decoder():
+  """-> (available, plain-language note).  A picture is decoded by ffmpeg (HEVC, the fork's FrameReader) or by PyAV (any other codec); the comma has
+  neither (no PyAV), so pictures are shown on the PC copy of the recording.  Everything else on the page (health, sync, plots, top-down view) needs no decoder."""
+  import importlib.util
+  import shutil
+  if shutil.which('ffmpeg') or importlib.util.find_spec('av') is not None:
+    return True, ''
+  return False, ('Camera pictures cannot be shown on this device: it has no video decoder (no ffmpeg, no PyAV). '
+                 'Copy the recording to a PC and open this page there to see the pictures. Health, timing, plots and the top-down view work here.')
 
 
 # --- calibration card (design 4): the live status document and the redo request --------------------------------------
@@ -136,6 +148,9 @@ def _name(q, key):
 def answer(name, q):
   """-> (JSON document, None) or (None, (content type, bytes)). Raises BadRequest / InspectError."""
   limit = _arg(q, 'limit', int, C.DEFAULT_LIMIT, 0, 100000)
+  if name == 'capabilities':
+    ok, note = video_decoder()
+    return {'video_decode': ok, 'video_note': note}, None
   if name == 'routes':
     route = _arg(q, 'route')
     if route is not None and not ROUTE.fullmatch(route):
@@ -156,6 +171,9 @@ def answer(name, q):
   if name == 'frame/info':
     return C.cmd_frame_info(_route(q), _name(q, 'cam'), _arg(q, 't', float, 0.0), None), None
   if name == 'frame.jpg':
+    ok, note = video_decoder()
+    if not ok:
+      raise InspectError('no_video_decoder', note)
     overlay = [o for o in (_arg(q, 'overlay', str, 'dets,lanes')).split(',') if o in OVERLAYS]
     doc = C.cmd_frame(_route(q), _name(q, 'cam'), _arg(q, 't', float, 0.0), None, overlay, None, _arg(q, 'width', int, None, 16, 4096), None, 'jpg')
     return None, ('image/jpeg', doc['_image'])

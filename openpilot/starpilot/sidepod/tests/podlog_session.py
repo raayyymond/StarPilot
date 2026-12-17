@@ -28,3 +28,4 @@ def session_finish(session, exitstatus):
     if os.environ.get("POD_LOG_ROOT") == folder:
       del os.environ["POD_LOG_ROOT"]
     shutil.rmtree(folder, ignore_errors=True)
+  podlog_guard.release_calibration()

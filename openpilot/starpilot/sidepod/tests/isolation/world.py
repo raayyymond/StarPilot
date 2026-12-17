@@ -62,23 +62,94 @@ def is_accepted_dirty(status: str, path: str) -> bool:
     return BUILD_PRODUCT.search(path) is not None
 
 
+def source_worktree(repo=BASEDIR) -> Path | None:
+    """The checkout that the `./dev` runtime copy `repo` was synced from (`<root>/.host_runtime/<system>-<machine>/<bucket>/worktree`, tools/host_runtime.py),
+    or None when `repo` is not such a copy (a plain checkout: the tests were started there directly)."""
+    p = Path(repo).resolve()
+    if p.name == "worktree" and len(p.parents) > 3 and p.parents[2].name == ".host_runtime" and (p.parents[3] / ".git").exists():
+        return p.parents[3]
+    return None
+
+
+# The tracked GENERATED files that the host build of a `./dev` runtime copy rewrites (absolute paths of the build in them): with the build products, the only
+# dirty paths a runtime copy may carry.  A fixed list, not a pattern: any other path (above all a stock sink) edited in the copy is refused.
+GENERATED_PATHS = frozenset({
+  "openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/acados_ocp_long.json",
+  "openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/c_generated_code/Makefile",
+  "openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/c_generated_code/acados_ocp_solver_pyx.c",
+  "openpilot/selfdrive/locationd/models/generated/car.cpp",
+  "openpilot/selfdrive/locationd/models/generated/car.h",
+  "openpilot/selfdrive/locationd/models/generated/pose.cpp",
+  "openpilot/selfdrive/locationd/models/generated/pose.h",
+})
+
+
+def untracked_files(repo) -> list[str]:
+  """Files of `repo` that are neither tracked nor ignored.  `./dev` copies them into the runtime copy (tools/host_runtime.py source_paths: ls-files --others --exclude-standard)."""
+  r = subprocess.run(["git", "-C", str(repo), "ls-files", "--others", "--exclude-standard"], capture_output=True, text=True)
+  if r.returncode != 0:
+    raise DirtyTree(f"git ls-files failed in {repo}: {r.stderr.strip()}")
+  return [ln for ln in r.stdout.splitlines() if ln.strip()]
+
+
+def _head(repo) -> str:
+  r = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True)
+  return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def _refuse_untracked(repo, files):
+  shown = "\n  ".join(files[:12]) + (f"\n  ... and {len(files) - 12} more" if len(files) > 12 else "")
+  raise DirtyTree(f"{repo} has {len(files)} untracked, not ignored file(s); `./dev` copies them into the runtime copy, where a sitecustomize.py or conftest.py would run unseen by this check:\n  {shown}\n"
+                  "commit, delete or ignore them and run again")
+
+
+def _refuse(repo, dirty: list[str], what: str) -> None:
+    shown = "\n  ".join(dirty[:12]) + (f"\n  ... and {len(dirty) - 12} more" if len(dirty) > 12 else "")
+    raise DirtyTree(f"{what} {repo} has {len(dirty)} uncommitted tracked file(s); the manager of the world would print their paths into the boot log:\n  {shown}\n"
+                    "commit or stash them (or run the world from a clean checkout) and run again")
+
+
 def assert_clean_tree(repo=BASEDIR) -> None:
     """The world runs the stock manager in the REAL work tree (cwd = BASEDIR), and the manager's start (`get_build_metadata` -> `common/version.py is_dirty`)
     runs `git update-index --refresh`, which prints `<path>: needs update` for every tracked file that was edited and not committed; that text goes to the
     manager's terminal, the launch log and the boot log, which is an UPLOADED channel.  So with an uncommitted edit of a file whose path carries a pod word
     every world fails the boot-log scan for a reason that is the work tree's, not the code's; and an uncommitted edit of any other file means the world
-    certifies code that is not committed.  Both are refused here, with the paths.  `SIDEPOD_WORLD_DIRTY_OK=1` is set by the mutation gate, which edits tracked files on purpose, one at a time."""
+    certifies code that is not committed.  Both are refused here, with the paths.  `SIDEPOD_WORLD_DIRTY_OK=1` is set by the mutation gate, which edits tracked files on purpose, one at a time.
+
+    Two cases.  (1) `./dev` runs the world in a runtime COPY of the checkout (index = the checkout's HEAD).  The build of that copy rewrites tracked GENERATED files in
+    it (acados_ocp_long.json and the c_generated_code Makefile and .c with absolute paths, the locationd car / pose sources, the committed device .so / .a / .o files), so the
+    copy is never clean and its own `git status` says nothing about the code under test.  What is under test is the CHECKOUT the copy was synced from: it must have no
+    uncommitted tracked file at all (no exemption, no name list) and no untracked, non-ignored file (`./dev` copies those into the copy); the copy must be at the checkout's HEAD;
+    and the copy's own dirty paths may only be build products and the fixed GENERATED_PATHS list, whatever the path says.  (2) Tests started in a plain checkout: every dirty tracked file is refused except a tracked
+    build product by name (.so, .so.*, .a, .o), as before."""
     if os.environ.get("SIDEPOD_WORLD_DIRTY_OK") == "1":
         return
-    # Every dirty tracked file is refused except a tracked build product (.so, .so.*, .a, .o): `./dev` runs the world in a runtime COPY whose index is the
-    # source HEAD and whose committed device libraries the host build overwrites, so those paths are always dirty there and are not the code under test.
+    source = source_worktree(repo)
+    if source is not None:
+        dirty_source = dirty_tracked_files(source)
+        if dirty_source:
+            _refuse(source, dirty_source, "the checkout this runtime copy was synced from,")
+        extra = untracked_files(source)
+        if extra:
+            _refuse_untracked(source, extra)
+        if _head(repo) != _head(source):
+            raise DirtyTree(f"the runtime copy {repo} is at {_head(repo) or '?'} but the checkout {source} is at {_head(source) or '?'}: the copy does not hold the code that is committed; run `./dev` again to sync it")
+        # Only the build's own output may differ in the copy: build products and the fixed list of generated files.  Any other path (a stock sink edited only in the
+        # copy, pod-named or not) is code that is not committed.
+        other = [p for s, p in dirty_tracked_entries(repo) if not is_accepted_dirty(s, p) and p not in GENERATED_PATHS]
+        if other:
+            _refuse(repo, other, "the runtime copy")
+        return
+    # Every dirty tracked file is refused except a tracked build product (.so, .so.*, .a, .o): `./dev` restores the committed device libraries on every
+    # sync and its host build overwrites them, so those paths are not the code under test.
     # Any other dirty file (above all the stock upload and log sinks the proof is about: uploader.py, athenad.py, loggerd, swaglog, log.capnp,
     # services.py), pod-named or not, means the world would certify code that is not committed.
     dirty = [p for s, p in dirty_tracked_entries(repo) if not is_accepted_dirty(s, p)]
     if dirty:
-        shown = "\n  ".join(dirty[:12]) + (f"\n  ... and {len(dirty) - 12} more" if len(dirty) > 12 else "")
-        raise DirtyTree(f"the work tree has {len(dirty)} uncommitted tracked file(s); the manager of the world would print their paths into the boot log:\n  {shown}\n"
-                        "commit or stash them (or run the world from a clean checkout) and run again")
+        _refuse(repo, dirty, "the work tree")
+    extra = untracked_files(repo)
+    if extra:
+        _refuse_untracked(repo, extra)
 
 
 HELPERS = Path(__file__).parent / "helpers"
@@ -116,13 +187,24 @@ APPORT_REPORTS = {                                       # file name -> (exe, cm
 }
 
 
+def prebuild(pods: bool) -> dict:
+  """Every host binary the worlds of this session need, built once, in this tree, before any world starts (the same builds `World.run` does when it is not given
+  `prebuilt`): worlds that run side by side would otherwise run scons in the same tree at the same time. -> the paths, as strings (they travel to a worker as JSON)."""
+  out: dict = {"bins": {k: str(v) for k, v in hostbin.loggerd_binaries(("loggerd", "bootlog")).items()}}
+  if pods:
+    hostbin.podlinkd_binary()
+    out["fakepod"], out["cpp_canary"] = str(hostbin.fakepod_binary()), str(hostbin.cpp_canary_binary())
+  return out
+
+
 class World:
   """pods: a pod is attached and the pod stack is configured; branch / origin: the build identity; missing: the pod package cannot be imported;
   words: stock log lines that contain pod words (C-BRANCH)."""
 
   def __init__(self, tmp: Path, *, pods: bool, branch: str = "release-stock", origin: str = "github.com/x/stock-fork", block_lane_change: bool = False,
-               missing: bool = False, words: bool = False, nofilter: bool = False, duration: float = 3 * SEG_S + 2, live_hook=None):
+               missing: bool = False, words: bool = False, nofilter: bool = False, duration: float = 3 * SEG_S + 2, live_hook=None, prebuilt: dict | None = None):
     self.live_hook = live_hook
+    self.prebuilt = prebuilt                  # paths of the host binaries built beforehand by `prebuild` (worlds that run side by side must not build in one tree at once)
     duration += float(os.environ.get("SIDEPOD_WORLD_EXTRA_S", "0"))        # the proof that the result does not depend on the number of samples lengthens the steady phase
     self.tmp, self.pods, self.branch, self.origin = Path(tmp), pods, branch, origin
     self.block_lane_change, self.missing, self.words, self.duration = block_lane_change, missing, words, duration
@@ -135,6 +217,7 @@ class World:
     self.ps_snapshot = ""
     self.t_sigterm_ns = 0
     self.route = ""
+    self.t_mark0 = time.monotonic()
 
   # ------------------------------------------------------------------------------------------------------------ environment
   def __enter__(self):
@@ -245,6 +328,10 @@ class World:
       self.tombstone_expected += 1
 
   # -------------------------------------------------------------------------------------------------------------------- run
+  def mark(self, what: str):
+    """Where the time of a world goes (printed into the worker's log; nothing reads it)."""
+    print(f"WORLDTIME {self.tmp.parent.name if self.tmp.name == 'world' else self.tmp.name} +{time.monotonic() - self.t_mark0:6.1f}s {what}", flush=True)
+
   def wait(self, what, fn, timeout):
     t0 = time.monotonic()
     while time.monotonic() - t0 < timeout:
@@ -254,13 +341,15 @@ class World:
     raise AssertionError(f"timeout waiting for {what}")
 
   def run(self):
+    self.mark("run start")
     names = self._manager_process_names()
     env = {"BLOCK": ",".join(n for n in names if n not in KEEP), "PARAMS_ROOT": os.environ["PARAMS_ROOT"]}
-    self.bins = hostbin.loggerd_binaries(("loggerd", "bootlog"))
+    self.bins = {k: Path(v) for k, v in self.prebuilt["bins"].items()} if self.prebuilt else hostbin.loggerd_binaries(("loggerd", "bootlog"))
     # the supervisor's build guard looks at the stock binaries: the world's are the cached host builds, not the device files of the work tree
     env["SIDEPOD_STOCK_ROOT"] = make_stock_root(self.tmp / "stockroot", link={"system/loggerd/loggerd": self.bins["loggerd"], "system/loggerd/bootlog": self.bins["bootlog"]})
     if self.pods:
       self._build_pod_binaries()
+    self.mark("binaries ready")
     self.make_params()
     self.make_sysfs()
     started, stop = self.tmp / "started", self.tmp / "stop"
@@ -273,9 +362,11 @@ class World:
     # loggerd logs "logging to ..." at its start: logmessaged must be listening on the swaglog socket BEFORE that, else the line is lost in about one world
     # in ten and the with / without a pod text compare sees a difference that is only this start-up race
     self.wait("swaglog socket", lambda: os.path.exists(Paths.swaglog_ipc()), 30)
+    self.mark("swaglog socket")
     (self.tmp / "loggerd_cwd").mkdir(exist_ok=True)
     # as on a device (loggerd is only_onroad): loggerd starts after the manager has set IsOffroad = 0, else its initData holds a value that depends on the race
     self.wait("IsOffroad = 0 (the manager's first onroad transition)", lambda: not Params().get_bool("IsOffroad"), 60)
+    self.mark("IsOffroad = 0")
     loggerd = self.popen([str(self.bins["loggerd"])], env={"MANAGER_DAEMON": "loggerd"}, out=self.tmp / "loggerd.out", cwd=self.tmp / "loggerd_cwd")  # cached host copy
     try:
       self.wait("loggerd route", lambda: Params().get("CurrentRoute"), 120)
@@ -283,10 +374,12 @@ class World:
       out = (self.tmp / "loggerd.out").read_bytes()[-1500:].decode(errors="replace") if (self.tmp / "loggerd.out").exists() else "<no loggerd.out>"
       state = subprocess.run(["ps", "-o", "pid,stat,wchan:20,etime,args", "-p", str(loggerd.pid)], capture_output=True, text=True).stdout
       raise AssertionError(f"{e}: loggerd exit code {loggerd.poll()}; process state:\n{state}\nend of loggerd.out:\n{out}") from None
+    self.mark("loggerd route")
     route = Params().get("CurrentRoute") or ""
     self.route = route.decode() if isinstance(route, bytes) else str(route)
     self.helper("tombstone_driver.py", str(self.tmp / "apport"), '100000', str(self.tmp / "sdk_tombstone.jsonl"), str(self.tmp / "tombstone_ready"))
     self.wait("tombstoned started", lambda: (self.tmp / "tombstone_ready").exists(), 120)    # it clears the apport folder at start and ignores what was there
+    self.mark("tombstoned started")
     self.write_apport()
     stim = ["--stock"] + (["--pods"] if self.pods else []) + (["--words"] if self.words else [])
     self.helper("stimulus.py", str(self.duration), *stim)
@@ -304,13 +397,16 @@ class World:
       self.helper("pod_helper.py", str(self.duration), env={"SIDEPOD_PROC": "1"})
       # a C++ pod process that logs through common/swaglog.cc, the path podlinkd uses (mutant X5): built here, podlinkd is not touched
       self.popen([str(self.cpp_canary), str(self.duration)], env={"SIDEPOD_PROC": "1"}, out=self.tmp / "cpp_canary.out")
+    self.mark("pods linked, canaries started" if self.pods else "stimulus started")
     self._crashes()
+    self.mark("crashers done")
     if self.pods:
       # the three process shapes the compare by parent chain could not see (planted controls of the ancestry check): a transient and a zombie
       # GRANDCHILD of a supervisor instance that is killed at 1.2 s, and the child of the restarted instance (helpers/podplant.py)
       (self.tmp / "plant").mkdir(exist_ok=True)
       self.popen([sys.executable, str(self.helpers_dir() / "podplant.py"), "launcher", str(self.tmp / "plant")], env={"SIDEPOD_PROC": "1"}, out=self.tmp / "podplant.out")
     time.sleep(self.duration)
+    self.mark("steady sleep done")
     self.wait("apport reports processed", lambda: not list((self.tmp / "apport").glob("*.crash")), 90)
     time.sleep(1.0)
     if self.pods:
@@ -320,24 +416,30 @@ class World:
       t0 = time.monotonic()                       # not fatal here: a canary that logs elsewhere (mutant X5) is for test_w_scan_a_cpp_pod_process... to report
       while time.monotonic() - t0 < 60 and not (pod_log.exists() and b"cpp canary" in pod_log.read_bytes()):
         time.sleep(0.2)
+    self.mark("pod log canary seen" if self.pods else "apport processed")
     if self.live_hook is not None:
       self.live_hook(self)                                # the publishers are still up: athenad answers are collected now
     self.ps_snapshot = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout
     if self.pods:
       self._check_fakepods_alive()
+    self.mark("live hook done, SIGTERM next")
     self.t_sigterm_ns = time.monotonic_ns()               # CLOCK_MONOTONIC like the logMonoTime of the procLog samples: what follows is the manager's teardown
     manager.send_signal(signal.SIGTERM)
     manager.wait(60)
+    self.mark("manager exited")
     (self.tmp / "stop").write_text("1")
     (self.tmp / "procwatch_stop").write_text("1")
     try:
       self.watch.wait(30)                                 # the sampler writes its record when it sees the stop file
     except subprocess.TimeoutExpired:
       pass
+    self.mark("sampler stopped")
     self.stop_all()
+    self.mark("all processes stopped")
     self.terminal = (self.tmp / "terminal.out").read_bytes()
     self._bootlog()
     self._collect_sdk()
+    self.mark("bootlog and sdk collected")
     return self
 
   def _start_fakepods(self):
@@ -382,6 +484,9 @@ class World:
     return out
 
   def _build_pod_binaries(self):
+    if self.prebuilt:
+      self.fakepod, self.cpp_canary = Path(self.prebuilt["fakepod"]), Path(self.prebuilt["cpp_canary"])
+      return
     self.podlinkd = hostbin.podlinkd_binary()
     self.fakepod = hostbin.fakepod_binary()
     # every host binary is built BEFORE the manager starts: a compiler run during the drive is a stock-looking process in procLog whose command
