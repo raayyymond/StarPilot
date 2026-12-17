@@ -35,9 +35,16 @@ class Lens:
     xd, yd = (uv[:, 0] - self.cx) / self.fx, (uv[:, 1] - self.cy) / self.fy
     rd = np.hypot(xd, yd)
     t = rd.copy()
-    for _ in range(30):                                     # Newton: exact inverse of the polynomial
+    older = None
+    for n in range(30):                                     # Newton: exact inverse of the polynomial
       slope = self._dtheta_d(t)
-      t = t - (self._theta_d(t) - rd) / np.where(slope > 1e-6, slope, 1.0)
+      nxt = t - (self._theta_d(t) - rd) / np.where(slope > 1e-6, slope, 1.0)
+      if older is not None and np.array_equal(nxt, older):
+        # converged to the last bit: from here every element repeats with period 1 or 2 (a 1-ulp flip), so the 30-iteration result is known
+        # without running the rest: the same bits as the full loop (nxt = iteration n + 1; iteration n + 2 would give back t)
+        t = nxt if (30 - (n + 1)) % 2 == 0 else t
+        break
+      older, t = t, nxt
     ok = np.isfinite(t) & (np.abs(self._theta_d(t) - rd) < 1e-7) & (t >= 0) & (t < math.radians(self.max_field_deg))
     t = np.where(ok, t, 0.0)
     s = np.where(rd > 1e-12, np.sin(t) / np.maximum(rd, 1e-12), 0.0)
