@@ -181,7 +181,7 @@ def encode_group(frames, codec, w, h):
 
 def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=10.0, seed=7, video=True, codec="h265",
                     defects=True, led_frames=None, width=320, height=208, hz=20, prelock_s=0.0, layout="podlog", pod_root=None,
-                    boot_ppm=0.0, sync_bins=False, online_noise=1.0, online_step=None, drop_ids=None, ml_replaced=None, disc_same_session=False):
+                    boot_ppm=0.0, sync_bins=False, online_noise=1.0, online_step=None, online_drift_error_ppb=0.0, drop_ids=None, ml_replaced=None, disc_same_session=False):
   """Timing-fix options (all off by default): `boot_ppm` writes the frame / IMU receive stamps on a BOOTTIME clock that runs this many ppm
   off the link clock the estimator works in (the real comma: the system corrects BOOTTIME's rate); `sync_bins` records the estimator's own
   up-sample bins (link clock) in podLinkState; `online_noise` scales the online estimate's random error; `online_step=(pod, t_s, ns)`
@@ -242,7 +242,7 @@ def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=
       elif hold:
         models[(pod, j)] = {**last, "state": "holdover", "bound": last["bound"] + int(20_000 * (ts - S["holdover"][0] + 0.5)), "conv": True}
       else:
-        b_ppb = CLOCK[pod]["B"] + 2 * CLOCK[pod]["C"] * xs + online_noise * ONLINE_DRIFT_SIGMA_PPB * noise[j, pod, 1]
+        b_ppb = CLOCK[pod]["B"] + 2 * CLOCK[pod]["C"] * xs + online_drift_error_ppb + online_noise * ONLINE_DRIFT_SIGMA_PPB * noise[j, pod, 1]
         last = {"state": "locked", "a": int(round(theta(pod, te) + ONLINE_BIAS_NS[pod] + online_noise * ONLINE_SIGMA_NS * noise[j, pod, 0]
                                                                       + (online_step[2] if online_step and online_step[0] == pod and xs >= online_step[1] else 0))), "b": b_ppb,
                 "tref": te, "bound": 90_000 + int(5_000 * abs(noise[j, pod, 1])), "sigma": 25_000.0, "conv": True}

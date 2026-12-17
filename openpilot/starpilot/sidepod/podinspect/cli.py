@@ -85,7 +85,12 @@ def _text(doc):
       o, d = p["online"], p["refit"].get("diff_vs_online", {})
       out.append(f"pod {p['pod']} {p['side']} share={o['state_share']} bound_us={o['bound_us']} drift_ppb={o['drift_ppb']}")
       out += [f"  session {s['session']}: refit drift {s['drift_ppb']} ppb (online mean {s['online_drift_ppb_mean']}), rms {s['residual_rms_ns']} ns" for s in p["refit"]["sessions"]]
-      out.append(f"  refit - online: centred rms {d.get('centred_rms_us')} us, max {d.get('centred_max_abs_us')} us, median {d.get('median_us')} us")
+      out.append(f"  refit - online: centred rms {d.get('centred_rms_us')} us, max {d.get('centred_max_abs_us')} us, median {d.get('median_us')} us"
+                 f" (at the estimate's reference time; clock: {p['refit'].get('clock')})")
+      if d.get("extrapolated"):
+        out.append(f"  refit - online extrapolated between state rows: centred rms {d['extrapolated']['centred_rms_us']} us, max {d['extrapolated']['centred_max_abs_us']} us")
+      if d.get("limits"):
+        out.append(f"  NOTE {d['limits']}")
     out += [f"FINDING {f['code']} pod={f['pod']} count={f['count']}" for f in doc["findings"]]
   elif c == "tracks":
     for r in doc["records"]:

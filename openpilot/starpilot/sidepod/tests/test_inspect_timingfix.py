@@ -141,3 +141,22 @@ def test_what_the_counter_does_not_explain_has_no_frame_times(some_replaced):
   assert s["loss_events"][0]["t"] is None and s["loss_events"][0]["count"] == 3
   code, out, _ = run_cli("summary", some_replaced.route, "--root", some_replaced.root)
   assert "3 of 15 not separable in time" in out
+
+
+def test_fallback_says_it_is_not_a_sync_error_and_limits_are_stated(tmp_path_factory, pod_root_env):   # noqa: F811
+  fk = _clock_route(tmp_path_factory, "fallbacknote", 20.0, bins=False)
+  d, p = _diff(C.cmd_sync(fk.route, fk.root))
+  assert "not a sync error" in d["note"] and "FALLBACK" in d["note"]
+  assert "stamp errors" in d["limits"] and "asymmetry" in d["limits"] and "BOOTTIME" in d["limits"]
+
+
+def test_extrapolation_between_state_rows_is_checked_too(tmp_path_factory, pod_root_env):   # noqa: F811
+  good = _clock_route(tmp_path_factory, "extra_ok", 20.0)
+  dg, _ = _diff(C.cmd_sync(good.route, good.root))
+  assert dg["extrapolated"]["centred_rms_us"] < 20
+  # right offset at every reference time, wrong drift (150 ppm): only the extrapolated comparison sees it
+  bad = make_fake_route(tmp_path_factory.mktemp("extra_bad") / "root", route="0000002a--extra_bad", n_segments=1, segment_s=40.0, defects=False,
+                        video=False, boot_ppm=20.0, sync_bins=True, online_noise=0.1, online_drift_error_ppb=150_000.0)
+  db, _ = _diff(C.cmd_sync(bad.route, bad.root))
+  assert db["centred_rms_us"] < 25, db
+  assert db["extrapolated"]["centred_rms_us"] > 50 and db["extrapolated"]["centred_rms_us"] > 3 * db["centred_rms_us"], db

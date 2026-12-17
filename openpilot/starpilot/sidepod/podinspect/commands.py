@@ -300,7 +300,8 @@ def cmd_sync(spec, root=None, window_s=10.0, limit=DEFAULT_LIMIT):
         sessions.append({"session": sid, "bins": n, "drift_ppb": round(slope, 1), "offset_ns_at_route_t0": int(round(y_mid - slope * xm)),
                          "residual_rms_ns": round(rms, 1), "online_drift_ppb_mean": round(float(np.mean([r[3] for r in srows])), 1),
                          "online_offset_ns_at_route_t0": int(online0)})
-    series, diffs = [], []
+    series, diffs, exts = [], [], []
+    prev = None
     # a row's own time: in the link clock (its estimate's reference time) when the refit is in that clock, else the log time
     when = (lambda r: r[4] or r[0]) if raw else (lambda r: r[0])
     first_online = rows[0][2] + rows[0][3] * 1e-9 * (when(rows[0]) - rows[0][4])
@@ -312,8 +313,13 @@ def cmd_sync(spec, root=None, window_s=10.0, limit=DEFAULT_LIMIT):
       f = _fit(xs[lo:hi][m], ys[lo:hi][m]) if m.sum() >= 6 else None
       diff = None
       if f:
-        diff = f[1] + f[0] * (xt - f[2]) - online
+        fv = f[1] + f[0] * (xt - f[2])
+        diff = fv - online
         diffs.append((xt, diff, r[1]))
+        # the live estimate as a reader of a stamp between two state rows sees it: the PREVIOUS row's line, extrapolated to this row's time
+        if prev is not None and prev[7] == r[7] and prev[1] != "init" and when(r) != prev[4]:
+          exts.append(fv - (prev[2] + prev[3] * 1e-9 * (when(r) - prev[4])))
+      prev = r
       series.append({"t": round(xt, 3), "state": r[1], "offset_us": round((online - first_online) / 1e3, 2),
                      "bound_us": round(r[5] / 1e3, 1) if r[5] != SYNC_SENTINEL else None, "sigma_us": round(r[6] / 1e3, 1),
                      "refit_minus_online_us": None if diff is None else round(diff / 1e3, 2)})
@@ -325,9 +331,19 @@ def cmd_sync(spec, root=None, window_s=10.0, limit=DEFAULT_LIMIT):
       c = d - np.median(d)
       refit["diff_vs_online"] = {
         "n": len(d), "median_us": round(float(np.median(d)) / 1e3, 2),
-        "note": "the median is the part the up-samples cannot see (half the minimum delay difference, asymmetry); the rest is the estimate's error",
+        "note": ("the median is the part the up-samples cannot see (half the minimum delay difference, asymmetry); the rest is the estimate's error"
+                 if raw else "FALLBACK, not a sync error: these up-samples are receive stamps on CLOCK_BOOTTIME, the estimate runs on the link clock, so "
+                 "the numbers include the rate difference between the comma's two clocks (about 19 ppm on the real comma); the median is the part the "
+                 "up-samples cannot see (asymmetry)"),
+        "limits": "this check compares the live estimate with the up-samples the estimator itself used: it cannot catch stamp errors, link asymmetry "
+                  "or the map from the link clock to CLOCK_BOOTTIME (the clock the messages are published in)",
         "centred_rms_us": round(float(np.sqrt(np.mean(c ** 2))) / 1e3, 2), "centred_max_abs_us": round(float(np.abs(c).max()) / 1e3, 2),
         "centred_p95_abs_us": round(float(np.percentile(np.abs(c), 95)) / 1e3, 2)}
+      if exts:   # at the reference time (above) the estimate is checked where it is exact; between rows it is extrapolated with its own drift
+        e = np.array(exts) - np.median(d)
+        refit["diff_vs_online"]["extrapolated"] = {"n": len(e), "centred_rms_us": round(float(np.sqrt(np.mean(e ** 2))) / 1e3, 2),
+                                                  "centred_max_abs_us": round(float(np.abs(e).max()) / 1e3, 2),
+                                                  "note": "previous state row's line extrapolated to the next row's time, minus the refit, centred on the same median"}
       by_state = defaultdict(list)
       for (_, dv, state) in diffs:
         by_state[state].append(abs(dv - float(np.median(d))))
