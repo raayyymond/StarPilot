@@ -1,0 +1,115 @@
+#!/bin/bash
+# tools/sidepod_merge_proof.sh -- the merge proof of the comma side: ONE command, a fixed set of steps, one result file, one last line.
+#   tools/sidepod_merge_proof.sh            (from any directory; it works on the checkout the script is in)
+# Output: $PROOF_DIR/proof_<head>.txt (default PROOF_DIR = <checkout>/../sidepod_proofs); the LAST line is `PROOF PASS <head>` or `PROOF FAIL <head> <steps>`;
+# the exit status is 0 only for PASS.  A failed step is NEVER rerun.  Test knob (never used for a merge): PROOF_STEPS="a,b" runs only those steps and ends
+# with `PROOF PARTIAL <head> <steps>` (or FAIL), never PASS.
+# Every step runs inside tools/sidepod_test_ns.sh (own user+PID+mount namespace, private /tmp and /dev/shm): NO lock is taken, other agents' runs do not see
+# this one.  What a namespace does not isolate is CPU: the timing-sensitive steps (review_fixes, link files) run FIRST and ALONE, after a load check whose
+# figure is written to the proof.
+set -u
+SELF="$(readlink -f "$0")"
+REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
+if [ -z "${SIDEPOD_PROOF_CLEAN:-}" ]; then            # no debug variable of the caller (PODTRACK_SLOW, PODTRACK_LIB, LD_PRELOAD, PYTHONPATH ...) gets into the proof
+  exec env -i HOME="$HOME" USER="${USER:-$(id -un)}" LOGNAME="${LOGNAME:-$(id -un)}" LANG=C.UTF-8 TERM=dumb \
+    PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PROOF_EXTRA_PATH:+:$PROOF_EXTRA_PATH}" \
+    PROOF_DIR="${PROOF_DIR:-}" PROOF_STEPS="${PROOF_STEPS:-}" SIDEPOD_PROOF_CLEAN=1 bash "$SELF" "$@"
+fi
+cd "$REPO" || exit 2
+if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
+  echo "PROOF REFUSED: the working tree is not clean (commit or remove):" >&2; git status --short | head -20 >&2; exit 3
+fi
+HEAD_SHA="$(git rev-parse --short=10 HEAD)"
+PROOF_DIR="${PROOF_DIR:-$(dirname "$REPO")/sidepod_proofs}"
+WORK="$PROOF_DIR/work_$HEAD_SHA"; OUT="$PROOF_DIR/proof_$HEAD_SHA.txt"
+rm -rf "$WORK"; mkdir -p "$WORK"
+NS="$REPO/tools/sidepod_test_ns.sh"
+T=openpilot/starpilot/sidepod/tests
+U=openpilot/starpilot/ui/tests
+PFX="prf$$"
+LINKS="$(ls $T/test_podlinkd_*.py | grep -v test_podlinkd_review_fixes | grep -v test_podlinkd_util | tr '\n' ' ')"
+FULLARGS="$T --ignore=$T/isolation --ignore-glob=*test_podlinkd_* $U/test_pod_gateway.py $U/test_pod_gateway_faults.py $U/test_sidepod_settings.py $U/test_onroad_pod_calibration.py openpilot/starpilot/system/starport/tests/test_birds_eye_hud_pods.py"
+FORK_BASE="$(git rev-parse origin/dev 2>/dev/null || git rev-parse HEAD~0)"
+T0=$(date +%s)
+: > "$OUT"
+say() { echo "$*" >> "$OUT"; }
+loadnow() { cut -d' ' -f1 /proc/loadavg; }
+
+# ---- steps: each writes $WORK/<name>.{log,rc,wall,count,load}
+stepcmd() {
+  case "$1" in
+    build)    echo "$NS env OPENPILOT_PREFIX=$PFX ./dev python -c 'print(\"built\")'" ;;
+    full)     echo "$NS env OPENPILOT_PREFIX=$PFX PODTRACK_SLOW=1 ./dev pytest -p no:cacheprovider -q -n 6 -rs $FULLARGS" ;;
+    link)     echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n 3 -rs $LINKS" ;;
+    rf)       echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n 0 -rs $T/test_podlinkd_review_fixes.py" ;;
+    release)  echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n 3 -rs $T/isolation/test_release_content.py tools/release/tests" ;;
+    drybuild) echo "$NS env OPENPILOT_PREFIX=$PFX FORK_BASE=$FORK_BASE REPO=$REPO bash $REPO/tools/sidepod_proof_drybuild.sh" ;;
+    isolation) echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n 0 -rs $T/isolation --ignore=$T/isolation/test_world.py" ;;
+    world1|world2) echo "$NS env OPENPILOT_PREFIX=$PFX ./dev shell -c 'cd $T/isolation && ./run_world.sh \"\$VIRTUAL_ENV/bin/python\" -m pytest test_world.py -q -p no:cacheprovider -rs'" ;;
+    gate)     echo "$NS env OPENPILOT_PREFIX=$PFX ./dev python -m openpilot.starpilot.sidepod.tests.isolation.mutations" ;;
+  esac
+}
+want() { [ -z "$PROOF_STEPS" ] || case ",$PROOF_STEPS," in *",$1,"*) return 0;; esac; return 1; }
+runstep() {   # runstep <name> <timeout s>
+  local n=$1 to=$2 t0 c
+  want "$n" || return 0
+  echo "$(loadnow)" > "$WORK/$n.load"; t0=$(date +%s)
+  c="$(stepcmd "$n")"
+  timeout "$to" bash -c "$c" > "$WORK/$n.log" 2>&1; echo $? > "$WORK/$n.rc"
+  echo $(( $(date +%s) - t0 )) > "$WORK/$n.wall"
+  case "$n" in
+    build) grep -q '^built' "$WORK/$n.log" && echo built > "$WORK/$n.count" || echo "no build" > "$WORK/$n.count" ;;
+    gate) grep -E 'behave as expected' "$WORK/$n.log" | tail -1 > "$WORK/$n.count" ;;
+    *) grep -E '[0-9]+ passed|[0-9]+ failed|no tests ran|error' "$WORK/$n.log" | tail -1 > "$WORK/$n.count" ;;
+  esac
+}
+phase_wait() { wait; }
+
+# ---- load check before the timing-sensitive steps: wait (at most 180 s) until the machine is quiet, record the figure either way
+LOAD_START=$(loadnow); QUIET=yes
+for i in $(seq 1 36); do awk "BEGIN{exit !($(loadnow) < 3.0)}" && break; sleep 5; done
+awk "BEGIN{exit !($(loadnow) < 3.0)}" || QUIET="NO (loaded by other jobs; timing-sensitive steps ran anyway)"
+
+runstep build 1800
+if [ "$(cat "$WORK/build.rc" 2>/dev/null || echo 0)" = 0 ]; then
+  # phase 1, alone: the timing-sensitive files
+  runstep rf 1800
+  runstep link 1800
+  # phase 2, side by side (the CPU-heavy full package with the steps that only compile / read files; measured to give identical counts)
+  runstep full 3300 & runstep release 1800 & runstep drybuild 1800 &
+  wait
+  # phase 3, alone: isolation tests are timing-sensitive too (two named flaky tests under load)
+  runstep isolation 1800
+  runstep world1 3000
+  runstep world2 3000
+  runstep gate 3300
+fi
+# generated files the build rewrites (known, listed): restored; anything else dirty is a failure of the proof
+for f in openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/acados_ocp_long.json openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/c_generated_code/Makefile; do
+  git diff --quiet -- "$f" || { git checkout -- "$f"; echo "restored build-rewritten $f" >> "$WORK/tree.note"; }
+done
+if [ -n "$(git status --porcelain --untracked-files=all)" ]; then echo 1 > "$WORK/tree.rc"; git status --short > "$WORK/tree.log"; echo "dirty after the run" > "$WORK/tree.count"; else echo 0 > "$WORK/tree.rc"; echo clean > "$WORK/tree.count"; fi
+echo 0 > "$WORK/tree.wall"
+
+# ---- report
+ORDER="build rf link full release drybuild isolation world1 world2 gate tree"
+FAILED=""; RAN=""
+say "merge proof of $(git rev-parse HEAD)  ($(git log -1 --format=%s | cut -c1-90))"
+say "started $(date '+%F %T'), load at start $LOAD_START (1 min average), quiet before timing steps: $QUIET, nproc $(nproc), free $(free -g | awk 'NR==2{print $7}') GB"
+say "environment: env -i + HOME USER LOGNAME LANG TERM PATH only; every step in tools/sidepod_test_ns.sh (no lock); PODTRACK_SLOW=1 only for step full"
+say ""
+for n in $ORDER; do
+  want "$n" || [ "$n" = tree ] || continue
+  if [ ! -f "$WORK/$n.rc" ]; then say "$(printf '%-10s' $n) NOT RUN (an earlier step failed)"; FAILED="$FAILED $n"; continue; fi
+  rc=$(cat "$WORK/$n.rc"); RAN="$RAN $n"
+  [ "$rc" = 0 ] || FAILED="$FAILED $n"
+  say "$(printf '%-10s' $n) rc=$rc wall $(printf '%5s' "$(cat "$WORK/$n.wall")") s  load@start $(cat "$WORK/$n.load" 2>/dev/null)  $(cat "$WORK/$n.count" 2>/dev/null)"
+done
+[ -f "$WORK/tree.note" ] && cat "$WORK/tree.note" >> "$OUT"
+say ""
+say "total wall $(( $(date +%s) - T0 )) s; logs in $WORK"
+if [ -n "$FAILED" ]; then say "PROOF FAIL $HEAD_SHA$FAILED"; RES=1
+elif [ -n "$PROOF_STEPS" ]; then say "PROOF PARTIAL $HEAD_SHA $PROOF_STEPS"; RES=0
+else say "PROOF PASS $HEAD_SHA"; RES=0; fi
+tail -n 22 "$OUT"
+exit $RES
