@@ -116,3 +116,28 @@ def test_a_real_sync_error_is_still_reported(tmp_path_factory, pod_root_env):   
   before = np.median([x["refit_minus_online_us"] for x in ser if x["t"] < 8])
   after = np.median([x["refit_minus_online_us"] for x in ser if x["t"] > 32])
   assert before - after == pytest.approx(300.0, abs=40)    # the refit sees the pod clock where it was; the online estimate stepped by 300 us
+
+
+# ---- review round: gaps, untimed remainder, extrapolation, fallback wording -------------------------------------------------
+
+def test_replacements_during_a_disconnect_do_not_excuse_real_losses(tmp_path_factory, pod_root_env):   # noqa: F811
+  # pod 1 is disconnected 14 .. 16.5 s with the same session; its counter jumps by 12 inside the gap; 3 frames before the gap are really lost
+  fk = make_fake_route(tmp_path_factory.mktemp("gap") / "root", route="0000002a--gap", n_segments=1, segment_s=24.0, video=False, disc_same_session=True,
+                       drop_ids={(1, 0, "det"): {30, 50, 70}}, ml_replaced={(1, 0, "det"): [(0, 0), (15.0, 12)]})
+  doc = C.cmd_summary(fk.route, fk.root)
+  p1 = next(p for p in doc["pods"] if p["pod"] == 1)
+  s = next(s for s in p1["streams"] if s["kind"] == "detections" and s["cam"] == "rf")
+  # the 3 ids are missing in both frame-id runs of the pod (the ids restart after the gap): 6 real losses, none of them excused
+  assert s["lost"].get("missing") == 6 and s["replaced_by_design"]["count"] == 0
+  assert sum(f["count"] for f in doc["findings"] if f["code"] == "missing_detections" and f["pod"] == 1) == 6
+
+
+def test_what_the_counter_does_not_explain_has_no_frame_times(some_replaced):
+  doc = C.cmd_summary(some_replaced.route, some_replaced.root)
+  f = next(f for f in doc["findings"] if f["code"] == "missing_detections" and f["pod"] == 0)
+  assert f["count"] == 3 and f["first_t"] is None and "3 of 15 not separable in time" in f["note"]
+  st = C.cmd_streams(some_replaced.route, some_replaced.root)
+  s = next(s for s in st["streams"] if s["pod"] == 0 and s["kind"] == "detections" and s["cam"] == "lf")
+  assert s["loss_events"][0]["t"] is None and s["loss_events"][0]["count"] == 3
+  code, out, _ = run_cli("summary", some_replaced.route, "--root", some_replaced.root)
+  assert "3 of 15 not separable in time" in out

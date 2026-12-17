@@ -181,7 +181,7 @@ def encode_group(frames, codec, w, h):
 
 def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=10.0, seed=7, video=True, codec="h265",
                     defects=True, led_frames=None, width=320, height=208, hz=20, prelock_s=0.0, layout="podlog", pod_root=None,
-                    boot_ppm=0.0, sync_bins=False, online_noise=1.0, online_step=None, drop_ids=None, ml_replaced=None):
+                    boot_ppm=0.0, sync_bins=False, online_noise=1.0, online_step=None, drop_ids=None, ml_replaced=None, disc_same_session=False):
   """Timing-fix options (all off by default): `boot_ppm` writes the frame / IMU receive stamps on a BOOTTIME clock that runs this many ppm
   off the link clock the estimator works in (the real comma: the system corrects BOOTTIME's rate); `sync_bins` records the estimator's own
   up-sample bins (link clock) in podLinkState; `online_noise` scales the online estimate's random error; `online_step=(pod, t_s, ns)`
@@ -598,7 +598,7 @@ def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=
       sess = 1 if (pod == 1 and defects and ts >= S["disc"][1]) else 0
       q.slot, q.connected, q.serial, q.side, q.name = pod, conn, POD_SERIAL[pod], POD_SIDE[pod], f"pod-{POD_SIDE[pod]}"
       q.listedInPreferences, q.calibrationPresent, q.swVersion, q.protoVersion = True, True, "0.1.0", 2
-      q.sessionId = truth["sessions"][pod][sess if len(truth["sessions"][pod]) > 1 else 0]
+      q.sessionId = truth["sessions"][pod][sess if len(truth["sessions"][pod]) > 1 and not disc_same_session else 0]
       q.state = "active" if conn else "unknown"
       stale = pod == 1 and defects and S["stale"][0] + 0.3 <= ts < S["stale"][1]
       q.faultBits = 4 if stale else 0
@@ -607,7 +607,9 @@ def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=
       q.lastRxNs = te
       q.health.valid, q.health.camFps = conn, [20.0, 20.0]
       if ml_replaced:
-        q.health.mlReplaced = [(ml_replaced.get((pod, c, kd), 0) if ts >= D / 3 else 0) for c in (0, 1) for kd in ("det", "lane")]
+        def repl(v):   # an int: 0 for the first third of the route, then v; a list of (from second, value) steps: the counter at that time
+          return v if isinstance(v, int) and ts >= D / 3 else 0 if isinstance(v, int) else max([x for t_, x in v if ts >= t_], default=0)
+        q.health.mlReplaced = [repl(ml_replaced.get((pod, c, kd), 0)) for c in (0, 1) for kd in ("det", "lane")]
       s = q.sync
       s.state, s.offsetNs, s.driftPpb, s.tRefNs, s.boundNs, s.sigmaNs = mod["state"], mod["a"], float(mod["b"]), mod["tref"], mod["bound"], float(mod["sigma"])
       s.exchanges = 1000

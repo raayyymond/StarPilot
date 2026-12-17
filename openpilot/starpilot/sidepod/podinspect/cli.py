@@ -74,7 +74,7 @@ def _text(doc):
           r = s["replaced_by_design"]
           out.append(f"    replaced: {r['count']} ({100 * r['share']:.2f} % of the frames; by design, the pod's mlReplaced counter says {r['counter']})")
     out += [f"  segment {h['segment']}: {h['health']} {h['counts']}" for h in doc["segment_health"]]
-    out += [f"FINDING {f['severity']} {f['code']} pod={f['pod']} cam={f.get('camera')} count={f['count']} first t={f['first_t']}s" for f in doc["findings"]]
+    out += [f"FINDING {f['severity']} {f['code']} pod={f['pod']} cam={f.get('camera')} count={f['count']} first t={f['first_t']}s{' (' + f['note'] + ')' if f.get('note') else ''}" for f in doc["findings"]]
   elif c == "streams":
     for s in doc["streams"]:
       tot = s["latency_ms"].get("total", {})

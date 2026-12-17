@@ -158,7 +158,8 @@ def _stream_doc(a, s, limit, full=False):
   if s.kind == "frame":
     d["flagged_missing_before"] = s.flagged
   codes = STREAM_CODES[s.kind]
-  d["loss_events"] = [{"code": e["code"], "t": a.rel(e["t"]), "segment": e["seg"], "count": e["n"],
+  d["loss_events"] = [{"code": e["code"], "t": None if e.get("untimed") else a.rel(e["t"]), "segment": e["seg"], "count": e["n"],
+                       **({"note": f"{e['n']} of {e['of']} not separable in time"} if e.get("untimed") else {}),
                        **{k: v for k, v in e.items() if k in ("after", "first_frame_id", "frame_id", "ticks", "expected")}}
                       for e in a.events if e["pod"] == s.pod and e["code"] in codes and
                       (e["cam"] == (s.cam if s.cam >= 0 else -1) or (s.kind == "imu" and e["cam"] in (-1, None)))][:limit or None]

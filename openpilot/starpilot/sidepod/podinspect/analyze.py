@@ -369,6 +369,9 @@ class Analysis:
           p.replaced[(i // 2, i % 2)] += counter_delta(p.repl_prev.get(i), v, p.repl_baseline)
           p.repl_prev[i] = v
         p.repl_baseline = False
+      else:   # disconnected, or a row without a health reading: the counter goes on counting through the gap, the frames of the gap are not
+        p.repl_prev = {}          # recorded (missing ids only count frames whose FRAME_META arrived): the next reading is a new starting point
+        p.repl_baseline = True
       self._episode(p, "holdover_since", conn and sstate == "holdover", "sync_holdover", seg, t)
       if conn and sstate == "lost" and (len(p.series) < 2 or p.series[-2][1] != "lost"):
         self.event("sync_lost", p.slot, None, seg, t, 1, bound_ns=sync.get("boundNs", 0))
@@ -485,15 +488,19 @@ class Analysis:
         s.lost["missing"] -= s.replaced
         if not s.lost["missing"]:
           del s.lost["missing"]
+      if not s.replaced:
+        continue
       code, left = "missing_detections" if kind == "det" else "missing_lanes", s.replaced
-      for e in sorted(self.events, key=lambda e: e["t"]):
-        if not left:
-          break
-        if e["code"] == code and e["pod"] == pod and e["cam"] == cam:
-          cut = min(left, e["n"])
-          e["n"] -= cut
-          left -= cut
-      self.events = [e for e in self.events if e["n"] > 0 or e["code"] not in ("missing_detections", "missing_lanes")]
+      mine = sorted((e for e in self.events if e["code"] == code and e["pod"] == pod and e["cam"] == cam), key=lambda e: e["t"])
+      for e in mine:   # which frames were replaced is not recorded: what is left over has no frame times
+        cut = min(left, e["n"])
+        e["n"] -= cut
+        left -= cut
+      rest = [e for e in mine if e["n"] > 0]
+      if rest:   # one event, flagged: N of M not separable in time (the time kept here only orders it)
+        rest[0].update(n=sum(e["n"] for e in rest), untimed=True, of=s.missing_raw)
+        rest[0].pop("first_frame_id", None)
+      self.events = [e for e in self.events if e["n"] > 0 and (e is rest[0] if e in rest else True) or e not in mine]
 
   # ---- views ------------------------------------------------------------------------------------------------
   def findings(self):
@@ -505,6 +512,9 @@ class Analysis:
                                "count": 0, "occurrences": 0, "first_t": self.rel(e["t"]), "segments": set()})
       if e.get("stream"):
         a["stream"] = e["stream"]
+      if e.get("untimed"):
+        a["first_t"] = None
+        a["note"] = f"{e['n']} of {e['of']} not separable in time (replaced frames are not recorded)"
       a["count"] += e["n"]
       a["occurrences"] += 1
       a["segments"].add(e["seg"])
