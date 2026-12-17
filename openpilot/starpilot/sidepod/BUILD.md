@@ -189,3 +189,6 @@ Speed: the Python reference tracker core takes 5-8 s per cycle on the device, so
 - `tools/sidepod_merge_proof.sh` is the merge proof: clean environment, refuses a dirty tree, fixed steps (build; review_fixes; link files; full pod package; release tests
   and dry release build; isolation without the world; world twice; gate), one `proof_<head>.txt` whose last line is `PROOF PASS <head>` or `PROOF FAIL <head> <steps>`.
   A failed step is never rerun by it.
+- Exception: the world test and the mutation gate do NOT run inside the wrapper (they bring their own PID/mount namespaces) and still run under `/tmp/sidepod_link.lock` then `/tmp/sidepod_world.lock`.
+  Reason (reproduced 2026-12-16): the gate keeps its scratch folders in `~/.cache/sidepod_gate`, shared by every gate of the user, and `mutations.clear_stale_runs` deletes the folder of a gate whose
+  pid it cannot signal from its own PID namespace; a gate inside the wrapper is such a gate for any other gate on the machine (cases then end as "no verdict from the case process").

@@ -27,6 +27,8 @@ NS="$REPO/tools/sidepod_test_ns.sh"
 T=openpilot/starpilot/sidepod/tests
 U=openpilot/starpilot/ui/tests
 PFX="prf$$"
+# world and gate bring their own namespaces and share ~/.cache/sidepod_gate with every other gate of the user, whose stale-run sweep (mutations.clear_stale_runs) deletes the folder of a gate whose pid it cannot see in its own PID namespace: so they run OUTSIDE the wrapper, under the old locks
+LOCKED="flock /tmp/sidepod_link.lock flock /tmp/sidepod_world.lock"
 LINKS="$(ls $T/test_podlinkd_*.py | grep -v test_podlinkd_review_fixes | grep -v test_podlinkd_util | tr '\n' ' ')"
 FULLARGS="$T --ignore=$T/isolation --ignore-glob=*test_podlinkd_* $U/test_pod_gateway.py $U/test_pod_gateway_faults.py $U/test_sidepod_settings.py $U/test_onroad_pod_calibration.py openpilot/starpilot/system/starport/tests/test_birds_eye_hud_pods.py"
 FORK_BASE="$(git rev-parse origin/dev 2>/dev/null || git rev-parse HEAD~0)"
@@ -48,8 +50,8 @@ stepcmd() {
     release)  echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n $W3 -rs $T/isolation/test_release_content.py tools/release/tests" ;;
     drybuild) echo "$NS env OPENPILOT_PREFIX=$PFX FORK_BASE=$FORK_BASE REPO=$REPO bash $REPO/tools/sidepod_proof_drybuild.sh" ;;
     isolation) echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n 0 -rs $T/isolation --ignore=$T/isolation/test_world.py" ;;
-    world1|world2) echo "$NS env OPENPILOT_PREFIX=$PFX ./dev shell -c 'cd $T/isolation && python -m pytest test_world.py -q -p no:cacheprovider -rs'" ;;
-    gate)     echo "$NS env OPENPILOT_PREFIX=$PFX ./dev python -m openpilot.starpilot.sidepod.tests.isolation.mutations --jobs $W" ;;
+    world1|world2) echo "$LOCKED env OPENPILOT_PREFIX=$PFX ./dev shell -c 'cd $T/isolation && python -m pytest test_world.py -q -p no:cacheprovider -rs'" ;;
+    gate)     echo "$LOCKED env OPENPILOT_PREFIX=$PFX ./dev python -m openpilot.starpilot.sidepod.tests.isolation.mutations --jobs $W" ;;
   esac
 }
 want() { [ -z "$PROOF_STEPS" ] && return 0; case ",$PROOF_STEPS," in *",$1,"*) return 0;; esac; return 1; }
