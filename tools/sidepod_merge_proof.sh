@@ -45,7 +45,7 @@ stepcmd() {
     release)  echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n 3 -rs $T/isolation/test_release_content.py tools/release/tests" ;;
     drybuild) echo "$NS env OPENPILOT_PREFIX=$PFX FORK_BASE=$FORK_BASE REPO=$REPO bash $REPO/tools/sidepod_proof_drybuild.sh" ;;
     isolation) echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n 0 -rs $T/isolation --ignore=$T/isolation/test_world.py" ;;
-    world1|world2) echo "$NS env OPENPILOT_PREFIX=$PFX ./dev shell -c 'cd $T/isolation && ./run_world.sh \"\$VIRTUAL_ENV/bin/python\" -m pytest test_world.py -q -p no:cacheprovider -rs'" ;;
+    world1|world2) echo "$NS env OPENPILOT_PREFIX=$PFX ./dev shell -c 'cd $T/isolation && python -m pytest test_world.py -q -p no:cacheprovider -rs'" ;;
     gate)     echo "$NS env OPENPILOT_PREFIX=$PFX ./dev python -m openpilot.starpilot.sidepod.tests.isolation.mutations" ;;
   esac
 }
