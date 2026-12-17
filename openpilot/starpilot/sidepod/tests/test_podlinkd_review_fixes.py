@@ -128,7 +128,7 @@ def test_a_clock_step_is_flagged_and_published_converted_outside_the_bound_only_
     t_step = pod.truth.raw_to_boot([ts for ts, d in pod.truth._load()[3] if d == step_ns][0])
     for _, e in b.collector.events("podFrame", n0):
       m = e.podFrame
-      if m.timesConverted and abs(m.txNs - pod.truth.pod_to_comma(m.txPodNs)) > m.syncBoundNs:
+      if m.timesConverted and abs(m.txNs - pod.truth.pod_to_comma(m.txPodNs)) > m.syncBoundNs + pod.truth.tol_pod_to_comma(m.txPodNs):
         assert pod.truth.pod_to_comma(m.txPodNs) - t_step < 150_000_000
   for svc, m in _all_stamped(b, n0):
     assert m.timesConverted == (m.syncBoundNs != U64_MAX)

@@ -377,27 +377,129 @@ TEST(clockhealth_catches_a_slew_a_ntp_step_and_clears_after_the_window) {
     }
 }
 
+#include <string>
+#include <vector>
+
 #include "rawboot.hpp"
-TEST(rawboot_pair_selection_keeps_the_tightest_bracket_and_skips_a_loose_one) {
+// A simulated clock source: every reading costs cost() ns of simulated time (so the RAW-BOOTTIME-RAW bracket is the sum of two costs).
+namespace {
+struct SlowClock {
+    int64_t t = 1000000;
+    uint64_t rng = 0x2545F4914F6CDD1Dull;
+    int64_t lo = 0, hi = 0;              // cost of one reading, ns
+    std::vector<int64_t> raws, boots;    // log of the current pair: every RAW reading and the simulated instant of every BOOTTIME reading (the truth)
+    int64_t cost() { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return lo + static_cast<int64_t>(rng % static_cast<uint64_t>(hi - lo + 1)); }
+    int64_t rd_raw() { const int64_t v = t; raws.push_back(v); t += cost(); return v; }
+    int64_t rd_boot() { boots.push_back(t); const int64_t v = t + 7000000000LL; t += cost(); return v; }
+};
+}  // namespace
+
+TEST(rawboot_pair_selection_keeps_the_tightest_bracket_with_its_width) {
     // scripted RAW reads (raw0, raw1 per try) and BOOT reads; the 3rd try has the smallest gap (200 ns)
     const int64_t raws[] = {1000, 1900, 2000, 2800, 5000, 5200, 6000, 6700};
     const int64_t boots[] = {10, 20, 30, 40};
     int ri = 0, bi = 0;
     auto rd_raw = [&] { return raws[ri++]; };
     auto rd_boot = [&] { return boots[bi++]; };
-    rawboot::Pair p = rawboot::best_pair(rd_raw, rd_boot, 4, 500);
+    rawboot::Pair p = rawboot::best_pair(rd_raw, rd_boot, 4);
     CHECK(p.ok);
     CHECK_EQ(p.raw, 5100LL);   // midpoint of 5000 and 5200
     CHECK_EQ(p.boot, 30LL);
-    // every bracket wider than 500 ns: no pair
-    const int64_t raws2[] = {0, 900, 1000, 1700};
-    ri = 0; bi = 0;
-    auto rd_raw2 = [&] { return raws2[ri++]; };
-    p = rawboot::best_pair(rd_raw2, rd_boot, 2, 500);
-    CHECK(!p.ok);
-    // exactly 500 ns is accepted
-    const int64_t raws3[] = {0, 500};
-    ri = 0; bi = 0;
-    auto rd_raw3 = [&] { return raws3[ri++]; };
-    CHECK(rawboot::best_pair(rd_raw3, rd_boot, 1, 500).ok);
+    CHECK_EQ(p.width, 200LL);  // the width travels with the pair
+    // the default is 16 tries: a narrow bracket in the 16th try is found
+    int n = 0;
+    auto rd_raw16 = [&] { const int k = n++; return static_cast<int64_t>(k / 2) * 10000 + ((k % 2) ? (k / 2 == 15 ? 120 : 900) : 0); };
+    auto rd_boot0 = [] { return 5LL; };
+    p = rawboot::best_pair(rd_raw16, rd_boot0);
+    CHECK(p.ok);
+    CHECK_EQ(p.width, 120LL);
+}
+
+TEST(rawboot_slow_clock_source_still_yields_pairs_with_honest_widths) {
+    // the comma 4: the narrowest bracket is 520 ns (two readings of 260 ns), the median ~1 us, nothing near 500 ns
+    SlowClock c;
+    c.lo = 260; c.hi = 1000;
+    int ok = 0;
+    int64_t min_w = INT64_MAX, max_w = 0;
+    for (int i = 0; i < 2000; i++) {
+        c.raws.clear(); c.boots.clear();
+        const rawboot::Pair p = rawboot::best_pair([&] { return c.rd_raw(); }, [&] { return c.rd_boot(); });
+        c.t += 20000000;
+        if (!p.ok) continue;
+        ok++;
+        min_w = p.width < min_w ? p.width : min_w;
+        max_w = p.width > max_w ? p.width : max_w;
+        CHECK(p.width >= 520);                                     // the source cannot do better
+        CHECK(p.width <= 2000);
+        // honest: the true instant of the BOOTTIME read lies within half the width of the pair's RAW midpoint
+        int64_t d = INT64_MAX;                                     // the winning try is the one whose RAW midpoint is the pair's time
+        for (size_t k = 0; k < c.boots.size(); k++)
+            if (c.raws[2 * k] + (c.raws[2 * k + 1] - c.raws[2 * k]) / 2 == p.raw) d = c.boots[k] - p.raw;
+        CHECK(d != INT64_MAX);
+        CHECK(d >= -(p.width / 2) - 1 && d <= p.width / 2 + 1);
+    }
+    CHECK_EQ(ok, 2000);                                            // not one pair lost (the old 500 ns gate lost all of them)
+    CHECK(min_w >= 520);
+    // and a fast source (20-150 ns per reading) gives pairs under 500 ns, as the PC does
+    SlowClock f;
+    f.lo = 20; f.hi = 150;
+    for (int i = 0; i < 200; i++) {
+        const rawboot::Pair p = rawboot::best_pair([&] { return f.rd_raw(); }, [&] { return f.rd_boot(); });
+        CHECK(p.ok);
+        CHECK(p.width < 500);
+    }
+}
+
+TEST(rawboot_bracket_above_the_ceiling_is_skipped_and_counted) {
+    rawboot::Counters cnt;
+    SlowClock c;
+    c.lo = 30000; c.hi = 40000;                                    // every bracket 60-80 us: above the 5 us ceiling in every try
+    for (int i = 0; i < 5; i++) cnt.note(rawboot::best_pair([&] { return c.rd_raw(); }, [&] { return c.rd_boot(); }));
+    CHECK_EQ(cnt.written.load(), 0ULL);
+    CHECK_EQ(cnt.skipped.load(), 5ULL);
+    // exactly at the ceiling is accepted, one ns above is not
+    int i = 0;
+    const int64_t at[] = {0, rawboot::kCeilingNs};
+    CHECK(rawboot::best_pair([&] { return at[i++ % 2]; }, [] { return 0LL; }, 1).ok);
+    const int64_t above[] = {0, rawboot::kCeilingNs + 1};
+    i = 0;
+    CHECK(!rawboot::best_pair([&] { return above[i++ % 2]; }, [] { return 0LL; }, 1).ok);
+    // a clock that went backwards (negative width) is not a pair either
+    const int64_t back[] = {100, 90};
+    i = 0;
+    CHECK(!rawboot::best_pair([&] { return back[i++ % 2]; }, [] { return 0LL; }, 1).ok);
+    // a preemption in some tries does not cost the pair: the narrowest of the 16 wins
+    SlowClock d;
+    d.lo = 260; d.hi = 1000;
+    int ok = 0;
+    for (int k = 0; k < 100; k++) {
+        int calls = 0;
+        const rawboot::Pair p = rawboot::best_pair([&] { if (++calls % 2 == 0 && calls < 28) d.t += 90000; return d.rd_raw(); }, [&] { return d.rd_boot(); });
+        cnt.note(p);
+        ok += p.ok ? 1 : 0;
+    }
+    CHECK_EQ(ok, 100);
+    CHECK_EQ(cnt.written.load(), 100ULL);
+}
+
+TEST(rawboot_tolerance_formulas_hand_computed) {
+    CHECK_NEAR(rawboot::interp_tolerance(600.0, 1000.0), 500.0, 1e-9);          // max(w0, w1) / 2
+    CHECK_NEAR(rawboot::interp_tolerance(1000.0, 600.0), 500.0, 1e-9);
+    // extrapolation: w_last 800, w_j 400, d = 50 ms past the last pair, D = 1 s: 800/2 + 5e7 * 1200 / (2 * 1e9) = 400 + 30
+    CHECK_NEAR(rawboot::extrap_tolerance(800.0, 400.0, 5e7, 1e9), 430.0, 1e-9);
+    // D = 200 ms is the shortest span that gives a slope: 400 + 1e8 * 1200 / (2 * 2e8) = 400 + 300
+    CHECK_NEAR(rawboot::extrap_tolerance(800.0, 400.0, 1e8, 2e8), 700.0, 1e-9);
+    // D below 200 ms: flat, w_last / 2 only
+    CHECK_NEAR(rawboot::extrap_tolerance(800.0, 400.0, 1e8, 1.99e8), 400.0, 1e-9);
+    CHECK_EQ(rawboot::kCeilingNs, 5000LL);
+}
+
+TEST(rawboot_truth_file_lines_are_versioned) {
+    char buf[160];
+    rawboot::format_header(buf, sizeof buf, 123, -45, 20.5);
+    CHECK(std::string(buf) == "123 -45 20.500000 v2\n");   // 4 tokens: the old 3-token reader cannot unpack it
+    rawboot::Pair p;
+    p.ok = true; p.raw = 1000; p.boot = 5000001000LL; p.width = 640;
+    rawboot::format_pair(buf, sizeof buf, p);
+    CHECK(std::string(buf) == "P 1000 5000001000 640\n");   // not "B": an old reader ignores the line and then says "no pairs"
 }
