@@ -181,6 +181,7 @@ def cmd_summary(spec, root=None, limit=DEFAULT_LIMIT):
                  "state_share": {k: round(v / total, 4) for k, v in p.shares.items()},
                  "sync_max_bound_us": round(p.max_bound / 1e3, 1) if p.rows_connected > p.rows_unconverted else None,
                  "sync_rows_unconverted_share": round(p.rows_unconverted / p.rows_connected, 4) if p.rows_connected else None,
+                 "link_map_counters": dict(p.map_counts) or None,   # readings thrown out / conversions refused / receive times missing (newer recordings)
                  "first_lock_s": None if p.first_lock is None else a.rel(p.first_lock),
                  "unconverted_before_first_lock": sum(x.unconverted_prelock for x in a.streams.values() if x.pod == slot), "loss_online": dict(p.loss_total), "temperature": a.temperature(slot, limit), "streams": streams})
   findings = [_finding_view(a, f) for f in a.findings()]

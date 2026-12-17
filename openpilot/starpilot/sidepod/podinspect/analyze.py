@@ -32,7 +32,14 @@ TEMP_BINS = 120                 # points of the temperature course (for the page
 ROW_CAP_NS = 2_000_000_000      # a link-state row stands for at most this long (the same cap as the state shares)
 HEALTH_STALE_NS = 12_000_000_000   # a health reading older than this (row log time - health.rxNs, both CLOCK_BOOTTIME of the comma) is no reading;
                                 # the pod sends one per second, one per 5 s in low power
-NO_RX = (0, (1 << 64) - 1)       # rxNs without a value (the link program could not convert the stamp)
+NO_RX = (0, (1 << 64) - 1)       # rxNs without a value (the link program's arrival clock call failed; earlier builds: the map refused the stamp)
+
+MAP_COUNTERS = ("mapReadingsDropped", "mapConvertRefused", "rxStampMissing", "mapUnconverted")   # sync counters of the receive-time fix
+
+
+def rx_valid(rx):
+  """True when a receive time (rxNs) holds a value: not 0 and not the UINT64_MAX "no value" marker. The ONE place that decides it."""
+  return rx is not None and rx not in NO_RX
 T_NONE, T_OK, T_DISC = 0, 1, 2  # row kind: connected without a reading / with a reading / pod not connected
 
 
@@ -93,7 +100,8 @@ class Stream:
       self.presence.append([t, t])
     if self.last_sof is not None:
       self.sof_d.append(sof_p - self.last_sof)
-      self.rx_d.append(rx - self.last_rx)
+      if rx_valid(rx) and rx_valid(self.last_rx):
+        self.rx_d.append(rx - self.last_rx)
       self.jit_t.append(t)
     self.last_sof, self.last_rx, self.t_last = sof_p, rx, t
     self.sync_counts[r["sync"]] += 1
@@ -145,6 +153,7 @@ class Pod:
     self.first_lock = None    # log time of the first link-state row with sync state locked
     self.rows_connected = 0   # link-state rows while connected
     self.rows_unconverted = 0 # ... of which not locked / holdover or with the sentinel bound
+    self.map_counts = {}      # the link program's receive-time / clock-map counters (cumulative, newest value), present only in newer recordings
 
 
 class Analysis:
@@ -192,7 +201,7 @@ class Analysis:
   def _up_sample(self, r):
     """One-sided bound on pod-minus-comma offset: u = t_tx(pod) - t_rx(comma) <= theta (5.3). Binned, detrended."""
     p = self.pod(r["pod"])
-    if not r["rx"] or not r["tx_p"] or not p.series:
+    if not rx_valid(r["rx"]) or not r["tx_p"] or not p.series:
       return
     b = p.series[-1][3] * 1e-9
     k = r["rx"] // BIN_NS
@@ -258,8 +267,9 @@ class Analysis:
       fr.popitem(last=False)
     if r["conv"]:
       s.stage("capture", r["isp"] - r["mid"], r["t"])
-      s.stage("link", r["rx"] - r["tx"], r["t"])
-      s.stage("publish", r["pub"] - r["rx"], r["t"])
+      if rx_valid(r["rx"]):
+        s.stage("link", r["rx"] - r["tx"], r["t"])
+        s.stage("publish", r["pub"] - r["rx"], r["t"])
       s.stage("total", r["pub"] - r["mid"], r["t"])
     else:
       self._unconverted(s, r)
@@ -277,9 +287,10 @@ class Analysis:
     fr = self.fr[(r["pod"], r["cam"])].get(key)
     if fr and fr[1]:
       s.stage("ml_" + kind, r["done"] - fr[0], r["t"])
-    s.stage("ml_link_" + kind, r["rx"] - r["done"], r["t"])
-    s.stage("link", r["rx"] - r["tx"], r["t"])
-    s.stage("publish", r["pub"] - r["rx"], r["t"])
+    if rx_valid(r["rx"]):
+      s.stage("ml_link_" + kind, r["rx"] - r["done"], r["t"])
+      s.stage("link", r["rx"] - r["tx"], r["t"])
+      s.stage("publish", r["pub"] - r["rx"], r["t"])
     if r["mid_ok"]:
       s.stage("total", r["pub"] - r["mid"], r["t"])
 
@@ -306,9 +317,10 @@ class Analysis:
     fr = self.fr[(r["pod"], r["cam"])].get((fs.epoch if fs else 0, r["fid"]))
     if fr and fr[1]:
       s.stage("encode", r["enc"] - fr[0], r["t"])
-    s.stage("video_link", r["rx"] - r["enc"], r["t"])
-    s.stage("link", r["rx"] - r["tx"], r["t"])
-    s.stage("publish", r["pub"] - r["rx"], r["t"])
+    if rx_valid(r["rx"]):
+      s.stage("video_link", r["rx"] - r["enc"], r["t"])
+      s.stage("link", r["rx"] - r["tx"], r["t"])
+      s.stage("publish", r["pub"] - r["rx"], r["t"])
     if r["mid_ok"]:
       s.stage("total", r["pub"] - r["mid"], r["t"])
 
@@ -325,8 +337,9 @@ class Analysis:
     self._epoch_check(s, r["batch"], seg, r["t"], "batch_seq_gap")
     s.last_tick = r["tick1"]
     if r["conv"]:
-      s.stage("link", r["rx"] - r["tx"], r["t"])
-      s.stage("publish", r["pub"] - r["rx"], r["t"])
+      if rx_valid(r["rx"]):
+        s.stage("link", r["rx"] - r["tx"], r["t"])
+        s.stage("publish", r["pub"] - r["rx"], r["t"])
       s.stage("total", r["pub"] - r["ns1"], r["t"])
     else:
       self._unconverted(s, r)
@@ -378,6 +391,9 @@ class Analysis:
       if p.last_row is not None:
         p.shares[p.last_row[0]] += min(t - p.last_row[1], 2_000_000_000)
       p.last_row = (state if conn else "disconnected", t)
+      for k in MAP_COUNTERS:   # absent in recordings of older builds
+        if k in sync:
+          p.map_counts[k] = sync[k]
       # sync
       sstate = sync.get("state", "init")
       if conn:
@@ -446,7 +462,7 @@ class Analysis:
         p.health_tok, p.health_tok_t = tok, t
         fresh = True
       # rxNs and the row's log time are both the comma's CLOCK_BOOTTIME; without an rxNs the age is the time since the token last changed
-      age = t - rx if rx not in NO_RX else t - p.health_tok_t
+      age = t - rx if rx_valid(rx) else t - p.health_tok_t
     else:
       age = 0
       if not conn:
