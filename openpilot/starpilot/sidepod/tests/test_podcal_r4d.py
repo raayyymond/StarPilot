@@ -54,14 +54,10 @@ def test_fusion_estimate_separates_the_measured_steps_from_the_sigmas():
 
 @pytest.fixture(scope="module")
 def bg_state():
-  """a calibrated pod in the B-and-G state (3 lane pairs, range 8.0 m), jig record, the CI drive's fixed priors"""
-  inj = ps.Inject(comma_roll_deg=1.0, pos_x_err=0.0, pos_y_err=0.0, pos_height_err=0.0)
-  scn = ps.Scenario(profile="straight", duration_s=700, seed=3, inject=inj, pods=(ps.PodSpec("P0", "left", dev_deg=(1.0, -2.0, 3.0)),))
-  cal = PodCalibrator("P0", factory_source="jig", factory_crc=1)
-  res = ps.drive(scn, {"P0": cal})
-  t, out = res.steps[-1]
-  assert out["P0"].status == Status.calibrated and out["P0"].cameras[0].trustedRangeM == 8.0 and cal.fusion.bp.count >= 3
-  return cal, t
+  """a calibrated pod in the B-and-G state (3 lane pairs, range 8.0 m), jig record, the CI drive's fixed priors (read only: deep-copy it; the one
+  drive is shared with test_podcal_r4f.py and test_podcal_r4g.py, see build_bg_state)"""
+  from openpilot.starpilot.sidepod.tests.test_podcal_r4f import build_bg_state
+  return build_bg_state()
 
 
 def test_B2_a_B_ring_disagreeing_by_3_deg_in_yaw_publishes_5_m(bg_state):

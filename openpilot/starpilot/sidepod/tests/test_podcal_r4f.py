@@ -15,16 +15,28 @@ D = math.pi / 180
 SLEW = 0.2
 
 
+_BG_STATE = []
+
+
+def build_bg_state():
+  """the calibrated B-and-G state (3 lane pairs, range 8.0 m, jig record, the CI drive's fixed priors): one 700 s drive, run ONCE per process and shared
+  by test_podcal_r4d.py, test_podcal_r4f.py and test_podcal_r4g.py (each of them built the identical drive, 60 s of CPU each).  Sharing is safe because
+  no test touches the returned calibrator: every one of them deep-copies it first (`copy.deepcopy(cal0)` / r4d's `_bg_copy`)."""
+  if not _BG_STATE:
+    inj = ps.Inject(comma_roll_deg=1.0, pos_x_err=0.0, pos_y_err=0.0, pos_height_err=0.0)
+    scn = ps.Scenario(profile="straight", duration_s=700, seed=3, inject=inj, pods=(ps.PodSpec("P0", "left", dev_deg=(1.0, -2.0, 3.0)),))
+    cal = PodCalibrator("P0", factory_source="jig", factory_crc=1)
+    res = ps.drive(scn, {"P0": cal})
+    t, out = res.steps[-1]
+    assert out["P0"].status == Status.calibrated and out["P0"].cameras[0].trustedRangeM == 8.0 and cal.fusion.bp.count >= 3
+    _BG_STATE.append((cal, t))
+  return _BG_STATE[0]
+
+
 @pytest.fixture(scope="module")
 def bg_state():
-  """the calibrated B-and-G state of test_podcal_r4d.py (3 lane pairs, range 8.0 m, jig record, the CI drive's fixed priors)"""
-  inj = ps.Inject(comma_roll_deg=1.0, pos_x_err=0.0, pos_y_err=0.0, pos_height_err=0.0)
-  scn = ps.Scenario(profile="straight", duration_s=700, seed=3, inject=inj, pods=(ps.PodSpec("P0", "left", dev_deg=(1.0, -2.0, 3.0)),))
-  cal = PodCalibrator("P0", factory_source="jig", factory_crc=1)
-  res = ps.drive(scn, {"P0": cal})
-  t, out = res.steps[-1]
-  assert out["P0"].status == Status.calibrated and out["P0"].cameras[0].trustedRangeM == 8.0 and cal.fusion.bp.count >= 3
-  return cal, t
+  """the calibrated B-and-G state of test_podcal_r4d.py (read only: deep-copy it)"""
+  return build_bg_state()
 
 
 def _cam_rot(p):
