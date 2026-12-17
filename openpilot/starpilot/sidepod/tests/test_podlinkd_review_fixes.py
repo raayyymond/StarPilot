@@ -51,7 +51,8 @@ def test_budget_too_small_for_the_encoder_minimum_gives_no_video(make_bench):
   b.start()
   for p in (pa, pb):
     b.wait_for(lambda p=p: (last_ok(p) or {}).get("mode") == 1, 15, "ACTIVE")
-  assert last_ok(pa)["kbps0"] == last_ok(pb)["kbps0"] == 250
+  # PA was ACTIVE alone first (share 1500); its re-division to 250 follows PB's connection by a service tick plus a round trip, so wait for it
+  b.wait_for(lambda: all((last_ok(p) or {}).get("kbps0") == 250 for p in (pa, pb)), 15, "both 250")
   b.set_prefs(prefs_doc({"PA": "left", "PB": "right"}, video="max", budget=4800))   # 200 < the minimum: no video, ML and IMU only
   b.wait_for(lambda: all((last_ok(p) or {}).get("streams") == 4 | 8 | 16 for p in (pa, pb)), 15, "no video")
 

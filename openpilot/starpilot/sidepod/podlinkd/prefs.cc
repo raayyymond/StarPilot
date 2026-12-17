@@ -187,7 +187,8 @@ PodConfig compute_config(const Settings& s, const PodPref* pref, const pl::Caps&
     const bool codec_ok = codec == PL_CODEC_H264 ? h264 : h265;
     if (kbps > 0 && codec_ok) {
         // divided among the connected assigned pods (not the listed ones); 2 cameras per pod, ML + IMU take about 2 Mbit/s
-        // each. The sum over the pods never exceeds the budget: a share below the encoder's minimum means no video at all.
+        // each. In steady state the sum over the pods does not exceed the budget (for one service tick while a second pod becomes active,
+        // the first pod still runs on its old larger share: open product question); a share below the encoder's minimum means no video at all.
         const int npods = std::max(1, std::min(sharing_pods, kMaxPrefPods));
         const int64_t share = (static_cast<int64_t>(p.link_budget_kbps) - 2000ll * npods) / (2 * npods);
         if (share >= static_cast<int64_t>(PL_CFG_KBPS_MIN)) {
