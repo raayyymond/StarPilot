@@ -195,12 +195,13 @@ class UnixTransport : public Transport {
             if (r < 0) { hub_.add_error(ep); break; }
             const ssize_t n = ::recv(fd_[i], buf.data(), buf.size(), ep_is_rt(ep) ? MSG_TRUNC : 0);
             const int64_t t_rx = clk_.now_ns();
+            const int64_t t_rx_boot = boot_.now_checked_ns();   // back to back with t_rx
             if (n == 0) break;
             if (n < 0) { if (errno == EAGAIN || errno == EINTR) continue; hub_.add_error(ep); break; }
             if (ep_is_rt(ep)) {
                 if (static_cast<size_t>(n) > ep_max_message(ep)) hub_.add_error(ep);  // truncated: message lost
-                else hub_.on_message(ep, buf.data(), static_cast<size_t>(n), t_rx);
-            } else hub_.on_stream(ep, buf.data(), static_cast<size_t>(n), t_rx);
+                else hub_.on_message(ep, buf.data(), static_cast<size_t>(n), t_rx, t_rx_boot);
+            } else hub_.on_stream(ep, buf.data(), static_cast<size_t>(n), t_rx, t_rx_boot);
         }
         up_ = false;
         hub_.set_disconnected();
@@ -226,6 +227,7 @@ class UnixTransport : public Transport {
 
     std::string prefix_;
     const Clock& clk_;
+    BootClock boot_;
     MonoClock mono_;
     int fd_[kNumEp], lfd_[kNumEp];
     bool listening_ = false;

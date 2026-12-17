@@ -324,7 +324,8 @@ class UsbTransport : public Transport {
         Xfer* x = static_cast<Xfer*>(t->user_data);
         if (!x->self) return;   // leaked by a teardown that gave up on it: its transport is gone
         const int64_t t_rx = x->self->clk_.now_ns();
-        x->self->complete(x, t, t_rx);
+        const int64_t t_rx_boot = x->self->boot_.now_checked_ns();   // CLOCK_BOOTTIME back to back with t_rx: the published receive time
+        x->self->complete(x, t, t_rx, t_rx_boot);
     }
     void finish(Xfer* x) {
         const int i = static_cast<int>(x->ep);
@@ -336,7 +337,7 @@ class UsbTransport : public Transport {
         }
         inflight_--;
     }
-    void complete(Xfer* x, libusb_transfer* t, int64_t t_rx) {
+    void complete(Xfer* x, libusb_transfer* t, int64_t t_rx, int64_t t_rx_boot) {
         const Ep ep = x->ep;
         const int st = t->status;
         if (st == LIBUSB_TRANSFER_NO_DEVICE) { mark_gone(); finish(x); return; }
@@ -349,8 +350,8 @@ class UsbTransport : public Transport {
         if (st == LIBUSB_TRANSFER_COMPLETED) {
             x->err_run = 0;
             if (t->actual_length > 0) {
-                if (ep_is_rt(ep)) hub_.on_message(ep, x->buf.get(), static_cast<size_t>(t->actual_length), t_rx);
-                else hub_.on_stream(ep, x->buf.get(), static_cast<size_t>(t->actual_length), t_rx);
+                if (ep_is_rt(ep)) hub_.on_message(ep, x->buf.get(), static_cast<size_t>(t->actual_length), t_rx, t_rx_boot);
+                else hub_.on_stream(ep, x->buf.get(), static_cast<size_t>(t->actual_length), t_rx, t_rx_boot);
             }
         } else {
             hub_.add_error(ep);  // STALL, ERROR, OVERFLOW, TIMED_OUT
@@ -455,6 +456,7 @@ class UsbTransport : public Transport {
 
     Options opt_;
     const Clock& clk_;
+    BootClock boot_;
     RxHub hub_;
     libusb_context* ctx_ = nullptr;
     libusb_device_handle* h_ = nullptr;

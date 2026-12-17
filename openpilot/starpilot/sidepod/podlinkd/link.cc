@@ -90,7 +90,7 @@ struct PodLink::Session {
     pl::HelloInfo pod;
     bool have_pod = false, incompatible = false;
     pl::Caps caps;
-    int64_t t_connect = 0, t_hello = 0, last_rt_in = 0, last_hello_sent = 0;
+    int64_t t_connect = 0, t_hello = 0, last_rt_in = 0, last_hello_sent = 0, last_rt_in_boot = -1;
     // time
     pl::SyncClient sync{0x2545F4914F6CDD1Dull};   // schedule, tokens, estimator: the same code podbench runs
     pl::ImuClock imu_clock;
@@ -130,7 +130,7 @@ struct PodLink::Session {
     uint32_t fault_bits = 0;
     bool health_valid = false;
     pl_health health{};
-    int64_t health_rx = 0, applied_ns = 0;
+    int64_t health_rx = 0, applied_ns = 0, health_rx_boot = -1;
     // recovery ladder
     bool step1 = false, step2 = false, step3 = false;
     uint8_t recovery = REC_NONE;
@@ -266,6 +266,7 @@ bool PodLink::run_session(pl::Transport& t) {
     sample_map();   // the map must hold a reading older than the session's first stamp (t_connect), or that stamp is never convertible
     const int64_t now = clk_.now_ns();
     s.t_connect = s.last_rt_in = now;
+    s.last_rt_in_boot = boot_clk_.now_checked_ns();
     s.settings_ver = ~0ull;
     s.sync.set_asymmetry_ns(0);
     down_since_ = 0;
@@ -514,11 +515,13 @@ void PodLink::on_hello(const pl::RxMsg& m) {
     if (fresh || m.t_rx_ns - s.last_hello_sent > 200 * kMs) send_hello();
 }
 
-Times PodLink::make_times(int64_t t_rx) {
+Times PodLink::make_times(int64_t t_rx, int64_t t_rx_boot) {
     Times tm;
     tm.est = s_->sync.estimate(t_rx);
     tm.ok = tm.est.valid;
     tm.t_rx = t_rx;
+    tm.t_rx_boot = t_rx_boot;
+    if (t_rx_boot < 0) rx_missing_++;
     tm.map = &map_;
     // timeFlags (design 5.7) that hold for every message of this pod: the asymmetry is the per-host preference (uncalibrated
     // unless the preferences say a calibration record exists: a measured constant can be 0), the clock model is unverified until 5.6 step 6 has passed for this
@@ -594,7 +597,7 @@ void PodLink::on_frame_meta(const pl::RxMsg& m) {
     Session& s = *s_;
     pl_frame_meta fm;
     if (!pl::parse_frame_meta(m.payload, m.h.payload_len, &fm) || fm.cam > 1) return;
-    Times tm = make_times(m.t_rx_ns);
+    Times tm = make_times(m.t_rx_ns, m.t_rx_boot_ns);
     const uint32_t lost = s.frame_gap[fm.cam].observe(fm.frame_id);
     s.last_meta_id[fm.cam] = fm.frame_id;
     s.last_meta_rx[fm.cam] = m.t_rx_ns;
@@ -631,7 +634,7 @@ void PodLink::on_list(const pl::RxMsg& m, bool lane) {
     pl::ListView v;
     const bool ok = lane ? pl::parse_list_hdr(m.payload, m.h.payload_len, &v) : pl::parse_det(m.payload, m.h.payload_len, &v);
     if (!ok || v.h.cam > 1) return;
-    Times tm = make_times(m.t_rx_ns);
+    Times tm = make_times(m.t_rx_ns, m.t_rx_boot_ns);
     pl::MlCoverage& cov = s.cov[v.h.cam][lane ? 1 : 0];
     const uint64_t before = cov.missing();
     cov.on_result(v.h.frame_id);
@@ -651,7 +654,7 @@ void PodLink::on_imu(const pl::RxMsg& m) {
     Session& s = *s_;
     pl::ImuView v;
     if (!pl::parse_imu(m.payload, m.h.payload_len, &v)) return;
-    Times tm = make_times(m.t_rx_ns);
+    Times tm = make_times(m.t_rx_ns, m.t_rx_boot_ns);
     const uint32_t lost = s.batch_gap.observe(v.h.batch_seq);
     if (v.h.tick_period_ps) {
         const unsigned odr = s.have_effective && s.effective.imu_odr_hz ? s.effective.imu_odr_hz : 240;
@@ -676,6 +679,7 @@ void PodLink::on_health(const pl::RxMsg& m) {
     s.health = h;
     s.health_valid = true;
     s.health_rx = m.t_rx_ns;
+    s.health_rx_boot = m.t_rx_boot_ns;
     if (h.state <= PL_STATE_UPDATE) s.pod_state = static_cast<uint8_t>(h.state + 1);
     s.fault_bits = h.fault_bits;
     note_pod_clock(m.t_rx_ns);
@@ -780,7 +784,7 @@ void PodLink::process_video(const pl::RxMsg& m) {
     if (!pl::parse_video_au(m.payload, m.h.payload_len, &v) || v.h.cam > 1) return;
     const unsigned cam = v.h.cam;
     const uint32_t lost = s.au_gap[cam].observe(v.h.au_seq);
-    Times tm = make_times(m.t_rx_ns);
+    Times tm = make_times(m.t_rx_ns, m.t_rx_boot_ns);
     bool mid_ok = false, exp_ok = false;
     const int64_t mid_pod = no_mid_ ? 0 : mid_lookup(static_cast<int>(cam), v.h.frame_id, &mid_ok, &exp_ok);
     AuInfo a;
@@ -854,6 +858,7 @@ void PodLink::on_message(const pl::RxMsg& m) {
     const uint16_t type = m.h.msg_type;
     if (m.ep == pl::Ep::RtIn) {
         s.last_rt_in = m.t_rx_ns;
+        s.last_rt_in_boot = m.t_rx_boot_ns;
         if (s.recovery != REC_NONE && m.t_rx_ns - s.recovery_set > kLadderHoldNs) set_recovery(REC_NONE, m.t_rx_ns);
         s.step1 = s.step2 = false;
         s.rt_gap.observe(m.h.seq);
@@ -1001,15 +1006,9 @@ void PodLink::build_snapshot(int64_t now) {
     p.config_bad_offset = s.cfg_bad_offset;
     p.recovery = s.recovery;
     p.link_up_count = link_ups_;
-    // CLOCK_BOOTTIME where the map converts the stamp (it covers the last 4 s); otherwise NO value (UINT64_MAX, as rxNs of
-    // every message), counted once per stamp: a refused conversion never publishes the raw link-clock time in its place.
-    auto boot_of = [&](int64_t t, int field) -> uint64_t {
-        int64_t b = 0, e = 0;
-        if (map_.convert(t, &b, &e)) return b > 0 ? static_cast<uint64_t>(b) : 0;
-        if (unconv_last_[field] != t) { unconv_last_[field] = t; map_unconverted_++; }
-        return UINT64_MAX;
-    };
-    p.last_rx_ns = boot_of(s.last_rt_in, 0);
+    // CLOCK_BOOTTIME read at the message's arrival (never converted through the map); NO value (UINT64_MAX) only when that clock call failed
+    // (counted in rxStampMissing). mapUnconverted stays for readers of the old layout and no longer counts anything.
+    p.last_rx_ns = s.last_rt_in_boot >= 0 ? static_cast<uint64_t>(s.last_rt_in_boot) : UINT64_MAX;   // read at arrival: the map plays no part
     {
         int64_t b = 0, e = 0;
         p.e_map_ns = map_.convert(now, &b, &e) ? e : 0;   // 0: no map for this moment (eMapNs' documented "none")
@@ -1018,9 +1017,12 @@ void PodLink::build_snapshot(int64_t now) {
     p.map_ambiguous = map_.ambiguous();
     p.map_conflicts = map_.conflicts();
     p.map_unconverted = map_unconverted_;
+    p.map_readings_dropped = map_.readings_dropped();
+    p.map_convert_refused = map_.convert_refused();
+    p.rx_stamp_missing = rx_missing_;
     p.health_valid = s.health_valid;
     p.health = s.health;
-    p.health_rx_ns = s.health_valid ? boot_of(s.health_rx, 1) : UINT64_MAX;
+    p.health_rx_ns = s.health_valid && s.health_rx_boot >= 0 ? static_cast<uint64_t>(s.health_rx_boot) : UINT64_MAX;
     p.sync = s.sync.estimate(now);
     pl::SyncEstimator::BinRecord fresh[kMaxBins];   // bins closed since the last snapshot
     int n_fresh = 0;

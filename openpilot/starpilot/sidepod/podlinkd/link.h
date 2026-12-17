@@ -74,7 +74,7 @@ class PodLink {
     void set_factory_locked(const pl::HelloInfo& h);   // tmu_ held: judge the HELLO's factory record into snap_
     void flush_pending_at_end();
 
-    Times make_times(int64_t t_rx);
+    Times make_times(int64_t t_rx, int64_t t_rx_boot);
     int64_t mid_lookup(int cam, uint32_t frame_id, bool* ok, bool* exposure_ok) const;
     void note(int stream, int64_t t_rx, uint32_t lost, bool conv, const Times& tm, int64_t tx_pod, int64_t t_pub, int64_t ref_pod,
               int64_t sof_pod, uint32_t stream_id);
@@ -94,8 +94,9 @@ class PodLink {
     pl::BootClock boot_;                            // CLOCK_BOOTTIME: what is published
     pl::BootMap map_;                               // link clock -> CLOCK_BOOTTIME with its error bound (5.1); link thread only
     int64_t map_last_ = 0;
-    uint32_t map_unconverted_ = 0;                  // published times left without a value because the map refused them (once per stamp)
-    int64_t unconv_last_[2] = {INT64_MIN, INT64_MIN};   // the last refused stamp of lastRxNs, health.rxNs
+    pl::BootClock boot_clk_;
+    uint32_t rx_missing_ = 0;                       // messages whose arrival BOOTTIME reading failed
+    uint32_t map_unconverted_ = 0;                  // kept for the old layout: lastRxNs / health.rxNs come from arrival readings now, so nothing is counted here
     std::string unix_prefix_;
     mutable std::mutex tmu_;                        // serial_, snapshot_
     std::string serial_, new_serial_;

@@ -25,6 +25,7 @@ struct Times {
     pl::SyncEstimate est;
     bool ok = false;                 // pod stamps may be converted (estimate valid; a contradicted estimate is discarded at once)
     int64_t t_rx = 0;                // receive time of the message, link clock
+    int64_t t_rx_boot = -1;          // the same arrival read on CLOCK_BOOTTIME back to back with t_rx (published as rxNs); -1 only if that clock call failed
     pl::BootMap* map = nullptr;      // link thread only; convert() may take a reading on demand
     int64_t stamp_bound_ns = 0;      // stampBoundNs: calibrated terms of the stamps' code points (IMU: envelope slack + tick [+ INT1 half-range])
     uint16_t flags = 0;              // timeFlags: filled by the link thread (the base bits at make_times, the message's own before publishing)
@@ -52,12 +53,10 @@ struct Times {
         return true;
     }
     int64_t to_link(int64_t pod_ns) const { return est.pod_to_comma(pod_ns); }
-    // rxNs: the receive time as CLOCK_BOOTTIME, or UINT64_MAX (invalid, as syncBoundNs and PodLinkState.boundNs are) when the map does not
-    // reach it. Not a converted stamp: it takes no part in the bound.
+    // rxNs: the receive time as CLOCK_BOOTTIME, read directly at arrival, or UINT64_MAX (invalid, as syncBoundNs and PodLinkState.boundNs are)
+    // only when that clock call failed. Not a converted stamp: it takes no part in the bound.
     uint64_t rx_boot_ns() const {
-        int64_t b = 0, e = 0;
-        if (!map || !map->convert(t_rx, &b, &e)) return UINT64_MAX;
-        return b > 0 ? static_cast<uint64_t>(b) : 0;
+        return t_rx_boot >= 0 ? static_cast<uint64_t>(t_rx_boot) : UINT64_MAX;   // a direct reading: never a map refusal
     }
     // syncBoundNs: UINT64_MAX when the stamps were not converted (that value always comes with timesConverted false).
     uint64_t bound() const {

@@ -62,6 +62,21 @@ class BootClock : public Clock {
         return detail::clock_ns(CLOCK_MONOTONIC);
 #endif
     }
+    // The reading taken at a message's arrival: kNoStamp (-1) only if the clock call itself fails (never a map refusal).
+    static constexpr int64_t kNoStamp = -1;
+    int64_t now_checked_ns() const {
+#if defined(_WIN32)
+        return detail::qpc_ns();
+#else
+        timespec ts;
+#if defined(CLOCK_BOOTTIME)
+        if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0) return kNoStamp;
+#else
+        if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return kNoStamp;
+#endif
+        return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+#endif
+    }
 };
 
 // The pod's clock: CLOCK_MONOTONIC (Linux) or QueryPerformanceCounter (Windows).
@@ -185,6 +200,7 @@ class BootMap {
     static constexpr int64_t kMaxOffBracketNs = 20000;      // MONO, BOOT, MONO: a wider reading is not used
     static constexpr int kOffReads = 4;                     // offset readings at the start of an epoch
     static constexpr int kTries = 3;
+    static constexpr int kConvertTries = 20;                // on-demand readings of convert(): a bounded retry, no sleeping
     BootMap() : raw_(&own_raw_), mono_(&own_mono_), real_(&own_real_), boot_(&own_boot_) {}
     BootMap(const Clock& raw, const Clock& mono, const Clock& real, const Clock& boot) : raw_(&raw), mono_(&mono), real_(&real), boot_(&boot) {}
     BootMap(const BootMap&) = delete;
@@ -220,12 +236,13 @@ class BootMap {
     // map. The map's own error (e_map) is what is returned; the caller's bound covers the excess. No extrapolation beyond
     // `ahead_ns` and kMaxExtrapolateNs; nothing changes for stamps at or before the last reading.
     bool convert(int64_t t_link, int64_t* boot_ns, int64_t* e_map_ns, int64_t ahead_ns = 0) {
-        for (int i = 0; i < kTries && (n_ == 0 || !cur_.have_off || t_link > cur_.end); i++) sample();
+        for (int i = 0; i < kConvertTries && (n_ == 0 || !cur_.have_off || t_link > cur_.end); i++) sample();   // a reading thrown out for timing is retried at once
         if (to_boot(t_link, boot_ns, e_map_ns)) return true;
         if (ahead_ns > 0 && cur_.started && cur_.have_off && t_link >= cur_.start && t_link > cur_.end && t_link - cur_.end <= ahead_ns &&
             to_boot_in(cur_, t_link, boot_ns, e_map_ns))
             return true;
         if (prev_.started && t_link > prev_.end && t_link < cur_.start) note_ambiguous(t_link);
+        convert_refused_++;
         return false;
     }
     // Convert a link-clock stamp to CLOCK_BOOTTIME; *e_map_ns = the error bound of the conversion (ns). False if the
@@ -240,6 +257,8 @@ class BootMap {
     uint32_t check_dropped() const { return check_dropped_; }   // whole checks dropped (r2 - r0 too wide)
     uint32_t jumps() const { return jumps_; }               // REALTIME - MONO jumps: new epochs after the first
     uint32_t ring_resets() const { return ring_resets_; }   // MONO - RAW jumps (ring emptied)
+    uint32_t readings_dropped() const { return dropped_ + check_dropped_; }   // readings thrown out for timing, both kinds
+    uint32_t convert_refused() const { return convert_refused_; }             // convert() calls that returned false
     uint32_t ambiguous() const { return ambiguous_; }       // distinct stamps convert() refused: between two epochs
     uint32_t conflicts() const { return conflicts_; }       // offset readings that contradicted the epoch
     uint32_t off_dropped() const { return off_dropped_; }   // offset readings not used (bracket too wide)
@@ -359,7 +378,7 @@ class BootMap {
     size_t head_ = 0, n_ = 0;
     Epoch cur_, prev_;
     uint32_t dropped_ = 0, check_dropped_ = 0, jumps_ = 0, ring_resets_ = 0, conflicts_ = 0, off_dropped_ = 0;
-    uint32_t ambiguous_ = 0;
+    uint32_t ambiguous_ = 0, convert_refused_ = 0;
     int64_t amb_seen_[8] = {};                // the last refused stamps: a stamp refused again (a consumer retrying) counts once
     unsigned amb_next_ = 0;
 };
