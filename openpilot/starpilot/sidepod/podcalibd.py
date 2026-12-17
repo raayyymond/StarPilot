@@ -6,8 +6,8 @@ process turns bus messages into the library's feeds, steps the library at 4 Hz, 
 Inputs (subscribed in `main`; rates are the services' nominal rates)
   podImu 100 Hz (batches)   podLanes 80 Hz (2 pods x 2 cameras x 20 Hz)   podLinkState 2 Hz   accelerometer + gyroscope ~104 Hz each
   deviceMotion 20 Hz   extrinsicsCalibration 4 Hz   carState 100 Hz   carParams (0.02 Hz: until the first one the generic car is used)   modelV2 20 Hz
-  Not subscribed: podDetections.  Its only consumer in the design is `feed_object` (an object "expands"), which confirms nothing and is
-  counted in the library's stats; the design does not define "expands" from detections.  Listed as not approved.
+  podDetections (20 Hz per camera) is read ONLY for the height estimator's shadow mode (`podcal/shadow.py`: an enqueue; the daemon never calibrates
+  from it; the library's `feed_object` stays unfed, the design does not define "expands" from detections).
 Output: `podCalibration` at 4 Hz (one message, every pod), never logged by loggerd (a pod service; podlogd records it).
 Params: reads `SidePodPreferences` (side preference), `SidePodCalibrationReset` ("<generation>:<serial or all>", polled at 1 Hz), reads and
   writes `SidePodCalibration` (the library's store, atomic through Params).  Nothing stock is written.
@@ -39,6 +39,7 @@ import numpy as np
 from openpilot.starpilot.sidepod.podcal import car as car_mod
 from openpilot.starpilot.sidepod.podcal import factory as fac
 from openpilot.starpilot.sidepod.podcal import msg as pm
+from openpilot.starpilot.sidepod.podcal import shadow as shadow_mod
 from openpilot.starpilot.sidepod.podcal import store as store_mod
 from openpilot.starpilot.sidepod.podcal.facade import PodCalibrator
 from openpilot.starpilot.sidepod.podcal.lane_direction import LaneLine
@@ -281,15 +282,19 @@ class _Pod:
 
 
 class PodCalibDaemon:
-  def __init__(self, params, read_prefs=None, clock_ns=boot_ns, car_table=None, factory_of=None, redo_state_path=None, now_ns=None):
+  def __init__(self, params, read_prefs=None, clock_ns=boot_ns, car_table=None, factory_of=None, redo_state_path=None, now_ns=None,
+               shadow=None, shadow_off_path=None):
     """params: get(key) -> bytes | str | None and put(key, value) (the real `Params`, or a fake).  read_prefs() -> Preferences.
-    redo_state_path: where the last handled redo generation is kept (so a restarted daemon does not repeat it); None = in memory only."""
+    redo_state_path: where the last handled redo generation is kept (so a restarted daemon does not repeat it); None = in memory only.
+    shadow: a `podcal.shadow.HeightShadow` (the height estimator in shadow mode: it only logs) or None = off; shadow_off_path: when this file exists the
+    shadow is switched off (polled at 1 Hz)"""
     self.params, self.read_prefs, self.clock_ns = params, read_prefs, clock_ns
     self.factory_pending_since = {}        # serial -> now_ns when its record's bytes were first awaited (a pod with no calibrator yet)
     self.factory_held = {}               # serial -> (crc, label) of the last record that verified (podlinkd re-sends the bytes only when new / every 10 s)
     self.factory_of = factory_of if factory_of is not None else (lambda lp: factory_from_link(lp, self.factory_held))
     self.car_table = car_table if car_table is not None else car_mod.load()
     self.redo_state_path = redo_state_path
+    self.shadow, self.shadow_off_path = shadow, shadow_off_path
     self.stats = {}
     self.mono_offset_ns = 0
     self.pods = {}                         # serial -> _Pod
@@ -315,6 +320,32 @@ class PodCalibDaemon:
   # ---------------------------------------------------------------- bookkeeping
   def count(self, key, n=1):
     self.stats[key] = self.stats.get(key, 0) + n
+
+  def _shadow(self, name, *args):
+    """the real-time side of the shadow estimator: an enqueue.  Whatever it raises disables the shadow for the session; it never reaches the caller.
+    Only for arguments that are plain locals; anything computed at the call site goes through `_shadow_lazy`"""
+    s = self.shadow
+    if s is None or s.dead:
+      return
+    try:
+      getattr(s, name)(*args)
+    except Exception:
+      self.count("shadowError")
+      s.dead = "offer:" + name
+
+  def _shadow_lazy(self, name, make_args):
+    """like `_shadow`, but the arguments come from `make_args()` which runs INSIDE the guard: nothing the caller evaluates for the shadow can raise into
+    the real-time path (pods, outputs and lenses are read here, not at the call site)"""
+    s = self.shadow
+    if s is None or s.dead or not s.enabled:
+      return
+    try:
+      args = make_args()
+      if args is not None:
+        getattr(s, name)(*args)
+    except Exception:
+      self.count("shadowError")
+      s.dead = "offer:" + name
 
   def _boot(self, mono_ns):
     return int(mono_ns) + self.mono_offset_ns
@@ -397,6 +428,11 @@ class PodCalibDaemon:
   def poll_slow(self, now_ns):
     """preferences (the side per serial) and the redo key, once per SLOW_PERIOD_S; a failure keeps what is running"""
     self.next_slow_s = now_ns / 1e9 + SLOW_PERIOD_S
+    if self.shadow is not None and self.shadow_off_path:
+      try:
+        self.shadow.enabled = not os.path.exists(self.shadow_off_path)
+      except Exception:
+        pass
     if self.read_prefs is not None:
       try:
         prefs = self.read_prefs()
@@ -460,6 +496,7 @@ class PodCalibDaemon:
     else:
       self.deleted.add(target)
       self.records.pop(target, None)
+    self._shadow("offer_clear", None if target == "all" else target, "redo")
     if not hit:
       self.count("redoNoPod")
     self.count("redo")
@@ -502,6 +539,11 @@ class PodCalibDaemon:
     """going offroad / exit: the last write (nothing when no pod was ever seen and nothing was redone)"""
     if self.pods or self.deleted or self.deleted_all:
       self.persist(self._now(now_ns), force=True)
+    if self.shadow is not None:
+      try:
+        self.shadow.stop()
+      except Exception:
+        self.count("shadowError")
 
   # ---------------------------------------------------------------- comma inputs
   def on_car_params(self, msg, now_ns=None):
@@ -511,6 +553,7 @@ class PodCalibDaemon:
     if key == self.car_key:
       return
     self.car_key, self.fingerprint, self.wheelbase = key, fp, wb
+    self._shadow("offer_fingerprint", fp)
     self.store_loaded, self.records = False, {}
     if self.pods:
       # the first real car parameters after pods were built on the generic ones, or another car: what was learned is void, the stored record
@@ -550,6 +593,8 @@ class PodCalibDaemon:
       self.count("outOfOrder:carState")
       return
     self.car_t, self.last_car_ns = t, now_ns
+    if self.shadow is not None:
+      self._shadow_lazy("offer_ego", lambda: self._ego_args(cs, t, v))
     forward, standstill = gear in FORWARD_GEARS, bool(cs.standstill)
     blinker = bool(cs.leftBlinker) or bool(cs.rightBlinker)
     self._each(now_ns, lambda p: p.cal.feed_car(t, v, standstill, forward, steer, blinker), "feed")
@@ -769,6 +814,47 @@ class PodCalibDaemon:
       p.last_imu_t = t
       self._one(p, now_ns, lambda q, t=t, a=a, g=g: q.cal.feed_pod_imu(t, a, g), "feed")
 
+  @staticmethod
+  def _ego_args(cs, t, v):
+    try:
+      yaw = float(cs.yawRate)
+    except (TypeError, ValueError, AttributeError):
+      return None
+    return (t, v, yaw) if math.isfinite(yaw) and abs(yaw) <= 10.0 else None       # None = an unusable sample: skipped, the shadow lives on
+
+  def on_detections(self, msg, now_ns=None):
+    """podDetections -> the shadow height estimator (the footprint-centre pixel of each usable car detection).  Nothing here can raise or change
+    what is published: an enqueue, and any failure disables the shadow only"""
+    s = self.shadow
+    if s is None or s.dead or not s.enabled:
+      return
+    try:
+      b = msg.podDetections
+      now_ns = self._now(now_ns)
+      p = self._pod_of_slot(b.pod)
+      cam = int(b.cam)
+      if p is None or cam not in (0, 1):
+        return
+      if not bool(b.timesConverted) or not bool(b.midExposureValid) or enum_name(b.syncState) not in VALID_SYNC:
+        self.count("shadowRefused")
+        return
+      t_ns = int(b.midExposureNs)
+      if not self._plausible(t_ns, now_ns, "podDetections"):
+        return
+      uv = []
+      for d in b.detections:
+        if len(uv) >= shadow_mod.MAX_DETS:
+          break
+        if float(d.score) < shadow_mod.MIN_SCORE or enum_name(d.cls) not in shadow_mod.CLASSES or float(d.kpVisibility[4]) < shadow_mod.MIN_VIS:
+          continue
+        x, y = float(d.kpX[4]), float(d.kpY[4])
+        if _finite(x, y) and 0.0 <= x <= MAX_PX and 0.0 <= y <= MAX_PX:
+          uv.append((x, y))
+      s.offer_det(p.serial, cam, t_ns / 1e9, uv)
+    except Exception:
+      self.count("shadowError")
+      s.dead = "on_detections"
+
   def on_lanes(self, msg, now_ns=None):
     b = msg.podLanes
     now_ns = self._now(now_ns)
@@ -849,6 +935,7 @@ class PodCalibDaemon:
       if why:
         self.count("badOutput:" + why)
         p.fault_until_ns, p.rebuild = max(p.fault_until_ns, now_ns + FAULT_HOLD_NS), True
+      real = out is not None and not why
       if out is None or why:
         out = safe_pod(p.serial, p.slot, p.connected, p.physical, p.out.sinceNs if p.out is not None else 0)
       else:
@@ -856,6 +943,10 @@ class PodCalibDaemon:
         out = dataclasses.replace(out, factorySource=self.factory_by_serial.get(p.serial, (None, 0))[0] or "")   # what was received, not the library's interim label
       p.out = out
       pods.append(out)
+      if self.shadow is not None:
+        self._shadow_lazy("offer_cal", lambda p=p, out=out, real=real: (
+          p.serial, real and out.status == pm.Status.calibrated, out.side if real else "unknown", out.rpy, out.position,
+          out.mountEvents if real else None, p.physical, p.cal.lens, (p.cal.factory_source, p.cal.factory_crc)))
     self._persist_after_step(now_ns)
     return pm.PodCalibration(VERSION, self.reset_generation, bool(self.comma_ready), pods)
 
@@ -909,7 +1000,24 @@ class PodCalibDaemon:
 # ======================================================================================== process entry
 HANDLERS = {"podLinkState": "on_link_state", "podImu": "on_imu", "podLanes": "on_lanes", "accelerometer": "on_accelerometer",
             "gyroscope": "on_gyroscope", "deviceMotion": "on_device_motion", "extrinsicsCalibration": "on_extrinsics", "carState": "on_car_state",
-            "carParams": "on_car_params", "modelV2": "on_model"}
+            "carParams": "on_car_params", "modelV2": "on_model", "podDetections": "on_detections"}
+
+SHADOW_SUB = "podDetections"                # subscribed ONLY while the height shadow is on (switch file absent) and alive
+
+
+def sync_shadow_sub(daemon, socks, subscribe):
+  """keep the podDetections subscription in step with the shadow switch: subscribed while the shadow is enabled and alive, closed otherwise (a pod that
+  has the shadow off does not even receive the 80 Hz stream).  A failure to subscribe turns the shadow off for the session, nothing else"""
+  s = daemon.shadow
+  want = s is not None and not s.dead and bool(s.enabled)
+  if want and SHADOW_SUB not in socks:
+    try:
+      socks[SHADOW_SUB] = subscribe(SHADOW_SUB)
+    except Exception:
+      daemon.count("shadowError")
+      s.dead = "subscribe"
+  elif not want and SHADOW_SUB in socks:
+    del socks[SHADOW_SUB]
 
 
 def main():  # pragma: no cover - needs sockets
@@ -919,16 +1027,25 @@ def main():  # pragma: no cover - needs sockets
   from openpilot.starpilot.sidepod import preferences as preferences_module
   from openpilot.starpilot.sidepod.podlog.log import podlog
   params = Params()
-  daemon = PodCalibDaemon(params, read_prefs=lambda: preferences_module.effective(params),
-                          redo_state_path=os.path.join(pod_isolation.pod_root(), "podcalibd_redo.txt"))
-  socks = {n: messaging.sub_sock(n, conflate=False) for n in HANDLERS}
+  root = pod_isolation.pod_root()
+  off_path = os.path.join(root, "podcalibd_height_off")
+  try:                                                  # shadow mode: it only logs; if it cannot even be built the daemon runs without it
+    shadow = shadow_mod.HeightShadow(persist_path=os.path.join(root, "podcalibd_height.json"), enabled=not os.path.exists(off_path))
+    shadow.start()
+  except Exception:
+    shadow = None
+  daemon = PodCalibDaemon(params, read_prefs=lambda: preferences_module.effective(params), redo_state_path=os.path.join(root, "podcalibd_redo.txt"),
+                          shadow=shadow, shadow_off_path=off_path)
+  socks = {n: messaging.sub_sock(n, conflate=False) for n in HANDLERS if n != SHADOW_SUB}
+  sub = lambda n: messaging.sub_sock(n, conflate=False)
   pub = messaging.PubMaster(["podCalibration"])
   last_stats, last_log = {}, time.monotonic()
   try:
     while True:
       daemon.refresh_clock_offset()
       now = daemon.clock_ns()
-      for n, s in socks.items():
+      sync_shadow_sub(daemon, socks, sub)
+      for n, s in list(socks.items()):
         for m in messaging.drain_sock(s):
           daemon.ingest(getattr(daemon, HANDLERS[n]), m, now)
       out = daemon.tick(now)

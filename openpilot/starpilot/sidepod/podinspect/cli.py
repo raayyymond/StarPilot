@@ -47,6 +47,8 @@ def _parser():
   s = add("ledcheck", "LED edge check of section 5.6 step 2 on the recorded video")
   s.add_argument("--cam", default="lf", help=CAM_HELP), s.add_argument("--edges", help="JSON list of LED edge times, pod clock ns")
   s.add_argument("--min-step", type=float, default=100.0, help="brightness step that counts as an edge (grey levels)")
+  s = add("height", "the height estimator's shadow records of the pod log (stretches, accumulated median, flags, counters)", route=False)
+  s.add_argument("--pod", help="only this pod serial"), s.add_argument("--file", help="read this text log instead of <pod root>/log/podlog.txt")
   s = add("export", "flat per-frame table of all timestamps")
   s.add_argument("--csv", action="store_true"), s.add_argument("-o", "--out", help="write the table to this file (no row limit unless --limit)")
   return p
@@ -93,6 +95,15 @@ def _text(doc):
   elif c == "ledcheck":
     out.append(f"{doc['summary']}")
     out += [f"  frame {x['frame_id']} step row {x['step_row']}" for x in doc["frames"][:20]]
+  elif c == "height":
+    out.append(f"{doc['records']} records, versions {doc['versions']}, damaged lines {doc['damaged_lines']}")
+    for r in doc["stretches"]:
+      a = r["acc"]
+      out.append(f"pod {r['pod']} t={r['t']} {'stored' if r['stored'] else 'dropped:' + str(r['reason']):<22} h={r['h_fixed']} q_free={r['q_free']}+-{r['q_free_sigma']} "
+                 f"fit={r['n_fit']}/{r['n_eligible']} median={a['median']} n={a['n']} valid={a['valid']} may_rise={a['may_rise']}")
+    out += [f"STATE pod {r['pod']} t={r['t']} valid={r['acc']['valid']} may_rise={r['acc']['may_rise']} median={r['acc']['median']}" for r in doc["states"]]
+    out += [f"CLEAR pod {r['pod']} {r['why']} ({r['dropped_stretches']} stretches)" for r in doc["clears"]]
+    out += [f"DEAD {r['why']}" for r in doc["dead"]]
   elif c == "export":
     out.append(f"wrote {doc['rows_written']} rows to {doc['file']}" if "file" in doc else f"{len(doc['rows'])} rows")
   return "\n".join(out)
@@ -117,6 +128,8 @@ def run(args):
   if c == "tracks":
     doc = C.cmd_tracks(args.route, root, args.t0, args.t1, args.side, lim, args.lanes)
     return doc, C.tracks_csv(doc) if args.csv else None
+  if c == "height":
+    return C.cmd_height(args.pod_root, lim, args.file, args.pod), None
   if c == "ledcheck":
     return C.cmd_ledcheck(args.route, root, args.cam, args.edges, args.min_step, lim), None
   if c == "export":

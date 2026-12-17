@@ -8,6 +8,7 @@
     "PODLINK",
     "PODLOG",
     "POD_LOG",
+    "POD_CALIB",
     "PODFLASH",
     "PODUPDATE",
     "PL_"
@@ -55,6 +56,10 @@
     "POD_LOG_ROOT": {
       "class": "development-only",
       "why": "one rule in every reader: podlog/paths.py and common/pod_isolation.py (dev_env), loggerd/bootlog.cc (dev_getenv)"
+    },
+    "POD_CALIBRATION_DIR": {
+      "class": "development-only",
+      "why": "preferences.calibration_dir(): the one reader (dev_env); podtrackd, calibration.load and the supervisor's podlinkd --calibration-dir use it; bench under a private prefix"
     },
     "SIDEPOD_DEVICE_RELEASE": {
       "class": "test-only",
@@ -117,6 +122,15 @@
       ],
       "samples": [
         "openpilot/starpilot/sidepod/examples/dev_rig_left.json"
+      ]
+    },
+    {
+      "id": "bench-tools",
+      "globs": [
+        "openpilot/starpilot/sidepod/tools/**"
+      ],
+      "samples": [
+        "openpilot/starpilot/sidepod/tools/bench_ego.py"
       ]
     },
     {

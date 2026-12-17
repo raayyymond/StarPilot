@@ -1,6 +1,6 @@
 """Per-pod calibration files and the fisheye -> virtual pinhole input adapter for the tracker.
 
-File: `<CALIBRATION_DIR>/<name>.json`, `<name>` is the file named by the pod's entry in the side-pod preferences
+File: `<calibration folder>/<name>.json` (preferences.calibration_dir()), `<name>` is the file named by the pod's entry in the side-pod preferences
 (`preferences.PodEntry.calibration`).  One strict version-1 document per pod, unknown keys rejected:
 
   {
@@ -71,7 +71,7 @@ import re
 
 import numpy as np
 
-from openpilot.starpilot.sidepod.preferences import CALIBRATION_DIR
+from openpilot.starpilot.sidepod.preferences import calibration_dir
 from openpilot.starpilot.sidepod.track import CameraCalib, Detection, LaneLine
 
 VERSION = 1
@@ -424,10 +424,10 @@ def _depth_ok(raw):
   return True
 
 
-def load(name, serial=None, directory=CALIBRATION_DIR, allow_example=False):
+def load(name, serial=None, directory=None, allow_example=False):
   """-> PodCalibration or None (missing, unreadable, malformed, for another serial, or provenance "example" unless
   `allow_example` (tests only): the pod is then uncalibrated)."""
-  path = os.path.join(directory, name)
+  path = os.path.join(directory or calibration_dir(), name)
   try:
     with open(path, "rb") as f:
       raw = f.read(MAX_BYTES + 1)

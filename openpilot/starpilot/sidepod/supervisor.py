@@ -32,7 +32,8 @@ def table(root: str | None = None):
   """The pod process table (moved here from process_config.py)."""
   from openpilot.system.manager.process import NativeProcess, PythonProcess
   root = root or pod_isolation.pod_root()
-  link = ["./podlinkd", "--log-root", root]
+  from openpilot.starpilot.sidepod.preferences import calibration_dir
+  link = ["./podlinkd", "--log-root", root, "--calibration-dir", calibration_dir()]      # the same folder podtrackd reads
   if dev_env(LINK_TRANSPORT_ENV):
     link += ["--transport", dev_env(LINK_TRANSPORT_ENV)]
   python = [PythonProcess("podlogd", "openpilot.starpilot.sidepod.podlog.podlogd", sidepod_enabled),

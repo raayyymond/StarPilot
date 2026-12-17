@@ -2,6 +2,7 @@
 exactly these, so a page and an agent always see the same numbers."""
 import csv
 import io
+import json
 import os
 from collections import OrderedDict, defaultdict
 
@@ -609,3 +610,49 @@ def cmd_ledcheck(spec, root=None, cam="lf", edges=None, min_step=100.0, limit=DE
       findings.append({"code": "led_mismatch", "severity": "error", "count": len(diffs)})
   return _doc("ledcheck", route=sel.route, camera=cam, summary=summ, frames=_bounded([x for x in res if x["step_row"] is not None], limit),
               findings=findings)
+
+
+def height_records(pod_root_=None, path=None):
+  """every `podheight` record of the pod's own text log (`<pod root>/log/podlog.txt.1` then `podlog.txt`), or of `path`: the height estimator's
+  shadow output (podcal/shadow.py: one JSON line per closed stretch, per state change, per clear and every 300 s the counters).  Damaged lines are
+  skipped and counted.  -> (records in file order, number of damaged lines)"""
+  from openpilot.starpilot.sidepod.podcal.shadow import LOG_PREFIX
+  base = str(pod_root_) if pod_root_ else pod_root()
+  paths = [path] if path else [os.path.join(base, "log", "podlog.txt.1"), os.path.join(base, "log", "podlog.txt")]
+  out, bad = [], 0
+  for p in paths:
+    try:
+      f = open(p, "rb")
+    except OSError:
+      continue
+    with f:
+      for raw in f:
+        if LOG_PREFIX.encode() not in raw:
+          continue
+        try:
+          msg = json.loads(raw)["msg"]
+          if not msg.startswith(LOG_PREFIX):
+            continue
+          out.append(json.loads(msg[len(LOG_PREFIX):]))
+        except Exception:   # noqa: BLE001 - a torn or foreign line
+          bad += 1
+  return out, bad
+
+
+def cmd_height(pod_root_=None, limit=DEFAULT_LIMIT, path=None, pod=None):
+  """the height-from-driving estimator's SHADOW records (it publishes nothing): per stored / dropped stretch the free and fixed fits, sigma, the queue-gate
+  values, track counts, speed span, the accumulated median with its valid / may-rise flags, the state changes and the counters; `versions` lists the
+  record versions seen (the open choices of 16.13 are named there)"""
+  recs, bad = height_records(pod_root_, path)
+  recs = [r for r in recs if pod is None or r.get("pod") == pod]
+  by = defaultdict(list)
+  for r in recs:
+    by[r.get("k")].append(r)
+  last = {}
+  for r in by["counters"] + by["stretch"]:
+    last[r["pod"]] = r
+  doc = _doc("height", records=len(recs), damaged_lines=bad, versions=sorted({r.get("v") for r in recs if r.get("v")}), stretches=_bounded(by["stretch"], limit),
+             states=_bounded(by["state"], limit), clears=by["clear"], dead=by["dead"],
+             latest={s: {"t": r.get("t"), "counters": r.get("c"), "acc": r.get("acc")} for s, r in last.items()})
+  doc["truncated"] = bool(limit and len(by["stretch"]) > limit)
+  return doc
