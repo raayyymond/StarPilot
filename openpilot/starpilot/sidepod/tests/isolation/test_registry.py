@@ -223,6 +223,61 @@ def test_a_pod_process_that_crashes_stays_pod_after_it_was_seen_alive():
     pod.wait()
 
 
+def test_a_pod_process_is_pod_the_moment_popen_returns_even_inside_execve():
+  """Popen returns while the child is still inside execve: for a moment /proc/<pid>/environ AND cmdline read empty, the parent is the stock test
+  process, and the old rule answered "stock" for a pod process (proclogd then listed the pod supervisor's own start in the STOCK process log).
+  Measured before the fix: 74-80 of 2000 wrong on an idle machine, 90-190 under 8 busy loops; after: 0 and 0."""
+  fresh()
+  env = {**os.environ, iso.POD_ENV: "1"}
+  wrong = []
+  for i in range(2000):
+    pod = subprocess.Popen(["sleep", "30"], env=env)
+    try:
+      if not iso.pid_is_pod(pod.pid):
+        wrong.append(i)
+    finally:
+      pod.kill()
+      pod.wait()
+  assert not wrong, f"{len(wrong)} of 2000 freshly started pod processes were classified as stock"
+
+
+def test_a_kernel_thread_is_classified_as_before_and_not_re_read(monkeypatch):
+  """A kernel thread (stat flag PF_KTHREAD) has no environment and no cmdline but is not inside execve: the old rule (name, parent) decides at
+  once. A WSL2 / container machine shows no kernel threads, so the flag is put on an `env -i` process (empty environment, parent = stock)."""
+  fresh()
+  proc = subprocess.Popen(["env", "-i", "/bin/sleep", "30"])
+  try:
+    time.sleep(0.3)
+    real_stat, real = iso._proc_stat, iso.carries_marker
+    calls = []
+    monkeypatch.setattr(iso, "_proc_stat", lambda pid: (lambda t: t[:4] + (t[4] | iso.PF_KTHREAD,))(real_stat(pid)) if pid == proc.pid else real_stat(pid))
+    monkeypatch.setattr(iso, "carries_marker", lambda pid: (calls.append(pid) if pid == proc.pid else None, real(pid))[1])
+    monkeypatch.setattr(iso, "_cmdline_empty", lambda pid: True)
+    t0 = time.monotonic()
+    assert not iso.pid_is_pod(proc.pid), "a kernel thread is stock, as before"
+    assert time.monotonic() - t0 < 0.005 and calls == [proc.pid], "a kernel thread is read once, not waited for"
+    assert not iso._POD_PIDS
+  finally:
+    proc.kill()
+    proc.wait()
+
+
+def test_a_zombie_is_classified_as_before_and_not_re_read(tmp_path, monkeypatch):
+  calls = []
+  real = iso.carries_marker
+  monkeypatch.setattr(iso, "carries_marker", lambda pid: calls.append(pid) or real(pid))
+  for marked in (False, True):
+    fresh()
+    parent, zombie = zombie_of(tmp_path, "plain", marked=marked, name=f"status{marked}")
+    try:
+      assert stat_of(zombie)[0] == "Z"
+      assert iso.pid_is_pod(zombie) is marked
+      assert zombie not in calls, "a zombie's environment is not read, let alone waited for"
+    finally:
+      parent.kill()
+      parent.wait()
+
+
 def test_a_pod_zombie_never_seen_alive_is_pod_by_its_parent(tmp_path):
   fresh()
   parent, zombie = zombie_of(tmp_path, "plain", marked=True)
