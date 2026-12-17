@@ -1,0 +1,81 @@
+"""The two inspector faults of the first real timing run (triage-timing notes, 2026-12-17).
+
+1. Model outputs the pod replaced BY DESIGN (a newer frame took the place of a waiting input; the pod counts them in health.mlReplaced)
+   were reported as missing detections / lanes.
+2. The clock check compared the live estimate (comma raw monotonic link clock) with a refit on receive stamps taken on CLOCK_BOOTTIME,
+   whose rate the system corrects: a rate difference of about 19 ppm showed as a disagreement of hundreds of microseconds.
+"""
+import pytest
+
+from openpilot.starpilot.sidepod.podinspect import analyze as A
+from openpilot.starpilot.sidepod.podinspect import commands as C
+from openpilot.starpilot.sidepod.tests.make_fake_route import make_fake_route, pod_root_env  # noqa: F401
+from openpilot.starpilot.sidepod.tests.test_inspect_engine import run_cli
+
+IDS = [20 + 10 * i for i in range(15)]          # frame ids (20 frames / s; the route is 12 s): 15 of them get no detection
+
+
+def _route(tmp_path_factory, name, n_missing, replaced):
+  return make_fake_route(tmp_path_factory.mktemp(name) / "root", route="0000002a--" + name, n_segments=1, segment_s=12.0, defects=False, video=False,
+                         drop_ids={(0, 0, "det"): set(IDS[:n_missing])}, ml_replaced={(0, 0, "det"): replaced} if replaced else None)
+
+
+def _det_lf(doc):
+  p = next(p for p in doc["pods"] if p["pod"] == 0)
+  return next(s for s in p["streams"] if s["kind"] == "detections" and s["cam"] == "lf")
+
+
+def _missing(doc):
+  return sum(f["count"] for f in doc["findings"] if f["code"] == "missing_detections" and f["pod"] == 0)
+
+
+@pytest.fixture(scope="module")
+def all_replaced(tmp_path_factory, pod_root_env):    # noqa: F811
+  return _route(tmp_path_factory, "repl12", 12, 12)
+
+
+@pytest.fixture(scope="module")
+def some_replaced(tmp_path_factory, pod_root_env):  # noqa: F811
+  return _route(tmp_path_factory, "repl15", 15, 12)
+
+
+@pytest.fixture(scope="module")
+def none_replaced(tmp_path_factory, pod_root_env):  # noqa: F811
+  return _route(tmp_path_factory, "repl0", 12, 0)
+
+
+def test_missing_outputs_the_counter_explains_are_not_a_finding(all_replaced):
+  doc = C.cmd_summary(all_replaced.route, all_replaced.root)
+  assert _missing(doc) == 0
+  s = _det_lf(doc)
+  assert s["replaced_by_design"]["count"] == 12 and s["replaced_by_design"]["counter"] == 12
+  assert 0 < s["replaced_by_design"]["share"] < 0.1
+  assert "missing" not in s["lost"]
+  code, out, _ = run_cli("summary", all_replaced.route, "--root", all_replaced.root)
+  assert "replaced: 12" in out and "missing_detections" not in out
+
+
+def test_only_what_the_counter_does_not_explain_is_missing(some_replaced):
+  doc = C.cmd_summary(some_replaced.route, some_replaced.root)
+  assert _missing(doc) == 3
+  s = _det_lf(doc)
+  assert s["lost"] == {"missing": 3} and s["replaced_by_design"]["count"] == 12
+
+
+def test_without_a_counter_everything_missing_stays_missing(none_replaced):
+  doc = C.cmd_summary(none_replaced.route, none_replaced.root)
+  assert _missing(doc) == 12 and _det_lf(doc)["replaced_by_design"]["count"] == 0
+
+
+def test_streams_command_agrees(some_replaced):
+  doc = C.cmd_streams(some_replaced.route, some_replaced.root)
+  s = next(s for s in doc["streams"] if s["pod"] == 0 and s["kind"] == "detections" and s["cam"] == "lf")
+  assert s["lost"] == {"missing": 3} and s["replaced_by_design"]["count"] == 12
+
+
+def test_counter_delta_handles_reset_and_baseline():
+  d = A.counter_delta
+  assert d(None, 40, True) == 0          # first reading of the data: a baseline, the earlier part is not this route's
+  assert d(None, 5, False) == 5          # first reading of a new session: the counter started at zero
+  assert d(5, 9, False) == 4
+  assert d(9, 2, False) == 2             # a counter that goes down: reset, the new value is the increase since

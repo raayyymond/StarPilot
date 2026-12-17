@@ -27,6 +27,15 @@ LOSS_DELTAS = {"rtSeqGaps": "rt_seq_gap", "crcErrors": "crc_errors", "resyncs": 
 STAGES = ("capture", "ml_det", "ml_lane", "ml_link_det", "ml_link_lane", "encode", "video_link", "publish", "link", "total")
 
 
+def counter_delta(prev, v, baseline):
+  """Increase of a pod counter between two readings. The first reading of a session is an increase from zero unless it is the first
+  reading of the data (`baseline`: part of it happened before the route); a smaller value is a reset (the pod restarted): the new value
+  is the increase since then."""
+  if prev is None:
+    return 0 if baseline else v
+  return v - prev if v >= prev else v
+
+
 class Stream:
   def __init__(self, kind, pod, cam, side):
     self.kind, self.pod, self.cam, self.side = kind, pod, cam, side
@@ -43,6 +52,7 @@ class Stream:
     self.dt = None   # imu: ticks per sample
     self.last_tick = None
     self.unconverted_prelock = 0   # of `unconverted`: before the pod's first lock (expected, reported as information)
+    self.replaced = self.counter = self.missing_raw = 0   # model streams: missing frames the pod's mlReplaced counter explains (book_replaced)
     self.tflag_counts = defaultdict(int)   # timeFlags bit index -> messages of this stream with the bit set (every stamped kind)
 
   @property
@@ -87,7 +97,10 @@ class Pod:
     self.cameras = []
     self.loss_prev = {}
     self.loss_total = defaultdict(int)
-    self.bins = {}            # bin -> [max up-sample (ns, detrended to the bin centre), n, session index]
+    self.bins = {}            # bin -> [max up-sample (ns, detrended to the bin centre), n, session index]; from the receive stamps (BOOTTIME)
+    self.replaced = defaultdict(int)   # (cam, model 0 detector / 1 lane) -> frames the pod replaced by design (health.mlReplaced, summed over sessions)
+    self.repl_prev = {}       # counter index -> last value of this session
+    self.repl_baseline = False   # the first health of the data is a baseline (the counter's earlier part is not this route's)
     self.last_row = None
     self.connected = None
     self.disc_since = None
@@ -300,6 +313,8 @@ class Analysis:
               s.last_id = s.last_sof = s.last_rx = s.last_tick = None
               s.epoch += 1
         p.loss_prev = {}
+        p.repl_prev = {}
+        p.repl_baseline = first
       if q.get("linkUpCount", 0) > p.link_ups:
         p.link_ups = q["linkUpCount"]
       # connection
@@ -331,6 +346,12 @@ class Analysis:
           p.rows_unconverted += 1
         if sstate == "locked" and p.first_lock is None:
           p.first_lock = t
+      health = q.get("health") or {}
+      if conn and health.get("valid") and health.get("mlReplaced"):
+        for i, v in enumerate(health["mlReplaced"]):
+          p.replaced[(i // 2, i % 2)] += counter_delta(p.repl_prev.get(i), v, p.repl_baseline)
+          p.repl_prev[i] = v
+        p.repl_baseline = False
       self._episode(p, "holdover_since", conn and sstate == "holdover", "sync_holdover", seg, t)
       if conn and sstate == "lost" and (len(p.series) < 2 or p.series[-2][1] != "lost"):
         self.event("sync_lost", p.slot, None, seg, t, 1, bound_ns=sync.get("boundNs", 0))
@@ -430,7 +451,32 @@ class Analysis:
         self.event("times_not_converted", pod, None, self.sel.segs[0], self.t_end, n)
       if p.rows_connected and p.first_lock is None:
         self.event("sync_never_locked", pod, None, self.sel.segs[0], p.series[0][0], 1, rows=p.rows_connected)
+    self._book_replaced()
     self.events.sort(key=lambda e: e["t"])
+
+  def _book_replaced(self):
+    """The pod replaces a waiting model input by a newer frame when its processor is busy (design: latest frame wins) and counts it in
+    health.mlReplaced: those outputs are missing BY DESIGN. Per stream, `s.replaced` = min(missing, counter); only the rest stays missing
+    (and a finding). The counter is a total: the events are reduced oldest first (which frames were replaced is not recorded)."""
+    for (kind, pod, cam), s in self.streams.items():
+      if kind not in ("det", "lane") or pod not in self.pods:
+        continue
+      s.counter = self.pods[pod].replaced.get((cam, 0 if kind == "det" else 1), 0)
+      s.missing_raw = s.lost.get("missing", 0)
+      s.replaced = min(s.missing_raw, s.counter)
+      if s.replaced:
+        s.lost["missing"] -= s.replaced
+        if not s.lost["missing"]:
+          del s.lost["missing"]
+      code, left = "missing_detections" if kind == "det" else "missing_lanes", s.replaced
+      for e in sorted(self.events, key=lambda e: e["t"]):
+        if not left:
+          break
+        if e["code"] == code and e["pod"] == pod and e["cam"] == cam:
+          cut = min(left, e["n"])
+          e["n"] -= cut
+          left -= cut
+      self.events = [e for e in self.events if e["n"] > 0 or e["code"] not in ("missing_detections", "missing_lanes")]
 
   # ---- views ------------------------------------------------------------------------------------------------
   def findings(self):

@@ -180,7 +180,10 @@ def encode_group(frames, codec, w, h):
 # ---- the route ------------------------------------------------------------------------------------------------------
 
 def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=10.0, seed=7, video=True, codec="h265",
-                    defects=True, led_frames=None, width=320, height=208, hz=20, prelock_s=0.0, layout="podlog", pod_root=None):
+                    defects=True, led_frames=None, width=320, height=208, hz=20, prelock_s=0.0, layout="podlog", pod_root=None,
+                    drop_ids=None, ml_replaced=None):
+  """`drop_ids={(pod, cam, "det"|"lane"): {frame ids}}` adds missing model outputs; `ml_replaced={(pod, cam, "det"|"lane"): total}` is the
+  pod's mlReplaced counter, 0 for the first third of the route, then total."""
   if video:
     try:
       import av  # noqa: F401
@@ -204,6 +207,8 @@ def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=
   au_drop = {(0, 0): (1, 0, [47, 48, 49])} if defects else {}    # (file segment, session) group index of the dropped AUs
   au_unwritten = {(1, 1): (0, 0, [29])} if defects else {}
   led_frames, led_edges = led_frames or {}, []
+  for (dp, dc, dk), ids in (drop_ids or {}).items():
+    (no_det if dk == "det" else no_lane).setdefault((dp, dc), set()).update(ids)
 
   def theta(pod, t):
     x = (t - T0) / 1e9
@@ -596,6 +601,8 @@ def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=
       q.recoveryStep = "resendConfig" if (pod == 1 and defects and S["disc"][0] + 1.0 <= ts < S["disc"][1]) else "none"
       q.lastRxNs = te
       q.health.valid, q.health.camFps = conn, [20.0, 20.0]
+      if ml_replaced:
+        q.health.mlReplaced = [(ml_replaced.get((pod, c, kd), 0) if ts >= D / 3 else 0) for c in (0, 1) for kd in ("det", "lane")]
       s = q.sync
       s.state, s.offsetNs, s.driftPpb, s.tRefNs, s.boundNs, s.sigmaNs = mod["state"], mod["a"], float(mod["b"]), mod["tref"], mod["bound"], float(mod["sigma"])
       s.exchanges = 1000
