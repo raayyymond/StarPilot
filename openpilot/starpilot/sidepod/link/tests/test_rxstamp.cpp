@@ -71,7 +71,7 @@ TEST(rxstamp_arrival_pair_converts_during_a_40ms_window_of_bad_readings_with_the
         int64_t b = 0, e = 0;
         if (m.convert(stamp, &b, &e)) continue;      // (the first ones may still lie in the ring)
         refused_by_map++;
-        CHECK(m.convert_from_arrival(stamp, a.t0, a.boot, a.t1, &b, &e));
+        CHECK(m.convert_from_arrival(stamp, a.t0, a.boot, a.t1, 100 * kUs, &b, &e));
         via_arrival++;
         CHECK_EQ(e, 300 / 2 + kMs / 2000 + 1000 + BootMap::kWallJumpNs);   // spread / 2 + |t0 - t| / 2000 + 1 us + 10 us
         CHECK(std::llabs(b - k.truth_boot(stamp)) <= e);
@@ -99,7 +99,7 @@ TEST(rxstamp_arrival_pair_is_refused_for_an_unseen_suspend_in_the_window) {
     const Arrival a = arrive(k);
     int64_t b = 0, e = 0;
     CHECK(!m.convert(a.t0 - kMs, &b, &e));
-    CHECK(!m.convert_from_arrival(a.t0 - kMs, a.t0, a.boot, a.t1, &b, &e));   // the arrival offset contradicts the epoch's: refused
+    CHECK(!m.convert_from_arrival(a.t0 - kMs, a.t0, a.boot, a.t1, 100 * kUs, &b, &e));   // the arrival offset contradicts the epoch's: refused
     CHECK_EQ(m.arrival_used(), 0u);
     CHECK_EQ(m.convert_refused(), 1u);
 }
@@ -117,7 +117,7 @@ TEST(rxstamp_arrival_pair_is_refused_for_a_seen_jump_a_missing_boot_reading_a_wi
         int64_t b, e;
         CHECK(!m.convert(a.t0, &b, &e));             // the on-demand reading sees the jump
         CHECK_EQ(m.jumps(), 1u);
-        CHECK(!m.convert_from_arrival(pre, a.t0, a.boot, a.t1, &b, &e));   // before the new epoch's start
+        CHECK(!m.convert_from_arrival(pre, a.t0, a.boot, a.t1, 100 * kUs, &b, &e));   // before the new epoch's start
         CHECK_EQ(m.arrival_used(), 0u);
         CHECK(m.convert_refused() >= 1u);
     }
@@ -131,10 +131,10 @@ TEST(rxstamp_arrival_pair_is_refused_for_a_seen_jump_a_missing_boot_reading_a_wi
         const int64_t stamp = a.t0 - kMs;
         int64_t b, e;
         CHECK(!m.convert(stamp, &b, &e));
-        CHECK(!m.convert_from_arrival(stamp, a.t0, BootClock::kNoStamp, a.t1, &b, &e));
+        CHECK(!m.convert_from_arrival(stamp, a.t0, BootClock::kNoStamp, a.t1, 100 * kUs, &b, &e));
         const Arrival w = arrive(k, 60 * kUs);       // 60 us >= the 50 us limit
-        CHECK(!m.convert_from_arrival(stamp, w.t0, w.boot, w.t1, &b, &e));
-        CHECK(m.convert_from_arrival(stamp, a.t0, a.boot, a.t1, &b, &e));   // the same stamp with a good pair does convert
+        CHECK(!m.convert_from_arrival(stamp, w.t0, w.boot, w.t1, 100 * kUs, &b, &e));
+        CHECK(m.convert_from_arrival(stamp, a.t0, a.boot, a.t1, 100 * kUs, &b, &e));   // the same stamp with a good pair does convert
         CHECK_EQ(m.arrival_used(), 1u);
         CHECK_EQ(m.convert_refused(), 1u);
     }
@@ -143,7 +143,7 @@ TEST(rxstamp_arrival_pair_is_refused_for_a_seen_jump_a_missing_boot_reading_a_wi
         BootMap m(k.raw, k.mono, k.real, k.boot);
         const Arrival a = arrive(k);
         int64_t b, e;
-        CHECK(!m.convert_from_arrival(a.t0, a.t0, a.boot, a.t1, &b, &e));
+        CHECK(!m.convert_from_arrival(a.t0, a.t0, a.boot, a.t1, 100 * kUs, &b, &e));
         CHECK_EQ(m.arrival_used(), 0u);
     }
 }
@@ -214,4 +214,25 @@ TEST(rxstamp_times_convert_all_uses_the_arrival_pair_in_a_window_of_bad_readings
     bad.t_rx_boot = -1;
     CHECK(!bad.convert_all(pod, 2, boot));
     CHECK_EQ(bad.bound(), UINT64_MAX);
+}
+
+// A stamp that maps AFTER its own arrival (a pod clock step, a wrong estimate) is never converted from the arrival pair, and neither is one over 1 s away.
+TEST(rxstamp_arrival_pair_refuses_a_stamp_in_the_comma_future_and_one_over_1s_away) {
+    Kernel k;
+    BootMap m(k.raw, k.mono, k.real, k.boot);
+    for (int i = 0; i < 50; i++) { k.v.advance(kMs); CHECK(m.sample()); }
+    k.slow_until = k.v.now_ns() + 40 * kMs;
+    k.v.advance(10 * kMs);
+    const Arrival a = arrive(k);
+    int64_t b, e;
+    CHECK(m.convert_from_arrival(a.t0 - kMs, a.t0, a.boot, a.t1, 100 * kUs, &b, &e));         // in the past: fine
+    const uint32_t used = m.arrival_used();
+    CHECK(m.convert_from_arrival(a.t1 + 50 * kUs, a.t0, a.boot, a.t1, 100 * kUs, &b, &e));    // within the published bound after arrival: fine
+    CHECK(!m.convert_from_arrival(a.t1 + 500 * kUs, a.t0, a.boot, a.t1, 100 * kUs, &b, &e));  // beyond t1 + bound: a stamp from the comma's future
+    CHECK(!m.convert_from_arrival(a.t1 + 500 * kMs, a.t0, a.boot, a.t1, 100 * kUs, &b, &e));
+    CHECK(!m.convert_from_arrival(a.t0 + 2 * kSec, a.t0, a.boot, a.t1, 10 * kSec, &b, &e));   // over 1 s from the arrival, even with a huge bound
+    CHECK(!m.convert_from_arrival(a.t0 - 2 * kSec, a.t0, a.boot, a.t1, 100 * kUs, &b, &e));
+    CHECK_EQ(m.arrival_used(), used + 1);
+    // a stamp inside the map's good range is not the fallback's business
+    CHECK(!m.convert_from_arrival(a.t0 - 30 * kMs, a.t0, a.boot, a.t1, 100 * kUs, &b, &e));
 }

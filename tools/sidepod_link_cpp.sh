@@ -8,7 +8,8 @@ LINK="$REPO/openpilot/starpilot/sidepod/link"
 OUT="$(mktemp -d)"; trap 'rm -rf "$OUT"' EXIT
 cd "$LINK/tests" || exit 2
 SRCS="$(ls *.cpp | grep -v -e fakepod -e vecgen | tr '\n' ' ')"
-CXX="${CXX:-g++}"; J=$(nproc); rc=0; MIN=
+CXX="${CXX:-g++}"; J=$(nproc); [ "$J" -le 4 ] || J=4;   # at most 4 parallel compile jobs
+   rc=0; MIN=
 for kind in normal san; do
   if [ "$kind" = san ]; then F="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; else F="-O2"; fi
   # one object per source, built in parallel, then linked

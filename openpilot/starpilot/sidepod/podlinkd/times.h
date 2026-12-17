@@ -47,7 +47,7 @@ struct Times {
         map->refresh(t_rx);   // an on-demand reading first (does not count as a refusal)
         for (size_t i = 0; i < n; i++) {
             const pl::SyncEstimate::Conversion c = est.convert(pod[i]);
-            if (!c.ok || c.bound_ns == pl::kBoundInvalid || (!map->convert(c.t_comma, &b, &e, c.bound_ns) && !map->convert_from_arrival(c.t_comma, t_rx, t_rx_boot, t_rx_end, &b, &e))) { failed = true; max_bound = 0; max_emap = 0; return false; }
+            if (!c.ok || c.bound_ns == pl::kBoundInvalid || (!map->convert(c.t_comma, &b, &e, c.bound_ns) && !map->convert_from_arrival(c.t_comma, t_rx, t_rx_boot, t_rx_end, c.bound_ns, &b, &e))) { failed = true; max_bound = 0; max_emap = 0; return false; }
             boot_out[i] = b;
             max_bound = std::max(max_bound, c.bound_ns);
             max_emap = std::max(max_emap, e);

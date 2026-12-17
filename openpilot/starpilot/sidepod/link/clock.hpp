@@ -255,15 +255,18 @@ class BootMap {
     // spread t1 - t0 bounds its error) gives the offset BOOTTIME - RAW at that moment; the stamp is converted with it. Used only when
     //  - the current epoch is started and has its offset, and the stamp is at or after the epoch's start (a seen jump, an ambiguous stamp
     //    and a conflict reset all leave the stamp before that start, or the epoch not started: still refused),
+    //  - the stamp is newer than the epoch's last good reading (t_link > end) and not later than t1 + ahead_ns (the bound the caller publishes it with),
     //  - boot >= 0 (the clock call worked), the spread is under kArrivalMaxSpreadNs, the stamp is within kArrivalMaxAgeNs of the arrival,
     //  - the arrival offset AGREES with the epoch's own offset at its newest ring entry (within the epoch's width, the pair's spread, 10 us
     //    and 1000 ppm of the time between): a suspend inside the window that no reading could see would show here, and is refused.
     // *e_map_ns = spread / 2 + |t0 - stamp| / 2000 (500 ppm slew) + 1 us + 10 us (the residual of an unseen short suspend).
-    bool convert_from_arrival(int64_t t_link, int64_t t0, int64_t boot, int64_t t1, int64_t* boot_ns, int64_t* e_map_ns) {
+    bool convert_from_arrival(int64_t t_link, int64_t t0, int64_t boot, int64_t t1, int64_t ahead_ns, int64_t* boot_ns, int64_t* e_map_ns) {
         const int64_t spread = t1 - t0;
         if (boot < 0 || t0 < 0 || spread < 0 || spread >= kArrivalMaxSpreadNs) return false;
         if (!cur_.started || !cur_.have_off || t_link < cur_.start || n_ == 0) return false;
         if (iabs(t_link - t0) > kArrivalMaxAgeNs) return false;
+        if (t_link <= cur_.end) return false;           // only a stamp NEWER than the map's last good reading: older ones the map answers or refuses by its own rules
+        if (t_link > t1 + ahead_ns) return false;       // a stamp the pod took cannot lie in the comma's future beyond the bound it is published with (a clock step)
         const int64_t off_arr = boot - (t0 + spread / 2);
         const Entry& nw = at(n_ - 1);
         const int64_t off_map = (nw.mono - nw.link) + cur_.lo + (cur_.hi - cur_.lo) / 2;
