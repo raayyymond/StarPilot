@@ -88,21 +88,36 @@ def host_boot_minus_raw_ns():
   return b - (r0 + r1) // 2
 
 
+# Every test module imports these two "session" fixtures from here, and pytest keeps one fixture object per importing module, so without the cache
+# below scons ran once per module and per xdist worker (8 modules x 3 workers; 5-15 s each on a clean PATH, 75 s on the WSL PATH) and fakepod was
+# compiled as often.  A build is a pure function of the sources, which cannot change during a run, so once per process is the same proof;
+# across the workers of one xdist run the first worker to get the build lock builds and writes a stamp named by the run's id, the others skip scons.
+_BUILT = {}
+
+
 @pytest.fixture(scope="session")
 def podlinkd_bin():
   env = os.environ.get("PODLINKD_BIN")
   if env:
     return env
+  if "podlinkd" in _BUILT:
+    return _BUILT["podlinkd"]
+  run_id = os.environ.get("PYTEST_XDIST_TESTRUNUID")                    # set in every xdist worker, the same for the workers of one run
+  stamp = Path(tempfile.gettempdir()) / f"podlinkd_scons_done.{run_id}" if run_id else None
   lock = _build_lock()
   try:
-    target = "openpilot/starpilot/sidepod/podlinkd/podlinkd"
-    r = subprocess.run([sys.executable, "-m", "SCons", "-j12", target], cwd=BASEDIR, capture_output=True, text=True)
-    assert r.returncode == 0, f"scons failed:\n{r.stdout[-4000:]}\n{r.stderr[-4000:]}"
+    if stamp is None or not stamp.exists():
+      target = "openpilot/starpilot/sidepod/podlinkd/podlinkd"
+      r = subprocess.run([sys.executable, "-m", "SCons", "-j12", target], cwd=BASEDIR, capture_output=True, text=True)
+      assert r.returncode == 0, f"scons failed:\n{r.stdout[-4000:]}\n{r.stderr[-4000:]}"
+      if stamp is not None:
+        stamp.write_text("built\n")                                      # only after a successful build: a failed one is tried again
   finally:
     lock.close()
   path = PODLINKD_DIR / "podlinkd"
   assert path.exists(), "scons did not produce podlinkd"
-  return str(path)
+  _BUILT["podlinkd"] = str(path)
+  return _BUILT["podlinkd"]
 
 
 @pytest.fixture(scope="session")
@@ -110,13 +125,16 @@ def fakepod_bin(tmp_path_factory):
   env = os.environ.get("FAKEPOD_BIN")
   if env:
     return env
+  if "fakepod" in _BUILT and Path(_BUILT["fakepod"]).exists():
+    return _BUILT["fakepod"]
   out = tmp_path_factory.mktemp("fakepod") / "fakepod"
   cxx = cxx_command()
   assert cxx, "no C++ compiler (CXX, c++, g++, clang++)"
   r = subprocess.run([*cxx, "-std=c++17", "-O2", "-pthread", "-o", str(out), str(LINK_DIR / "tests" / "fakepod.cpp")],
                      capture_output=True, text=True)
   assert r.returncode == 0, f"fakepod build failed:\n{r.stderr[-4000:]}"
-  return str(out)
+  _BUILT["fakepod"] = str(out)
+  return _BUILT["fakepod"]
 
 
 # ---------------------------------------------------------------- preferences
