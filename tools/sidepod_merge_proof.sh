@@ -49,7 +49,7 @@ stepcmd() {
     gate)     echo "$NS env OPENPILOT_PREFIX=$PFX ./dev python -m openpilot.starpilot.sidepod.tests.isolation.mutations" ;;
   esac
 }
-want() { [ -z "$PROOF_STEPS" ] || case ",$PROOF_STEPS," in *",$1,"*) return 0;; esac; return 1; }
+want() { [ -z "$PROOF_STEPS" ] && return 0; case ",$PROOF_STEPS," in *",$1,"*) return 0;; esac; return 1; }
 runstep() {   # runstep <name> <timeout s>
   local n=$1 to=$2 t0 c
   want "$n" || return 0
@@ -108,6 +108,8 @@ done
 [ -f "$WORK/tree.note" ] && cat "$WORK/tree.note" >> "$OUT"
 say ""
 say "total wall $(( $(date +%s) - T0 )) s; logs in $WORK"
+# a PASS needs EVERY step of the fixed set to have run and succeeded (a step missing from the files is a failure, whatever the cause)
+if [ -z "$PROOF_STEPS" ]; then for n in $ORDER; do [ -f "$WORK/$n.rc" ] || case " $FAILED " in *" $n "*) ;; *) FAILED="$FAILED $n";; esac; done; fi
 if [ -n "$FAILED" ]; then say "PROOF FAIL $HEAD_SHA$FAILED"; RES=1
 elif [ -n "$PROOF_STEPS" ]; then say "PROOF PARTIAL $HEAD_SHA $PROOF_STEPS"; RES=0
 else say "PROOF PASS $HEAD_SHA"; RES=0; fi
