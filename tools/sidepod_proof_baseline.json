@@ -172,5 +172,9 @@
    "openpilot/starpilot/sidepod/tests/isolation/test_world.py"
   ],
   "min_tests": 42
+ },
+ "clink": {
+  "files": 0,
+  "min_tests": 130
  }
 }

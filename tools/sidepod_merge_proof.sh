@@ -46,6 +46,7 @@ stepcmd() {
     build)    echo "$NS env OPENPILOT_PREFIX=$PFX ./dev python -c 'print(\"built\")'" ;;
     full)     echo "$NS env OPENPILOT_PREFIX=$PFX PODTRACK_SLOW=1 ./dev pytest -p no:cacheprovider -q -n $W -rs --junitxml=$WORK/full.xml $FULLARGS" ;;
     link)     echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n $W3 -rs --junitxml=$WORK/link.xml $LINKS" ;;
+    clink)    echo "$NS bash $REPO/tools/sidepod_link_cpp.sh" ;;
     rf)       echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n 0 -rs --junitxml=$WORK/rf.xml $T/test_podlinkd_review_fixes.py" ;;
     release)  echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n $W3 -rs --junitxml=$WORK/release.xml $T/isolation/test_release_content.py $T/isolation/test_release_switch.py tools/release/tests" ;;
     drybuild) echo "$NS env OPENPILOT_PREFIX=$PFX FORK_BASE=$FORK_BASE REPO=$REPO bash $REPO/tools/sidepod_proof_drybuild.sh" ;;
@@ -65,6 +66,9 @@ setcheck() {
         read -r f t < <($CNT count "$WORK/$n.xml"); echo "$f files, $t tests" > "$WORK/$n.set"
         $CNT check "$BASE" "$n" "$WORK/$n.xml" > "$WORK/$n.setbad" 2>&1 || echo 1 > "$WORK/$n.setfail"
       else echo "no result file" > "$WORK/$n.set"; echo "$n: no junit result file, the set cannot be counted" > "$WORK/$n.setbad"; echo 1 > "$WORK/$n.setfail"; fi ;;
+    clink)
+      t=$(grep -oE 'LINK_CPP tests [0-9]+' "$WORK/clink.log" | tail -1 | awk '{print $3}'); echo "${t:-0} C++ tests (normal and sanitiser builds)" > "$WORK/clink.set"
+      $CNT checkn "$BASE" clink "${t:-0}" > "$WORK/clink.setbad" 2>&1 || echo 1 > "$WORK/clink.setfail" ;;
     gate)
       t=$(grep -oE '[0-9]+ of [0-9]+ behave' "$WORK/gate.log" | tail -1 | awk '{print $3}'); echo "${t:-0} cases" > "$WORK/gate.set"
       $CNT checkn "$BASE" gate "${t:-0}" > "$WORK/gate.setbad" 2>&1 || echo 1 > "$WORK/gate.setfail" ;;
@@ -80,6 +84,7 @@ runstep() {   # runstep <name> <timeout s>
   case "$n" in
     build) grep -q '^built' "$WORK/$n.log" && echo built > "$WORK/$n.count" || echo "no build" > "$WORK/$n.count" ;;
     gate) grep -E 'behave as expected' "$WORK/$n.log" | tail -1 > "$WORK/$n.count" ;;
+    clink) grep -E '^LINK_CPP' "$WORK/$n.log" | tail -3 | tr '\n' ' ' > "$WORK/$n.count" ;;
     *) grep -E '[0-9]+ passed|[0-9]+ failed|no tests ran|error' "$WORK/$n.log" | tail -1 > "$WORK/$n.count" ;;
   esac
   [ "$(cat "$WORK/$n.rc")" = 0 ] && setcheck "$n"
@@ -96,6 +101,7 @@ if [ "$(cat "$WORK/build.rc" 2>/dev/null || echo 0)" = 0 ]; then
   # phase 1, alone: the timing-sensitive files
   runstep rf 1800
   runstep link 1800
+  runstep clink 1800   # the link program's own C++ tests, normal and sanitiser builds (tools/sidepod_link_cpp.sh)
   # phase 2, one after the other 
   # one CPU job at a time (owner rule 2026-12-16: 2 cores); steps run one after the other
   runstep full 3300; runstep release 1800; runstep drybuild 1800
@@ -113,7 +119,7 @@ if [ -n "$(git status --porcelain --untracked-files=all)" ]; then echo 1 > "$WOR
 echo 0 > "$WORK/tree.wall"
 
 # ---- report
-ORDER="build rf link full release drybuild isolation world1 world2 gate tree"
+ORDER="build rf link clink full release drybuild isolation world1 world2 gate tree"
 FAILED=""; RAN=""
 say "merge proof of $(git rev-parse HEAD)  ($(git log -1 --format=%s | cut -c1-90))"
 say "started $(date '+%F %T'), load at start $LOAD_START (1 min average), quiet before timing steps: $QUIET, nproc $(nproc), workers $W (link/release $W3), free $(free -g | awk 'NR==2{print $7}') GB"
