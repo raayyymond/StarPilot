@@ -96,6 +96,19 @@ def _cmdline_empty(pid: int) -> bool:
     return False
 
 
+def _env_unset(pid: int) -> bool:
+  """True when /proc/<pid>/stat shows an argument area but no environment area yet (arg_start != 0, env_end == 0): the process is inside
+  execve between the two steps (argv set, environment not yet). A settled process with an empty environment (`env -i`) has env_end != 0; a process
+  whose stat fields are hidden from us (another user's) shows all zeros, so it is not taken for one inside execve."""
+  try:
+    with open(f"/proc/{pid}/stat", "rb") as f:
+      raw = f.read()
+    rest = raw[raw.rindex(b")") + 1:].split()
+    return int(rest[45]) != 0 and int(rest[48]) == 0
+  except Exception:
+    return False
+
+
 def carries_marker(pid: int):
   """True: /proc/<pid>/environ was read and holds the marker. False: read, not empty, no marker. None: cannot tell (empty, unreadable, gone).
   Only a True answer is evidence for killing a process (supervisor.reap_orphans)."""
@@ -108,7 +121,14 @@ def carries_marker(pid: int):
 
 
 def pid_is_pod(pid: int, name: str = "", _depth: int = 0) -> bool:
-  """Is this process part of the pod stack (proclogd drops the row)? The rule, in order:
+  return _classify(pid, _depth)[0]
+
+
+def _classify(pid, _depth: int = 0):
+  """(decision, sure). `sure` is False only for the transient "pod for this sample" answer of a process caught inside execve, and for a verdict
+  derived from such a parent: an unsure pod answer is never remembered (a stock child of a stock parent that was caught mid-exec must not be
+  hidden for its whole life).
+  Is this process part of the pod stack (proclogd drops the row)? The rule, in order:
   1. gone / not a pid: True (privacy first; the row is lost, the process is gone anyway).
   2. (pid, start time) was classified POD earlier: pod. Only pod answers are remembered (the start time does not change at exec, and between
      fork and exec a child has its parent's environment: a "stock" answer of that window must not outlive it). A later zombie or unreadable
@@ -125,10 +145,10 @@ def pid_is_pod(pid: int, name: str = "", _depth: int = 0) -> bool:
     pid = int(pid)
     state, comm, ppid, start, flags = _proc_stat(pid)
   except Exception:
-    return True
+    return True, True
   key = (pid, start)
   if key in _POD_PIDS:
-    return True
+    return True, True
   decision = None
   if state != "Z":
     marked = carries_marker(pid)
@@ -138,19 +158,21 @@ def pid_is_pod(pid: int, name: str = "", _depth: int = 0) -> bool:
       try:
         _proc_stat(pid)
       except Exception:
-        return True
+        return True, True
       if not flags & PF_KTHREAD:
         # Alive, no kernel thread, environment empty: perhaps the process is inside execve (Popen returns before the kernel fills the argument
-        # and environment area of the new image; a pod process can be caught here and its parent is then the stock manager). The image may also
-        # have appeared between the first read and now, so the environment is read again at once (this settles most cases); a "no marker" answer must
-        # be confirmed by a second read (a read inside execve was seen to return a partial environment). Empty AND the cmdline empty too: still inside
-        # execve; wait for the image for ~10 ms, then answer POD for THIS sample and do not remember it (the next sample decides). Cost: a genuinely stock process caught mid-exec is left out of at most ONE sample, the safe direction. A live process with
-        # an empty environment and a cmdline (`env -i`) is not waited for: it falls through to the name / parent rule below.
-        no_cmdline = _cmdline_empty(pid)
+        # and environment area of the new image; a pod process can be caught here and its parent is then the stock manager). The image can finish
+        # between the environment read and the cmdline read (environ empty, cmdline then non-empty): that case is settled by reading the
+        # environment again at once. A "no marker" answer is confirmed by a second identical read (cheap, and a process that is still being set up
+        # is not trusted on one look). Empty AND the cmdline empty too: still inside execve; wait for the image for ~10 ms, then answer POD for THIS
+        # sample, UNSURE: not remembered, and not remembered for a child that is judged by this parent either (the next sample decides). Cost: a
+        # genuinely stock process caught mid-exec is left out of at most ONE sample, the safe direction. A live process with an empty environment
+        # and a cmdline (`env -i`) is not waited for: it falls through to the name / parent rule below.
+        no_cmdline = _cmdline_empty(pid) or _env_unset(pid)      # (the cmdline can be set while the environment is not yet: seen under load)
         marked = prev = None
         for _ in range(_EXEC_REREADS if no_cmdline else 2):
           m = carries_marker(pid)
-          if m is True or (m is False and prev is False):   # a "no marker" answer needs a second identical one: a read inside execve can be partial
+          if m is True or (m is False and prev is False):   # a "no marker" answer needs a second identical one (the image can finish between two reads)
             marked = m
             break
           if m is None and not no_cmdline:                  # a settled process with an empty environment (`env -i`): the rule below decides
@@ -158,17 +180,23 @@ def pid_is_pod(pid: int, name: str = "", _depth: int = 0) -> bool:
           prev = m
           time.sleep(_EXEC_PAUSE)
         if marked is None and no_cmdline:
-          return True
+          return True, False
         if marked is not None:
           decision = marked
+  sure = True
   if decision is None:
-    decision = comm.lower() in native_names() or (ppid > 1 and _depth < 8 and pid_is_pod(ppid, "", _depth + 1))
-  if decision:                                       # ONLY pod answers are remembered (re-check 3): "stock" is worked out again at every sample
+    if comm.lower() in native_names():
+      decision = True
+    elif ppid > 1 and _depth < 8:
+      decision, sure = _classify(ppid, _depth + 1)
+    else:
+      decision = False
+  if decision and sure:                                       # ONLY pod answers are remembered (re-check 3): "stock" is worked out again at every sample
     if len(_POD_PIDS) >= _POD_PIDS_MAX:
       for k in list(_POD_PIDS)[:_POD_PIDS_MAX // 2]:
         del _POD_PIDS[k]
     _POD_PIDS[key] = True
-  return decision
+  return decision, sure or not decision
 
 
 # ---- USB identity (S6)
