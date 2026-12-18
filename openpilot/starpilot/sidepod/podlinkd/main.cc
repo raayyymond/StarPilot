@@ -128,13 +128,25 @@ int main(int argc, char** argv) {
     Publisher::Scratch scratch;
     Params params;
 
-    // settings: preferences + onroad state, polled at 2 Hz
+    // settings: the mode preference is polled every 100 ms (a mode change must reach the pod quickly: stop-fast item C1);
+    // onroad state and route are polled every 500 ms as before. One poll of the preference = one plain file read of our own
+    // key through Params::get (no lock, no write, no wake-up of other processes); the code base has no change notification
+    // for params (only recorder.cc uses inotify, for its own folders), so polling is the mechanism.
     std::string last_raw = "\x01";
     bool last_onroad = false, first = true;
+    int64_t next_onroad = 0;
+    std::string route;
+    bool onroad_now = false;
     auto poll_settings = [&]() {
         const std::string raw = params.get("SidePodPreferences");
-        const bool onroad = params.get("IsOffroad") == "0";
-        const std::string r = onroad ? params.get("CurrentRoute") : std::string();
+        const int64_t t_now = static_cast<int64_t>(nanos_since_boot());
+        if (first || t_now >= next_onroad) {
+            onroad_now = params.get("IsOffroad") == "0";
+            route = onroad_now ? params.get("CurrentRoute") : std::string();
+            next_onroad = t_now + 500000000;
+        }
+        const bool onroad = onroad_now;
+        const std::string& r = route;
         if (first || raw != last_raw || onroad != last_onroad) {
             Settings s;
             if (!parse_prefs(raw, &s.prefs) && !raw.empty()) LOGW("podlinkd: SidePodPreferences invalid: everything stays off");
@@ -161,7 +173,7 @@ int main(int argc, char** argv) {
     int64_t next_settings = 0, next_publish = 0, next_discovery = 0;
     while (!g_stop) {
         const int64_t now = static_cast<int64_t>(nanos_since_boot());
-        if (now >= next_settings) { poll_settings(); next_settings = now + 500000000; }
+        if (now >= next_settings) { poll_settings(); next_settings = now + 100000000; }
 #ifdef PL_WITH_LIBUSB
         if (use_usb && now >= next_discovery) {
             next_discovery = now + 1000000000;
