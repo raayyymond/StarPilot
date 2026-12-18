@@ -1,5 +1,7 @@
 """Stop-fast items C1 / C2: the preference is polled every 100 ms and podLinkState is published at once on a state change."""
 # ruff: noqa: C408
+import os
+import signal
 import time
 
 from openpilot.starpilot.sidepod.tests.test_podlinkd_basic import configs
@@ -100,3 +102,33 @@ def test_preference_write_reaches_the_pod_within_250_ms(make_bench):
     delays.append((t_cfg - t_w) / MS)
     b.settle(1.2)
   assert max(delays) < 250, f"preference write to config at the pod (ms): {delays}"
+
+
+def test_stalled_streams_are_flagged_within_half_a_second(make_bench):
+  """A pod that stops sending (SIGSTOP of the fake pod: the link stays enumerated) has its streams flagged stale in a podLinkState sent at once
+  (threshold 300 ms), not at the next 0.5 s snapshot: under 0.6 s from the last frame the link program received."""
+  b = make_bench()
+  pod = b.add_pod("PA")
+  b.set_prefs(prefs_doc({"PA": "left"}, mode="active"))
+  b.set_onroad(True, "route0")
+  b.start()
+  b.wait_active("PA")
+  b.settle(1.5)
+  n_ev = b.collector.count("podLinkState")
+  n_fr = b.collector.count("podFrame")
+  os.kill(pod.proc.pid, signal.SIGSTOP)
+  try:
+    t_stop = time.monotonic_ns()
+    t_stale = None
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 3 and t_stale is None:
+      for t, e in b.collector.events("podLinkState", n_ev):
+        if any(s.stale for p in e.podLinkState.pods for s in p.streams):
+          t_stale = t
+          break
+      time.sleep(0.005)
+    assert t_stale is not None, "no stream was flagged stale"
+    last_frame = max([t for t, _ in b.collector.events("podFrame", max(0, n_fr - 1))] or [t_stop])
+    assert (t_stale - last_frame) / MS < 600, f"stale flagged {(t_stale - last_frame) / MS:.0f} ms after the last frame"
+  finally:
+    os.kill(pod.proc.pid, signal.SIGCONT)

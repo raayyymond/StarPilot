@@ -136,6 +136,7 @@ struct PodLink::Session {
     uint8_t recovery = REC_NONE;
     int64_t recovery_set = 0, last_snapshot = 0;
     uint64_t last_sig = ~0ull;      // signature of the state last published (see service())
+    uint32_t last_stale = 0;        // stream stale flags last published
     int64_t last_kf_sent = 0;
 };
 
@@ -994,7 +995,16 @@ void PodLink::service(int64_t now) {
     const uint64_t sig = (static_cast<uint64_t>(s.have_pod) << 63) | (static_cast<uint64_t>(tr_ && tr_->connected()) << 62) |
                          (static_cast<uint64_t>(s.pod_state) << 48) | (static_cast<uint64_t>(s.have_effective ? s.effective.mode + 1 : 0) << 44) |
                          (static_cast<uint64_t>(s.recovery & 0xf) << 40) | (static_cast<uint64_t>(s.cfg_status & 0xff) << 32) | s.fault_bits;
-    const bool changed = sig != s.last_sig;
+    // the stale flags (build_snapshot's rule) are part of "what the state message reports": a stream that stops is flagged within its threshold
+    // (300 ms or 3 periods), not at the next 0.5 s snapshot
+    uint32_t stale_mask = 0;
+    for (int k = 0; k < kNumStreams; k++) {
+        const int64_t thr = std::max<int64_t>(300 * kMs, 3 * static_cast<int64_t>(expected_period_ms(k)) * kMs);
+        const int64_t since = std::max(s.last_msg[k], s.applied_ns);
+        if (stream_expected(k) && s.applied_ns != 0 && now - since > thr) stale_mask |= 1u << k;
+    }
+    const bool changed = sig != s.last_sig || stale_mask != s.last_stale;
+    s.last_stale = stale_mask;
     if (changed || now - s.last_snapshot >= kSnapshotEveryNs) {
         s.last_snapshot = now;
         s.last_sig = sig;
