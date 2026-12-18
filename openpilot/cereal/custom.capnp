@@ -107,6 +107,8 @@ struct StarPilotCarControl @0x81c2f05a394cf4af {
     safetyModel @3 :UInt16;
     safetyParam @4 :UInt16;
     lateralOffset @5 :Float32;
+    upsideDown @6 :Bool;  # NAPRadarUpsideDown; absent in older records = false
+    ignoreHwFail @7 :Bool;  # Ignore Radar Hardware Fault; absent in older records = false
   }
 
   struct PreapPedalStartup {
@@ -225,17 +227,8 @@ struct StarPilotCarState @0xf35cc4560bbf6ec2 {
   gmRegenGear @40 :Bool;
   toyotaDashGap @41 :UInt8;  # 0 unavailable, 1 far, 2 medium, 3 close
   toyotaRadarBrakeHold @42 :Bool;  # paired carState is in the brake-only Prius radar hold
-  # Honda Bosch-A: the F0 STATUS nibble of each point of one radarTracks message (7 confirmed; 9 on route 34's
-  # phantom lead). car.capnp's RadarPoint is upstream-owned, so card carries it here. Empty for other radars.
-  # Fork fields. They were @41/@42 before upstream took those ordinals (2026-12-09 7.1 merge): logs recorded
-  # before it decode them as toyotaDashGap/toyotaRadarBrakeHold garbage.
-  radarPointStatus @43 :List(RadarPointStatus);  # @39 to @42 are upstream's
-  radarTracksMonoTime @44 :UInt64;  # logMonoTime of that radarTracks message; 0 = no radar point status
-
-  struct RadarPointStatus {
-    trackId @0 :UInt64;
-    objectStatus @1 :UInt8;
-  }
+  preapRadarStatus @43 :UInt8;  # Tesla pre-AP radar: 0 = leads available, 1 = points withheld, 2 = radar silent
+  preapFollowDial @44 :UInt8;  # Tesla pre-AP cruise-stalk distance dial: 1..7, 0 = not reported
 
   struct ToyotaCruise {
     version @0 :UInt16;
@@ -546,6 +539,8 @@ struct SlcAction @0x9ccdc8676701b412 {
     pulseGlideToggle @11;
     disengageRequest @12;
     cruiseStep @13;
+    disengageLateral @14;
+    controllerAolToggle @15;
   }
 }
 
@@ -574,6 +569,7 @@ struct SlcCruiseEvent @0xcd96dafb67a082d0 {
     cpFingerprint @2 :Text;
     engaged @3 :Bool;
     notArmed @4 :Bool;
+    brakeHandoff @5 :Bool;
   }
 
   enum Kind {

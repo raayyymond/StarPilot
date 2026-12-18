@@ -76,7 +76,6 @@ enum class Family_b03bf8f7c878937a: uint16_t {
 CAPNP_DECLARE_ENUM(Family, b03bf8f7c878937a);
 CAPNP_DECLARE_SCHEMA(af3712fe799c76ce);
 CAPNP_DECLARE_SCHEMA(f35cc4560bbf6ec2);
-CAPNP_DECLARE_SCHEMA(95dadb4e861cc9ee);
 CAPNP_DECLARE_SCHEMA(911f05bba9c1fc1f);
 CAPNP_DECLARE_SCHEMA(918d19aa5875c92d);
 CAPNP_DECLARE_SCHEMA(de92e382e2400293);
@@ -114,6 +113,8 @@ enum class Kind_b8cbd9e666181b95: uint16_t {
   PULSE_GLIDE_TOGGLE,
   DISENGAGE_REQUEST,
   CRUISE_STEP,
+  DISENGAGE_LATERAL,
+  CONTROLLER_AOL_TOGGLE,
 };
 CAPNP_DECLARE_ENUM(Kind, b8cbd9e666181b95);
 CAPNP_DECLARE_SCHEMA(cd96dafb67a082d0);
@@ -668,28 +669,12 @@ struct StarPilotCarState {
   class Reader;
   class Builder;
   class Pipeline;
-  struct RadarPointStatus;
   struct ToyotaCruise;
   struct Gps;
   struct FeedbackPublication;
 
   struct _capnpPrivate {
-    CAPNP_DECLARE_STRUCT_HEADER(f35cc4560bbf6ec2, 4, 8)
-    #if !CAPNP_LITE
-    static constexpr ::capnp::_::RawBrandedSchema const* brand() { return &schema->defaultBrand; }
-    #endif  // !CAPNP_LITE
-  };
-};
-
-struct StarPilotCarState::RadarPointStatus {
-  RadarPointStatus() = delete;
-
-  class Reader;
-  class Builder;
-  class Pipeline;
-
-  struct _capnpPrivate {
-    CAPNP_DECLARE_STRUCT_HEADER(95dadb4e861cc9ee, 2, 0)
+    CAPNP_DECLARE_STRUCT_HEADER(f35cc4560bbf6ec2, 3, 7)
     #if !CAPNP_LITE
     static constexpr ::capnp::_::RawBrandedSchema const* brand() { return &schema->defaultBrand; }
     #endif  // !CAPNP_LITE
@@ -749,7 +734,7 @@ struct StarPilotLongitudinalPlan {
   class Pipeline;
 
   struct _capnpPrivate {
-    CAPNP_DECLARE_STRUCT_HEADER(da96579883444c35, 7, 0)
+    CAPNP_DECLARE_STRUCT_HEADER(da96579883444c35, 6, 0)
     #if !CAPNP_LITE
     static constexpr ::capnp::_::RawBrandedSchema const* brand() { return &schema->defaultBrand; }
     #endif  // !CAPNP_LITE
@@ -2744,6 +2729,10 @@ public:
 
   inline float getLateralOffset() const;
 
+  inline bool getUpsideDown() const;
+
+  inline bool getIgnoreHwFail() const;
+
 private:
   ::capnp::_::StructReader _reader;
   template <typename, ::capnp::Kind>
@@ -2793,6 +2782,12 @@ public:
 
   inline float getLateralOffset();
   inline void setLateralOffset(float value);
+
+  inline bool getUpsideDown();
+  inline void setUpsideDown(bool value);
+
+  inline bool getIgnoreHwFail();
+  inline void setIgnoreHwFail(bool value);
 
 private:
   ::capnp::_::StructBuilder _builder;
@@ -3671,10 +3666,9 @@ public:
 
   inline bool getToyotaRadarBrakeHold() const;
 
-  inline bool hasRadarPointStatus() const;
-  inline  ::capnp::List< ::cereal::StarPilotCarState::RadarPointStatus,  ::capnp::Kind::STRUCT>::Reader getRadarPointStatus() const;
+  inline  ::uint8_t getPreapRadarStatus() const;
 
-  inline  ::uint64_t getRadarTracksMonoTime() const;
+  inline  ::uint8_t getPreapFollowDial() const;
 
 private:
   ::capnp::_::StructReader _reader;
@@ -3861,15 +3855,11 @@ public:
   inline bool getToyotaRadarBrakeHold();
   inline void setToyotaRadarBrakeHold(bool value);
 
-  inline bool hasRadarPointStatus();
-  inline  ::capnp::List< ::cereal::StarPilotCarState::RadarPointStatus,  ::capnp::Kind::STRUCT>::Builder getRadarPointStatus();
-  inline void setRadarPointStatus( ::capnp::List< ::cereal::StarPilotCarState::RadarPointStatus,  ::capnp::Kind::STRUCT>::Reader value);
-  inline  ::capnp::List< ::cereal::StarPilotCarState::RadarPointStatus,  ::capnp::Kind::STRUCT>::Builder initRadarPointStatus(unsigned int size);
-  inline void adoptRadarPointStatus(::capnp::Orphan< ::capnp::List< ::cereal::StarPilotCarState::RadarPointStatus,  ::capnp::Kind::STRUCT>>&& value);
-  inline ::capnp::Orphan< ::capnp::List< ::cereal::StarPilotCarState::RadarPointStatus,  ::capnp::Kind::STRUCT>> disownRadarPointStatus();
+  inline  ::uint8_t getPreapRadarStatus();
+  inline void setPreapRadarStatus( ::uint8_t value);
 
-  inline  ::uint64_t getRadarTracksMonoTime();
-  inline void setRadarTracksMonoTime( ::uint64_t value);
+  inline  ::uint8_t getPreapFollowDial();
+  inline void setPreapFollowDial( ::uint8_t value);
 
 private:
   ::capnp::_::StructBuilder _builder;
@@ -3896,87 +3886,6 @@ public:
   inline  ::cereal::StarPilotCarState::FeedbackPublication::Pipeline getFeedbackPublication();
   inline  ::cereal::StarPilotCarState::ToyotaCruise::Pipeline getToyotaCruise();
   inline  ::cereal::StarPilotCarControl::SteeringLimitInfo::Pipeline getSteeringLimitInfo();
-private:
-  ::capnp::AnyPointer::Pipeline _typeless;
-  friend class ::capnp::PipelineHook;
-  template <typename, ::capnp::Kind>
-  friend struct ::capnp::ToDynamic_;
-};
-#endif  // !CAPNP_LITE
-
-class StarPilotCarState::RadarPointStatus::Reader {
-public:
-  typedef RadarPointStatus Reads;
-
-  Reader() = default;
-  inline explicit Reader(::capnp::_::StructReader base): _reader(base) {}
-
-  inline ::capnp::MessageSize totalSize() const {
-    return _reader.totalSize().asPublic();
-  }
-
-#if !CAPNP_LITE
-  inline ::kj::StringTree toString() const {
-    return ::capnp::_::structString(_reader, *_capnpPrivate::brand());
-  }
-#endif  // !CAPNP_LITE
-
-  inline  ::uint64_t getTrackId() const;
-
-  inline  ::uint8_t getObjectStatus() const;
-
-private:
-  ::capnp::_::StructReader _reader;
-  template <typename, ::capnp::Kind>
-  friend struct ::capnp::ToDynamic_;
-  template <typename, ::capnp::Kind>
-  friend struct ::capnp::_::PointerHelpers;
-  template <typename, ::capnp::Kind>
-  friend struct ::capnp::List;
-  friend class ::capnp::MessageBuilder;
-  friend class ::capnp::Orphanage;
-};
-
-class StarPilotCarState::RadarPointStatus::Builder {
-public:
-  typedef RadarPointStatus Builds;
-
-  Builder() = delete;  // Deleted to discourage incorrect usage.
-                       // You can explicitly initialize to nullptr instead.
-  inline Builder(decltype(nullptr)) {}
-  inline explicit Builder(::capnp::_::StructBuilder base): _builder(base) {}
-  inline operator Reader() const { return Reader(_builder.asReader()); }
-  inline Reader asReader() const { return *this; }
-
-  inline ::capnp::MessageSize totalSize() const { return asReader().totalSize(); }
-#if !CAPNP_LITE
-  inline ::kj::StringTree toString() const { return asReader().toString(); }
-#endif  // !CAPNP_LITE
-
-  inline  ::uint64_t getTrackId();
-  inline void setTrackId( ::uint64_t value);
-
-  inline  ::uint8_t getObjectStatus();
-  inline void setObjectStatus( ::uint8_t value);
-
-private:
-  ::capnp::_::StructBuilder _builder;
-  template <typename, ::capnp::Kind>
-  friend struct ::capnp::ToDynamic_;
-  friend class ::capnp::Orphanage;
-  template <typename, ::capnp::Kind>
-  friend struct ::capnp::_::PointerHelpers;
-};
-
-#if !CAPNP_LITE
-class StarPilotCarState::RadarPointStatus::Pipeline {
-public:
-  typedef RadarPointStatus Pipelines;
-
-  inline Pipeline(decltype(nullptr)): _typeless(nullptr) {}
-  inline explicit Pipeline(::capnp::AnyPointer::Pipeline&& typeless)
-      : _typeless(kj::mv(typeless)) {}
-
 private:
   ::capnp::AnyPointer::Pipeline _typeless;
   friend class ::capnp::PipelineHook;
@@ -4471,10 +4380,6 @@ public:
 
   inline float getExtraBoostMps2() const;
 
-  inline float getAccelLimitMin() const;
-
-  inline float getAccelLimitMax() const;
-
 private:
   ::capnp::_::StructReader _reader;
   template <typename, ::capnp::Kind>
@@ -4532,12 +4437,6 @@ public:
 
   inline float getExtraBoostMps2();
   inline void setExtraBoostMps2(float value);
-
-  inline float getAccelLimitMin();
-  inline void setAccelLimitMin(float value);
-
-  inline float getAccelLimitMax();
-  inline void setAccelLimitMax(float value);
 
 private:
   ::capnp::_::StructBuilder _builder;
@@ -6676,6 +6575,8 @@ public:
 
   inline bool getNotArmed() const;
 
+  inline bool getBrakeHandoff() const;
+
 private:
   ::capnp::_::StructReader _reader;
   template <typename, ::capnp::Kind>
@@ -6722,6 +6623,9 @@ public:
 
   inline bool getNotArmed();
   inline void setNotArmed(bool value);
+
+  inline bool getBrakeHandoff();
+  inline void setBrakeHandoff(bool value);
 
 private:
   ::capnp::_::StructBuilder _builder;
@@ -16684,6 +16588,34 @@ inline void StarPilotCarControl::PreapRadarStartup::Builder::setLateralOffset(fl
       ::capnp::bounded<2>() * ::capnp::ELEMENTS, value);
 }
 
+inline bool StarPilotCarControl::PreapRadarStartup::Reader::getUpsideDown() const {
+  return _reader.getDataField<bool>(
+      ::capnp::bounded<96>() * ::capnp::ELEMENTS);
+}
+
+inline bool StarPilotCarControl::PreapRadarStartup::Builder::getUpsideDown() {
+  return _builder.getDataField<bool>(
+      ::capnp::bounded<96>() * ::capnp::ELEMENTS);
+}
+inline void StarPilotCarControl::PreapRadarStartup::Builder::setUpsideDown(bool value) {
+  _builder.setDataField<bool>(
+      ::capnp::bounded<96>() * ::capnp::ELEMENTS, value);
+}
+
+inline bool StarPilotCarControl::PreapRadarStartup::Reader::getIgnoreHwFail() const {
+  return _reader.getDataField<bool>(
+      ::capnp::bounded<97>() * ::capnp::ELEMENTS);
+}
+
+inline bool StarPilotCarControl::PreapRadarStartup::Builder::getIgnoreHwFail() {
+  return _builder.getDataField<bool>(
+      ::capnp::bounded<97>() * ::capnp::ELEMENTS);
+}
+inline void StarPilotCarControl::PreapRadarStartup::Builder::setIgnoreHwFail(bool value) {
+  _builder.setDataField<bool>(
+      ::capnp::bounded<97>() * ::capnp::ELEMENTS, value);
+}
+
 inline  ::uint16_t StarPilotCarControl::PreapPedalStartup::Reader::getVersion() const {
   return _reader.getDataField< ::uint16_t>(
       ::capnp::bounded<0>() * ::capnp::ELEMENTS);
@@ -18686,80 +18618,32 @@ inline void StarPilotCarState::Builder::setToyotaRadarBrakeHold(bool value) {
       ::capnp::bounded<71>() * ::capnp::ELEMENTS, value);
 }
 
-inline bool StarPilotCarState::Reader::hasRadarPointStatus() const {
-  return !_reader.getPointerField(
-      ::capnp::bounded<7>() * ::capnp::POINTERS).isNull();
-}
-inline bool StarPilotCarState::Builder::hasRadarPointStatus() {
-  return !_builder.getPointerField(
-      ::capnp::bounded<7>() * ::capnp::POINTERS).isNull();
-}
-inline  ::capnp::List< ::cereal::StarPilotCarState::RadarPointStatus,  ::capnp::Kind::STRUCT>::Reader StarPilotCarState::Reader::getRadarPointStatus() const {
-  return ::capnp::_::PointerHelpers< ::capnp::List< ::cereal::StarPilotCarState::RadarPointStatus,  ::capnp::Kind::STRUCT>>::get(_reader.getPointerField(
-      ::capnp::bounded<7>() * ::capnp::POINTERS));
-}
-inline  ::capnp::List< ::cereal::StarPilotCarState::RadarPointStatus,  ::capnp::Kind::STRUCT>::Builder StarPilotCarState::Builder::getRadarPointStatus() {
-  return ::capnp::_::PointerHelpers< ::capnp::List< ::cereal::StarPilotCarState::RadarPointStatus,  ::capnp::Kind::STRUCT>>::get(_builder.getPointerField(
-      ::capnp::bounded<7>() * ::capnp::POINTERS));
-}
-inline void StarPilotCarState::Builder::setRadarPointStatus( ::capnp::List< ::cereal::StarPilotCarState::RadarPointStatus,  ::capnp::Kind::STRUCT>::Reader value) {
-  ::capnp::_::PointerHelpers< ::capnp::List< ::cereal::StarPilotCarState::RadarPointStatus,  ::capnp::Kind::STRUCT>>::set(_builder.getPointerField(
-      ::capnp::bounded<7>() * ::capnp::POINTERS), value);
-}
-inline  ::capnp::List< ::cereal::StarPilotCarState::RadarPointStatus,  ::capnp::Kind::STRUCT>::Builder StarPilotCarState::Builder::initRadarPointStatus(unsigned int size) {
-  return ::capnp::_::PointerHelpers< ::capnp::List< ::cereal::StarPilotCarState::RadarPointStatus,  ::capnp::Kind::STRUCT>>::init(_builder.getPointerField(
-      ::capnp::bounded<7>() * ::capnp::POINTERS), size);
-}
-inline void StarPilotCarState::Builder::adoptRadarPointStatus(
-    ::capnp::Orphan< ::capnp::List< ::cereal::StarPilotCarState::RadarPointStatus,  ::capnp::Kind::STRUCT>>&& value) {
-  ::capnp::_::PointerHelpers< ::capnp::List< ::cereal::StarPilotCarState::RadarPointStatus,  ::capnp::Kind::STRUCT>>::adopt(_builder.getPointerField(
-      ::capnp::bounded<7>() * ::capnp::POINTERS), kj::mv(value));
-}
-inline ::capnp::Orphan< ::capnp::List< ::cereal::StarPilotCarState::RadarPointStatus,  ::capnp::Kind::STRUCT>> StarPilotCarState::Builder::disownRadarPointStatus() {
-  return ::capnp::_::PointerHelpers< ::capnp::List< ::cereal::StarPilotCarState::RadarPointStatus,  ::capnp::Kind::STRUCT>>::disown(_builder.getPointerField(
-      ::capnp::bounded<7>() * ::capnp::POINTERS));
-}
-
-inline  ::uint64_t StarPilotCarState::Reader::getRadarTracksMonoTime() const {
-  return _reader.getDataField< ::uint64_t>(
-      ::capnp::bounded<3>() * ::capnp::ELEMENTS);
-}
-
-inline  ::uint64_t StarPilotCarState::Builder::getRadarTracksMonoTime() {
-  return _builder.getDataField< ::uint64_t>(
-      ::capnp::bounded<3>() * ::capnp::ELEMENTS);
-}
-inline void StarPilotCarState::Builder::setRadarTracksMonoTime( ::uint64_t value) {
-  _builder.setDataField< ::uint64_t>(
-      ::capnp::bounded<3>() * ::capnp::ELEMENTS, value);
-}
-
-inline  ::uint64_t StarPilotCarState::RadarPointStatus::Reader::getTrackId() const {
-  return _reader.getDataField< ::uint64_t>(
-      ::capnp::bounded<0>() * ::capnp::ELEMENTS);
-}
-
-inline  ::uint64_t StarPilotCarState::RadarPointStatus::Builder::getTrackId() {
-  return _builder.getDataField< ::uint64_t>(
-      ::capnp::bounded<0>() * ::capnp::ELEMENTS);
-}
-inline void StarPilotCarState::RadarPointStatus::Builder::setTrackId( ::uint64_t value) {
-  _builder.setDataField< ::uint64_t>(
-      ::capnp::bounded<0>() * ::capnp::ELEMENTS, value);
-}
-
-inline  ::uint8_t StarPilotCarState::RadarPointStatus::Reader::getObjectStatus() const {
+inline  ::uint8_t StarPilotCarState::Reader::getPreapRadarStatus() const {
   return _reader.getDataField< ::uint8_t>(
-      ::capnp::bounded<8>() * ::capnp::ELEMENTS);
+      ::capnp::bounded<10>() * ::capnp::ELEMENTS);
 }
 
-inline  ::uint8_t StarPilotCarState::RadarPointStatus::Builder::getObjectStatus() {
+inline  ::uint8_t StarPilotCarState::Builder::getPreapRadarStatus() {
   return _builder.getDataField< ::uint8_t>(
-      ::capnp::bounded<8>() * ::capnp::ELEMENTS);
+      ::capnp::bounded<10>() * ::capnp::ELEMENTS);
 }
-inline void StarPilotCarState::RadarPointStatus::Builder::setObjectStatus( ::uint8_t value) {
+inline void StarPilotCarState::Builder::setPreapRadarStatus( ::uint8_t value) {
   _builder.setDataField< ::uint8_t>(
-      ::capnp::bounded<8>() * ::capnp::ELEMENTS, value);
+      ::capnp::bounded<10>() * ::capnp::ELEMENTS, value);
+}
+
+inline  ::uint8_t StarPilotCarState::Reader::getPreapFollowDial() const {
+  return _reader.getDataField< ::uint8_t>(
+      ::capnp::bounded<11>() * ::capnp::ELEMENTS);
+}
+
+inline  ::uint8_t StarPilotCarState::Builder::getPreapFollowDial() {
+  return _builder.getDataField< ::uint8_t>(
+      ::capnp::bounded<11>() * ::capnp::ELEMENTS);
+}
+inline void StarPilotCarState::Builder::setPreapFollowDial( ::uint8_t value) {
+  _builder.setDataField< ::uint8_t>(
+      ::capnp::bounded<11>() * ::capnp::ELEMENTS, value);
 }
 
 inline  ::uint16_t StarPilotCarState::ToyotaCruise::Reader::getVersion() const {
@@ -19616,34 +19500,6 @@ inline float StarPilotLongitudinalPlan::Builder::getExtraBoostMps2() {
 inline void StarPilotLongitudinalPlan::Builder::setExtraBoostMps2(float value) {
   _builder.setDataField<float>(
       ::capnp::bounded<1>() * ::capnp::ELEMENTS, value);
-}
-
-inline float StarPilotLongitudinalPlan::Reader::getAccelLimitMin() const {
-  return _reader.getDataField<float>(
-      ::capnp::bounded<12>() * ::capnp::ELEMENTS);
-}
-
-inline float StarPilotLongitudinalPlan::Builder::getAccelLimitMin() {
-  return _builder.getDataField<float>(
-      ::capnp::bounded<12>() * ::capnp::ELEMENTS);
-}
-inline void StarPilotLongitudinalPlan::Builder::setAccelLimitMin(float value) {
-  _builder.setDataField<float>(
-      ::capnp::bounded<12>() * ::capnp::ELEMENTS, value);
-}
-
-inline float StarPilotLongitudinalPlan::Reader::getAccelLimitMax() const {
-  return _reader.getDataField<float>(
-      ::capnp::bounded<13>() * ::capnp::ELEMENTS);
-}
-
-inline float StarPilotLongitudinalPlan::Builder::getAccelLimitMax() {
-  return _builder.getDataField<float>(
-      ::capnp::bounded<13>() * ::capnp::ELEMENTS);
-}
-inline void StarPilotLongitudinalPlan::Builder::setAccelLimitMax(float value) {
-  _builder.setDataField<float>(
-      ::capnp::bounded<13>() * ::capnp::ELEMENTS, value);
 }
 
 inline bool SlcState::Reader::hasSlotId() const {
@@ -23766,6 +23622,20 @@ inline bool SlcCruiseEvent::TeslaStockCruise::Builder::getNotArmed() {
 inline void SlcCruiseEvent::TeslaStockCruise::Builder::setNotArmed(bool value) {
   _builder.setDataField<bool>(
       ::capnp::bounded<17>() * ::capnp::ELEMENTS, value);
+}
+
+inline bool SlcCruiseEvent::TeslaStockCruise::Reader::getBrakeHandoff() const {
+  return _reader.getDataField<bool>(
+      ::capnp::bounded<18>() * ::capnp::ELEMENTS);
+}
+
+inline bool SlcCruiseEvent::TeslaStockCruise::Builder::getBrakeHandoff() {
+  return _builder.getDataField<bool>(
+      ::capnp::bounded<18>() * ::capnp::ELEMENTS);
+}
+inline void SlcCruiseEvent::TeslaStockCruise::Builder::setBrakeHandoff(bool value) {
+  _builder.setDataField<bool>(
+      ::capnp::bounded<18>() * ::capnp::ELEMENTS, value);
 }
 
 inline  ::uint16_t SlcCruiseEvent::TrafficModeGesture::Reader::getVersion() const {

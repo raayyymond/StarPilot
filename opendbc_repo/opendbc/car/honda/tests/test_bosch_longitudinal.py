@@ -14,6 +14,8 @@ from opendbc.car.honda.bosch_longitudinal import (ACCORD_BRAKE_RATIO_V, ACCORD_C
                                                  BoschLongitudinal, SpeedTable, accord_gas_free_force, accord_gas_table_force,
                                                  bosch_brake_force_thresholds, brake_command,
                                                  get_honda_bosch_wind_brake_mps2, qualified)
+from opendbc.car.honda.bosch_longitudinal import BoschLongitudinal, qualified
+from opendbc.car.honda.hondacan import CanBus, create_acc_commands
 from opendbc.car.honda.interface import CarInterface
 from opendbc.car.honda.values import CAR, DBC, CarControllerParams
 
@@ -390,3 +392,27 @@ def test_a_saved_table_of_factors_through_the_origin_is_not_read_and_the_brake_t
   assert fresh.gas_table.values() == ACCORD_GAS_FACTOR_V
   assert fresh.brake_table.values() == controller.brake_table.values()
   assert set(fresh.tables_state()) == {GAS_TABLE_STATE_KEY, 'brake'}
+@pytest.mark.parametrize("identity,hybrid,enabled,active,accel,braking,stopping_counter,assist", (
+  (CAR.HONDA_CIVIC_2022, True, True, True, -2.60, True, 0, True),
+  (CAR.HONDA_CIVIC_2022, True, True, True, -2.74, True, 0, True),
+  (CAR.HONDA_CIVIC_2022, True, True, True, -0.3, True, 50, True),
+  (CAR.HONDA_CIVIC_2022, True, True, True, -0.1, False, 0, False),
+  (CAR.HONDA_CIVIC_2022, True, True, True, 0.4, True, 0, False),
+  (CAR.HONDA_CIVIC_2022, True, True, False, -2.6, True, 201, False),
+  (CAR.HONDA_CIVIC_2022, True, False, True, -2.6, True, 0, False),
+  (CAR.HONDA_CIVIC_2022, False, True, True, -2.6, True, 0, False),
+  (CAR.HONDA_CIVIC_2022, False, True, True, -0.3, True, 201, True),
+  (CAR.ACURA_ADX, False, True, True, -2.6, True, 0, False),
+))
+def test_radarless_civic_hybrid_brake_assist(identity, hybrid, enabled, active, accel, braking, stopping_counter, assist):
+  fingerprint = gen_empty_fingerprint()
+  if hybrid:
+    fingerprint[0][0x184] = 8
+  cp = CarInterface.get_params(identity, fingerprint, [], True, False, False)
+  packer = CANPacker(DBC[identity][Bus.pt])
+  ((address, data, bus),) = create_acc_commands(packer, CanBus(cp), enabled, active, accel, 0, stopping_counter, cp, braking=braking)
+  assert (address, bus, len(data)) == (0x1C8, 0, 8)
+  command = int.from_bytes(data[:2], 'big', signed=True) >> 4
+  assert command * 0.01 == pytest.approx(accel if active else 0)
+  assert bool(data[1] & 4) == enabled
+  assert bool(data[1] & 1) == assist
