@@ -59,7 +59,20 @@ class TestProjectionLayoutOwner(unittest.TestCase):
     self.assertIsNone(value['document'])
     self.assertIsNone(value['metadata'])
     self.assertIsNone(value['defaults'])
+    self.assertEqual(value['presets'], [])
     self.assertIn('actual screen', value['reason'])
+
+  def test_presets_offer_default_and_render_sim_that_save_as_layouts(self):
+    self.screen()
+    value = self.owner.snapshot()
+    self.assertEqual([preset['id'] for preset in value['presets']], ['default', 'render_sim'])
+    self.assertEqual(value['presets'][0]['widgets'], value['defaults']['widgets'])
+    render = value['presets'][1]
+    payload = self.payload()
+    payload['document'].update(widgets=render['widgets'], widgetOrder=render['widgetOrder'])
+    saved = self.owner.save(payload, session_valid=lambda: True)
+    self.assertEqual(saved['document']['widgets'], render['widgets'])
+    self.assertEqual(saved['document']['widgets']['birds_eye']['display'], 'full')
 
   def test_big_model_widget_available_without_jetlink_or_chestnut(self):
     self.screen()

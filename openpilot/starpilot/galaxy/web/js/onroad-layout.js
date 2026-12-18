@@ -7,7 +7,7 @@ import { guardUnload } from "./unload-guard.js"
 import { PollTimer, connectionError } from "./polling.js"
 import { nextTick, reactive, watch } from "../vendor/vue/vue.esm-browser.js"
 import { LayoutPreviewFeed, PREVIEW_SCENES, PreviewQueue, previewScene, sceneHidesWidget } from "./layout-preview.js"
-import { LEAD_INFO, PROJECTION_WORDMARK, editorSnapshot, projectionPayload } from "./projection-layout.js"
+import { LEAD_INFO, PROJECTION_WORDMARK, editorSnapshot, matchingPreset, presetDocument, projectionPayload } from "./projection-layout.js"
 import { GalaxySelect } from "./galaxy-select.js"
 import { GxNotice } from "./notice.js"
 import { GxDialog } from "./dialog.js"
@@ -518,6 +518,41 @@ export const LayoutWidgetPreview = {
         </g>
         <text v-if="googleMap" x="16" :y="widget.height - 12" :font-size="Math.max(14, Math.min(widget.width, widget.height) * .04)" font-weight="600" fill="#f0f2fa">Google Maps</text>
       </g>
+      <g v-else-if="widget.kind === 'render_accel_bar'">
+        <rect :x="widget.width / 2 - widget.width / 8" y="0" :width="widget.width / 4" :height="widget.height - 60" :rx="widget.width / 8" fill="#2e323cda" stroke="#ffffff70" stroke-width="1.5" />
+        <rect :x="widget.width / 2 - widget.width / 8" :y="(widget.height - 60) * .3" :width="widget.width / 4" :height="(widget.height - 60) * .2" :rx="widget.width / 8" fill="#40dc78" />
+        <rect :x="widget.width / 2 - widget.width / 4" :y="(widget.height - 60) / 2 - 1" :width="widget.width / 2" height="2" fill="#aab4c6" />
+        <text :x="widget.width / 2" :y="widget.height - 18" text-anchor="middle" font-size="28" fill="#40dc78">+0.8</text>
+      </g>
+      <g v-else-if="widget.kind === 'render_torque_bar'">
+        <rect x="0" :y="widget.height - widget.height / 4" :width="widget.width" :height="widget.height / 4" :rx="widget.height / 8" fill="#2e323cda" stroke="#ffffff70" stroke-width="1.5" />
+        <rect :x="widget.width / 2" :y="widget.height - widget.height / 4" :width="widget.width * .18" :height="widget.height / 4" :rx="widget.height / 8" fill="#ffffffe6" />
+      </g>
+      <g v-else-if="widget.kind === 'render_signals'" fill="#28e66e">
+        <path :d="'M0 ' + widget.height / 2 + ' L' + widget.height * .5 + ' ' + widget.height * .15 + ' V' + widget.height * .35 + ' H' + widget.height * .9 + ' V' + widget.height * .65 + ' H' + widget.height * .5 + ' V' + widget.height * .85 + ' Z'" />
+        <path :transform="'translate(' + widget.width + ' 0) scale(-1 1)'" :d="'M0 ' + widget.height / 2 + ' L' + widget.height * .5 + ' ' + widget.height * .15 + ' V' + widget.height * .35 + ' H' + widget.height * .9 + ' V' + widget.height * .65 + ' H' + widget.height * .5 + ' V' + widget.height * .85 + ' Z'" />
+        <rect :x="widget.height" :y="widget.height / 2 - 1" :width="Math.max(0, widget.width - 2 * widget.height)" height="2" fill="#ffffff28" />
+      </g>
+      <g v-else-if="widget.kind === 'render_speed'">
+        <text x="0" :y="widget.height * .6" :font-size="widget.height * .6" font-weight="700" fill="#f5f7fa">63</text>
+        <text :x="widget.height * .72" :y="widget.height * .85" text-anchor="middle" :font-size="widget.height * .18" fill="#aab4c6">mph</text>
+        <text :x="widget.height * 1.5" :y="widget.height * .6" :font-size="widget.height * .6" font-weight="700" fill="#aab4c6">65</text>
+        <text :x="widget.height * 2.2" :y="widget.height * .85" text-anchor="middle" :font-size="widget.height * .18" fill="#aab4c6">SET</text>
+      </g>
+      <text v-else-if="widget.kind === 'render_clock'" :x="widget.width" :y="widget.height * .78" text-anchor="end" :font-size="widget.height * .8" font-weight="600" fill="#f5f7fa">{{ clock24Hour ? '16:07' : '4:07 PM' }}</text>
+      <g v-else-if="widget.kind === 'render_wheel'">
+        <circle :cx="widget.width / 2" :cy="widget.width / 2" :r="widget.width / 2" fill="#40dc78eb" />
+        <circle :cx="widget.width / 2" :cy="widget.width / 2" :r="widget.width * .32" fill="none" stroke="white" :stroke-width="widget.width * .06" />
+        <path :d="'M' + widget.width * .18 + ' ' + widget.width / 2 + ' H' + widget.width * .82 + ' M' + widget.width / 2 + ' ' + widget.width / 2 + ' V' + widget.width * .82" stroke="white" :stroke-width="widget.width * .06" />
+        <text :x="widget.width / 2" :y="widget.height - 8" text-anchor="middle" font-size="34" fill="#f5f7fa">-4°</text>
+      </g>
+      <g v-else-if="widget.kind === 'render_status'">
+        <text x="0" :y="widget.height * .34" :font-size="widget.height * .3" font-weight="600" fill="#ff9b3f">EXPERIMENTAL</text>
+        <rect x="0" :y="widget.height * .62" width="38" height="9" rx="4" fill="#f5f7fa" />
+        <rect x="4" :y="widget.height * .62 - 14" width="30" height="9" rx="4" fill="#f5f7fa" />
+        <rect x="8" :y="widget.height * .62 - 28" width="22" height="9" rx="4" fill="#aab4c646" />
+        <text x="54" :y="widget.height * .9" :font-size="widget.height * .3" font-weight="600" fill="#f5f7fa">STANDARD</text>
+      </g>
       <template v-else>
         <rect :width="widget.width" :height="widget.height" :fill="palette.cardFill" :stroke="palette.cardBorder" />
         <text :x="widget.width / 2" :y="widget.height / 2" text-anchor="middle" :font-size="Math.min(32, widget.width / 10)">{{ widget.label }}</text>
@@ -536,7 +571,7 @@ export const OnroadLayoutPage = {
   setup(props) {
     const state = reactive({
       status: "idle", data: null, draft: null, needsReload: false, error: "", notice: "",
-      profile: "large", scene: "general", selected: null, layerDrag: null, drag: null, discard: null, leavePresentation: null, removeConfirm: null, pipUnlocked: {}, pipUnlockConfirm: null, colorError: "", placementError: "", fileError: "", fileWarning: "",
+      profile: "large", scene: "general", selected: null, layerDrag: null, drag: null, discard: null, leavePresentation: null, removeConfirm: null, presetConfirm: null, pipUnlocked: {}, pipUnlockConfirm: null, colorError: "", placementError: "", fileError: "", fileWarning: "",
       inspectorPanel: ["widgets", "edit", "road", "display"].includes(props.initialPanel) && !props.projection ? props.initialPanel : "widgets", showFavoriteZones: false, showEditingAids: loadAidsPreference(),
       aboutOpen: false, tipsOpen: false, moreOpen: false, widgetsHelpOpen: false, stuck: { leaveBar: false, pinned: false, sections: false }, shrunk: false, touchArmed: null, openColor: null, art: { status: "idle", error: "", denied: false, url: null, sprites: null }, backdrop: { status: "idle", error: "", denied: false, url: null },
       hiddenPreviewWidgets: loadPreviewVisibility(props.projection), sceneHiddenPreviewWidgets: {}, snapEnabled: loadSnapPreference(), snapGuides: [], history: { undo: [], redo: [], group: null }
@@ -637,6 +672,9 @@ export const OnroadLayoutPage = {
     editable() { return this.editAvailable && !this.busy },
     dirty() { return !!this.state.draft && JSON.stringify(this.state.draft) !== JSON.stringify(this.state.data.document) },
     stockChanged() { return !!this.state.draft && JSON.stringify(this.state.draft) !== JSON.stringify(this.state.data.defaults) },
+    // StarPort layout presets (Default StarPort, Render sim) and the one the draft matches; null is Custom.
+    presets() { return this.projection ? this.state.data?.presets || [] : [] },
+    currentPreset() { return this.presets.length ? matchingPreset(this.state.draft, this.presets, this.state.data?.metadata) : null },
     canUndo() { return this.state.history.undo.length > 0 },
     canRedo() { return this.state.history.redo.length > 0 },
     speedDisplay() { return speedDisplay(this.state.draft) },
@@ -1371,6 +1409,29 @@ export const OnroadLayoutPage = {
       this.state.removeConfirm = id
     },
     cancelRemove() { this.state.removeConfirm = null },
+    requestPreset(id) {
+      if (!this.editable || this.state.drag || this.state.layerDrag || id === this.currentPreset ||
+        !this.presets.some(preset => preset.id === id)) return
+      // Unsaved or custom placements would be replaced: ask first.
+      if (this.dirty || this.currentPreset === null) this.state.presetConfirm = id
+      else this.applyPreset(id)
+    },
+    cancelPreset() { this.state.presetConfirm = null },
+    confirmPreset() {
+      const id = this.state.presetConfirm
+      this.state.presetConfirm = null
+      this.applyPreset(id)
+    },
+    applyPreset(id) {
+      const preset = this.presets.find(item => item.id === id)
+      if (!preset || !this.editable || this.state.drag || this.state.layerDrag) return
+      this.finishColorEdit()
+      const before = clone(this.state.draft)
+      this.state.draft = presetDocument(this.state.draft, preset)
+      this.recordChange(before)
+      this.state.placementError = ""
+      this.state.notice = `${preset.label} is in your draft. Adjust any widget, then save to apply it.`
+    },
     confirmRemove() {
       const id = this.state.removeConfirm
       this.state.removeConfirm = null
@@ -1962,6 +2023,7 @@ export const OnroadLayoutPage = {
       if (this.state.status === "saving") return
       if (this.state.drag || this.state.layerDrag) this.cancelDrag()
       this.state.removeConfirm = null
+      this.state.presetConfirm = null
       if (this.dirty) {
         this.state.discard = action
         this.state.leavePresentation = (typeof action === "function" || ["back", "device", "projection"].includes(action)) ? presentation : "inline"

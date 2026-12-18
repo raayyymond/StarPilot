@@ -188,8 +188,8 @@ DEFAULT_CONFIG = {
   "hw_encoder_max_height": 720,  # comma hardware encoder limit, 720 or 1080. 1080 is an UNVERIFIED opt-in (BELIEF:
                                  # the Qualcomm encoder should do 1080p30, never tested on a comma 4); it needs
                                  # libstarport_encoder.so rebuilt from this source. Desktop software encoding allows 1080.
-  "stream_content": "birds_eye",  # what the car screen shows while driving: "birds_eye" draws only the birds-eye view over
-                                  # the whole frame (no camera, no overlay widgets; cheapest), "full" the camera composition
+  "stream_content": "birds_eye",  # legacy, only reported: the car screen always composes from the StarPort layout,
+                                  # whose Render sim preset is the full-screen birds-eye view with its HUD widgets
   "comma_screen_while_streaming": "black",  # the comma's own screen while Android Auto is streaming: "black" draws only
                                             # alerts (frees the GPU for the stream), "normal" keeps the usual onroad UI
   "wifi_interface": "wlan0",

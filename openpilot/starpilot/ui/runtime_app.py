@@ -416,6 +416,11 @@ class StarShellSession(TeslaSpeedActions, ModelSettingsRuntime):
     active = getattr(getattr(self.view, "onroad", None), "drive_render_active", None)
     return active is not None and active(state) is True
 
+  def _display_hidden(self, state) -> bool:
+    """Galaxy's "Comma display while driving" is Hidden: the onroad view draws alerts only, like the blackout."""
+    hidden = getattr(getattr(self.view, "onroad", None), "display_hidden", None)
+    return hidden is not None and hidden(state) is True
+
   def _favorite_actions(self):
     return self._resolve_favorite_actions()
 
@@ -1460,9 +1465,10 @@ class StarShellSession(TeslaSpeedActions, ModelSettingsRuntime):
         snapshot = replace(snapshot, onroad=self.favorites.present(snapshot.onroad))
     else:
       self.favorites.cancel()
-    # The 3D drive render replaces the camera composition, so the PiP cameras stay closed as in the blackout.
+    # The 3D drive render and the hidden display replace the camera composition, so the PiP cameras stay closed as in
+    # the blackout.
     if (mode != ShellMode.ONROAD or not snapshot.onroad.camera_available or self._streaming_blackout() or
-        self._drive_render_active(snapshot.onroad)):
+        self._display_hidden(snapshot.onroad) or self._drive_render_active(snapshot.onroad)):
       self.pip_warning.close()
       self._pip_signals_cache = None
       self._pip_saved = None

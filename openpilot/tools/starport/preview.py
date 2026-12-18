@@ -66,7 +66,7 @@ def parse_args(argv=None) -> argparse.Namespace:
   parser.add_argument("--prefix", help="OPENPILOT_PREFIX to read cereal data from (e.g. replay-NAME)")
   parser.add_argument("--params-root", help="PARAMS_ROOT for the renderer")
   parser.add_argument("--stream-content", choices=("birds_eye", "full"),
-                      help="what the car view draws while driving (default: starport config stream_content, birds_eye)")
+                      help="legacy, only reported: the car view always composes from the StarPort layout")
   parser.add_argument("--fake-head-unit", action="store_true",
                       help="negotiate and stream through a real ProjectionSession to a localhost FakeHeadUnit")
   parser.add_argument("--resolution", choices=("auto", "480p", "720p", "1080p"), default="auto",

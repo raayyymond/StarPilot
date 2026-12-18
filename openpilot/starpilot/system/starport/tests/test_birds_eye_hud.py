@@ -914,3 +914,56 @@ def test_cpu_cost_per_frame_with_the_status_cluster_is_small():
   for _ in range(300):
     view.render(*LOGICAL_720P)
   assert (time.perf_counter() - start) / 300 < 0.001
+
+
+# --- the pieces as StarPort layout widgets ---
+def test_widget_sizes_follow_the_frame_like_render():
+  sizes = hud_module.widget_sizes(*LOGICAL_720P)
+  assert set(sizes) == set(hud_module.HUD_WIDGETS)
+  g = accel_geometry(LOGICAL_720P[1])
+  assert sizes[hud_module.HUD_ACCEL] == (g.strip, round(0.75 * LOGICAL_720P[1] + hud_module.LABEL_ROOM))
+  assert sizes[hud_module.HUD_TORQUE] == (round(hud_module.LENGTH_FRACTION * LOGICAL_720P[0]), hud_module.TORQUE_MAX)
+  assert sizes[hud_module.HUD_SIGNALS][1] == hud_module.SIGNAL_HEIGHT
+  size = readout_size(*LOGICAL_720P)
+  assert sizes[hud_module.HUD_SPEED][1] == round(hud_module.READOUT_ROWS * size)
+  big = hud_module.widget_sizes(3840, 2160)
+  assert big[hud_module.HUD_WHEEL] == (2 * hud_module.WHEEL_BADGE, 2 * (hud_module.WHEEL_BADGE + hud_module.ANGLE_ROW))
+
+
+def test_each_widget_draws_only_inside_its_rect():
+  source = sm(desired=1.0, actual=0.5, left=True, right=True, v_ego=20.0, v_cruise=100.0)
+  source.messages['selfdriveState'] = SimpleNamespace(experimentalMode=True, enabled=True, personality=1)
+  source.messages['carState'].steeringAngleDeg = 12.0
+  source.seen['selfdriveState'] = True
+  sizes = hud_module.widget_sizes(*LOGICAL_720P)
+  for key in hud_module.HUD_WIDGETS:
+    h, rl, text = hud(lambda: (source, None))
+    w_, h_ = sizes[key]
+    rect = (400, 120, w_, h_)
+    h.render_widget(key, rect, *LOGICAL_720P)
+    assert rl.calls or text.drawn, key
+    for call in rl.calls:
+      if call[0] in ('draw_rectangle_rounded', 'draw_rectangle_rec', 'draw_texture_pro'):
+        box = call[1] if call[0] != 'draw_texture_pro' else call[3]
+        if call[0] == 'draw_texture_pro' and key == hud_module.HUD_WHEEL:
+          continue  # drawn about its centre (origin offset)
+        assert 400 - 40 <= box[0] and box[0] + box[2] <= 400 + w_ + 40, (key, call)
+    if key == hud_module.HUD_ACCEL:
+      assert not any(call[0] == 'draw_rectangle' for call in rl.calls), 'no black strip behind the bar as a widget'
+
+
+def test_clock_widget_is_right_aligned_in_its_rect():
+  h, rl, text = hud(lambda: (sm(), None))
+  h._wall_clock = lambda: time.mktime((2026, 1, 1, 16, 7, 0, 0, 0, -1))
+  calls = []
+  h.text.draw = lambda *args: calls.append(args)
+  h.render_widget(hud_module.HUD_CLOCK, (1000, 40, 300, 70), *LOGICAL_720P)
+  label, size, x, y, _ = calls[0]
+  assert label == '4:07 PM' and y == 40
+  assert x + len(label) * size * 0.5 == pytest.approx(1300, abs=1)
+
+
+def test_unknown_widget_draws_nothing():
+  h, rl, text = hud(lambda: (sm(), None))
+  h.render_widget('nav_card', (0, 0, 10, 10), *LOGICAL_720P)
+  assert rl.calls == [] and text.drawn == []

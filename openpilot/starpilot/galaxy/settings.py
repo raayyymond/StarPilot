@@ -552,7 +552,7 @@ def _question(row: FeatureRow, request: FeatureSettingsRequest) -> str:
     value = request.value + (" " + row.unit if row.unit and request.value != "Auto" and not request.value.endswith(row.unit) else "")
     return f"Save {row.label.lower()} as {value}? This changes only the display."
   if key == drive_render.KEY:
-    return f"Set {row.label} to {request.value}? StarPort uses the choice from its next connection."
+    return f"Set {row.label.lower()} to {request.value}? This changes only the comma screen; StarPort keeps its own layout."
   if key in APPEARANCE_LABELS:
     return f"Save {row.label} as {request.value}? This changes only the display."
   if key == VASM_RESET:

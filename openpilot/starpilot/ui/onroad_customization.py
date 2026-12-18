@@ -674,8 +674,8 @@ def validate_document(value):
       raise ValueError('Invalid speed display adjustment')
   if drive_render.FIELD in value:
     fields.add(drive_render.FIELD)
-    if type(value[drive_render.FIELD]) is not str or value[drive_render.FIELD] not in drive_render.VALUES:
-      raise ValueError('Invalid 3D drive render choice')
+    if type(value[drive_render.FIELD]) is not str or value[drive_render.FIELD] not in drive_render.STORED:
+      raise ValueError('Invalid comma display choice')
   if set(value) != fields:
     raise ValueError("Invalid customization fields")
   palette, layouts = value["palette"], value["layouts"]

@@ -4,6 +4,7 @@ import json
 import math
 from pathlib import Path
 
+from openpilot.starpilot.system.starport import birds_eye_hud as hud
 from openpilot.starpilot.system.starport.identity import DATA_DIR
 from openpilot.starpilot.system.starport.display_profile import screen_geometry
 from openpilot.starpilot.ui.onroad_customization import (CEM_GAUGE_WIDGET, CLOCK_WIDGET, JETLINK_WIDGET, MODE_WIDGET, SIGNAL_OPACITY, SIGNAL_WIDGET,
@@ -51,8 +52,49 @@ BIRDS_EYE_MIN_SIZE = (240, 240)
 BIRDS_EYE_OPACITY = (20, 100, 90)
 BIRDS_EYE_DISPLAYS = ('overlay', 'full')
 BOX_WIDGETS = (NAV_MAP, BIRDS_EYE)
+# The render-sim HUD pieces (birds_eye_hud) as ordinary widgets: off by default, each at its render-sim place.
+HUD_WIDGETS = hud.HUD_WIDGETS
+HUD_LABELS = {hud.HUD_ACCEL: 'Render: acceleration bar', hud.HUD_TORQUE: 'Render: torque bar',
+              hud.HUD_SIGNALS: 'Render: turn signals', hud.HUD_SPEED: 'Render: speed and set speed',
+              hud.HUD_CLOCK: 'Render: clock', hud.HUD_WHEEL: 'Render: steering wheel',
+              hud.HUD_STATUS: 'Render: drive mode and follow distance'}
+HUD_NOTES = {hud.HUD_ACCEL: "The planner's acceleration target, the measured acceleration and the cruise limits.",
+             hud.HUD_TORQUE: 'How much of the steering limit openpilot is using, left or right.',
+             hud.HUD_SIGNALS: 'Large turn-signal arrows at both ends while a blinker is on.',
+             hud.HUD_SPEED: 'Current speed and the cruise set speed.',
+             hud.HUD_CLOCK: 'The time of day.',
+             hud.HUD_WHEEL: 'The steering wheel turned by the steering angle; green while openpilot steers.',
+             hud.HUD_STATUS: 'Experimental or chill, and the following distance.'}
 PROJECTION_WIDGETS = (NAV_CARD, NAV_MAP, *DISPLAY_WIDGETS, STOPPED_TIMER_WIDGET, NOW_PLAYING_WIDGET, JETLINK_WIDGET, SIGNAL_WIDGET, UNIDEN_WIDGET, CAR_EXIT,
-                      'following_distance', BIRDS_EYE)
+                      'following_distance', BIRDS_EYE, *HUD_WIDGETS)
+# Layout presets the StarPort layout editor offers; each replaces the widget placements and their order.
+PRESET_DEFAULT, PRESET_RENDER_SIM = 'default', 'render_sim'
+PRESET_LABELS = {PRESET_DEFAULT: 'Default StarPort', PRESET_RENDER_SIM: 'Render sim'}
+# Render sim: the full-screen birds-eye view with the HUD pieces, music and the exit button; everything else is off.
+RENDER_SIM_ENABLED = (BIRDS_EYE, NOW_PLAYING_WIDGET, CAR_EXIT, *HUD_WIDGETS)
+
+
+def render_sim_positions(viewport):
+  """Where each render-sim widget sits on this canvas: the original birds-eye screen's look, inside the editor's
+  30 px bounds (acceleration bar at the left edge, torque bar bottom centre, the arrows at the sides, speed top left
+  with the status rows under it, clock top right with the wheel under it, music bottom left)."""
+  width, height = viewport
+  k = height / 1080
+  sizes = hud.widget_sizes(width, height)
+  strip = sizes[hud.HUD_ACCEL][0]
+  inner = round(strip + hud.SIGNAL_MARGIN * k)
+  gap = round(hud.STATUS_GAP * k)
+  torque_w, torque_h = sizes[hud.HUD_TORQUE]
+  speed_h = sizes[hud.HUD_SPEED][1]
+  clock_w, clock_h = sizes[hud.HUD_CLOCK]
+  return {hud.HUD_ACCEL: (30, round(0.10 * height)),
+          hud.HUD_TORQUE: (round((width - torque_w) / 2), height - 30 - torque_h),
+          hud.HUD_SIGNALS: (inner, round(height / 2 - sizes[hud.HUD_SIGNALS][1] / 2)),
+          hud.HUD_SPEED: (inner, 30),
+          hud.HUD_CLOCK: (width - 30 - clock_w, 30),
+          hud.HUD_STATUS: (inner, 30 + speed_h + gap),
+          hud.HUD_WHEEL: (width - 30 - sizes[hud.HUD_WHEEL][0], 30 + clock_h + gap),
+          NOW_PLAYING_WIDGET: (inner, height - 30 - torque_h - round(20 * k) - NOW_PLAYING_SIZE[1])}
 
 
 class ProjectionLayoutSource:
@@ -159,6 +201,11 @@ def layout_metadata_for_viewport(viewport):
                         'displayModes': list(BIRDS_EYE_DISPLAYS),
                         'default': {'x': width - 30 - eye_w, 'y': 290, 'width': eye_w, 'height': eye_h, 'enabled': True,
                                     'opacity': BIRDS_EYE_OPACITY[2], 'display': 'overlay'}}
+  hud_sizes, hud_places = hud.widget_sizes(width, height), render_sim_positions(viewport)
+  for key in HUD_WIDGETS:
+    (w, h), (x, y) = hud_sizes[key], hud_places[key]
+    widgets[key] = {'label': HUD_LABELS[key], 'kind': key, 'width': w, 'height': h, 'colors': {}, 'note': HUD_NOTES[key],
+                    'default': {'x': x, 'y': y, 'enabled': False}}
   exit_w, exit_h = CAR_EXIT_SIZE
   widgets[CAR_EXIT] = {'label': 'Exit to car', 'kind': CAR_EXIT, 'width': exit_w, 'height': exit_h, 'colors': {},
                        'required': True, 'frontmost': True,
@@ -169,7 +216,7 @@ def layout_metadata_for_viewport(viewport):
     widgets[key].update(opacity={'min': CAR_EXIT_MIN_OPACITY if key == CAR_EXIT else 0, 'max': 100, 'default': opacity}, backgroundToggle=True)
     widgets[key]['default'].update(opacity=opacity, background=key != CAR_EXIT)
   cameras = ('pip_left', 'pip_right')
-  profile["widgetOrder"] = [BIRDS_EYE, NAV_MAP,
+  profile["widgetOrder"] = [BIRDS_EYE, NAV_MAP, *HUD_WIDGETS,
                             *[key for key in profile["widgetOrder"] if key not in (NAV_MAP, NAV_CARD, STOPPED_TIMER_WIDGET, *cameras)],
                             STOPPED_TIMER_WIDGET, NAV_CARD, *DISPLAY_WIDGETS, NOW_PLAYING_WIDGET, JETLINK_WIDGET, *cameras, CAR_EXIT]
   profile["runtimePreviewWidgets"].extend(key for key in SPRITE_WIDGETS if key in widgets and key not in profile["runtimePreviewWidgets"])
@@ -225,6 +272,27 @@ def default_layout_for_viewport(viewport, display=None):
   return {'version': 7, 'clock24Hour': False, 'largeUiGammaTrial': False, **display, 'canvas': {key: metadata[key] for key in ('width', 'height')},
           'widgets': {key: {**widget['default'], **({'size': 192} if key == 'steering_wheel' else {})}
                       for key, widget in metadata['widgets'].items()}}
+
+
+def layout_presets_for_viewport(viewport):
+  """The editor's presets for this canvas: [{'id', 'label', 'widgets', 'widgetOrder'}], each valid as a saved layout's
+  widgets and order. Default StarPort is the default layout; Render sim the full-screen birds-eye view with the HUD."""
+  metadata = layout_metadata_for_viewport(viewport)
+  default = default_layout_for_viewport(viewport)['widgets']
+  render = copy.deepcopy(default)
+  for key, placed in render.items():
+    placed['enabled'] = key in RENDER_SIM_ENABLED
+  render[BIRDS_EYE]['display'] = 'full'
+  for key, (x, y) in render_sim_positions(viewport).items():
+    render[key].update(x=x, y=y)
+  order = list(metadata['widgetOrder'])
+  return [{'id': PRESET_DEFAULT, 'label': PRESET_LABELS[PRESET_DEFAULT], 'widgets': default, 'widgetOrder': order},
+          {'id': PRESET_RENDER_SIM, 'label': PRESET_LABELS[PRESET_RENDER_SIM], 'widgets': render, 'widgetOrder': list(order)}]
+
+
+def layout_presets(screen):
+  geometry = screen_geometry(screen)
+  return layout_presets_for_viewport((geometry.logical_width, geometry.logical_height))
 
 
 def now_playing_size(placement):
@@ -299,7 +367,12 @@ def validate_layout_for_viewport(value, viewport, *, _legacy_geometry=False):
       # The birds-eye view is a backdrop: a layout saved before it existed gains it underneath, not on top.
       order = [*([BIRDS_EYE] if BIRDS_EYE not in order else []), *order,
                *(key for key in (CEM_GAUGE_WIDGET, MODE_WIDGET, CLOCK_WIDGET, WEATHER_WIDGET, *PROJECTION_WIDGETS)
-                 if key not in order and key != BIRDS_EYE)]
+                 if key not in order and key != BIRDS_EYE and key not in HUD_WIDGETS)]
+      # The render HUD pieces sit just above the birds-eye view (they draw over it), under the other widgets.
+      missing = [key for key in HUD_WIDGETS if key not in order]
+      if missing and BIRDS_EYE in order:
+        at = order.index(BIRDS_EYE) + 1
+        order[at:at] = missing
     order = validate_widget_order(order, metadata['widgets'])
     # Older or hand-edited documents may put the escape control underneath
     # another widget. Preserve their order while restoring this safety layer.

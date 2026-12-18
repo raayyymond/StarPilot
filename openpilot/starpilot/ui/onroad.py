@@ -193,8 +193,12 @@ class OnroadView:
     # The native screen sets this while Android Auto streams the car view: draw black + alerts only.
     self.streaming_blackout: Callable[[], bool] | None = None
     # The native comma 3 / 3X screen sets this (an onroad_drive_render.DriveRenderLayer): the 3D drive render
-    # replaces the camera composition while Galaxy's "3D drive render" is set to Comma display.
+    # replaces the camera composition while Galaxy's "Comma display while driving" is set to 3D drive render.
     self.drive_render = None
+    # StarPort sets these: HUD pieces drawn as layout widgets (key -> layer(content, state)), and whether this frame
+    # is drawn edge to edge (the birds-eye view full screen: no border, glow or top scrim).
+    self.hud_layers: dict[str, Callable] | None = None
+    self.full_bleed: Callable[[], bool] | None = None
     self.pip_layer = pip_layer
     self.stock_confidence_layer: OverlayLayer | None = None
     self.stock_confidence_reset: Callable[[], None] | None = None
@@ -245,6 +249,8 @@ class OnroadView:
       raise ValueError("Camera observation requires a camera renderer")
     if (blackout := getattr(self, "streaming_blackout", None)) is not None and blackout():
       self._alerts_only(state)
+    elif self.display_hidden(state):
+      self._alerts_only(state)
     elif self.drive_render_active(state):
       self._drive_render(state)
     elif self.fonts.profile == Profile.LARGE:
@@ -263,8 +269,17 @@ class OnroadView:
     layer = getattr(self, "drive_render", None)
     return bool(layer is not None and self.fonts.profile == Profile.LARGE and self.projection_viewport is None and
                 state.visual_preview is None and not state.reverse_driver_camera and
-                drive_render.effective(state.customization.get(drive_render.FIELD), True) == drive_render.DEVICE and
+                drive_render.effective(state.customization.get(drive_render.FIELD), True) == drive_render.RENDER and
                 layer.ready())
+
+  def display_hidden(self, state: OnroadState) -> bool:
+    """Galaxy's "Comma display while driving" is Hidden: the comma's own screen draws black with alerts only.
+
+    Every profile. Never the projection or a layout / replay preview; the reverse driver camera still shows.
+    """
+    return bool(self.projection_viewport is None and getattr(state, 'visual_preview', None) is None and
+                not getattr(state, 'reverse_driver_camera', False) and
+                drive_render.normalize(state.customization.get(drive_render.FIELD)) == drive_render.HIDDEN)
 
   def _drive_render(self, state: OnroadState) -> None:
     """The 3D drive render over the content area: no camera receive/upload, model overlay, widgets, map or PiP work.
@@ -454,6 +469,10 @@ class OnroadView:
         if exit_layer := getattr(self, "projection_exit_layer", None):
           submit("car_exit", lambda: exit_layer(state))
       if state.alert.size != AlertSize.FULL:
+        for key, hud_layer in (getattr(self, "hud_layers", None) or {}).items():
+          if key in state.customization["layouts"]["large"]:
+            submit(key, lambda hud_layer=hud_layer: hud_layer(content, state))
+      if state.alert.size != AlertSize.FULL:
         if placement(state.customization, profile, "cruise_limits")["enabled"]:
           submit("cruise_limits", lambda: self.unified_speed.render(content, state))
         if gauge := getattr(self, "cem_gauge", None):
@@ -517,6 +536,9 @@ class OnroadView:
     frame = rl.Rectangle(0, 0, width, height)
     content = rl.Rectangle(30, 30, width - 60, height - 60)
     stroke = (30 * state.customization.get("borderWidth", 100) + 50) // 100
+    bleed = (full_bleed := getattr(self, "full_bleed", None)) is not None and full_bleed()
+    if bleed:
+      stroke = 0
     road = content if stroke == 30 else rl.Rectangle(stroke, stroke, width - 2 * stroke, height - 2 * stroke)
     # Current CameraView's no-frame placeholder stays at the disengaged blue.
     color = rl.Color(18, 40, 57, 255)
@@ -528,7 +550,8 @@ class OnroadView:
         self.camera_layer(road, state)
       elif self.background_layer is not None:
         self.background_layer(road, state)
-      draw_top_scrim(road)
+      if not bleed:
+        draw_top_scrim(road)
       if state.horizon_layout:
         feather_height = road.height * .46
         horizon.draw_art('bottom-feather.png', rl.Rectangle(road.x, road.y + road.height - feather_height, road.width, feather_height))
@@ -615,6 +638,9 @@ class OnroadView:
       self.fonts.draw(label, FontRole.SEMI_BOLD, 29, 1390 + right_shift, 56,
                       curve_color)
     self._traffic_badge(state, 56 + 45 * int(label is not None))
+    if bleed:
+      self._preview_badge(state)
+      return
     curvature = active_curve_curvature(state)
     if curvature is None and not state.alert.critical and state.alert.size == AlertSize.NONE:
       render_glow(road, state, border_width=stroke, time_s=state.observed_ns / 1e9 if state.observed_ns else rl.get_time(),

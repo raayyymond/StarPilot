@@ -4,6 +4,7 @@ import unittest
 from types import SimpleNamespace
 
 from openpilot.starpilot.system.starport import projection_onroad as projection
+from openpilot.starpilot.system.starport.birds_eye_hud import HUD_WIDGETS, widget_sizes
 from openpilot.starpilot.system.starport.projection_layout import default_layout_for_viewport
 from openpilot.starpilot.system.starport.tests import test_projection_onroad_boundary as boundary
 
@@ -23,9 +24,27 @@ class FakeBirdsEye:
     self.rendered.append((rect, self.panel, self.opacity, self.parent_clip))
 
 
+class FakeHud:
+  instances: list = []
+
+  def __init__(self, text, source):
+    self.text, self.source = text, source
+    self.drawn = []
+    self.closed = False
+    self.metric = None
+    FakeHud.instances.append(self)
+
+  def render_widget(self, key, rect, width, height):
+    self.drawn.append((key, rect, width, height))
+
+  def close(self):
+    self.closed = True
+
+
 class TestProjectionBirdsEye(unittest.TestCase):
   def setUp(self):
     FakeBirdsEye.instances = []
+    FakeHud.instances = []
 
   def native(self, *, with_birds_eye=True):
     native, events = boundary.TestProjectionOnroad().dependencies()
@@ -132,6 +151,52 @@ class TestProjectionBirdsEye(unittest.TestCase):
     view.apply_layout(self.layout())
     self.assertIsNotNone(view.birds_eye)
     self.assertEqual(view.birds_eye_display(), 'overlay')
+
+  def test_full_display_is_edge_to_edge(self):
+    native, _ = self.native()
+    view = self.view(native, self.layout(display='full'))
+    self.assertTrue(view.onroad.full_bleed(), 'no border, glow or scrim around the full-screen view')
+    self.assertEqual(view._birds_eye_rect(), (0, 0, *VIEWPORT))
+    view.apply_layout(self.layout())
+    self.assertFalse(view.onroad.full_bleed())
+    view.apply_layout(self.layout(enabled=False))
+    self.assertFalse(view.onroad.full_bleed())
+
+  def test_hud_widgets_build_only_when_enabled_and_draw_at_their_placement(self):
+    native, _ = self.native()
+    native.birds_eye_hud = FakeHud
+    view = self.view(native, self.layout())
+    self.assertIsNone(view.hud, 'no HUD widget enabled: nothing is built')
+    self.assertFalse(getattr(view.onroad, 'hud_layers', None))
+    layout = self.layout()
+    layout['widgets']['render_speed']['enabled'] = True
+    layout['widgets']['render_speed'].update(x=400, y=200)
+    view.apply_layout(layout)
+    hud = FakeHud.instances[0]
+    self.assertIs(view.hud, hud)
+    self.assertIs(hud.text, FakeBirdsEye.instances[0].text, 'one bitmap text for the view and the HUD')
+    self.assertEqual(hud.source(), (native.ui_state.sm, None))
+    self.assertEqual(set(view.onroad.hud_layers), set(HUD_WIDGETS))
+    state = SimpleNamespace(customization={'layouts': {'large': layout['widgets']}})
+    for key in HUD_WIDGETS:
+      view.onroad.hud_layers[key](None, state)
+    width, height = widget_sizes(*VIEWPORT)['render_speed']
+    self.assertEqual(hud.drawn, [('render_speed', (400, 200, width, height), *VIEWPORT)], 'disabled pieces draw nothing')
+    self.assertIs(hud.metric, True)
+    view.apply_layout(self.layout())
+    self.assertIs(view.hud, hud, 'built once per connection')
+    view.close()
+    self.assertTrue(hud.closed)
+
+  def test_now_playing_takes_its_taps_before_the_full_screen_view(self):
+    native, _ = self.native()
+    view = self.view(native, self.layout(display='full'))
+    calls = []
+    view._now_playing_touch = lambda kind, x, y: calls.append(('music', kind)) or True
+    view._birds_eye_touch = lambda kind, x, y: calls.append(('view', kind)) or True
+    native.ui_state.started = True
+    self.tap(view, 500, 500)
+    self.assertEqual(calls, [('music', 'down'), ('music', 'up')])
 
 
 if __name__ == '__main__':

@@ -242,6 +242,16 @@ export const ONROAD_LAYOUT_TEMPLATE = `
                 <button v-if="projection || displayGroups.length" class="gx-btn gx-btn--tonal" :aria-pressed="state.inspectorPanel === 'display'" :disabled="!!state.drag || !!state.layerDrag" @click="state.inspectorPanel = 'display'">Options</button>
               </nav>
               <div v-show="state.inspectorPanel === 'widgets'" class="gx-layout__panel">
+              <div v-if="presets.length" class="gx-layout__favorite-display gx-layout__presets">
+                <span>Preset</span>
+                <div class="gx-segment" role="group" aria-label="StarPort layout preset">
+                  <button v-for="preset in presets" :key="preset.id" class="gx-btn" type="button"
+                    :class="currentPreset === preset.id ? 'gx-btn--primary' : 'gx-btn--tonal'"
+                    :aria-pressed="currentPreset === preset.id" :disabled="!editAvailable || !!state.drag || !!state.layerDrag"
+                    @click="requestPreset(preset.id)">{{ preset.label }}</button>
+                </div>
+                <span class="gx-note" role="status">{{ currentPreset === null ? 'Custom' : '' }}</span>
+              </div>
               <div ref="widgetsHelp" class="gx-layout__subhead gx-layout__help-anchor"><h3>Widgets</h3><span>{{ activeWidgets.length }} active</span>
                 <button class="gx-icon-btn gx-layout__info" type="button" :aria-expanded="state.widgetsHelpOpen" aria-controls="gx-layout-widgets-help" aria-label="How the widget list works" title="How the widget list works" @click="toggleFloating('widgetsHelpOpen', 'widgetsHelp')"><i class="bi bi-info-circle" aria-hidden="true"></i></button>
                 <GxCollapse><div v-show="state.widgetsHelpOpen" id="gx-layout-widgets-help" class="gx-layout__popover" @click="closeFloating('widgetsHelpOpen')" @keydown.esc="closeFloating('widgetsHelpOpen')">
@@ -536,6 +546,14 @@ export const ONROAD_LAYOUT_TEMPLATE = `
         <div class="gx-settings__controls gx-actions">
           <button type="button" class="gx-btn gx-btn--tonal" @click="cancelRemove">Cancel</button>
           <button type="button" class="gx-btn gx-btn--danger" @click="confirmRemove">Remove widget</button>
+        </div>
+      </GxDialog>
+      <GxDialog v-if="state.presetConfirm" labelledby="gx-layout-preset-title" describedby="gx-layout-preset-body" alert @close="cancelPreset">
+        <div><h3 id="gx-layout-preset-title">Use {{ presets.find(preset => preset.id === state.presetConfirm)?.label }}?</h3>
+          <p id="gx-layout-preset-body">This replaces every widget's place and whether it shows in your draft. Display options and colors stay. Nothing is saved until you save.</p></div>
+        <div class="gx-settings__controls gx-actions">
+          <button type="button" class="gx-btn gx-btn--tonal" @click="cancelPreset">Cancel</button>
+          <button type="button" class="gx-btn gx-btn--danger" @click="confirmPreset">Use preset</button>
         </div>
       </GxDialog>
       <GxDialog v-if="state.pipUnlockConfirm" labelledby="gx-layout-pip-unlock-title" describedby="gx-layout-pip-unlock-body" alert @close="cancelCameraUnlock">
