@@ -171,6 +171,7 @@ int main(int argc, char** argv) {
     }
 
     int64_t next_settings = 0, next_publish = 0, next_discovery = 0;
+    uint32_t seen_change[kMaxPods] = {};
     while (!g_stop) {
         const int64_t now = static_cast<int64_t>(nanos_since_boot());
         if (now >= next_settings) { poll_settings(); next_settings = now + 100000000; }
@@ -204,7 +205,12 @@ int main(int argc, char** argv) {
 #else
         (void)next_discovery;
 #endif
-        if (now >= next_publish) {
+        bool changed = false;   // a link reported a state change: one extra podLinkState now, the 0.5 s rhythm restarts from it
+        for (int i = 0; i < n_links; i++) {
+            const uint32_t c = links[i]->change_seq();
+            if (c != seen_change[i]) { seen_change[i] = c; changed = true; }
+        }
+        if (changed || now >= next_publish) {
             next_publish = now + 500000000;
             PodSnapshot snaps[kMaxPods];
             for (int i = 0; i < n_links; i++) snaps[i] = links[i]->snapshot();

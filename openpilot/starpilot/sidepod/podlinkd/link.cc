@@ -135,6 +135,7 @@ struct PodLink::Session {
     bool step1 = false, step2 = false, step3 = false;
     uint8_t recovery = REC_NONE;
     int64_t recovery_set = 0, last_snapshot = 0;
+    uint64_t last_sig = ~0ull;      // signature of the state last published (see service())
     int64_t last_kf_sent = 0;
 };
 
@@ -251,11 +252,14 @@ void PodLink::flush_pending_at_end() {
 
 void PodLink::disconnected_snapshot() {
     hub_.set_pod_active(slot_, false);
-    std::lock_guard<std::mutex> lk(tmu_);
-    snap_.connected = false;
-    snap_.recovery = REC_WAITING;
-    for (auto& s : snap_.streams) s.running = false;
-    for (auto& c : snap_.cam_running) c = false;
+    {
+        std::lock_guard<std::mutex> lk(tmu_);
+        snap_.connected = false;
+        snap_.recovery = REC_WAITING;
+        for (auto& s : snap_.streams) s.running = false;
+        for (auto& c : snap_.cam_running) c = false;
+    }
+    note_change();   // link down: published at once
 }
 
 // ---- one session ----------------------------------------------------------------------------------------------
@@ -985,9 +989,17 @@ void PodLink::service(int64_t now) {
         if (mask && s.have_effective) send_keyframe_req(mask);
     }
     if (!ladder(now)) return;
-    if (now - s.last_snapshot >= kSnapshotEveryNs) {
+    // A change of what the state message reports (link up, pod state / mode, fault bits, config verdict, recovery step) is
+    // published at once, once per change, in addition to the regular rhythm: the snapshot is rebuilt now and the publisher is told.
+    const uint64_t sig = (static_cast<uint64_t>(s.have_pod) << 63) | (static_cast<uint64_t>(tr_ && tr_->connected()) << 62) |
+                         (static_cast<uint64_t>(s.pod_state) << 48) | (static_cast<uint64_t>(s.have_effective ? s.effective.mode + 1 : 0) << 44) |
+                         (static_cast<uint64_t>(s.recovery & 0xf) << 40) | (static_cast<uint64_t>(s.cfg_status & 0xff) << 32) | s.fault_bits;
+    const bool changed = sig != s.last_sig;
+    if (changed || now - s.last_snapshot >= kSnapshotEveryNs) {
         s.last_snapshot = now;
+        s.last_sig = sig;
         build_snapshot(now);
+        if (changed) note_change();
     }
 }
 

@@ -37,6 +37,9 @@ class PodLink {
     bool usb_mode() const { return unix_prefix_.empty(); }
     std::string usb_serial() const;
     int64_t down_since_ns() const { return down_since_.load(); }   // 0 while connected
+    // Counts the state changes worth an immediate podLinkState (link up / down, pod state, fault bits, applied mode, recovery step).
+    // The publisher thread compares it with its last value and sends ONE extra message per observed change (design: stop-fast C2).
+    uint32_t change_seq() const { return change_seq_.load(); }
 
  private:
     struct Session;
@@ -104,6 +107,8 @@ class PodLink {
     std::thread th_;
     std::atomic<bool> stop_{false};
     std::atomic<int64_t> down_since_{0};
+    std::atomic<uint32_t> change_seq_{0};
+    void note_change() { change_seq_.fetch_add(1); }
     pl::Transport* tr_ = nullptr;
     pl::Transport* usb_ = nullptr;                  // = tr_ when it is a UsbTransport
     std::unique_ptr<Session> s_;
