@@ -734,7 +734,7 @@ struct StarPilotLongitudinalPlan {
   class Pipeline;
 
   struct _capnpPrivate {
-    CAPNP_DECLARE_STRUCT_HEADER(da96579883444c35, 6, 0)
+    CAPNP_DECLARE_STRUCT_HEADER(da96579883444c35, 7, 0)
     #if !CAPNP_LITE
     static constexpr ::capnp::_::RawBrandedSchema const* brand() { return &schema->defaultBrand; }
     #endif  // !CAPNP_LITE
@@ -4380,6 +4380,10 @@ public:
 
   inline float getExtraBoostMps2() const;
 
+  inline float getAccelLimitMin() const;
+
+  inline float getAccelLimitMax() const;
+
 private:
   ::capnp::_::StructReader _reader;
   template <typename, ::capnp::Kind>
@@ -4437,6 +4441,12 @@ public:
 
   inline float getExtraBoostMps2();
   inline void setExtraBoostMps2(float value);
+
+  inline float getAccelLimitMin();
+  inline void setAccelLimitMin(float value);
+
+  inline float getAccelLimitMax();
+  inline void setAccelLimitMax(float value);
 
 private:
   ::capnp::_::StructBuilder _builder;
@@ -19500,6 +19510,34 @@ inline float StarPilotLongitudinalPlan::Builder::getExtraBoostMps2() {
 inline void StarPilotLongitudinalPlan::Builder::setExtraBoostMps2(float value) {
   _builder.setDataField<float>(
       ::capnp::bounded<1>() * ::capnp::ELEMENTS, value);
+}
+
+inline float StarPilotLongitudinalPlan::Reader::getAccelLimitMin() const {
+  return _reader.getDataField<float>(
+      ::capnp::bounded<12>() * ::capnp::ELEMENTS);
+}
+
+inline float StarPilotLongitudinalPlan::Builder::getAccelLimitMin() {
+  return _builder.getDataField<float>(
+      ::capnp::bounded<12>() * ::capnp::ELEMENTS);
+}
+inline void StarPilotLongitudinalPlan::Builder::setAccelLimitMin(float value) {
+  _builder.setDataField<float>(
+      ::capnp::bounded<12>() * ::capnp::ELEMENTS, value);
+}
+
+inline float StarPilotLongitudinalPlan::Reader::getAccelLimitMax() const {
+  return _reader.getDataField<float>(
+      ::capnp::bounded<13>() * ::capnp::ELEMENTS);
+}
+
+inline float StarPilotLongitudinalPlan::Builder::getAccelLimitMax() {
+  return _builder.getDataField<float>(
+      ::capnp::bounded<13>() * ::capnp::ELEMENTS);
+}
+inline void StarPilotLongitudinalPlan::Builder::setAccelLimitMax(float value) {
+  _builder.setDataField<float>(
+      ::capnp::bounded<13>() * ::capnp::ELEMENTS, value);
 }
 
 inline bool SlcState::Reader::hasSlotId() const {
