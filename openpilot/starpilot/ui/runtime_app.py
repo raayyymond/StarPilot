@@ -217,7 +217,7 @@ class StarShellSession(TeslaSpeedActions, ModelSettingsRuntime):
           finally:
             rl.rl_pop_matrix()
         self.view.onroad.extra_overlays = gpu_layer
-        # Galaxy's "3D drive render" set to Comma display; nothing is built until a frame needs it.
+        # Galaxy's "Comma display while driving" set to 3D drive render; nothing is built until a frame needs it.
         from openpilot.starpilot.ui.onroad_drive_render import DriveRenderLayer
         self.view.onroad.drive_render = DriveRenderLayer(self.fonts, ui_state)
     except Exception:

@@ -667,7 +667,7 @@ def overlap(a, b):
 @pytest.mark.parametrize('width, height', [(1920, 1080), LOGICAL_720P, (1280, 720), (2880, 1080)])
 def test_status_widgets_overlap_nothing(width, height):
   from openpilot.starpilot.system.starport.birds_eye_hud import status_geometry
-  from openpilot.starpilot.system.starport.projection_onroad import birds_eye_card_placement
+  from openpilot.starpilot.system.starport.projection_layout import NOW_PLAYING_SIZE, NOW_PLAYING_WIDGET, render_sim_positions
   k = height / 1080
   g = status_geometry(width, height)
   strip = accel_geometry(height).strip
@@ -692,12 +692,8 @@ def test_status_widgets_overlap_nothing(width, height):
   cx, cy, r = g.badge
   assert (cx - r, cx + r, cy - r) == pytest.approx((g.wheel[0], g.wheel[0] + g.wheel[2], g.wheel[1])), 'the badge is the top of its box'
   assert cy + r < g.wheel[1] + g.wheel[3], 'rows left under the badge for the degrees'
-  # The now-playing card where the birds-eye screen draws it: bottom left, small and big.
-  cards = []
-  for card_size in ('small', 'big'):
-    placed = {'x': width - 30 - 520, 'y': height - 30 - 96, 'enabled': True, 'size': card_size}   # the layout's default
-    placed = birds_eye_card_placement(placed, width, height, (vx, vy, vw, vh))
-    cards.append((placed['x'], placed['y'], *((520, 96) if card_size == 'small' else (640, 264))))
+  # The now-playing card where the Render sim preset places it: bottom left, above the torque bar.
+  cards = [(*render_sim_positions((width, height))[NOW_PLAYING_WIDGET], *NOW_PLAYING_SIZE)]
   pills = g.pills
   for index, pill in enumerate(pills):
     assert pill[0] >= strip and pill[0] + pill[2] <= width and pill[1] >= 0

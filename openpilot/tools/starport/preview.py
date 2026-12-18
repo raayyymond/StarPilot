@@ -13,7 +13,7 @@ in a window scaled to fit. The title shows WxH@fps and the measured rates.
   ./aapreview --encode --mp4 out.mp4     also record the encoded stream
   ./aapreview --headless --frames 30 --out /tmp/aa   PNGs, no window
   ./aapreview --fake-head-unit           full TLS session/negotiation over localhost
-  ./aapreview --stream-content full      the camera composition instead of the birds-eye-only view
+  ./aapreview --stream-content full      legacy, only reported: the StarPort layout decides what is drawn
 
 Data: the renderer reads whatever cereal services are published in this
 process's OPENPILOT_PREFIX. ``./dev`` gives every host command one shared
