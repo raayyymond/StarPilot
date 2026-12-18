@@ -52,13 +52,10 @@ the source of truth if they drift.
   0.95-1.01 of command. BELIEF: steady gas error 0.18 -> 0.14 m/s² rms (predicted from the logged gas).
   Check on the next drive: accel 0.9-1.4 m/s² at 3-15 m/s delivered within 0.1.
 
-## Radar lead (`openpilot/starpilot/car/honda/radar_array_b.py`)
+## Radar
 
-- `fell` rule, 2026-12-11 (undriven, replayed on 10 routes): a track that sat on vision's lead and
-  comes 1.5 m nearer than it within 1 s while reading 3 m/s slower is hidden from both leads until its
-  speed is vision's again. Route 000000a9 at 63459 s: the radar's own measured track of a lead at 26 m
-  swung to a 6 m/s² fall, the radar dropped it, and the 1 s `unread` coast carried it to 12 m; the car
-  braked at −4.9 m/s². The `speed` rule now also hides from the second lead (the planner brakes for both).
+- None, since 2026-12-17: the Accord is `radarUnavailable` as upstream has it, leads are vision-only.
+  The Bosch-A object feed, Array B (XCP) reads and the Bosch-A long law were removed (727d8c8d4b, 9ce1823532).
 
 ## Following distance
 
