@@ -181,13 +181,14 @@ def encode_group(frames, codec, w, h):
 
 def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=10.0, seed=7, video=True, codec="h265",
                     defects=True, led_frames=None, width=320, height=208, hz=20, prelock_s=0.0, layout="podlog", pod_root=None,
-                    boot_ppm=0.0, sync_bins=False, online_noise=1.0, online_step=None, online_drift_error_ppb=0.0, drop_ids=None, ml_replaced=None, disc_same_session=False, pod_temp=None, link_map_counters=None):
+                    boot_ppm=0.0, sync_bins=False, online_noise=1.0, online_step=None, online_drift_error_ppb=0.0, drop_ids=None, ml_replaced=None, disc_same_session=False, pod_temp=None, link_map_counters=None, stream_override=None):
   """Timing-fix options (all off by default): `boot_ppm` writes the frame / IMU receive stamps on a BOOTTIME clock that runs this many ppm
   off the link clock the estimator works in (the real comma: the system corrects BOOTTIME's rate); `sync_bins` records the estimator's own
   up-sample bins (link clock) in podLinkState; `online_noise` scales the online estimate's random error; `online_step=(pod, t_s, ns)`
   is a real sync error: the online offset jumps by ns at t_s; `drop_ids={(pod, cam, "det"|"lane"): {frame ids}}` adds missing model
   outputs; `ml_replaced={(pod, cam, "det"|"lane"): total}` is the pod's mlReplaced counter, 0 for the first third of the route, then total; `pod_temp(pod, t_s) -> (cpuTempC, throttleLevel, valid)`
-  sets the health temperature and protection level of the link-state rows."""
+  sets the health temperature and protection level of the link-state rows; `stream_override(pod, kind, cam, t_s) -> (stale, totalCount) | None` replaces the stale flag
+  and the since-session-start message count of one stream in the link-state rows (start-up and never-started streams)."""
   if video:
     try:
       import av  # noqa: F401
@@ -633,6 +634,9 @@ def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=
       for st, (kind, cam) in zip(sts, stream_defs):
         st.kind, st.cam, st.measuredHz = kind, cam, 20.0
         st.stale = bool(stale and kind == "lanes" and cam == 0)
+        ov = stream_override(pod, kind, cam, ts) if stream_override else None
+        if ov is not None:
+          st.stale, st.totalCount = bool(ov[0]), int(ov[1])
       # online loss counters: the marks before this link state; they restart with a new session
       lo = q.loss
       lost_now = {"rtSeqGaps": sum(n for t_, nm, n in loss_marks[pod] if nm == "rtSeqGaps" and t_ <= te)}

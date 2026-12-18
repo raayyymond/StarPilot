@@ -290,3 +290,40 @@ def test_stream_document_carries_time_flags_for_every_kind(fake):
   kinds = {s["kind"] for s in doc["streams"]}
   assert {"frameMeta", "video"} <= kinds
   assert all(isinstance(s["time_flags"], dict) for s in doc["streams"])   # present on every stream kind (empty: no bit set)
+
+
+def _stale_findings(tmp_path_factory, name, override):
+  doc = C.cmd_summary(*_route(tmp_path_factory, name, override))
+  return [f for f in doc["findings"] if f["code"] == "stream_stale"]
+
+
+def _route(tmp_path_factory, name, override):
+  root = tmp_path_factory.mktemp(name) / "root"
+  r = make_fake_route(root, route=f"0000002a--{name}", n_segments=1, segment_s=6.0, defects=False, video=False, stream_override=override)
+  return r.route, r.root
+
+
+def test_stream_stale_start_up_grace(tmp_path_factory, pod_root_env):
+  """The real recording had 8 false stream_stale at t = 1.0 s (first frame 1.2 s): none now, before the first message or within 2 s of the start."""
+  def startup(pod, kind, cam, ts):
+    if pod == 0 and ts < 1.3:
+      return True, 0          # flagged stale, no message yet
+    if pod == 0 and ts < 2.0:
+      return True, 5          # started, still flagged inside the 2 s grace
+    return None
+  assert _stale_findings(tmp_path_factory, "grace", startup) == []
+
+
+def test_stream_stale_still_found_after_the_grace_and_never_started_is_reported(tmp_path_factory, pod_root_env):
+  def broken(pod, kind, cam, ts):
+    if pod == 0 and (kind, cam) == ("lanes", 1):
+      return True, 0          # never delivers a message
+    if pod == 0 and (kind, cam) == ("detections", 0) and 3.0 <= ts < 4.2:
+      return True, 60         # a real stall after the start
+    return None
+  f = _stale_findings(tmp_path_factory, "never", broken)
+  assert len(f) == 2, f
+  never = [x for x in f if x.get("never_started")]
+  stall = [x for x in f if not x.get("never_started")]
+  assert [(x["stream"], x["cam"]) for x in never] == [("lanes", 1)]       # never started: reported once the grace is over
+  assert [(x["stream"], x["cam"]) for x in stall] == [("detections", 0)]  # a stall of a running stream: as before

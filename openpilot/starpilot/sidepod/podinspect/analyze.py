@@ -29,6 +29,7 @@ LOSS_DELTAS = {"rtSeqGaps": "rt_seq_gap", "crcErrors": "crc_errors", "resyncs": 
 PROTECTION_LIMITS_C = (95.0, 100.0, 105.0)
 NEAR_MARGIN_C = 10.0
 TEMP_BINS = 120                 # points of the temperature course (for the page's plot)
+STALE_GRACE_NS = 2_000_000_000  # a stream is not stale in the first 2 s after the link came up / the mode became active
 ROW_CAP_NS = 2_000_000_000      # a link-state row stands for at most this long (the same cap as the state shares)
 HEALTH_STALE_NS = 12_000_000_000   # a health reading older than this (row log time - health.rxNs, both CLOCK_BOOTTIME of the comma) is no reading;
                                 # the pod sends one per second, one per 5 s in low power
@@ -147,7 +148,8 @@ class Pod:
     self.fault_bits = 0
     self.fault_since = None
     self.recovery = None
-    self.stale = {}           # (kind, cam) -> since
+    self.stale = {}           # (kind, cam) -> (since, never_started)
+    self.up_t = None          # log time the link last came up / the pod last became active (start-up grace of stream_stale)
     self.link_ups = 0
     self.max_bound = 0        # over rows whose state is locked / holdover and whose bound is not the sentinel
     self.first_lock = None    # log time of the first link-state row with sync state locked
@@ -382,8 +384,12 @@ class Analysis:
       elif conn and p.disc_since is not None:
         self.event("pod_disconnect", p.slot, None, seg, p.disc_since, 1, duration_s=round((t - p.disc_since) / 1e9, 3))
         p.disc_since = None
+      prev_conn = p.connected
       p.connected = conn
       state = q.get("state", "unknown") if conn else "disconnected"
+      prev_state = p.states[-1][0] if p.states else None
+      if (conn and not prev_conn) or (state == "active" and prev_state != "active"):
+        p.up_t = t   # the link came up / the pod became active: its streams start now (STALE_GRACE_NS)
       if p.states and p.states[-1][0] == state:
         p.states[-1][2] = t
       else:
@@ -437,11 +443,18 @@ class Analysis:
       for st in q.get("streams", []):
         key = (st.get("kind", "frameMeta"), st.get("cam", -1))
         if st.get("stale"):
-          p.stale.setdefault(key, t)
+          # A stream is not stale within STALE_GRACE_NS after the link came up / the pod became active (its first frame comes after
+          # about 1.2 s; the link program flags the stream 0.3 s after the config, 8 false findings at 1.0 s in the real recording).
+          # Past the grace a stream that never delivered a message (totalCount 0) is reported as well, marked never_started.
+          if p.up_t is not None and t - p.up_t < STALE_GRACE_NS:
+            continue
+          if key not in p.stale:
+            p.stale[key] = (t, st.get("totalCount") == 0)
         elif key in p.stale:
-          since = p.stale.pop(key)
+          since, never = p.stale.pop(key)
+          extra = {"never_started": True} if never else {}
           self.event("stream_stale", p.slot, key[1] if key[1] >= 0 else None, seg, since, 1, stream=key[0],
-                     duration_s=round((t - since) / 1e9, 3))
+                     duration_s=round((t - since) / 1e9, 3), **extra)
       # online loss counters (cleared by a new session)
       for name in (*LOSS_DELTAS, "frameIdGaps", "missingDetections", "missingLanes", "auSeqGaps", "batchSeqGaps",
                    "tickDiscontinuities"):
@@ -570,8 +583,9 @@ class Analysis:
         self.event("pod_disconnect", p.slot, None, seg, p.disc_since, 1, duration_s=round((end - p.disc_since) / 1e9, 3), open=True)
       if p.fault_bits:
         self.event("fault", p.slot, None, seg, p.fault_since, 1, bits=p.fault_bits, open=True)
-      for key, since in p.stale.items():
-        self.event("stream_stale", p.slot, key[1] if key[1] >= 0 else None, seg, since, 1, stream=key[0], open=True)
+      for key, (since, never) in p.stale.items():
+        extra = {"never_started": True} if never else {}
+        self.event("stream_stale", p.slot, key[1] if key[1] >= 0 else None, seg, since, 1, stream=key[0], open=True, **extra)
     for (pod, cam) in self.queues:   # FRAME_META without DET / LANE (3.5): what the streaming check could not decide yet
       self._resolve(pod, cam, None)
     for run_key, run in list(self.runs.items()):
@@ -629,6 +643,8 @@ class Analysis:
         a.setdefault("times", []).append(self.rel(e["t"]))
       if "temp_c" in e:
         a["temp_c"] = e["temp_c"]
+      if e.get("never_started"):   # stream_stale: the stream never delivered a message in this session (the start-up grace is over)
+        a["never_started"] = True
       if e.get("untimed"):
         a["first_t"] = None
         a["note"] = f"{e['n']} of {e['of']} not separable in time (replaced frames are not recorded)"
