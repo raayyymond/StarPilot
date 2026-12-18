@@ -68,7 +68,7 @@ def sweep(bus, index, timestamp, with_aux=True, status=7):
   return [(timestamp, frames)]
 
 
-@pytest.mark.parametrize("identity", (CAR.HONDA_ACCORD, CAR.HONDA_CIVIC_BOSCH, CAR.HONDA_CRV_5G))
+@pytest.mark.parametrize("identity", (CAR.HONDA_CIVIC_BOSCH, CAR.HONDA_CRV_5G))
 def test_actual_parser_points_silence_retires_and_new_track_recovers(identity):
   cp = CarInterface.get_params(identity, gen_empty_fingerprint(), [], False, False, False)
   assert not cp.radarUnavailable
@@ -108,7 +108,7 @@ def test_point_status_is_none_without_a_bosch_a_radar():
   assert RadarInterface(cp).point_statuses is None
 
 
-@pytest.mark.parametrize("identity", (CAR.HONDA_ACCORD, CAR.HONDA_CIVIC_BOSCH, CAR.HONDA_CRV_5G))
+@pytest.mark.parametrize("identity", (CAR.HONDA_CIVIC_BOSCH, CAR.HONDA_CRV_5G))
 def test_wrong_bus_cannot_create_radar_points(identity):
   cp = CarInterface.get_params(identity, gen_empty_fingerprint(), [], False, False, False)
   ri = RadarInterface(cp)
@@ -117,14 +117,14 @@ def test_wrong_bus_cannot_create_radar_points(identity):
   assert not ri.bosch_a.pts
 
 
-@pytest.mark.parametrize("identity", (CAR.HONDA_CIVIC_BOSCH_DIESEL, CAR.HONDA_CIVIC_2022, CAR.HONDA_ACCORD_11G))
+@pytest.mark.parametrize("identity", (CAR.HONDA_ACCORD, CAR.HONDA_CIVIC_BOSCH_DIESEL, CAR.HONDA_CIVIC_2022, CAR.HONDA_ACCORD_11G))
 def test_unverified_bosch_factory_has_no_radar_decoder(identity):
   cp = CarInterface.get_params(identity, gen_empty_fingerprint(), [], False, False, False)
   assert cp.radarUnavailable
   assert RadarInterface(cp).rcp is None
 
 
-@pytest.mark.parametrize("identity", (CAR.HONDA_ACCORD, CAR.HONDA_CIVIC_BOSCH, CAR.HONDA_CRV_5G))
+@pytest.mark.parametrize("identity", (CAR.HONDA_CIVIC_BOSCH, CAR.HONDA_CRV_5G))
 @pytest.mark.parametrize("saved_raw,available", ((None, True), (b"1", True), (b"0", False), (b"broken", False)))
 def test_actual_card_startup_publishes_radar_preference_before_construction(identity, saved_raw, available, monkeypatch):
   from opendbc.car import car_helpers
@@ -193,7 +193,7 @@ def test_actual_card_startup_publishes_radar_preference_before_construction(iden
       gc.collect()
 
 
-@pytest.mark.parametrize("candidate", (CAR.HONDA_ACCORD, CAR.HONDA_CIVIC_BOSCH, CAR.HONDA_CRV_5G))
+@pytest.mark.parametrize("candidate", (CAR.HONDA_CIVIC_BOSCH, CAR.HONDA_CRV_5G))
 def test_selected_bosch_a_direct_update_uses_its_actual_protocol(candidate):
   cp = CarInterface.get_params(candidate, gen_empty_fingerprint(), [], False, False, False)
   cp.radarUnavailable = False
@@ -203,14 +203,6 @@ def test_selected_bosch_a_direct_update_uses_its_actual_protocol(candidate):
   result = radar._update([radar.trigger_msg])
   assert result.errors.canError
   assert not result.points
-
-
-def test_accord_is_a_range_only_bosch_a_car_with_its_fitted_offset():
-  from opendbc.car.honda.bosch_a_radar import BOSCH_A_RANGE_ONLY_CARS, VERIFIED_BOSCH_A_CARS
-  assert CAR.HONDA_ACCORD in VERIFIED_BOSCH_A_CARS and CAR.HONDA_ACCORD in BOSCH_A_RANGE_ONLY_CARS
-  assert bosch_a_range_offset_m(CAR.HONDA_ACCORD) == -3.0
-  cp = CarInterface.get_params(CAR.HONDA_ACCORD, gen_empty_fingerprint(), [], False, False, False)
-  assert RadarInterface(cp).bosch_a.range_offset_m == -3.0
 
 
 @pytest.mark.parametrize("identity", (CAR.HONDA_CIVIC_BOSCH, CAR.HONDA_CRV_5G))

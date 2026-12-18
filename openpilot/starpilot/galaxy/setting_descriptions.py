@@ -28,8 +28,6 @@ DESCRIPTIONS = {
   'IsMetric': 'On displays speed and distance in kilometers; Off uses miles. Saved speed-limit offsets keep their physical values.',
   'IsRhdDetected': 'Sets the initial steering-wheel side used by driver monitoring. Applies next drive; automatic side detection continues.',
   'lane_change:automatic_turn_initiation': 'Allows the model to anticipate a signaled intersection turn.',
-  'AlphaHondaXcpRadarAssist': ("Reads the Bosch radar's Array B track list over XCP and fuses its 20 Hz Doppler velocity and " +
-                               'acceleration into verified radar tracks to reduce lead lag. Off sends the radar nothing.'),
   'AlphaLongitudinalEnabled': ('Let StarPilot control acceleration and braking instead of factory ACC. ' +
                               'Takes effect next drive. May disable factory Automatic Emergency Braking.'),
   'lane_change:enabled': 'Enables lane-change assistance after you signal. With Automatic Lane Changes off, give the wheel a nudge to begin.',
@@ -227,7 +225,6 @@ INITIALIZATION = {
   'LateralControllerSelection': ('Applies when driving processes next start: the controller class, vehicle policy and ' +
     'PID/filter state are constructed together.'),
   'UseStarPilotLongitudinalPlanner': 'Applies when the planner next starts: each choice runs a different planner process with its own subscriptions and state.',
-  'AlphaHondaXcpRadarAssist': 'Applies on the next drive: the car interface and radard each read this setting once when they start.',
   'TurnAssist': ('Applies when driving processes next start: the selected torque controller creates its ' +
     'low-speed feedback controller and filter state at initialization.'),
   'ToyotaAutoHold': 'Requires the next vehicle startup to configure the brake-hold permission in CarParams and Panda safety.',

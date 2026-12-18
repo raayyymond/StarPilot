@@ -402,10 +402,7 @@ def starpilot_main():
     optional_slc.append('slcVisionObservation')
   subscribed_services.extend(optional_slc)
   subscribed_services.append('starpilotNavigation')
-  # radarTracks: raw track lateral positions for the Bosch-A turn-off let-off confirm (bosch_a_turnoff.py). Optional:
-  # missing or stale tracks only keep the base let-off, so they never gate planning.
-  subscribed_services.append('radarTracks')
-  optional_conditional = ['starpilotNavigation', 'radarTracks'] + (['starpilotRadarState'] if conditional_host is not None else []) + optional_slc
+  optional_conditional = ['starpilotNavigation'] + (['starpilotRadarState'] if conditional_host is not None else []) + optional_slc
   if downhill_available:
     subscribed_services.append('deviceMotion')
     optional_conditional.append('deviceMotion')

@@ -2,8 +2,7 @@
 from opendbc.can import CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.interfaces import RadarInterfaceBase
-from opendbc.car.honda.values import DBC
-from opendbc.car.honda.bosch_a_radar import VERIFIED_BOSCH_A_CARS
+from opendbc.car.honda.values import CAR, DBC
 
 
 def _create_nidec_can_parser(car_fingerprint):
@@ -20,7 +19,7 @@ class RadarInterface(RadarInterfaceBase):
     self.radar_off_can = CP.radarUnavailable
     self.bosch_a = None
     self.v_ego = None   # set by card before each update; the Bosch-A decoder's reversing-coast bound reads it
-    if not self.radar_off_can and CP.carFingerprint in VERIFIED_BOSCH_A_CARS:
+    if not self.radar_off_can and CP.carFingerprint in (CAR.HONDA_CIVIC_BOSCH, CAR.HONDA_CRV_5G):
       from opendbc.car.honda.bosch_a_radar import BoschARadar
       self.bosch_a = BoschARadar(CP)
       self.rcp = self.bosch_a.rcp

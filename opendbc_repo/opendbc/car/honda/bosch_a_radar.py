@@ -104,17 +104,11 @@ BOSCH_A_RANGE_SCALE_M = 1.0 / 16.0
 BOSCH_A_RANGE_OFFSET_CIVIC_M = -346.0 / 128.0  # -2.703125 m
 BOSCH_A_RANGE_OFFSET_CRV_M = -341.0 / 128.0    # -2.6640625 m
 BOSCH_A_RANGE_OFFSET_M = BOSCH_A_RANGE_OFFSET_CIVIC_M
-# 2018-22 Accord: not read from its ROM. -3.0 m is the offset its range was fitted with against the
-# vision lead over 1349 rlog segments (2026-11-06) and the one the car has driven on.
-BOSCH_A_RANGE_OFFSET_ACCORD_M = -3.0
 
 
 def bosch_a_range_offset_m(car_fingerprint: str = "") -> float:
-  """Firmware ROM-default range offset for the car: CR-V -341/128, everything else (Civic) -346/128.
-  The Accord keeps its fitted -3.0 m."""
+  """Firmware ROM-default range offset for the car: CR-V -341/128, everything else (Civic) -346/128."""
   from opendbc.car.honda.values import CAR
-  if car_fingerprint == CAR.HONDA_ACCORD:
-    return BOSCH_A_RANGE_OFFSET_ACCORD_M
   if car_fingerprint in (CAR.HONDA_CRV_5G, CAR.HONDA_CRV_HYBRID):
     return BOSCH_A_RANGE_OFFSET_CRV_M
   return BOSCH_A_RANGE_OFFSET_CIVIC_M
@@ -732,10 +726,7 @@ def _create_bosch_a_can_parser(CP):
   return CANParser(DBC[CP.carFingerprint][Bus.radar], messages, CanBus(CP).camera, signals=signals)
 
 
-VERIFIED_BOSCH_A_CARS = frozenset((CAR.HONDA_ACCORD, CAR.HONDA_CIVIC_BOSCH, CAR.HONDA_CRV_5G))
-# Platforms whose object feed is a steady range but a stepwise, lagging relative speed. Lead speed and
-# acceleration come from the vision lead it matches; the feed supplies range only.
-BOSCH_A_RANGE_ONLY_CARS = frozenset((CAR.HONDA_ACCORD,))
+VERIFIED_BOSCH_A_CARS = frozenset((CAR.HONDA_CIVIC_BOSCH, CAR.HONDA_CRV_5G))
 
 
 class _BoschAObservation(TypedDict):
