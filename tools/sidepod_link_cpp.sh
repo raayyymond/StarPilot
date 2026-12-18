@@ -8,12 +8,14 @@ LINK="$REPO/openpilot/starpilot/sidepod/link"
 OUT="$(mktemp -d)"; trap 'rm -rf "$OUT"' EXIT
 cd "$LINK/tests" || exit 2
 SRCS="$(ls *.cpp | grep -v -e fakepod -e vecgen | tr '\n' ' ')"
+# comma-only tests (they need comma-only headers such as podlinkd/times.h, so they cannot live in the vendored, byte-identical link/tests)
+EXTRA="$(ls "$REPO"/openpilot/starpilot/sidepod/podlinkd/tests/*.cpp 2>/dev/null | tr '\n' ' ')"
 CXX="${CXX:-g++}"; J=$(nproc); [ "$J" -le 4 ] || J=4;   # at most 4 parallel compile jobs
    rc=0; MIN=
 for kind in normal san; do
   if [ "$kind" = san ]; then F="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"; else F="-O2"; fi
   # one object per source, built in parallel, then linked
-  for s in $SRCS; do echo "$s"; done | xargs -P "$J" -I{} $CXX -std=c++17 $F -pthread -Wall -Wextra -c {} -o "$OUT/$kind.{}.o" || { echo "LINK_CPP $kind: BUILD FAILED"; rc=1; continue; }
+  for s in $SRCS $EXTRA; do echo "$s"; done | xargs -P "$J" -I{} sh -c "$CXX -std=c++17 $F -pthread -Wall -Wextra -c {} -o \"$OUT/$kind.\$(basename {}).o\"" || { echo "LINK_CPP $kind: BUILD FAILED"; rc=1; continue; }
   $CXX $F -pthread -o "$OUT/t_$kind" "$OUT"/$kind.*.o || { echo "LINK_CPP $kind: LINK FAILED"; rc=1; continue; }
   (cd "$LINK" && "$OUT/t_$kind" > "$OUT/run_$kind.log" 2>&1); r=$?
   grep -E '^(FAIL|  FAIL)' "$OUT/run_$kind.log" | head -20

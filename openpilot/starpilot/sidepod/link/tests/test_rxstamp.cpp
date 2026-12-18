@@ -1,6 +1,6 @@
+// (Pod repository copy: the tests that need the comma-only podlinkd/times.h live only in the comma-side file of the same name.)
 // The receive time of a message is read on CLOCK_BOOTTIME at arrival and never goes through the BootMap; the map\x27s on-demand readings
 // are retried (bounded) when thrown out for timing; a real clock jump still refuses; the counters count. Virtual clocks.
-#include "../../podlinkd/times.h"
 #include "../clock.hpp"
 #include "test.hpp"
 
@@ -36,20 +36,6 @@ struct Kernel {
 };
 
 }  // namespace
-
-TEST(rxstamp_receive_time_is_the_arrival_reading_whatever_the_map_does) {
-    podlinkd::Times tm;
-    BootMap m;                              // never sampled: it refuses everything
-    tm.map = &m;
-    tm.t_rx = 5 * kSec;
-    tm.t_rx_boot = 123456789;
-    CHECK_EQ(tm.rx_boot_ns(), 123456789u);  // the old code returned UINT64_MAX here
-    int64_t b, e;
-    CHECK(!m.convert(tm.t_rx, &b, &e));     // the map did refuse
-    tm.t_rx_boot = -1;                      // only a failed clock call gives no value
-    CHECK_EQ(tm.rx_boot_ns(), UINT64_MAX);
-    CHECK_EQ(BootClock::kNoStamp, -1);
-}
 
 namespace {
 // One arrival: the pair (raw t0, BOOTTIME, raw t1) read back to back with a spread of `spread` ns (virtual clocks do not move while it is read).
@@ -167,56 +153,8 @@ TEST(rxstamp_a_real_clock_jump_still_refuses_and_is_counted) {
     k.v.advance(kMs);
     CHECK(m.convert(k.v.now_ns(), &b, &e));         // later stamps convert with the new epoch
     CHECK_EQ(m.convert_refused(), 2u);
-    // the arrival reading of a message taken in the gap is still there
-    podlinkd::Times tm;
-    tm.map = &m;
-    tm.t_rx = post;
-    tm.t_rx_boot = k.boot.now_ns();
-    CHECK(tm.rx_boot_ns() != UINT64_MAX);
 }
 
-// The whole message: pod stamps convert (timesConverted true, bound = estimate bound + e_map of the arrival pair) while the map has no fresh reading.
-TEST(rxstamp_times_convert_all_uses_the_arrival_pair_in_a_window_of_bad_readings) {
-    Kernel k;
-    BootMap m(k.raw, k.mono, k.real, k.boot);
-    const int64_t kTheta = 5 * kSec + 123456;
-    SyncEstimator est;
-    const int64_t t_start = k.v.now_ns();
-    for (int64_t t1 = t_start; t1 < t_start + 12 * kSec; t1 += 20 * kMs) {
-        est.add_sync(t1, t1 + 150 * kUs + kTheta, t1 + 170 * kUs + kTheta, t1 + 320 * kUs);
-        est.tick(t1 + 320 * kUs);
-        if (t1 > t_start + 11 * kSec) { k.v.set(t1); m.sample(); }
-    }
-    k.v.set(t_start + 12 * kSec);
-    for (int i = 0; i < 20; i++) { k.v.advance(kMs); m.sample(); }
-    k.slow_until = k.v.now_ns() + 40 * kMs;
-    k.v.advance(20 * kMs);                                   // 20 ms into the window: the map's newest reading is 20 ms old
-    podlinkd::Times tm;
-    tm.map = &m;
-    tm.t_rx = k.v.now_ns();
-    tm.t_rx_boot = k.boot.now_ns();
-    tm.t_rx_end = tm.t_rx + 300;
-    tm.est = est.estimate(tm.t_rx);
-    tm.ok = tm.est.valid;
-    CHECK(tm.ok);
-    const int64_t stamp_link = tm.t_rx - 2 * kMs;
-    int64_t pod[2] = {stamp_link + kTheta, stamp_link - 5 * kMs + kTheta}, boot[2] = {0, 0};
-    int64_t b, e;
-    CHECK(!m.convert(stamp_link, &b, &e));                   // the map alone refuses (no fresh reading)
-    const uint32_t refused0 = m.convert_refused();
-    CHECK(tm.convert_all(pod, 2, boot));                     // the message still converts: timesConverted true
-    CHECK(tm.bound() != UINT64_MAX);
-    CHECK(m.arrival_used() >= 2u);
-    CHECK(m.convert_refused() > refused0);
-    for (int i = 0; i < 2; i++) CHECK(std::llabs(boot[i] - k.truth_boot(i == 0 ? stamp_link : stamp_link - 5 * kMs)) < 200 * kUs);
-    // the arrival BOOTTIME reading failed: no arrival pair, the message is not converted (the bound is then none)
-    podlinkd::Times bad = tm;
-    bad.t_rx_boot = -1;
-    CHECK(!bad.convert_all(pod, 2, boot));
-    CHECK_EQ(bad.bound(), UINT64_MAX);
-}
-
-// A stamp that maps AFTER its own arrival (a pod clock step, a wrong estimate) is never converted from the arrival pair, and neither is one over 1 s away.
 TEST(rxstamp_arrival_pair_refuses_a_stamp_in_the_comma_future_and_one_over_1s_away) {
     Kernel k;
     BootMap m(k.raw, k.mono, k.real, k.boot);
@@ -236,3 +174,5 @@ TEST(rxstamp_arrival_pair_refuses_a_stamp_in_the_comma_future_and_one_over_1s_aw
     // a stamp inside the map's good range is not the fallback's business
     CHECK(!m.convert_from_arrival(a.t0 - 30 * kMs, a.t0, a.boot, a.t1, 100 * kUs, &b, &e));
 }
+
+TEST(rxstamp_no_stamp_marker_is_negative_one) { CHECK_EQ(BootClock::kNoStamp, -1); }
