@@ -63,9 +63,24 @@ def test_car_widget_tap_requests_native_focus_and_drag_does_not():
   assert control.touch('up', x, y, placed)
   assert calls == [NATIVE_FOCUS]
   assert control.touch('down', x, y, placed)
-  assert control.touch('move', x - 30, y, placed)
+  assert control.touch('move', x - 40, y, placed)
   assert not control.touch('up', x, y, placed)
   assert calls == [NATIVE_FOCUS]
+
+
+def test_exit_forgives_near_misses_and_finger_drift():
+  calls = []
+  control = ProjectionExit(Graphics, lambda: calls.append(NATIVE_FOCUS))
+  placed = default_layout_for_viewport((1952, 1080))['widgets'][CAR_EXIT]
+  x, y = placed['x'] - 1.7, placed['y'] + 1
+  assert control.touch('down', x, y, placed), 'a down just outside the box is claimed'
+  assert control.touch('up', placed['x'] + 5, placed['y'] + 5, placed)
+  assert calls == [NATIVE_FOCUS]
+  for drift in (16, 30):
+    assert control.touch('down', placed['x'] + 48, placed['y'] + 48, placed)
+    assert control.touch('up', placed['x'] + 48 - drift, placed['y'] + 48, placed)
+  assert calls == [NATIVE_FOCUS] * 3
+  assert not control.touch('down', placed['x'] - 60, placed['y'] + 48, placed), 'well outside the slop is not the exit'
 
 
 def test_projection_control_datagram_is_bounded_and_validated():

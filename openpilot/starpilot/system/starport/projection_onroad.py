@@ -237,7 +237,7 @@ class ProjectionOnroad:
       if getattr(native, 'jetlink_feed', None) is not None:
         self.jetlink_feed = native.jetlink_feed()
         self._resources.callback(self.jetlink_feed.close)
-      self.exit = ProjectionExit(native.rl, lambda: self.native_focus())
+      self.exit = ProjectionExit(native.rl, self._exit_activated)
       self.onroad.projection_exit_layer = self.exit.render
       self.monitor = native.monitor(native.profile.LARGE)
       self._monitor_pair = None
@@ -409,6 +409,16 @@ class ProjectionOnroad:
       return placed['x'], placed['y'], placed['width'], placed['height']
     return None
 
+  def _exit_activated(self):
+    # Leaving for the car's own UI ends this visit: a view toggled by a stray tap must not outlive it.
+    self.reset_transient_state()
+    self.native_focus()
+
+  def reset_transient_state(self):
+    """Forget per-visit state (a tapped panel/full switch, half-finished presses) so the layout's display wins."""
+    self._birds_eye_display = None
+    self.cancel_touch()
+
   def _birds_eye_touch(self, kind, x, y) -> bool:
     """A tap on the birds-eye view switches panel/full; True while it owns the touch."""
     if kind == 'cancel' or self._state is None or not self.native.ui_state.started:
@@ -419,6 +429,9 @@ class ProjectionOnroad:
       self._birds_eye_press = None
       area = self._birds_eye_rect()
       if area is None or not (area[0] <= x <= area[0] + area[2] and area[1] <= y <= area[1] + area[3]):
+        return False
+      # Never begin a view toggle in the exit's hit slop: a near-miss on Exit is not a tap on the view.
+      if self.exit.near(self.exit.document_placement(self.customization), x, y):
         return False
       # Buttons drawn over the view keep their taps.
       if self.favorites is not None and self.favorites.hit(x, y, self._state) is not None:

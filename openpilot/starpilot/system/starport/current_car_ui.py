@@ -323,6 +323,7 @@ def run(frames_path: str, touch_path: str | None = None, control_path: str | Non
       if pending is None:
         touch.drain()
         layout.cancel_touch()
+        layout.reset_transient_state()  # focus lost: the next visit starts from the configured display
         if readback.pending:
           readback.release()
         if sampler is not None:

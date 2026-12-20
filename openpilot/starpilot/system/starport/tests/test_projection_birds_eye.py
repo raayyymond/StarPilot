@@ -114,6 +114,42 @@ class TestProjectionBirdsEye(unittest.TestCase):
     view.handle_touches([SimpleNamespace(kind='down', x=x / VIEWPORT[0], y=y / VIEWPORT[1]),
                          SimpleNamespace(kind='up', x=(x + dx) / VIEWPORT[0], y=y / VIEWPORT[1])])
 
+  def exit_view(self, **placement):
+    native, _ = self.native()
+    view = self.view(native, self.layout(**placement))
+    focus = []
+    view.native_focus = lambda: focus.append(True)
+    native.ui_state.started = True
+    view.render()
+    return view, focus, view.exit.document_placement(view.customization)
+
+  def test_near_miss_on_exit_activates_it_and_never_toggles_the_view(self):
+    view, focus, exit_at = self.exit_view(display='full')
+    self.tap(view, exit_at['x'] - 1.7, exit_at['y'] + 1)
+    self.assertEqual(focus, [True])
+    self.assertEqual(view.birds_eye_display(), 'full', 'the exit tap did not toggle the view')
+    # A press the exit rejects (too much drift) still must not start in the slop region.
+    self.tap(view, exit_at['x'] - 10, exit_at['y'] + 48, dx=60)
+    self.assertEqual(view.birds_eye_display(), 'full')
+    self.assertIsNone(view._birds_eye_press)
+
+  def test_drifting_exit_tap_still_exits(self):
+    view, focus, exit_at = self.exit_view(display='full')
+    self.tap(view, exit_at['x'] + 48, exit_at['y'] + 48, dx=-25)
+    self.assertEqual(focus, [True])
+    self.assertEqual(view.birds_eye_display(), 'full')
+
+  def test_tap_away_from_exit_still_toggles_and_focus_loss_restores_configured_display(self):
+    view, focus, exit_at = self.exit_view(display='full')
+    self.tap(view, 1500, 500)
+    self.assertEqual(view.birds_eye_display(), 'overlay')
+    view.reset_transient_state()
+    self.assertEqual(view.birds_eye_display(), 'full', 'a new visit shows the configured display')
+    self.tap(view, 1500, 500)
+    self.assertEqual(view.birds_eye_display(), 'overlay')
+    self.tap(view, exit_at['x'] + 48, exit_at['y'] + 48)
+    self.assertEqual(view.birds_eye_display(), 'full', 'activating exit resets the display')
+
   def test_tap_toggles_display_for_this_connection_only(self):
     native, _ = self.native()
     layout = self.layout()
