@@ -374,6 +374,9 @@ def read_speeds(sm, metric: bool) -> tuple[str, str] | None:
       return None
     car_state = sm['carState']
     v_ego = _finite(getattr(car_state, 'vEgo', None))
+    # The dash number is vEgoCluster (the onroad HUD's rule); vEgo reads ~1 mph high.
+    v_cluster = _finite(getattr(car_state, 'vEgoCluster', None), 0.0)
+    v_ego = v_cluster if v_cluster else v_ego
     if v_ego is None:
       return None
     # Only while cruise is engaged: lateral-only and disengaged show "--", not the last set speed the car still reports.

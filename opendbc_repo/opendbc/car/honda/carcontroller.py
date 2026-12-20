@@ -5,6 +5,7 @@ from opendbc.car import ACCEL_MAX_TAKEOFF
 
 from opendbc.can import CANPacker
 from opendbc.car import Bus, DT_CTRL, rate_limit, make_tester_present_msg, structs
+from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.honda import hondacan
 from opendbc.car.honda.accord_mvl_stock import AccordMvlStock, qualified as mvl_stock_qualified
 from opendbc.car.honda.modified_civic_steering import ModifiedCivicSteering
@@ -18,6 +19,16 @@ from opendbc.car.vehicle_model import VehicleModel
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
 LongCtrlState = structs.CarControl.Actuators.LongControlState
 SteerControlType = structs.CarParams.SteerControlType
+
+
+def hud_cruise_speed(set_speed, CS):
+  """ACC_HUD CRUISE_SPEED for a visible set speed (m/s in, units of CS.v_cruise_factor out).
+
+  Imperial cars on the km/h path: the dash shows ~ceil(kph * 0.6214) mph, so plain rounding showed +1 mph on many set
+  speeds. Send floor(mph * 1.609344) kph, which the dash maps back to exactly the set mph."""
+  if not CS.is_metric and CS.v_cruise_factor == CV.KPH_TO_MS:
+    return math.floor(round(set_speed * CV.MS_TO_MPH) * CV.MPH_TO_KPH)
+  return set_speed / CS.v_cruise_factor
 
 
 def compute_gb_honda_bosch(accel, speed):
@@ -179,7 +190,7 @@ class CarController(CarControllerBase):
       _projection.begin(CC.actuators.torque, self.frame)
     actuators = CC.actuators
     hud_control = CC.hudControl
-    hud_v_cruise = hud_control.setSpeed / CS.v_cruise_factor if hud_control.speedVisible else 255
+    hud_v_cruise = hud_cruise_speed(hud_control.setSpeed, CS) if hud_control.speedVisible else 255
     pcm_cancel_cmd = CC.cruiseControl.cancel
     if self.bosch_longitudinal is not None:
       self.bosch_longitudinal.observe_orientation(CC.orientationNED)

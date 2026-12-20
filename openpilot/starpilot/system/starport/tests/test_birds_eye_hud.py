@@ -547,6 +547,14 @@ class SizedText(FakeText):
     self.drawn.append((text, size, x, y))
 
 
+def test_speed_readout_uses_the_dash_speed_vEgoCluster_when_nonzero():
+  s = sm(v_ego=26.8224, v_cruise=112.654)  # vEgo 60.0 mph
+  s['carState'].vEgoCluster = 26.0  # dash 58.2 mph
+  assert read_speeds(s, metric=False)[0] == '58'
+  s['carState'].vEgoCluster = 0.0  # no cluster speed: fall back to vEgo
+  assert read_speeds(s, metric=False)[0] == '60'
+
+
 def test_speed_readout_shows_speed_and_set_speed_at_twice_the_lead_label():
   from openpilot.selfdrive.ui.onroad.birds_eye_math import label_font_size
   assert read_speeds(sm(v_ego=26.8224, v_cruise=112.654), metric=False) == ('60', '70')
