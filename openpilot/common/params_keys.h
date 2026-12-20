@@ -195,7 +195,6 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"RetainCameraSaturation", {PERSISTENT, BOOL}},
     {"TurnOffCommaScreen", {PERSISTENT, BOOL, "0"}},
     {"KeepScreenOnGpuLoading", {PERSISTENT, BOOL, "0"}},
-    {"KeepCommaScreenOn", {PERSISTENT, BOOL, "0"}},
     {"LKASButtonControl", {PERSISTENT, INT, "0"}},
     {"SonataHybridLKASButtonControlMigrated", {PERSISTENT, BOOL, "0"}},
     {"MainCruiseButtonControl", {PERSISTENT, INT, "0"}},

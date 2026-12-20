@@ -28,7 +28,6 @@ from openpilot.starpilot.ui.conditional_feature import confirmation_question as 
 from openpilot.starpilot.ui.appearance_owner import AppearanceOwner, LABELS as APPEARANCE_LABELS
 from openpilot.starpilot.ui import drive_render
 from openpilot.starpilot.ui.display_owner import AUTO_PREFIX as DISPLAY_AUTO_PREFIX, DisplayOwner, LABELS as DISPLAY_LABELS
-from openpilot.starpilot.ui.display_preferences import KEEP_ON as KEEP_SCREEN_ON_KEY
 from openpilot.starpilot.ui.sounds_owner import SoundsOwner
 from openpilot.starpilot.ui.power_owner import PowerOwner, HOURS, VOLTS, POWER_KEYS, confirm_question as power_question
 from openpilot.starpilot.audio.alert_volume import SPECS as SOUND_SPECS
@@ -838,9 +837,7 @@ class SettingsGateway:
     if page == "developer":
       state = self._appearance_owner(ctx).developer_snapshot()
       driving = self._device_settings_owner(ctx).snapshot("developer")
-      keep_on = tuple(row for row in self._display_owner(ctx).snapshot(
-        Profile.COMPACT if HARDWARE.get_device_type() == "mici" else Profile.LARGE).rows if row.key == KEEP_SCREEN_ON_KEY)
-      return replace(state, subtitle="Advanced driving and display settings.", rows=driving.rows + state.rows + keep_on)
+      return replace(state, subtitle="Advanced driving and display settings.", rows=driving.rows + state.rows)
     if page == "appearance":
       return self._appearance_owner(ctx).snapshot(Profile.COMPACT, include_large=True)
     if page == "sounds":
@@ -1137,8 +1134,6 @@ class SettingsGateway:
       return self._pip_owner(ctx, live=True, session_valid=session_valid).apply(intent.request)
     if intent.page == "developer" and intent.request.key in (VOACC_KEY, HOLD_KEY, DRIVER_MONITORING_RESET, CALIBRATION_RESET):
       return self._device_settings_owner(ctx, live=True, session_valid=session_valid).apply(intent.request)
-    if intent.page == "developer" and intent.request.key == KEEP_SCREEN_ON_KEY:
-      return self._display_owner(ctx, live=True, session_valid=session_valid).apply(intent.request)
     if intent.page in ("appearance", "developer"):
       return self._appearance_owner(ctx, live=True, session_valid=session_valid).apply(intent.request)
     if intent.page == "sounds":

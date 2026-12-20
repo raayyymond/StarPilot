@@ -5,7 +5,7 @@ from dataclasses import replace
 import math
 
 from openpilot.starpilot.ui.display_preferences import (
-  AUTO, GPU_LOADING, KEEP_ON, BRIGHTNESS, CUSTOM_KEYS, DISPLAY_SWITCHES, KEYS, MASTER, MAX_SCREEN_OFF_MINUTES, RETAIN_CAMERA_SATURATION,
+  AUTO, GPU_LOADING, BRIGHTNESS, CUSTOM_KEYS, DISPLAY_SWITCHES, KEYS, MASTER, MAX_SCREEN_OFF_MINUTES, RETAIN_CAMERA_SATURATION,
   SCREEN_OFF, SCREEN_OFF_DESCRIPTION, SCREEN_OFF_MINUTES, default_value, read_choice,
 )
 from openpilot.starpilot.ui.feature_settings_state import FeatureRow, FeatureSettingsRequest, FeatureSettingsState
@@ -21,11 +21,10 @@ LABELS = {
   SCREEN_OFF: "Turn Off Comma Screen",
   SCREEN_OFF_MINUTES: "On-Road Screen Off Timer",
   GPU_LOADING: "Keep Screen On While eGPU Loads",
-  KEEP_ON: "Keep Screen On",
   RETAIN_CAMERA_SATURATION: "Retain color saturation through all engagement levels",
 }
 AUTO_PREFIX = "display:auto:"
-INDEPENDENT = (SCREEN_OFF, SCREEN_OFF_MINUTES, GPU_LOADING, KEEP_ON, RETAIN_CAMERA_SATURATION)
+INDEPENDENT = (SCREEN_OFF, SCREEN_OFF_MINUTES, GPU_LOADING, RETAIN_CAMERA_SATURATION)
 BRIGHTNESS_CHOICES = ("Auto",) + tuple(f"{number}%" for number in range(5, 101))
 TIMEOUT_CHOICES = tuple(f"{number} s" for number in range(5, 61, 5))
 
@@ -70,8 +69,6 @@ class DisplayOwner:
       elif key in (SCREEN_OFF, GPU_LOADING):
         reason = (SCREEN_OFF_DESCRIPTION if key == SCREEN_OFF else
                   "Keep the driving screen awake while an eGPU model loads. Manual Screen Off still takes priority.")
-      elif key == KEEP_ON:
-        reason = "Keeps the comma screen awake at all times, parked or driving. Manual Screen Off still works."
       elif key == SCREEN_OFF_MINUTES:
         reason = "Requires Turn Off Comma Screen. 0 min uses the existing Driving Interaction Timeout."
       elif key == RETAIN_CAMERA_SATURATION:

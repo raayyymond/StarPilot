@@ -734,8 +734,7 @@ class Device:
     screen_timeout = (now >= self._onroad_screen_off_at and self._override_interactive_timeout is None
                       if minutes_timer else interaction_timeout)
     auto_screen_off = ui_state.started and self._display_preferences.turn_off_screen and screen_timeout and not critical and not gpu_loading
-    keep_on = self._display_preferences.keep_screen_on
-    self._set_awake(not self._screen_off and (keep_on or (not auto_screen_off and (ui_state.started or not interaction_timeout or PC))),
+    self._set_awake(not self._screen_off and not auto_screen_off and (ui_state.started or not interaction_timeout or PC),
                     after_frame=self.defer_ignition_wake and self._ignition and not critical)
     # The entire wake gesture belongs to the display, including its release.
     # Widgets were not rendered while asleep, so their touch state can be stale.
