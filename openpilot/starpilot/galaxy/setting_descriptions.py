@@ -163,6 +163,7 @@ DESCRIPTIONS = {
   'OnroadScreenOffMinutes': 'Turns off the screen after this many minutes without a touch, an engagement change, or a new alert.',
   'RetainCameraSaturation': 'Keeps the road camera colors at the fully engaged grade in every on-road driving state.',
   'KeepScreenOnGpuLoading': 'Keeps the driving screen visible while an eGPU model loads. Manual Screen Off still works.',
+  'KeepCommaScreenOn': 'Keep the comma screen awake at all times, parked or driving.',
   'TurnOffCommaScreen': 'Pauses comma UI rendering to reduce CPU and GPU use. Tap once to wake the screen.',
   'LoudBlindspotAlert': 'Uses the soft-warning sound when a lane change is blocked by a detected blind-spot vehicle.',
   'LoudBlindspotAlertMuteAtStandstill': 'Mutes Blindspot Alert While Lateral Is Off when stopped or moving below 1 mph.',

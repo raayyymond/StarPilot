@@ -11,12 +11,13 @@ BRIGHTNESS = ("ScreenBrightness", "ScreenBrightnessOnroad")
 TIMEOUTS = ("ScreenTimeout", "ScreenTimeoutOnroad")
 GPU_LOADING = "KeepScreenOnGpuLoading"
 SCREEN_OFF = "TurnOffCommaScreen"
+KEEP_ON = "KeepCommaScreenOn"
 SCREEN_OFF_MINUTES = "OnroadScreenOffMinutes"
 RETAIN_CAMERA_SATURATION = "RetainCameraSaturation"
 MAX_SCREEN_OFF_MINUTES = 30
 CUSTOM_KEYS = (*BRIGHTNESS, *TIMEOUTS)
-DISPLAY_SWITCHES = (MASTER, SCREEN_OFF, GPU_LOADING, RETAIN_CAMERA_SATURATION)
-KEYS = (MASTER, *CUSTOM_KEYS, SCREEN_OFF, SCREEN_OFF_MINUTES, GPU_LOADING, RETAIN_CAMERA_SATURATION)
+DISPLAY_SWITCHES = (MASTER, SCREEN_OFF, GPU_LOADING, KEEP_ON, RETAIN_CAMERA_SATURATION)
+KEYS = (MASTER, *CUSTOM_KEYS, SCREEN_OFF, SCREEN_OFF_MINUTES, GPU_LOADING, KEEP_ON, RETAIN_CAMERA_SATURATION)
 SCREEN_OFF_DESCRIPTION = "Pauses Comma UI rendering to save CPU/GPU. Tap once to wake."
 MAX_RAW_BYTES = 16
 AUTO = 101
@@ -89,11 +90,14 @@ class DisplayPreferences:
   driving_timeout: int = 10
   screen_off_minutes: int = 0
   retain_camera_saturation: bool = False
+  keep_screen_on: bool = False
 
 
 def read_preferences(params: Any, *, large: bool) -> DisplayPreferences:
   gpu = read_choice(params, GPU_LOADING, large=large)
   keep_gpu = gpu.valid and gpu.value == 1
+  keep_on_choice = read_choice(params, KEEP_ON, large=large)
+  keep_on = keep_on_choice.valid and keep_on_choice.value == 1
   master = read_choice(params, MASTER, large=large)
   screen_off = read_choice(params, SCREEN_OFF, large=large)
   turn_off_screen = screen_off.valid and screen_off.value == 1
@@ -104,7 +108,8 @@ def read_preferences(params: Any, *, large: bool) -> DisplayPreferences:
   if not master.valid or master.value != 1:
     return DisplayPreferences(keep_screen_on_gpu_loading=keep_gpu, turn_off_screen=turn_off_screen,
                               driving_timeout=default_value("ScreenTimeoutOnroad", large=large),
-                              screen_off_minutes=screen_off_minutes, retain_camera_saturation=retain_camera_saturation)
+                              screen_off_minutes=screen_off_minutes, retain_camera_saturation=retain_camera_saturation,
+                              keep_screen_on=keep_on)
   values = {key: read_choice(params, key, large=large) for key in CUSTOM_KEYS}
   def effective(key: str) -> int:
     saved = values[key]
@@ -114,4 +119,4 @@ def read_preferences(params: Any, *, large: bool) -> DisplayPreferences:
                             driving_brightness=effective("ScreenBrightnessOnroad"),
                             parked_timeout=effective("ScreenTimeout"),
                             driving_timeout=effective("ScreenTimeoutOnroad"), screen_off_minutes=screen_off_minutes,
-                            retain_camera_saturation=retain_camera_saturation)
+                            retain_camera_saturation=retain_camera_saturation, keep_screen_on=keep_on)

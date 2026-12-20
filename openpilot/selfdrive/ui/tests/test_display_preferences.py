@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 from openpilot.common.params import Params
 from openpilot.selfdrive.ui import ui_state as module
 from openpilot.system.ui.lib.application import MouseEvent, MousePos
-from openpilot.starpilot.ui.display_preferences import SCREEN_OFF, SCREEN_OFF_MINUTES, read_preferences
+from openpilot.starpilot.ui.display_preferences import KEEP_ON, SCREEN_OFF, SCREEN_OFF_MINUTES, read_preferences
 
 
 class DisplayDeviceTests(unittest.TestCase):
@@ -234,6 +234,48 @@ class DisplayDeviceTests(unittest.TestCase):
       clock.return_value = 200.
       self.device.update()
       self.assertTrue(self.device.awake)
+
+  def _tick(self, now):
+    with patch.object(self.device, "_start_brightness_thread"), \
+         patch.object(module.gui_app, "_mouse_events", []), \
+         patch.object(module.gui_app, "set_should_render"), \
+         patch.object(module.time, "monotonic", return_value=now):
+      self.device.update()
+
+  def test_keep_screen_on_default_off_and_read(self):
+    self.assertFalse(read_preferences(self.params, large=True).keep_screen_on)
+    self.params.put_bool(KEEP_ON, True, block=True)
+    self.assertTrue(read_preferences(self.params, large=True).keep_screen_on)
+
+  @patch.object(module, "PC", False)
+  def test_keep_screen_on_parked_survives_interaction_timeout(self):
+    self._tick(100.)
+    self._tick(200.)
+    self.assertFalse(self.device.awake)
+    self.params.put_bool(KEEP_ON, True, block=True)
+    self.device.invalidate_display_preferences()
+    self._tick(200.)
+    self.assertTrue(self.device.awake)
+    self._tick(1000.)
+    self.assertTrue(self.device.awake)
+
+  def test_keep_screen_on_overrides_turn_off_screen_onroad(self):
+    self.params.put_bool(SCREEN_OFF, True, block=True)
+    self.params.put_bool(KEEP_ON, True, block=True)
+    self.state.started = self.state.ignition = True
+    self._tick(100.)
+    self._tick(500.)
+    self.assertTrue(self.device.awake)
+
+  def test_manual_screen_off_still_works_with_keep_screen_on(self):
+    self.params.put_bool(KEEP_ON, True, block=True)
+    self.state.started = self.state.ignition = True
+    self._tick(100.)
+    self.assertTrue(self.device.awake)
+    with patch.object(module.gui_app, "set_should_render"):
+      self.assertTrue(self.device.toggle_screen_off())
+    self._tick(101.)
+    self.assertFalse(self.device.awake)
 
   def test_separate_minutes_timer_wakes_on_actions_without_delaying_interaction_timeout(self):
     self.params.put_bool(SCREEN_OFF, True, block=True)
