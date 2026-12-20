@@ -23,8 +23,10 @@ from pathlib import Path
 from openpilot.starpilot.system.starport.encoder import MAX_ACCESS_UNIT, START_CODE, H264Encoder, nal_types
 
 LIBRARY = Path(__file__).with_name("hw") / "libstarport_encoder.so"
-ABI = 4
-SUPPORTED_ABIS = (2, 3, 4)
+ABI = 5
+SUPPORTED_ABIS = (2, 3, 4, 5)
+RATE_ABI = 5             # ABI 5: on-demand IDR only (no periodic GOP) and a rate-control frame rate of 20 as well as 30
+CAMERA_FPS = 20          # the road cameras and the model run at 20 Hz
 OPTION_CBR = 1
 OPTION_HEVC = 2          # ABI 4: H.265 Main profile instead of H.264 baseline
 MAX_WIDTH, MAX_HEIGHT, HW_FPS = 1280, 720, 30
@@ -101,7 +103,8 @@ class HardwareH264Encoder:
   required_abi = 2
 
   def __init__(self, width: int, height: int, fps: int = HW_FPS, bitrate_kbps: int = 6000, margin_height: int = 0,
-               library: Path = LIBRARY, rate_control: str = "cbr", max_height: int | None = None):
+               library: Path = LIBRARY, rate_control: str = "cbr", max_height: int | None = None,
+               rate_fps: int = HW_FPS):
     # H.264: the opt-in limit when one is passed, else the class limit. A subclass (H.265) keeps its own.
     max_width, max_height = OPT_IN_SIZES.get(max_height, (self.max_width, self.max_height))
     if not (0 < min(width, height) <= max_height and max(width, height) <= max_width) or width % 2 or height % 2 or \
@@ -134,7 +137,11 @@ class HardwareH264Encoder:
     self.error = ctypes.create_string_buffer(512)
     self.output = ctypes.create_string_buffer(MAX_ACCESS_UNIT)
     options = ((OPTION_CBR if self.rate_control == "cbr" else 0) | self.codec_options,) if self.abi >= 3 else ()
-    self._create_args = (width, height, fps, int(bitrate_kbps) * 1000, margin_height, *options)
+    # ``fps`` stays the pacing rate. ``rate_fps`` is only the rate-control budget (timestamps are synthetic), and an
+    # older library rejects anything but 30.
+    self.rate_fps = rate_fps if self.abi >= RATE_ABI and rate_fps in (CAMERA_FPS, HW_FPS) else HW_FPS
+    self.periodic_idr = self.abi < RATE_ABI  # older libraries force an IDR every 30 frames
+    self._create_args = (width, height, self.rate_fps, int(bitrate_kbps) * 1000, margin_height, *options)
     self._open()
 
   def _open(self) -> None:
@@ -229,7 +236,8 @@ def create_hevc_encoder(width: int, height: int, *, bitrate_kbps: int, margin_he
 # Altering this can degrade video smoothness or introduce lag on Android Auto.
 # Do not change it autonomously; require an explicit user request specifically for this video optimization.
 def create_encoder(width: int, height: int, *, preference: str, bitrate_kbps: int, margin_height: int,
-                   software_fps: int, log, rate_control: str = "cbr", hw_max_height: int = MAX_HEIGHT) -> tuple[object, int]:
+                   software_fps: int, log, rate_control: str = "cbr", hw_max_height: int = MAX_HEIGHT,
+                   rate_fps: int = HW_FPS) -> tuple[object, int]:
   """Return ``(encoder, fps)``: hardware at 30 fps when it works, else libx264.
 
   ``hw_max_height`` is the config "hw_encoder_max_height" (720 by default; 1080 is UNVERIFIED on the comma 4)."""
@@ -241,11 +249,11 @@ def create_encoder(width: int, height: int, *, preference: str, bitrate_kbps: in
       if not LIBRARY.is_file():
         raise RuntimeError(f"{LIBRARY.name} not built")
       encoder = HardwareH264Encoder(width, height, bitrate_kbps=max(bitrate_kbps, 4000), margin_height=margin_height,
-                                    rate_control=rate_control, max_height=hw_max_height)
+                                    rate_control=rate_control, max_height=hw_max_height, rate_fps=rate_fps)
       # Exercise the driver and the keyframe contract before promising a session.
       encoder.encode_rgba(bytes(width * height * 4), keyframe=True)
       log("encoder", backend=encoder.backend, fps=HW_FPS, abi=encoder.abi, rate_control=encoder.rate_control,
-          nv12=encoder.supports_nv12)
+          nv12=encoder.supports_nv12, rate_fps=encoder.rate_fps, periodic_idr=encoder.periodic_idr)
       return encoder, HW_FPS
     except Exception as error:
       if encoder is not None:

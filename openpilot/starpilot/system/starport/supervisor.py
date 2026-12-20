@@ -2463,7 +2463,7 @@ class Supervisor:
     except (OSError, ValueError, TypeError, KeyError) as error:
       self.log("screen_profile_error", error=str(error))
 
-    from openpilot.starpilot.system.starport.hw_encoder import create_encoder, create_hevc_encoder
+    from openpilot.starpilot.system.starport.hw_encoder import HW_FPS, create_encoder, create_hevc_encoder
     # ANDROID AUTO VIDEO PERFORMANCE GUARDRAIL: Encoder cadence and pipeline flags are tuned together for Android Auto video.
     # Altering this can degrade video smoothness or introduce lag on Android Auto.
     # Do not change it autonomously; require an explicit user request specifically for this video optimization.
@@ -2476,7 +2476,8 @@ class Supervisor:
       encoder, fps = create_encoder(mode.width, mode.height, preference=encoder_preference(config["encoder"]),
                                     bitrate_kbps=config["bitrate_kbps"], margin_height=margin_height,
                                     software_fps=software_fps, log=self.log,
-                                    rate_control=config["rate_control"], hw_max_height=config["hw_encoder_max_height"])
+                                    rate_control=config["rate_control"], hw_max_height=config["hw_encoder_max_height"],
+                                    rate_fps=HW_FPS)  # view "car" is the default for every session, so it says nothing about camera vs 30 fps birds-eye
     fps = min(fps, mode.fps, config["fps"] or fps)
     interval = 1.0 / fps
     flags = (FLAG_NV12 if config["gpu_nv12"] and getattr(encoder, "supports_nv12", False) else 0) | \
@@ -2632,6 +2633,9 @@ class Supervisor:
     recoveries: list[float] = []  # when the hardware encoder was reopened, this session
     encode_peak = 0.0
     sizes = {"bytes": 0, "frames": 0, "max": 0, "keyframe": 0}  # encoded sizes over each logged 30 s window
+    # Frame-order trace over each logged 30 s window: keyframes (requested or not), backwards frame_id/captured_ns, gaps.
+    trace = {"keyframes": 0, "unrequested_keyframes": 0, "frames_since_key": 0, "max_gap_frames": 0, "backsteps": 0,
+             "repeats": 0, "max_captured_gap_ms": 0.0, "min_captured_gap_ms": None, "logged_backsteps": 0}
     last_frame = None
     wait_for_frame = False
     audio = getattr(session, "audio", None)
@@ -2717,7 +2721,9 @@ class Supervisor:
           keyframe = session.needs_keyframe or session.keyframe_test_active()
           encoded = self._encode(encoder, encode, frame.data, keyframe, recoveries) if age <= FRAME_MAX_AGE else None
           if encoded is not None:
+            requested_key = keyframe
             data, keyframe = encoded
+            self._trace_frame(trace, last_frame, frame, len(data), keyframe, requested_key)
             encode_peak = max(encode_peak, encoder.last_encode_ms)
             session.send_frame(data, frame.captured_ns // 1000, keyframe=keyframe)
             sizes["bytes"] += len(data)
@@ -2776,9 +2782,14 @@ class Supervisor:
         if int(now - started) % 30 == 0:
           picture = {"frame_bytes_avg": sizes["bytes"] // sizes["frames"] if sizes["frames"] else None,
                      "frame_bytes_max": sizes["max"], "keyframe_bytes": sizes["keyframe"] or None,
+                     **{f"trace_{key}": value for key, value in trace.items() if key != "logged_backsteps"},
+                     "encoder_rate_fps": getattr(encoder, "rate_fps", None),
+                     "encoder_periodic_idr": getattr(encoder, "periodic_idr", None),
                      **frame_brightness(last_frame, session.mode)}
           self.log("stats", **{**device_health.sample(getattr(watch.lease, "interface", "wlan0")), **stats, **picture})
           sizes.update(bytes=0, frames=0, max=0)
+          trace.update(keyframes=0, unrequested_keyframes=0, max_gap_frames=0, backsteps=0, repeats=0,
+                       max_captured_gap_ms=0.0, min_captured_gap_ms=None)
           encode_peak = 0.0  # the peak covers each logged 30 s window
           if audio is not None:
             audio.reset_peaks()
@@ -2786,6 +2797,35 @@ class Supervisor:
       if spent > STREAM_STALL_LOG:
         # Nothing was read from the car meanwhile: pings, focus and ACKs all waited on this pass.
         self.log("stream_stall", ms=round(spent * 1000), focused=session.focused, pending=session.unacked)
+
+  def _trace_frame(self, trace: dict, previous, frame, size: int, keyframe: bool, requested: bool) -> None:
+    """Count what the next drive needs to explain a video hitch: keyframes (a periodic IDR is an unrequested one),
+    the frames between them, and any frame that goes back in time (frame_id or captured_ns lower than the last sent)."""
+    if keyframe:
+      trace["keyframes"] += 1
+      trace["max_gap_frames"] = max(trace["max_gap_frames"], trace["frames_since_key"])
+      trace["frames_since_key"] = 0
+      if not requested:
+        trace["unrequested_keyframes"] += 1
+        if trace["unrequested_keyframes"] <= 5:
+          self.log("video_unrequested_keyframe", bytes=size, frame_id=frame.frame_id)
+    else:
+      trace["frames_since_key"] += 1
+    if previous is None:
+      return
+    delta_ms = (frame.captured_ns - previous.captured_ns) / 1e6
+    if frame.frame_id == previous.frame_id:
+      trace["repeats"] += 1
+    if frame.frame_id < previous.frame_id or frame.captured_ns < previous.captured_ns:
+      trace["backsteps"] += 1
+      if trace["logged_backsteps"] < 20:
+        trace["logged_backsteps"] += 1
+        self.log("video_backstep", frame_id=frame.frame_id, previous_frame_id=previous.frame_id,
+                 captured_delta_ms=round(delta_ms, 1), bytes=size, keyframe=keyframe)
+    else:
+      trace["max_captured_gap_ms"] = max(trace["max_captured_gap_ms"], round(delta_ms, 1))
+      low = trace["min_captured_gap_ms"]
+      trace["min_captured_gap_ms"] = round(delta_ms, 1) if low is None else min(low, round(delta_ms, 1))
 
   def _encode(self, encoder, encode, data: bytes, keyframe: bool, recoveries: list[float]) -> tuple[bytes, bool] | None:
     """Encode one frame. When the hardware encoder fails (the shared VPU stalled past the
