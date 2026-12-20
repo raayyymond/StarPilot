@@ -1,4 +1,4 @@
-"""The "Comma display while driving" choice: its saved field, the 3D drive render on the comma 3 / 3X and the hidden screen."""
+"""The "Comma Screen" choice: its saved field, the 3D drive render on the comma 3 / 3X and the hidden screen."""
 from collections import namedtuple
 from dataclasses import replace
 from types import SimpleNamespace as NS
@@ -59,10 +59,14 @@ def test_render_only_acts_on_the_large_profile_and_hidden_everywhere():
   for large in (True, False):
     assert drive_render.effective('hidden', large) == 'hidden'
     assert drive_render.effective('normal', large) == drive_render.effective('starport', large) == 'normal'
-  assert drive_render.choices(True) == ('normal', 'render', 'hidden')
-  assert drive_render.choices(False) == ('normal', 'hidden')
-  assert '3D drive render' in drive_render.description(True) and '3D drive render' not in drive_render.description(False)
-  assert all('safety alerts' in drive_render.description(large) for large in (True, False))
+  assert drive_render.choices(True) == ('normal', 'on', 'render', 'hidden')
+  assert drive_render.choices(False) == ('normal', 'on', 'hidden')
+  assert '3D Render' in drive_render.description(True) and '3D Render' not in drive_render.description(False)
+  assert all('Always On stays on' in drive_render.description(large) for large in (True, False))
+  assert drive_render.LABEL == 'Comma Screen'
+  assert drive_render.LABELS == {'normal': 'Auto', 'on': 'Always On', 'render': '3D Render', 'hidden': 'Hidden'}
+  for large in (True, False):
+    assert drive_render.effective('on', large) == 'on'
 
 
 @pytest.mark.parametrize('choice', drive_render.STORED)

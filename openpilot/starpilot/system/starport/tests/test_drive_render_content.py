@@ -1,4 +1,4 @@
-"""StarPort's car screen no longer follows the comma's "Comma display while driving" choice: it always composes from
+"""StarPort's car screen no longer follows the comma's "Comma Screen" choice: it always composes from
 its own layout, and the legacy stream_content (config or ./aapreview --stream-content) is only reported."""
 import ast
 import json

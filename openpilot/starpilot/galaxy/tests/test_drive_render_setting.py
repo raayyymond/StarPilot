@@ -1,4 +1,4 @@
-"""Galaxy's Developer page saves the "Comma display while driving" choice in the onroad customization document."""
+"""Galaxy's Developer page saves the "Comma Screen" choice in the onroad customization document."""
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -34,14 +34,14 @@ def test_default_row_on_a_large_device(tmp_path):
   device, gate = gateway(params, 'tizi')
   with device:
     _, row = developer_row(gate.page('developer', 'session', b'generation'))
-  assert row['label'] == 'Comma display while driving'
-  assert row['value'] == 'Normal' and row['defaultValue'] == 'Normal'
-  assert row['choices'] == ['Normal', '3D drive render', 'Hidden']
-  assert row['available'] and 'safety alerts' in row['reason']
+  assert row['label'] == 'Comma Screen'
+  assert row['value'] == 'Auto' and row['defaultValue'] == 'Auto'
+  assert row['choices'] == ['Auto', 'Always On', '3D Render', 'Hidden']
+  assert row['available'] and 'goes dark while StarPort streams' in row['reason']
   assert params.get(PARAM_KEY) is None
 
 
-@pytest.mark.parametrize('choice,stored', [('3D drive render', 'render'), ('Hidden', 'hidden')])
+@pytest.mark.parametrize('choice,stored', [('3D Render', 'render'), ('Always On', 'on'), ('Hidden', 'hidden')])
 def test_gateway_round_trip_keeps_the_layout(tmp_path, choice, stored):
   params = Params(str(tmp_path))
   document = default_document()
@@ -62,7 +62,7 @@ def test_gateway_round_trip_keeps_the_layout(tmp_path, choice, stored):
   # Choosing the default again removes the field, so the document matches one that never had it.
   owner = AppearanceOwner(params, lambda: True, large_display=True)
   row = owner.developer_snapshot().rows[1]
-  assert owner.apply(FeatureSettingsRequest(row.key, row.source, 'Normal'))
+  assert owner.apply(FeatureSettingsRequest(row.key, row.source, 'Auto'))
   assert saved(params) == document and drive_render.read(params) == 'normal'
 
 
@@ -72,12 +72,12 @@ def test_compact_device_offers_hidden_but_never_the_render(tmp_path):
   with device:
     page = gate.page('developer', 'session', b'generation')
     index, row = developer_row(page)
-    assert row['choices'] == ['Normal', 'Hidden'] and '3D drive render' not in row['reason']
+    assert row['choices'] == ['Auto', 'Always On', 'Hidden'] and '3D Render' not in row['reason']
     with pytest.raises(settings.SettingsChanged):
-      gate.preview(page['view'], index, 0, 'session', b'generation', value='3D drive render')
+      gate.preview(page['view'], index, 0, 'session', b'generation', value='3D Render')
   owner = AppearanceOwner(params, lambda: True)
   row = owner.developer_snapshot().rows[1]
-  assert not owner.apply(FeatureSettingsRequest(row.key, row.source, '3D drive render'))
+  assert not owner.apply(FeatureSettingsRequest(row.key, row.source, '3D Render'))
   assert params.get(PARAM_KEY) is None
   assert owner.apply(FeatureSettingsRequest(row.key, row.source, 'Hidden'))
   assert saved(params)[drive_render.FIELD] == 'hidden'
@@ -85,19 +85,19 @@ def test_compact_device_offers_hidden_but_never_the_render(tmp_path):
   for stored in ('render', 'device'):
     params.put(PARAM_KEY, {**default_document(), drive_render.FIELD: stored}, block=True)
     row = owner.developer_snapshot().rows[1]
-    assert row.value == 'Normal' and row.choices == ('Normal', 'Hidden')
-  assert owner.apply(FeatureSettingsRequest(row.key, row.source, 'Normal'))
+    assert row.value == 'Auto' and row.choices == ('Auto', 'Always On', 'Hidden')
+  assert owner.apply(FeatureSettingsRequest(row.key, row.source, 'Auto'))
   assert drive_render.FIELD not in saved(params)
 
 
-@pytest.mark.parametrize('stored,shown', [('off', 'Normal'), ('starport', 'Normal'), ('device', '3D drive render')])
+@pytest.mark.parametrize('stored,shown', [('off', 'Auto'), ('starport', 'Auto'), ('device', '3D Render')])
 def test_legacy_saved_values_show_their_new_choice(tmp_path, stored, shown):
   params = Params(str(tmp_path))
   params.put(PARAM_KEY, {**default_document(), drive_render.FIELD: stored}, block=True)
   assert AppearanceOwner(params, lambda: True, large_display=True).developer_snapshot().rows[1].value == shown
 
 
-@pytest.mark.parametrize('bad', ['off', 'device', 'hidden', 'StarPort', 'On', '', None, True, 1])
+@pytest.mark.parametrize('bad', ['off', 'device', 'hidden', 'StarPort', 'on', '', None, True, 1])
 def test_unknown_value_never_writes(tmp_path, bad):
   params = Params(str(tmp_path))
   assert not AppearanceOwner(params, lambda: True, large_display=True).apply(FeatureSettingsRequest(drive_render.KEY, None, bad))
@@ -110,13 +110,13 @@ def test_stale_source_driving_and_broken_document_never_write(tmp_path):
   row = owner.developer_snapshot().rows[1]
   assert owner.apply(FeatureSettingsRequest(row.key, row.source, 'Hidden'))
   first = Path(params.get_param_path(PARAM_KEY)).read_bytes()
-  assert not owner.apply(FeatureSettingsRequest(row.key, row.source, '3D drive render'))
+  assert not owner.apply(FeatureSettingsRequest(row.key, row.source, '3D Render'))
   driving = AppearanceOwner(params, lambda: False, large_display=True)
   assert not driving.developer_snapshot().rows[1].available
-  assert not driving.apply(FeatureSettingsRequest(row.key, first, '3D drive render'))
+  assert not driving.apply(FeatureSettingsRequest(row.key, first, '3D Render'))
   assert Path(params.get_param_path(PARAM_KEY)).read_bytes() == first
   Path(params.get_param_path(PARAM_KEY)).write_bytes(b'{broken')
   broken = owner.developer_snapshot().rows[1]
   assert not broken.available and broken.value == 'Unavailable' and broken.choices == ()
-  assert not owner.apply(FeatureSettingsRequest(row.key, b'{broken', 'Normal'))
+  assert not owner.apply(FeatureSettingsRequest(row.key, b'{broken', 'Auto'))
   assert Path(params.get_param_path(PARAM_KEY)).read_bytes() == b'{broken'

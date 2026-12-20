@@ -1437,7 +1437,7 @@ for (const invalidOffset of [true, null, "1", NaN, Infinity, -5.1, 5.1]) {
   const document = { ...speedAdjustment.document, speedDisplayOffset: invalidOffset }
   assert.equal(validDocument(document, speedAdjustment.metadata), false)
 }
-for (const driveRender of ["normal", "render", "hidden", "off", "starport", "device"]) {
+for (const driveRender of ["normal", "on", "render", "hidden", "off", "starport", "device"]) {
   const document = { ...snapshot().document, driveRender }
   assert.ok(validDocument(document, speedAdjustment.metadata))
   assert.equal(layoutDocument({ ...document, display: {} }).driveRender, driveRender)

@@ -1,6 +1,6 @@
 """The 3D drive render on the comma 3 / 3X's own onroad screen.
 
-Galaxy's "Comma display while driving" set to 3D drive render replaces the camera composition with the same rendered road view
+Galaxy's "Comma Screen" set to 3D drive render replaces the camera composition with the same rendered road view
 and HUD StarPort's car screen draws. Nothing is imported or built until the first frame that needs it, so a device
 that never chooses it pays nothing.
 """

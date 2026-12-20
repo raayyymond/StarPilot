@@ -173,9 +173,9 @@ export function previewPoint(event, rect, profile) {
 
 // Legacy saved layouts retain this field even though the paired speed widget uses fixed alignment.
 export const SPEED_ALIGNMENTS = ["left", "center", "right"]
-// The Developer page's "Comma display while driving" choice (drive_render.STORED, with the legacy values);
+// The Developer page's "Comma Screen" choice (drive_render.STORED, with the legacy values);
 // the layout editor only carries it through a save.
-export const DRIVE_RENDERS = ["normal", "render", "hidden", "off", "starport", "device"]
+export const DRIVE_RENDERS = ["normal", "on", "render", "hidden", "off", "starport", "device"]
 // Android Auto display switches, independent of the comma screen's preferences.
 export const PROJECTION_DISPLAY_SWITCHES = ["blindSpotBorder", "signalBorder", "blindSpotCamera", "hidePersonalityAlerts", "wheelPedalFeedback", "leadIndicator", "mapNorthUp"]
 

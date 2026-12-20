@@ -217,7 +217,7 @@ class StarShellSession(TeslaSpeedActions, ModelSettingsRuntime):
           finally:
             rl.rl_pop_matrix()
         self.view.onroad.extra_overlays = gpu_layer
-        # Galaxy's "Comma display while driving" set to 3D drive render; nothing is built until a frame needs it.
+        # Galaxy's "Comma Screen" set to 3D drive render; nothing is built until a frame needs it.
         from openpilot.starpilot.ui.onroad_drive_render import DriveRenderLayer
         self.view.onroad.drive_render = DriveRenderLayer(self.fonts, ui_state)
     except Exception:
@@ -406,9 +406,15 @@ class StarShellSession(TeslaSpeedActions, ModelSettingsRuntime):
                                       fresh=monitor is not None and driver is not None,
                                       onroad=ui_state.is_onroad(), top_icons=top_icons)
 
-  def _streaming_blackout(self) -> bool:
-    """Android Auto is streaming the car view: the onroad view draws alerts only, so PiP cameras stay closed too."""
-    blackout = getattr(getattr(self.view, "onroad", None), "streaming_blackout", None)
+  def _streaming_blackout(self, state=None) -> bool:
+    """Android Auto is streaming the car view: the onroad view draws alerts only, so PiP cameras stay closed too.
+
+    Comma Screen = Always On ignores the lease."""
+    onroad = getattr(self.view, "onroad", None)
+    active = getattr(onroad, "streaming_blackout_active", None)
+    if active is not None and state is not None:
+      return active(state) is True
+    blackout = getattr(onroad, "streaming_blackout", None)
     return bool(blackout is not None and blackout())
 
   def _drive_render_active(self, state) -> bool:
@@ -417,7 +423,7 @@ class StarShellSession(TeslaSpeedActions, ModelSettingsRuntime):
     return active is not None and active(state) is True
 
   def _display_hidden(self, state) -> bool:
-    """Galaxy's "Comma display while driving" is Hidden: the onroad view draws alerts only, like the blackout."""
+    """Galaxy's "Comma Screen" is Hidden: the onroad view draws alerts only, like the blackout."""
     hidden = getattr(getattr(self.view, "onroad", None), "display_hidden", None)
     return hidden is not None and hidden(state) is True
 
@@ -1467,7 +1473,7 @@ class StarShellSession(TeslaSpeedActions, ModelSettingsRuntime):
       self.favorites.cancel()
     # The 3D drive render and the hidden display replace the camera composition, so the PiP cameras stay closed as in
     # the blackout.
-    if (mode != ShellMode.ONROAD or not snapshot.onroad.camera_available or self._streaming_blackout() or
+    if (mode != ShellMode.ONROAD or not snapshot.onroad.camera_available or self._streaming_blackout(snapshot.onroad) or
         self._display_hidden(snapshot.onroad) or self._drive_render_active(snapshot.onroad)):
       self.pip_warning.close()
       self._pip_signals_cache = None

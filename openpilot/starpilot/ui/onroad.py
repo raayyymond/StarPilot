@@ -193,7 +193,7 @@ class OnroadView:
     # The native screen sets this while Android Auto streams the car view: draw black + alerts only.
     self.streaming_blackout: Callable[[], bool] | None = None
     # The native comma 3 / 3X screen sets this (an onroad_drive_render.DriveRenderLayer): the 3D drive render
-    # replaces the camera composition while Galaxy's "Comma display while driving" is set to 3D drive render.
+    # replaces the camera composition while Galaxy's "Comma Screen" is set to 3D drive render.
     self.drive_render = None
     # StarPort sets these: HUD pieces drawn as layout widgets (key -> layer(content, state)), and whether this frame
     # is drawn edge to edge (the birds-eye view full screen: no border, glow or top scrim).
@@ -247,7 +247,7 @@ class OnroadView:
       uniden.feed.set_enabled(uniden.runtime_active)
     if state.camera_available and self.camera_layer is None:
       raise ValueError("Camera observation requires a camera renderer")
-    if (blackout := getattr(self, "streaming_blackout", None)) is not None and blackout():
+    if self.streaming_blackout_active(state):
       self._alerts_only(state)
     elif self.display_hidden(state):
       self._alerts_only(state)
@@ -259,6 +259,14 @@ class OnroadView:
         uniden.render_border(state, *(self.projection_viewport or (state.viewport_width, 1080)))
     else:
       self._compact(state)
+
+  def streaming_blackout_active(self, state: OnroadState) -> bool:
+    """StarPort is streaming and the Comma Screen choice is not Always On (read from the cached customization)."""
+    blackout = getattr(self, "streaming_blackout", None)
+    if blackout is None or not blackout():
+      return False
+    customization = getattr(state, "customization", None) or {}
+    return drive_render.normalize(customization.get(drive_render.FIELD)) != drive_render.ON
 
   def drive_render_active(self, state: OnroadState) -> bool:
     """The comma's own large screen draws the 3D drive render in place of the camera for this frame.
@@ -273,7 +281,7 @@ class OnroadView:
                 layer.ready())
 
   def display_hidden(self, state: OnroadState) -> bool:
-    """Galaxy's "Comma display while driving" is Hidden: the comma's own screen draws black with alerts only.
+    """Galaxy's "Comma Screen" is Hidden: the comma's own screen draws black with alerts only.
 
     Every profile. Never the projection or a layout / replay preview; the reverse driver camera still shows.
     """
