@@ -37,7 +37,7 @@ def test_sync_statistics_ignore_the_sentinel_and_unconverted_rows(prelock):
   doc = C.cmd_summary(prelock.route, prelock.root)
   for pod in doc["pods"]:
     assert pod["sync_max_bound_us"] is not None and pod["sync_max_bound_us"] < 1000      # before: ~1.8e13 (UINT64_MAX in microseconds)
-    assert 0 < pod["sync_rows_unconverted_share"] < 0.5
+    assert pod["sync_rows_unconverted_share"] == 0      # the rows before the first lock (init) are not counted: A2 bounds link-up to lock
   sync = C.cmd_sync(prelock.route, prelock.root)
   assert sync["pods"] == [] or all(p["online"]["bound_us"]["max"] < 1000 for p in sync["pods"])
   for p in sync["pods"]:
@@ -77,6 +77,51 @@ def test_unconverted_messages_after_the_first_lock_are_still_findings():
   a._unconverted(s, {"pod": 0, "t": 500})
   a._unconverted(s, {"pod": 0, "t": 2_000})
   assert s.unconverted == 2 and s.unconverted_prelock == 1
+
+
+def test_a_message_with_a_locked_state_is_never_before_the_first_lock_whatever_the_file_order():
+  # podlog writes the first IMU rows BEFORE the first link-state row: first_lock is still None then (the finding was hidden as "before the first lock")
+  a = analyze.Analysis.__new__(analyze.Analysis)
+  a.pods = {0: analyze.Pod(0)}
+  a.pod = lambda slot: a.pods[slot]
+  s = analyze.Stream("imu", 0, -1, "left")
+  a._unconverted(s, {"pod": 0, "t": 1_000, "sync": "locked"}, 0)          # no first lock seen yet, but its own state is locked
+  assert s.unconverted == 1 and s.unconverted_prelock == 0 and s.first_unconv_t == 1_000
+  a._unconverted(s, {"pod": 0, "t": 1_100, "sync": "init"})               # a pod without a clock model, no lock yet: pre-lock
+  assert s.unconverted == 2 and s.unconverted_prelock == 1
+  a.pods[0].first_lock = 2_000
+  a._unconverted(s, {"pod": 0, "t": 1_500, "sync": "init"})               # without a clock model and before the lock in time: pre-lock
+  a._unconverted(s, {"pod": 0, "t": 2_500, "sync": "init"})               # without a clock model AFTER the lock (a restart): a finding
+  a._unconverted(s, {"pod": 0, "t": 1_900, "sync": "holdover"})           # holdover is a clock model: a finding
+  assert s.unconverted == 5 and s.unconverted_prelock == 2
+
+
+def _link_rows(states):
+  from openpilot.starpilot.sidepod.tests.prestart_util import T0
+  return [{"k": "link", "t": T0 + i * 500_000_000, "pods": [{"slot": 0, "connected": True, "sessionId": 1, "state": "active",
+                                                            "sync": {"state": st, "boundNs": analyze.SYNC_SENTINEL if st == "init" else 1000}}]}
+          for i, st in enumerate(states)]
+
+
+def _pod_of(rows, monkeypatch):
+  from types import SimpleNamespace
+  from openpilot.starpilot.sidepod.tests import prestart_util as U
+  data = U._Data(rows)
+  monkeypatch.setattr(analyze, "load_segment", lambda sel, seg: data)
+  monkeypatch.setattr(analyze, "route_t0", lambda sel: U.T0)
+  return analyze.Analysis(SimpleNamespace(segs=[0])).pods[0]
+
+
+def test_row_share_unconverted_counts_only_rows_after_the_first_lock(monkeypatch):
+  # link-up in init before the first lock: not counted (before: 1 of 6 rows = 0.1667 > the 0.0005 of row A4)
+  p = _pod_of(_link_rows(["init", "locked", "locked", "locked", "locked", "locked"]), monkeypatch)
+  assert p.rows_connected == 6 and p.rows_after_lock == 5 and p.rows_unconverted == 0
+  # a later loss of the lock still counts
+  p = _pod_of(_link_rows(["init", "locked", "locked", "lost", "init", "locked"]), monkeypatch)
+  assert p.rows_after_lock == 5 and p.rows_unconverted == 2
+  # never locked: nothing after the lock (the sync_never_locked finding covers it)
+  p = _pod_of(_link_rows(["init", "init"]), monkeypatch)
+  assert p.rows_after_lock == 0 and p.rows_unconverted == 0 and p.first_lock is None
 
 
 # ---------------------------------------------------------------- per-frame memory

@@ -173,7 +173,8 @@ class Pod:
     self.max_bound = 0        # over rows whose state is locked / holdover and whose bound is not the sentinel
     self.first_lock = None    # log time of the first link-state row with sync state locked
     self.rows_connected = 0   # link-state rows while connected
-    self.rows_unconverted = 0 # ... of which not locked / holdover or with the sentinel bound
+    self.rows_after_lock = 0  # ... of which at or after the first lock (the lock row itself included)
+    self.rows_unconverted = 0 # rows after the first lock that are not locked / holdover or have the sentinel bound (a later loss of lock counts; link-up before the first lock does not: A2 bounds that)
     self.map_counts = {}      # the link program's receive-time / clock-map counters (cumulative, newest value), present only in newer recordings
 
 
@@ -251,7 +252,10 @@ class Analysis:
   def _unconverted(self, s, r, seg=None):
     s.unconverted += 1
     first = self.pod(r["pod"]).first_lock
-    if first is None or r["t"] < first:
+    # "before the first lock" is a message of a pod that has no clock model: its OWN sync state says so (not locked / holdover) and it
+    # was received before the pod's first lock. A message that carries a locked state is never pre-lock, whatever the order of the rows in the
+    # file (podlog writes the first IMU rows before the first link-state row) and whatever its time.
+    if r.get("sync", "init") not in CONVERTED and (first is None or r["t"] < first):
       s.unconverted_prelock += 1
     elif s.first_unconv_t is None:
       s.first_unconv_t, s.first_unconv_seg = r["t"], seg
@@ -436,12 +440,14 @@ class Analysis:
         p.series.append((t, sstate, sync.get("offsetNs", 0), sync.get("driftPpb", 0.0), sync.get("tRefNs", 0),
                          bound, sync.get("sigmaNs", 0.0), len(p.sessions) - 1))
         p.rows_connected += 1
-        if sstate in CONVERTED and bound != SYNC_SENTINEL:   # an unconverted row has no bound: the sentinel is not a number to take a maximum of
-          p.max_bound = max(p.max_bound, bound)
-        else:
-          p.rows_unconverted += 1
         if sstate == "locked" and p.first_lock is None:
           p.first_lock = t
+        after_lock = p.first_lock is not None
+        p.rows_after_lock += after_lock
+        if sstate in CONVERTED and bound != SYNC_SENTINEL:   # an unconverted row has no bound: the sentinel is not a number to take a maximum of
+          p.max_bound = max(p.max_bound, bound)
+        elif after_lock:
+          p.rows_unconverted += 1
       if conn:   # the estimator's own up-sample bins: the same clock as the live estimate (rows above are in the log's time, bins in the link clock)
         self._rbins(p, sync)
       health = q.get("health") or {}
