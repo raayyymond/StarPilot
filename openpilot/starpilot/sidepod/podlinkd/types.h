@@ -33,6 +33,7 @@ struct Options {
     std::string check_prefs;         // test hook: parse this file as the preferences document and exit
     int test_write_delay_ms = 0;     // fault injection: the writer sleeps this long before every disk write
     bool realtime = true;            // ask for SCHED_FIFO for the libusb event thread
+    int usb_counters_ms = 2000;      // period of the USB counters line of the pod recording (usbev.h); 0 = off is not offered: events stay
 };
 
 // ---- preferences -> settings --------------------------------------------------------------------------------

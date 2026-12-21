@@ -70,6 +70,7 @@ class PodLink {
     void send_keyframe_req(uint8_t mask);
     void maybe_send_config(int64_t now, bool force);
     void send_standby_best_effort();
+    void usb_events(int64_t now, uint32_t stale_mask);   // USB activity events (usbev.h)
     void service(int64_t now);                      // timers: sync, config, keyframe, ladder, staleness, snapshot
     bool ladder(int64_t now);                       // false: step 3 done, leave the session
     void clock_violation(int64_t now);

@@ -628,7 +628,7 @@ def test_podlinkd_refuses_its_test_options_in_a_release_build(tmp_path):
   # every option the parser accepts (any quoted "--x" literal in parse_args) must be classified: refused in a release, or explicitly kept
   body = main[main.index("bool parse_args("):main.index("int main(")]
   accepted = sorted(set(re.findall(r'"(--[A-Za-z0-9_-]+)"', body)))
-  refused = ["--transport", "--record-dir", "--fault-write-delay-ms", "--check-prefs", "--no-realtime"]
+  refused = ["--transport", "--record-dir", "--fault-write-delay-ms", "--check-prefs", "--no-realtime", "--usb-counters-ms"]
   kept = ["--log-root", "--calibration-dir"]
   assert accepted, "no option found in parse_args: the scan is broken"
   assert sorted(refused + kept) == accepted, f"main.cc accepts an unclassified option (or lost one): {sorted(set(accepted) ^ set(refused + kept))}: add it to release_args.h or to the kept list"

@@ -49,6 +49,7 @@ def _parser():
   s.add_argument("--min-step", type=float, default=100.0, help="brightness step that counts as an edge (grey levels)")
   s = add("height", "the height estimator's shadow records of the pod log (stretches, accumulated median, flags, counters)", route=False)
   s.add_argument("--pod", help="only this pod serial"), s.add_argument("--file", help="read this text log instead of <pod root>/log/podlog.txt")
+  add("usb", "USB timeline: link events, kernel / sysfs events of the pod devices, per-endpoint counters, findings")
   s = add("export", "flat per-frame table of all timestamps")
   s.add_argument("--csv", action="store_true"), s.add_argument("-o", "--out", help="write the table to this file (no row limit unless --limit)")
   return p
@@ -125,6 +126,18 @@ def _text(doc):
     out += [f"STATE pod {r['pod']} t={r['t']} valid={r['acc']['valid']} may_rise={r['acc']['may_rise']} median={r['acc']['median']}" for r in doc["states"]]
     out += [f"CLEAR pod {r['pod']} {r['why']} ({r['dropped_stretches']} stretches)" for r in doc["clears"]]
     out += [f"DEAD {r['why']}" for r in doc["dead"]]
+  elif c == "usb":
+    out += [f"NOTE {n}" for n in doc.get("notes", [])]
+    out.append(f"route {doc['route']} segments {doc['segments'][0]}..{doc['segments'][-1]} files={doc['files']} events={doc['events']} damaged_lines={doc['damaged_lines']}")
+    for p in doc["pods"]:
+      line = f"pod {p['pod']}: link_ups={p['link_ups']} closes={p['closes']} counter_lines={p['counter_lines']}"
+      if p.get("endpoints"):
+        line += " " + " ".join(f"{k}={v['mean_kbps']}kbit/s({v['msgs']} msgs)" for k, v in p["endpoints"].items())
+        line += f" rec_queue_peak={p['rec_queue_peak']} rec_dropped={p['rec_dropped']} rec_disk_errors={p['rec_disk_errors']}"
+      out.append(line)
+    out += [f"t={e['t']:>9} {e['src']:<5} pod={e['pod']} {e['ev']} " + " ".join(f"{k}={v}" for k, v in e.items() if k not in ("t", "src", "ev", "pod", "seg", "k", "q", "txt", "sev")) +
+            (f" | {e['txt']}" if e.get("txt") else "") for e in doc["timeline"]]
+    out += [f"FINDING {f['severity']} {f['code']} pod={f['pod']} count={f['count']} first t={f['first_t']}s" for f in doc["findings"]]
   elif c == "export":
     out.append(f"wrote {doc['rows_written']} rows to {doc['file']}" if "file" in doc else f"{len(doc['rows'])} rows")
   return "\n".join(out)
@@ -151,6 +164,8 @@ def run(args):
     return doc, C.tracks_csv(doc) if args.csv else None
   if c == "height":
     return C.cmd_height(args.pod_root, lim, args.file, args.pod), None
+  if c == "usb":
+    return C.cmd_usb(args.route, root, lim), None
   if c == "ledcheck":
     return C.cmd_ledcheck(args.route, root, args.cam, args.edges, args.min_step, lim), None
   if c == "export":
