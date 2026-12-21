@@ -124,6 +124,34 @@ def test_row_share_unconverted_counts_only_rows_after_the_first_lock(monkeypatch
   assert p.rows_after_lock == 0 and p.rows_unconverted == 0 and p.first_lock is None
 
 
+def _imu_row(i, rx, t, conv=True):
+  from openpilot.starpilot.sidepod.tests.prestart_util import T0
+  return {"k": "imu", "t": T0 + t, "pod": 0, "side": "left", "batch": i, "seq": i, "tick_int": 0, "int_p": 1_000 + i * 20_000_000, "tx_p": 0, "conv": conv,
+          "int": 0, "tx": 0, "rx": T0 + rx, "pub": T0 + t, "sync": "locked", "bound": 1000, "sbound": 0, "tflags": 0, "n": 2, "tick0": i * 944,
+          "tick1": i * 944 + 472, "tick_ps": 21180000, "overruns": 0, "ns0": 0, "ns1": 0}
+
+
+def test_imu_presence_and_first_time_follow_the_receive_time_not_the_log_time_of_held_batches(monkeypatch):
+  from types import SimpleNamespace
+  from openpilot.starpilot.sidepod.tests import prestart_util as U
+  ms = 1_000_000
+  rows = []
+  # batches 0..49 arrive every 20 ms from 0 but are held and logged together at 1.0 s; 50.. are logged on arrival. Batches 20..34 never arrived (a real 320 ms outage).
+  for i in range(50):
+    if not 20 <= i < 35:
+      rows.append(_imu_row(i, i * 20 * ms, 1000 * ms + i * 20_000))
+  for i in range(50, 100):
+    rows.append(_imu_row(i, i * 20 * ms, i * 20 * ms))
+  data = U._Data(rows)
+  monkeypatch.setattr(analyze, "load_segment", lambda sel, seg: data)
+  monkeypatch.setattr(analyze, "route_t0", lambda sel: U.T0)
+  a = analyze.Analysis(SimpleNamespace(segs=[0]))
+  s = [x for x in a.streams.values() if x.kind == "imu"][0]
+  assert s.t_first == U.T0                                    # the first arrival, not the burst at 1.0 s
+  assert s.t_last == U.T0 + 99 * 20 * ms
+  assert len(s.presence) == 2 and s.presence[0][1] == U.T0 + 19 * 20 * ms and s.presence[1][0] == U.T0 + 35 * 20 * ms   # the outage inside the held span is visible
+
+
 # ---------------------------------------------------------------- per-frame memory
 def test_frame_queue_is_compact_and_trimmed():
   q = analyze.FrameQueue()

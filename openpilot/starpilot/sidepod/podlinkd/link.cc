@@ -30,7 +30,6 @@ constexpr int64_t kSnapshotEveryNs = 500 * kMs;
 constexpr int64_t kLadderHoldNs = 700 * kMs;     // a ladder step stays visible for at least one 2 Hz publication
 constexpr int kBuckets = 12;
 constexpr int64_t kMetaWaitNs = 30 * kMs;        // a video unit waits at most this long for the FRAME_META of its frame (see on_video)
-constexpr int64_t kImuHoldMaxNs = 5 * kSec;      // IMU batches held for the IMU clock go out unconverted after this long (a stream that stopped mid warm-up)
 constexpr size_t kMaxPendingAu = 16;             // per camera; beyond this the oldest is released unresolved
 constexpr uint32_t kFaultClockAdj = PL_FAULT_CLOCK_ADJ;
 
@@ -468,7 +467,6 @@ void PodLink::new_pod_session(const pl::HelloInfo& h, int64_t now) {
     s.t_hello = now;
     s.sync.reset(now);
     s.imu_clock.reset();
-    s.imu_hold.reset_policy();
     s.tick_cont.reset();
     s.rt_gap.reset(); s.bulk_gap.reset(); s.batch_gap.reset();
     for (int i = 0; i < 2; i++) {
@@ -580,7 +578,6 @@ void PodLink::clock_violation(int64_t now) {
     s.violations++;
     usbev().emit(slot_, "clock_violation", usbev_fmt(",\"n\":%u", s.violations));
     flush_imu_hold(false, "clock_violation");   // held batches go out unconverted: the finding then reports the fault
-    s.imu_hold.reset_policy();
     s.imu_clock.reset();
     for (auto& st : s.stats) st.break_chain();
     {
@@ -710,13 +707,13 @@ void PodLink::on_imu(const pl::RxMsg& m) {
     // converted when the fit exists; without an estimate it could not be converted later either, so it goes out as it always did.
     const bool can_hold = s.sync.estimate(m.t_rx_ns).valid && v.h.tick_period_ps && v.h.count <= kMaxImuRecs;
     const ImuHold::Flush f = s.imu_hold.on_batch(m, lost, s.imu_clock.valid(), can_hold, clk_.now_ns(),
-                                                 [this](const pl::RxMsg& hm, uint32_t hl, bool conv) { return publish_imu(hm, hl, conv); });
+                                                 [this](const pl::RxMsg& hm, uint32_t hl, bool conv, bool held) { return publish_imu(hm, hl, conv, held); });
     report_imu_flush(f);
 }
 
 // Publish one IMU batch with its own receive stamps; converted when `convert`, the link estimate of that receive time is valid and the IMU
 // clock has a fit. Returns whether it went out converted.
-bool PodLink::publish_imu(const pl::RxMsg& m, uint32_t lost, bool convert) {
+bool PodLink::publish_imu(const pl::RxMsg& m, uint32_t lost, bool convert, bool held) {
     Session& s = *s_;
     pl::ImuView v;
     if (!pl::parse_imu(m.payload, m.h.payload_len, &v)) return false;
@@ -728,7 +725,9 @@ bool PodLink::publish_imu(const pl::RxMsg& m, uint32_t lost, bool convert) {
     tm.flags |= TF_IMU_GROUP_DELAY_DATASHEET | (s.imu_clock.int1_calibrated() ? 0 : TF_IMU_INT1_UNCAL);
     const int64_t t_pub = pub_.imu(scratch_, slot_, snap_side(), v, m.h.seq, m.h.t_tx_ns, m.t_rx_ns, tm, times ? imu_ns_.get() : nullptr);
     const int64_t ref = times && v.h.count ? imu_ns_[v.h.count - 1] : u2i(v.h.t_int_ns);
-    note(S_IMU, m.t_rx_ns, lost, times, tm, u2i(m.h.t_tx_ns), t_pub, ref, u2i(v.h.t_int_ns), v.h.batch_seq);
+    // A held batch's publish delay is the hold, not a latency of the link or the pod: the statistics get the latency it would have had without the wait.
+    const int64_t held_ns = held ? std::max<int64_t>(0, clk_.now_ns() - m.t_rx_ns) : 0;
+    note(S_IMU, m.t_rx_ns, lost, times, tm, u2i(m.h.t_tx_ns), t_pub - held_ns, ref, u2i(v.h.t_int_ns), v.h.batch_seq);
     return times;
 }
 
@@ -736,7 +735,7 @@ bool PodLink::publish_imu(const pl::RxMsg& m, uint32_t lost, bool convert) {
 void PodLink::flush_imu_hold(bool convert, const char* why) {
     if (!s_) return;
     report_imu_flush(s_->imu_hold.flush(convert, why, clk_.now_ns(),
-                                        [this](const pl::RxMsg& hm, uint32_t hl, bool conv) { return publish_imu(hm, hl, conv); }));
+                                        [this](const pl::RxMsg& hm, uint32_t hl, bool conv, bool held) { return publish_imu(hm, hl, conv, held); }));
 }
 
 // One usage event per flush (count, converted, how long the oldest was held); one log line too when batches went out unconverted.
@@ -1052,7 +1051,7 @@ void PodLink::service(int64_t now) {
     Session& s = *s_;
     sample_map();
     for (int c = 0; c < 2; c++) if (!s.pend[c].empty()) release_pending(c, now);
-    if (s.imu_hold.size() && now - s.imu_hold.oldest_rx_ns() > kImuHoldMaxNs) flush_imu_hold(false, "timeout");
+    report_imu_flush(s.imu_hold.flush_if_old(now, [this](const pl::RxMsg& hm, uint32_t hl, bool conv, bool held) { return publish_imu(hm, hl, conv, held); }));
     if (!s.have_pod) {
         if (now - s.last_hello_sent >= kSec) send_hello();   // pod HELLO not seen yet
     } else if (!s.incompatible) {

@@ -55,7 +55,7 @@ class PodLink {
     void on_frame_meta(const pl::RxMsg& m);
     void on_list(const pl::RxMsg& m, bool lane);
     void on_imu(const pl::RxMsg& m);
-    bool publish_imu(const pl::RxMsg& m, uint32_t lost, bool convert);
+    bool publish_imu(const pl::RxMsg& m, uint32_t lost, bool convert, bool held);
     void flush_imu_hold(bool convert, const char* why);
     void report_imu_flush(const ImuHold::Flush& f);
     void on_health(const pl::RxMsg& m);

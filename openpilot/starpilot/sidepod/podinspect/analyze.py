@@ -109,8 +109,12 @@ class Stream:
   def name(self):
     return f"{cam_name(self.side, self.cam)}" if self.cam >= 0 else f"pod{self.pod}"
 
-  def seen(self, r, t, rx, sof_p, kind):
+  def seen(self, r, t, rx, sof_p, kind, t_pres=None):
+    # t_pres: the time presence, first / last time and arrival gaps are kept in, when it is not the log time. An IMU batch held by podlinkd for the IMU
+    # clock is logged when it is published (up to ~1.4 s after it arrived): its receive time (rxNs, the same clock) is when the stream was really there.
     self.count += 1
+    if t_pres is not None:
+      t = t_pres
     if self.t_first is None:
       self.t_first = t
     gap = PRESENCE_GAP_S[kind] * 1e9
@@ -361,7 +365,7 @@ class Analysis:
 
   def _imu(self, r, seg):
     s = self.stream("imu", r["pod"], -1, r["side"])
-    s.seen(r, r["t"], r["rx"], r["int_p"], "imu")
+    s.seen(r, r["t"], r["rx"], r["int_p"], "imu", r["rx"] if rx_valid(r["rx"]) else None)
     if r["n"] > 1:
       s.dt = (r["tick1"] - r["tick0"]) / (r["n"] - 1)
     if s.last_id is not None and r["batch"] == s.last_id + 1 and s.dt and s.last_tick is not None:
