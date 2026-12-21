@@ -130,7 +130,7 @@ struct PodSnapshot {
     uint8_t proto = 0, proto_minor = 0, hw_rev = 0, usb_speed = 0, app_sha[8] = {};
     uint32_t session_id = 0, boot_count = 0, features = 0;
     uint8_t state = 0;               // PodLinkState.Pod.State (0 unknown, then pl_state + 1 ... see state_to_snap)
-    uint32_t fault_bits = 0, applied_seq = 0;
+    uint32_t fault_bits = 0, applied_seq = 0;   // fault_bits is the pod's report: 0 while `state` is 0 (unknown) means "not reported yet", not "no fault"
     uint16_t config_status = 0, config_bad_offset = 0;
     bool have_effective = false;     // CONFIG_STATE carried the pl_config the pod runs
     pl_config effective = {};

@@ -491,7 +491,7 @@ void PodLink::new_pod_session(const pl::HelloInfo& h, int64_t now) {
     s.applied_seq = 0;
     s.cfg_status = s.cfg_bad_offset = 0;
     s.pod_state = 0;
-    s.fault_bits = 0;
+    s.fault_bits = 0;   // placeholder only: pod_state 0 (unknown) is published with it until the pod's first state; consumers read it as "not reported yet"
     s.health_valid = false;
     s.settings_ver = ~0ull;
     s.caps = pl::Caps();

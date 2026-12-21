@@ -124,6 +124,43 @@ def test_row_share_unconverted_counts_only_rows_after_the_first_lock(monkeypatch
   assert p.rows_after_lock == 0 and p.rows_unconverted == 0 and p.first_lock is None
 
 
+def _session_rows(spec):
+  """spec: (sessionId, sync state, connected, pod state, faultBits) per row, 0.5 s apart"""
+  from openpilot.starpilot.sidepod.tests.prestart_util import T0
+  return [{"k": "link", "t": T0 + i * 500_000_000, "pods": [{"slot": 0, "connected": c, "sessionId": sid, "state": ps, "faultBits": fb,
+                                                            "sync": {"state": st, "boundNs": analyze.SYNC_SENTINEL if st == "init" else 1000}}]}
+          for i, (sid, st, c, ps, fb) in enumerate(spec)]
+
+
+def test_a4_first_lock_is_per_pod_session(monkeypatch):
+  # every reconnect starts a new session in sync init: that re-lock is not "after the first lock" (A2 bounds it), the run's first lock is not the only one
+  rows = [(1, "init", True, "active", 0), (1, "locked", True, "active", 0), (1, "locked", True, "active", 0),
+          (2, "init", True, "unknown", 0), (2, "init", True, "standby", 0), (2, "locked", True, "active", 0), (2, "locked", True, "active", 0),
+          (3, "init", True, "active", 0), (3, "locked", True, "active", 0)]
+  p = _pod_of(_session_rows(rows), monkeypatch)
+  assert p.rows_unconverted == 0 and p.rows_after_lock == 5
+  # a loss of lock INSIDE a later session still counts (and the first session's too)
+  rows = rows[:5] + [(2, "locked", True, "active", 0), (2, "lost", True, "active", 0), (2, "init", True, "active", 0), (2, "locked", True, "active", 0)]
+  assert _pod_of(_session_rows(rows), monkeypatch).rows_unconverted == 2
+
+
+def test_fault_span_uses_only_rows_with_a_pod_state_and_names_the_bits(monkeypatch):
+  # one fault, set across a reconnect: the placeholder row of the new session (state unknown, faultBits 0) and the disconnected rows do not close it
+  rows = [(1, "locked", True, "active", 0), (1, "locked", True, "standby", 0x100), (1, "locked", True, "active", 0x100),
+          (1, "init", False, "unknown", 0),
+          (2, "init", True, "unknown", 0), (2, "init", True, "standby", 0x100), (2, "locked", True, "active", 0x100), (2, "locked", True, "active", 0)]
+  from types import SimpleNamespace
+  from openpilot.starpilot.sidepod.tests import prestart_util as U
+  data = U._Data(_session_rows(rows))
+  monkeypatch.setattr(analyze, "load_segment", lambda sel, seg: data)
+  monkeypatch.setattr(analyze, "route_t0", lambda sel: U.T0)
+  a = analyze.Analysis(SimpleNamespace(segs=[0]))
+  faults = [f for f in a.findings() if f["code"] == "fault"]
+  assert len(faults) == 1 and faults[0]["count"] == 1 and faults[0]["names"] == ["watchdog"] and faults[0]["fault_bits"] == 0x100
+  assert faults[0]["duration_s"] == 3.0   # row 1 (0.5 s) to the clearing row 7 (3.5 s)
+  assert analyze.fault_names(0x101) == ["cam0", "watchdog"] and analyze.fault_names(1 << 11) == ["bit11"] and analyze.fault_names(0) == []
+
+
 def _imu_row(i, rx, t, conv=True):
   from openpilot.starpilot.sidepod.tests.prestart_util import T0
   return {"k": "imu", "t": T0 + t, "pod": 0, "side": "left", "batch": i, "seq": i, "tick_int": 0, "int_p": 1_000 + i * 20_000_000, "tx_p": 0, "conv": conv,

@@ -15,6 +15,14 @@ BIN_NS = 500_000_000            # 5.3: bins of 0.5 s
 GRACE_NS = 250_000_000          # frames this close to the end of the data may still lack their DET / LANE
 PRESENCE_GAP_S = {"frame": 0.25, "det": 0.25, "lane": 0.25, "video": 0.25, "imu": 0.1}
 SYNC_SENTINEL = (1 << 64) - 1   # boundNs of a pod that has no clock model yet (UINT64_MAX): not a bound
+FAULT_NAMES = ("cam0", "cam1", "isp", "encoder", "npu", "imu", "overtemp", "mem_low", "watchdog", "clock_adj")   # pl_fault_bits, bit 0 .. 9
+
+
+def fault_names(bits):
+  """names of the set fault bits (link/podlink.h pl_fault_bits); a bit this tool does not know is written bitN"""
+  return [FAULT_NAMES[i] if i < len(FAULT_NAMES) else f"bit{i}" for i in range(bits.bit_length()) if bits >> i & 1]
+
+
 CONVERTED = ("locked", "holdover")   # sync states whose bound means something and whose messages carry comma-clock times
 RESOLVE_NS = 5_000_000_000      # a frame older than this (log time) without its DET / LANE part is missing for good
 SEVERITY = {"sync_never_locked": "error", "frame_id_gap": "error", "missing_detections": "error", "missing_lanes": "error", "au_seq_gap": "error",
@@ -176,9 +184,10 @@ class Pod:
     self.link_ups = 0
     self.max_bound = 0        # over rows whose state is locked / holdover and whose bound is not the sentinel
     self.first_lock = None    # log time of the first link-state row with sync state locked
+    self.session_locked = False   # the current pod session has had a locked row (A4 counts a not-locked row only after that)
     self.rows_connected = 0   # link-state rows while connected
-    self.rows_after_lock = 0  # ... of which at or after the first lock (the lock row itself included)
-    self.rows_unconverted = 0 # rows after the first lock that are not locked / holdover or have the sentinel bound (a later loss of lock counts; link-up before the first lock does not: A2 bounds that)
+    self.rows_after_lock = 0  # ... of which at or after the first lock of their pod session (the lock row itself included)
+    self.rows_unconverted = 0 # link-state rows after the session's first lock that are not locked / holdover or have the sentinel bound (a loss of lock inside a session counts; the re-lock after a link-up or a pod restart does not: A2 bounds that)
     self.map_counts = {}      # the link program's receive-time / clock-map counters (cumulative, newest value), present only in newer recordings
 
 
@@ -404,7 +413,8 @@ class Analysis:
       new_session = session not in p.sessions
       if new_session:
         p.sessions.append(session)
-        if len(p.sessions) > 1:   # the pod restarted: every id stream starts again
+        p.session_locked = False   # a new session starts without a clock model: its own first lock comes first
+        if len(p.sessions) > 1:  # the pod restarted: every id stream starts again
           for s in self.streams.values():
             if s.pod == p.slot:
               s.last_id = s.last_sof = s.last_rx = s.last_tick = None
@@ -444,9 +454,11 @@ class Analysis:
         p.series.append((t, sstate, sync.get("offsetNs", 0), sync.get("driftPpb", 0.0), sync.get("tRefNs", 0),
                          bound, sync.get("sigmaNs", 0.0), len(p.sessions) - 1))
         p.rows_connected += 1
-        if sstate == "locked" and p.first_lock is None:
-          p.first_lock = t
-        after_lock = p.first_lock is not None
+        if sstate == "locked":
+          p.session_locked = True
+          if p.first_lock is None:
+            p.first_lock = t
+        after_lock = p.session_locked
         p.rows_after_lock += after_lock
         if sstate in CONVERTED and bound != SYNC_SENTINEL:   # an unconverted row has no bound: the sentinel is not a number to take a maximum of
           p.max_bound = max(p.max_bound, bound)
@@ -468,12 +480,17 @@ class Analysis:
       if conn and sstate == "lost" and (len(p.series) < 2 or p.series[-2][1] != "lost"):
         self.event("sync_lost", p.slot, None, seg, t, 1, bound_ns=sync.get("boundNs", 0))
       # faults and recovery
-      bits = q.get("faultBits", 0)
-      if bits and not p.fault_bits:
-        p.fault_since = t
-      elif p.fault_bits and not bits:
-        self.event("fault", p.slot, None, seg, p.fault_since, 1, bits=p.fault_bits, duration_s=round((t - p.fault_since) / 1e9, 3))
-      p.fault_bits = bits or 0
+      # fault bits are the pod's own report: only a row that carries a real pod state has one. The comma publishes a placeholder row (state
+      # unknown, faultBits 0) before the pod's first state of a session, and a disconnected row has no report: neither opens or closes a span,
+      # so one fault that stays set across a reconnect is one span.
+      if conn and state != "unknown":
+        bits = q.get("faultBits", 0) or 0
+        if bits and not p.fault_bits:
+          p.fault_since = t
+        elif p.fault_bits and not bits:
+          self.event("fault", p.slot, None, seg, p.fault_since, 1, bits=p.fault_bits, names=fault_names(p.fault_bits),
+                     duration_s=round((t - p.fault_since) / 1e9, 3))
+        p.fault_bits = bits
       step = q.get("recoveryStep", "none")
       if step != "none" and step != p.recovery:
         self.event("recovery", p.slot, None, seg, t, 1, step=step)
@@ -621,7 +638,7 @@ class Analysis:
       if p.disc_since is not None:
         self.event("pod_disconnect", p.slot, None, seg, p.disc_since, 1, duration_s=round((end - p.disc_since) / 1e9, 3), open=True)
       if p.fault_bits:
-        self.event("fault", p.slot, None, seg, p.fault_since, 1, bits=p.fault_bits, open=True)
+        self.event("fault", p.slot, None, seg, p.fault_since, 1, bits=p.fault_bits, names=fault_names(p.fault_bits), open=True)
       for key, (since, never) in p.stale.items():
         extra = {"never_started": True} if never else {}
         self.event("stream_stale", p.slot, key[1] if key[1] >= 0 else None, seg, since, 1, stream=key[0], open=True, **extra)
@@ -726,6 +743,12 @@ class Analysis:
         a.setdefault("times", []).append(self.rel(e["t"]))
       if "temp_c" in e:
         a["temp_c"] = e["temp_c"]
+      if e["code"] == "fault":   # which bits were set (all spans of this pod together) and for how long
+        a["fault_bits"] = a.get("fault_bits", 0) | e["bits"]
+        a["names"] = fault_names(a["fault_bits"])
+        a["duration_s"] = round(a.get("duration_s", 0.0) + e.get("duration_s", 0.0), 3)
+        if e.get("open"):
+          a["open"] = True
       if e.get("never_started"):   # stream_stale: the stream never delivered a message in this session (the start-up grace is over)
         a["never_started"] = True
       if e.get("untimed"):
