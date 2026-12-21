@@ -826,7 +826,9 @@ class ImuClock {
     void observe_batch(uint32_t tick_int, int64_t t_int_ns, uint32_t tick_period_ps) {
         period_ps_ = tick_period_ps;
         env_.add(ticks_to_ns(unwrap_.unwrap(tick_int)), t_int_ns);
-        if (++since_fit_ >= 20) { since_fit_ = 0; env_.fit(); }
+        // Until the first fit succeeds (it needs two 1 s bins) try on every batch, so that the clock is valid as soon as it can
+        // be; afterwards refit every 20th batch.
+        if (!env_.valid() || ++since_fit_ >= 20) { since_fit_ = 0; env_.fit(); }
     }
     // Pod time of a record's tick (call after observe_batch of the same or a later batch), group delay removed. Until
     // the INT1 floor is calibrated no correction is applied (the time is then late by the floor, one-sided, and says

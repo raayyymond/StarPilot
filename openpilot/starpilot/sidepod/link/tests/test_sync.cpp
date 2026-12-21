@@ -526,6 +526,25 @@ TEST(sync_schedule_is_random_in_range) {
     CHECK(!SyncEstimator::up_eligible(1025));
 }
 
+// The IMU clock is valid as soon as the second 1 s bin of sensor time has a sample (not at the next 20th batch), and keeps
+// refitting every 20th batch afterwards.
+TEST(imu_clock_is_valid_at_the_second_bin) {
+    const double period_ps = 21180000.0;
+    const uint32_t ticks_per_batch = 944;   // about 20 ms
+    ImuClock clk;
+    int first_valid = -1;
+    for (int b = 0; b < 200; b++) {
+        const int64_t n = static_cast<int64_t>(b) * ticks_per_batch;
+        const int64_t t_int = 7000 * kSec + static_cast<int64_t>(static_cast<double>(n) * period_ps / 1000.0) + 30 * kUs;
+        clk.observe_batch(static_cast<uint32_t>(n), t_int, static_cast<uint32_t>(period_ps));
+        if (first_valid < 0 && clk.valid()) first_valid = b;
+    }
+    // bin 1 begins at tick 47214 (1 s / 21.18 us): batch 51 (51 * 944 = 48144) is the first of the second bin
+    CHECK_EQ(first_valid, 51);
+    clk.reset();
+    CHECK(!clk.valid());
+}
+
 TEST(imu_lower_envelope_tick_clock) {
     // sensor ticks of 21.18 us, pod clock 30 ppm slow against the sensor's idea of time; INT edge late by 20 us + noise
     Rng rng(99);
