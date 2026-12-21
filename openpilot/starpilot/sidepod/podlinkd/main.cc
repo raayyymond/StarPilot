@@ -14,9 +14,11 @@
 #include <sys/timex.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "common/hardware/hw.h"
@@ -27,6 +29,7 @@
 #include "prefs.h"
 #include "publisher.h"
 #include "recorder.h"
+#include "usbev.h"
 #include "release_args.h"
 #ifdef PL_WITH_LIBUSB
 #include "../link/transport_usb.hpp"
@@ -52,6 +55,7 @@ bool parse_args(int argc, char** argv, Options* o) {
         else if (a == "--fault-write-delay-ms") { if (!val(&v)) return false; o->test_write_delay_ms = atoi(v.c_str()); }
         else if (a == "--fault-hold-bytes") { if (!val(&v)) return false; o->test_hold_bytes = atoi(v.c_str()); }
         else if (a == "--no-realtime") o->realtime = false;
+        else if (a == "--usb-counters-ms") { if (!val(&v)) return false; o->usb_counters_ms = std::max(250, atoi(v.c_str())); }
         else if (a == "--check-prefs") { if (!val(&o->check_prefs)) return false; }
         else { fprintf(stderr, "podlinkd: unknown argument %s\n", a.c_str()); return false; }
     }
@@ -104,6 +108,7 @@ int main(int argc, char** argv) {
         return ok ? 0 : 1;
     }
     if (opt.log_root.empty()) opt.log_root = Path::log_root();
+    usbev().open(opt.log_root);   // USB activity events go to podlogd (usbev.h)
     const bool use_usb = opt.transport == "usb";
     std::vector<std::string> prefixes;
     if (!use_usb) {
@@ -172,6 +177,7 @@ int main(int argc, char** argv) {
     }
 
     int64_t next_settings = 0, next_publish = 0, next_discovery = 0;
+    std::vector<std::tuple<std::string, int, int>> listed;   // pod devices on the bus at the last discovery (serial, bus, address)
     uint32_t seen_change[kMaxPods] = {};
     while (!g_stop) {
         const int64_t now = static_cast<int64_t>(nanos_since_boot());
@@ -180,6 +186,17 @@ int main(int argc, char** argv) {
         if (use_usb && now >= next_discovery) {
             next_discovery = now + 1000000000;
             const auto devs = pl::UsbTransport::enumerate(PL_USB_VID, PL_USB_PID);
+            {   // appear / gone / re-enumeration (a new bus address) of pod devices, from the bus listing
+                std::vector<std::tuple<std::string, int, int>> now_set;
+                for (const auto& d : devs) now_set.emplace_back(d.serial, d.bus, d.address);
+                for (const auto& n : now_set)
+                    if (std::find(listed.begin(), listed.end(), n) == listed.end())
+                        usbev().emit(-1, "enum", usbev_fmt(",\"state\":\"appear\",\"serial\":%s,\"bus\":%d,\"addr\":%d", usbev_str(std::get<0>(n)).c_str(), std::get<1>(n), std::get<2>(n)));
+                for (const auto& o : listed)
+                    if (std::find(now_set.begin(), now_set.end(), o) == now_set.end())
+                        usbev().emit(-1, "enum", usbev_fmt(",\"state\":\"gone\",\"serial\":%s,\"bus\":%d,\"addr\":%d", usbev_str(std::get<0>(o)).c_str(), std::get<1>(o), std::get<2>(o)));
+                listed = now_set;
+            }
             for (const auto& d : devs) {
                 if (d.serial.empty()) continue;   // unreadable (permissions): cannot tell pods apart
                 bool known = false;

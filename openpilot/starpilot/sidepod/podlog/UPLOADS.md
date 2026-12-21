@@ -189,3 +189,9 @@ file and verified (see "Before any device test"); nothing is committed.
 - Q3 (pod-driven lane-change block): `blockLaneChange` stays as it is (default off); with it on, the pod can add a block to a stock lane-change
   decision. No code change.
 - Q4 (other destinations): no pod crash goes to Sentry; the usage-stats collector skips `SidePod*` settings.
+
+## USB activity record (dry run)
+
+`podlogd` writes `usb.<k>.jsonl` into the pod segment directory (same tree and rotation as `podlog.<k>.zst`, so it is never in the stock log root and the
+stock uploader does not see it). It holds podlinkd's link events, the kernel's USB lines for the pods' ports (read from the world-readable `/dev/kmsg`,
+filtered to the pods) and the pod devices' sysfs state; the bootlog scrub is unchanged. Format and budget: `podlog/usbevents.py`.

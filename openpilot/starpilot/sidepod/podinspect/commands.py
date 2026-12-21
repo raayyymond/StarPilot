@@ -14,7 +14,7 @@ from openpilot.starpilot.sidepod.podinspect.store import (CAMS, KIND_NAMES, SCHE
                                                        select, uncalibrated_terms)
 
 DEFAULT_LIMIT = 1000
-FINDING_COMMANDS = ("summary", "streams", "sync")
+FINDING_COMMANDS = ("summary", "streams", "sync", "usb")
 STREAM_CODES = {"frame": ("frame_id_gap",), "det": ("missing_detections",), "lane": ("missing_lanes",),
                 "video": ("au_seq_gap", "video_not_written"), "imu": ("batch_seq_gap", "tick_discontinuity")}
 def _zone_geometry():
@@ -668,6 +668,17 @@ def height_records(pod_root_=None, path=None):
         except Exception:   # noqa: BLE001 - a torn or foreign line
           bad += 1
   return out, bad
+
+
+def cmd_usb(spec, root=None, limit=DEFAULT_LIMIT):
+  """the USB timeline of the pod recording (podlog/usbevents.py): events of the link program and the kernel / sysfs view of the pods' devices in time
+  order, per-pod counter summaries, findings (link lost, kernel disconnect, re-enumeration, error bursts, stalled endpoint, recorder loss ...)"""
+  from openpilot.starpilot.sidepod.podinspect import usbview
+  sel = select(spec, root)
+  recs, bad, nfiles = usbview.read_files({s: sel.dirs[s] for s in sel.segs})
+  doc = usbview.analyze(recs, limit, bad, nfiles)
+  notes = [] if nfiles else ["no usb.*.jsonl in the selected segments: recorded before the USB record existed, or podlogd had no USB log"]
+  return _doc("usb", route=sel.route, segments=sel.segs, notes=notes, **doc)
 
 
 def cmd_height(pod_root_=None, limit=DEFAULT_LIMIT, path=None, pod=None):

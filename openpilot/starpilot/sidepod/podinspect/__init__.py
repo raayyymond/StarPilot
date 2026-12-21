@@ -42,6 +42,9 @@ Commands
   ledcheck ROUTE [--cam lf] [--edges FILE] section 5.6 step 2: the row of the brightness step in every decoded frame; with
                                            LED edge times (pod clock, JSON list) the predicted edge time is compared
   export ROUTE --csv [-o FILE]             flat per-frame table of every timestamp of every message of the frame
+  usb ROUTE                                the USB timeline of the recording (usb.<k>.jsonl next to the podlog): link events (open, close,
+                                           recovery steps, port reset, error bursts per endpoint), kernel / sysfs events of the pods' devices
+                                           (enumeration, disconnect, reset, errors), per-endpoint byte / message counters, findings
   height [--pod SERIAL] [--file LOG]       the height-from-driving estimator's SHADOW records in the pod log (it publishes nothing): per
                                            stretch the fits, queue-gate values, counts, the accumulated median with valid / may-rise
                                            flags, state changes, clears and counters (no route needed)

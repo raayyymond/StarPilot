@@ -127,7 +127,7 @@ def dir_bytes(path: str) -> int:
 class PodLog:
   def __init__(self, pod_root: str, stock_root: str, services: list[str], route_fn, cap_bytes: int = DEFAULT_CAP_BYTES,
                sockets=None, clock=time.monotonic, statvfs=os.statvfs, guaranteed_bytes: int = GUARANTEED_BYTES,
-               margin_bytes: int = MARGIN_BYTES, min_free_bytes: int = MIN_FREE_BYTES, wall=time.time):
+               margin_bytes: int = MARGIN_BYTES, min_free_bytes: int = MIN_FREE_BYTES, wall=time.time, usb=None):
     if inside(pod_root, stock_root) or inside(stock_root, pod_root):
       raise ValueError(f"pod log root {pod_root} must be outside the stock log root {stock_root}")
     self.root, self.stock, self.cap = pod_root, stock_root, cap_bytes
@@ -136,6 +136,7 @@ class PodLog:
     self.route_fn = route_fn
     self.clock, self.statvfs, self.wall = clock, statvfs, wall
     self.socks = sockets
+    self.usb = usb                                 # a UsbEventLog (podlog/usbevents.py): the pods' USB activity, written into the open segment
     self.route, self.segment, self.dir = "", -1, ""
     self.file = None
     self.cctx = None
@@ -325,6 +326,11 @@ class PodLog:
       self.last_route = now
       self.follow()
     self.drain()
+    if self.usb is not None:
+      try:
+        self.usb.step(self.dir)
+      except Exception:  # noqa: BLE001 - USB bookkeeping must never stop the pod log
+        pass
     if now - self.last_flush >= FLUSH_S:
       self._flush()
     if now - self.last_retention >= RETENTION_S:
@@ -333,6 +339,8 @@ class PodLog:
 
   def close(self):
     self._close_segment()
+    if self.usb is not None:
+      self.usb.close()
 
 
 class PodSwaglog:
@@ -403,6 +411,11 @@ def main():
 
   swaglog = PodSwaglog(pod_log_root(), log_level)
   podlog = PodLog(pod_log_root(), Paths.log_root(), names, route, sockets=socks)
+  try:
+    from openpilot.starpilot.sidepod.podlog.usbevents import UsbEventLog
+    podlog.usb = UsbEventLog(pod_log_root(), known_serials=lambda: podlog.serials)
+  except Exception:  # noqa: BLE001 - without the USB record the rest of the pod log still works
+    podlog.usb = None
   try:
     while True:
       podlog.step()

@@ -18,6 +18,7 @@
 #endif
 #include "common/swaglog.h"
 #include "prefs.h"
+#include "usbev.h"
 
 namespace podlinkd {
 namespace {
@@ -138,6 +139,11 @@ struct PodLink::Session {
     uint64_t last_sig = ~0ull;      // signature of the state last published (see service())
     uint32_t last_stale = 0;        // stream stale flags last published
     int64_t last_kf_sent = 0;
+    // USB activity events (usbev.h): what was last reported, so only changes and a slow counters line are sent
+    uint32_t usb_ctr_n = 0;
+    int64_t usb_chk_next = 0, usb_ctr_next = 0, usb_ctr_prev_t = 0, usb_err_next[4] = {};
+    pl::EpStats usb_prev[4];
+    uint64_t usb_err_rep[4][4] = {};   // [endpoint][errors, bad_frames, dropped, skipped_bytes]: totals already reported
 };
 
 PodLink::PodLink(int slot, const Options& opt, SettingsHub& hub, Publisher& pub, Recorder& rec)
@@ -195,11 +201,22 @@ std::unique_ptr<pl::Transport> PodLink::open_transport() {
 }
 
 void PodLink::thread_main() {
+    bool open_fail_noted = false;
+    int64_t open_fail_last = 0, open_fail_n = 0;
     while (!stop_) {
         sample_map();   // a map reading older than any stamp the transport's receive thread takes once it is open (see run_session)
         std::unique_ptr<pl::Transport> t = open_transport();
         if (!t) {
             if (down_since_ == 0) down_since_ = clk_.now_ns();
+            // no pod to open (or the open failed): one event when the wait starts, then one per 30 s (not one per retry)
+            open_fail_n++;
+            if (!open_fail_noted || clk_.now_ns() - open_fail_last > 30 * kSec) {
+                if (!(usb_mode() && usb_serial().empty()))
+                    usbev().emit(slot_, "open_failed", usbev_fmt(",\"serial\":%s,\"tries\":%lld", usbev_str(usb_mode() ? usb_serial() : unix_prefix_).c_str(),
+                                                               static_cast<long long>(open_fail_n)));
+                open_fail_noted = true;
+                open_fail_last = clk_.now_ns();
+            }
             {
                 std::lock_guard<std::mutex> lk(tmu_);
                 snap_.connected = false;
@@ -212,6 +229,17 @@ void PodLink::thread_main() {
         tr_ = t.get();
         usb_ = usb_mode() ? t.get() : nullptr;
         link_ups_++;
+        open_fail_noted = false;
+        open_fail_n = 0;
+        const int64_t up_at = clk_.now_ns();
+        {
+            int speed = 0;   // libusb_speed: 1 low, 2 full, 3 high, 4 super, 5 super plus, 0 unknown
+#ifdef PL_WITH_LIBUSB
+            if (usb_) if (auto* u = dynamic_cast<pl::UsbTransport*>(usb_)) speed = u->usb_speed();
+#endif
+            usbev().emit(slot_, "open", usbev_fmt(",\"serial\":%s,\"transport\":\"%s\",\"linkUps\":%u,\"speed\":%d",
+                                                usbev_str(usb_mode() ? usb_serial() : unix_prefix_).c_str(), usb_mode() ? "usb" : "unix", link_ups_, speed));
+        }
         const bool ok = run_session(*t);
         flush_pending_at_end();
         rec_.pod_gone(slot_);
@@ -219,6 +247,8 @@ void PodLink::thread_main() {
         usb_ = nullptr;
         t.reset();
         down_since_ = clk_.now_ns();
+        usbev().emit(slot_, "close", usbev_fmt(",\"reason\":\"%s\",\"upMs\":%lld,\"linkUps\":%u", stop_ ? "stop" : ok ? "link_lost" : "ladder_exhausted",
+                                             static_cast<long long>((down_since_ - up_at) / kMs), link_ups_));
         disconnected_snapshot();
         if (stop_) break;
         // back-off before the next open: after a ladder exhaustion 1 s, doubling to 10 s while opening keeps failing
@@ -543,6 +573,7 @@ void PodLink::clock_violation(int64_t now) {
     (void)now;
     Session& s = *s_;
     s.violations++;
+    usbev().emit(slot_, "clock_violation", usbev_fmt(",\"n\":%u", s.violations));
     s.imu_clock.reset();
     for (auto& st : s.stats) st.break_chain();
     {
@@ -898,6 +929,10 @@ void PodLink::on_message(const pl::RxMsg& m) {
 
 // ---- timers ---------------------------------------------------------------------------------------------------
 void PodLink::set_recovery(uint8_t step, int64_t now) {
+    static const char* const kStep[] = {"none", "resend", "restart", "usbReset", "waiting"};
+    if (step != s_->recovery)
+        usbev().emit(slot_, "recovery", usbev_fmt(",\"step\":\"%s\",\"silenceMs\":%lld", step < 5 ? kStep[step] : "?",
+                                                static_cast<long long>((now - s_->last_rt_in) / kMs)));
     s_->recovery = step;
     s_->recovery_set = now;
     std::lock_guard<std::mutex> lk(tmu_);
@@ -928,7 +963,7 @@ bool PodLink::ladder(int64_t now) {
         s.step3 = true;
         set_recovery(REC_USB_RESET, now);
 #ifdef PL_WITH_LIBUSB
-        if (usb_) if (auto* u = dynamic_cast<pl::UsbTransport*>(usb_)) u->reset_device();
+        if (usb_) if (auto* u = dynamic_cast<pl::UsbTransport*>(usb_)) usbev().emit(slot_, "usb_reset", usbev_fmt(",\"ok\":%d", u->reset_device() ? 1 : 0));
 #endif
         if (!usb_) tr_->close();
         {
@@ -1010,8 +1045,57 @@ void PodLink::service(int64_t now) {
         s.last_snapshot = now;
         s.last_sig = sig;
         build_snapshot(now);
-        if (changed) note_change();
+        if (changed) {
+            note_change();
+            usbev().emit(slot_, "state", usbev_fmt(",\"up\":%d,\"pod\":%u,\"mode\":%d,\"rec\":%u,\"cfg\":%u,\"fault\":%u,\"stale\":%u",
+                                                 (tr_ && tr_->connected()) ? 1 : 0, s.pod_state, s.have_effective ? s.effective.mode : -1, s.recovery,
+                                                 s.cfg_status, s.fault_bits, stale_mask));
+        }
     }
+    usb_events(now, stale_mask);
+}
+
+// USB activity events (usbev.h): error counts of the four endpoints as events (at most one per endpoint and kind per 200 ms, with the count since the
+// last one), and a counters line every kUsbCountersMs: cumulative totals of the endpoints, the recorder queue, the clock estimate.
+void PodLink::usb_events(int64_t now, uint32_t stale_mask) {
+    Session& s = *s_;
+    if (!usbev().enabled() || !tr_ || now < s.usb_chk_next) return;
+    s.usb_chk_next = now + 20 * kMs;
+    static const char* const kEp[4] = {"rtIn", "rtOut", "bulkIn", "bulkOut"};
+    static const char* const kKind[4] = {"xfer_err", "crc_err", "rx_queue_drop", "resync_skip"};
+    pl::EpStats st[4];
+    for (int e = 0; e < 4; e++) {
+        st[e] = tr_->stats(static_cast<pl::Ep>(e));
+        const uint64_t tot[4] = {st[e].errors, st[e].bad_frames, st[e].dropped, st[e].skipped_bytes};
+        for (int k = 0; k < 4; k++) {
+            if (tot[k] <= s.usb_err_rep[e][k] || now < s.usb_err_next[e]) continue;
+            usbev().emit(slot_, kKind[k], usbev_fmt(",\"ep\":\"%s\",\"n\":%llu,\"total\":%llu", kEp[e], static_cast<unsigned long long>(tot[k] - s.usb_err_rep[e][k]),
+                                                  static_cast<unsigned long long>(tot[k])), true);
+            s.usb_err_rep[e][k] = tot[k];
+        }
+        if (now >= s.usb_err_next[e]) s.usb_err_next[e] = now + 200 * kMs;
+    }
+    if (s.usb_ctr_next == 0) { s.usb_ctr_next = now + opt_.usb_counters_ms * kMs; s.usb_ctr_prev_t = now; return; }
+    if (now < s.usb_ctr_next) return;
+    const double dt = std::max(1e-3, static_cast<double>(now - s.usb_ctr_prev_t) / 1e9);
+    std::string ep;
+    for (int e = 0; e < 4; e++) {
+        ep += usbev_fmt("%s\"%s\":[%llu,%llu,%.0f]", e ? "," : "", kEp[e], static_cast<unsigned long long>(st[e].msgs), static_cast<unsigned long long>(st[e].bytes),
+                        static_cast<double>(st[e].bytes - s.usb_prev[e].bytes) * 8.0 / 1000.0 / dt);
+    }
+    const RecStatus r = rec_.status(slot_);
+    const pl::SyncEstimate est = s.sync.estimate(now);
+    std::string h;
+    if (s.health_valid && s.usb_ctr_n++ % 5 == 0) h = usbev_fmt(",\"health\":{\"vq\":%u,\"rtq\":%u,\"vdrop\":[%u,%u],\"imuOver\":%u,\"podCrc\":%u}", s.health.video_queue_peak, s.health.rt_queue_peak,
+                                    s.health.video_dropped[0], s.health.video_dropped[1], s.health.imu_overruns, s.health.crc_errors);
+    usbev().emit(slot_, "ctr", usbev_fmt(",\"dtMs\":%lld,\"ep\":{%s},\"rec\":[%u,%u,%llu,%llu],\"sync\":[%d,%lld,%u,%u],\"stale\":%u,\"evFail\":%llu,\"evSup\":%llu%s",
+                                       static_cast<long long>(dt * 1000.0 + 0.5), ep.c_str(), r.queue_depth, r.queue_peak, static_cast<unsigned long long>(r.dropped),
+                                       static_cast<unsigned long long>(r.disk_errors), static_cast<int>(est.state), static_cast<long long>(est.valid ? est.bound_ns : -1),
+                                       est.violations, est.steps, stale_mask, static_cast<unsigned long long>(usbev().failed()), static_cast<unsigned long long>(usbev().suppressed()),
+                                       h.c_str()));
+    for (int e = 0; e < 4; e++) s.usb_prev[e] = st[e];
+    s.usb_ctr_prev_t = now;
+    s.usb_ctr_next = now + opt_.usb_counters_ms * kMs;
 }
 
 void PodLink::build_snapshot(int64_t now) {
