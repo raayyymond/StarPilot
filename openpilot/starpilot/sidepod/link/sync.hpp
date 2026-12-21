@@ -770,33 +770,35 @@ class LowerEnvelope {
         if (b.idx != idx) b = Bin(), b.idx = idx;
         const double r = static_cast<double>(y - y0_) - beta_ * static_cast<double>(x - x0_);
         if (!b.has || r < b.r) { b.has = true; b.r = r; b.x = x; b.y = y; }
-        if (r > b.rmax || b.n == 0) b.rmax = r;
+        if (b.n == 0) { b.rmax = r; b.xlo = b.xhi = x; }
+        else { if (r > b.rmax) b.rmax = r; if (x < b.xlo) b.xlo = x; if (x > b.xhi) b.xhi = x; }
         b.n++;
     }
-    // Samples in the newest bin, and the spread (highest - lowest residual, ns) of that bin: how much later than its minimum a sample of this
-    // sensor can be (the INT1 latency range seen so far).
-    int newest_count() const {
-        if (newest_ == INT64_MIN) return 0;
+    // The newest bin is well populated (see populated()).
+    bool newest_populated() const {
+        if (newest_ == INT64_MIN) return false;
         const Bin& b = bins_[static_cast<size_t>(newest_ % kRing)];
-        return b.idx == newest_ ? b.n : 0;
+        return b.idx == newest_ && populated(b);
     }
     // Refit from the stored bin minima. Returns false until two bins exist.
     bool fit() {
         double xs[kRing], ys[kRing];
         int n = 0, good = 0;
+        double spread = 0;
         for (int64_t i = newest_ - nb_ + 1; i <= newest_; i++) {
             if (i < 0) continue;
             const Bin& b = bins_[static_cast<size_t>(i % kRing)];
             if (b.idx != i || !b.has) continue;
             xs[n] = static_cast<double>(b.x - x0_);
             ys[n] = static_cast<double>(b.y - y0_);
-            if (b.n >= kGoodBin) good++;
+            if (populated(b)) { good++; spread = std::max(spread, b.rmax - b.r); }
             n++;
         }
         if (n < 2) return false;
         {
+            // the largest spread of a well-populated bin of the fit (the newest bin may have just begun, with a spread of nothing)
             const Bin& nb = bins_[static_cast<size_t>(newest_ % kRing)];
-            fit_spread_ = nb.idx == newest_ && nb.has ? nb.rmax - nb.r : 0;
+            fit_spread_ = good ? spread : (nb.idx == newest_ && nb.has ? nb.rmax - nb.r : 0);
             fit_bins_ = n;
             fit_good_ = good;
         }
@@ -828,7 +830,10 @@ class LowerEnvelope {
     int64_t slack_ns() const { return static_cast<int64_t>(llround(slack_)); }
 
  private:
-    struct Bin { int64_t idx = INT64_MIN; bool has = false; double r = 0, rmax = 0; int n = 0; int64_t x = 0, y = 0; };
+    struct Bin { int64_t idx = INT64_MIN; bool has = false; double r = 0, rmax = 0; int n = 0; int64_t x = 0, y = 0, xlo = 0, xhi = 0; };
+    // A bin whose minimum can be trusted as a latency floor: >= kGoodBin samples, or samples spread over >= kGoodSpanNs of sensor time (a batch period of
+    // 100 ms gives only 10 samples per 1 s bin).
+    static bool populated(const Bin& b) { return b.n >= kGoodBin || b.xhi - b.xlo >= kGoodSpanNs; }
     static constexpr int kRing = 128;
     int64_t bin_ns_;
     int nb_;
@@ -837,6 +842,7 @@ class LowerEnvelope {
     double alpha_ = 0, beta_ = 1.0, slack_ = 0, fit_spread_ = 0;
     int fit_bins_ = 0, fit_good_ = 0;
     static constexpr int kGoodBin = 20;
+    static constexpr int64_t kGoodSpanNs = 400000000;
     int64_t x0_ = 0, y0_ = 0, newest_ = INT64_MIN;
 };
 
@@ -851,11 +857,11 @@ class ImuClock {
         const int64_t x = ticks_to_ns(unwrap_.unwrap(tick_int));
         env_.add(x, t_int_ns);
         if (!have_first_) { have_first_ = true; x_first_ = x; }
-        // First fit: only when the batches span at least 1 s of sensor time AND the newest 1 s bin holds at least kFirstFitBatches batches. A
+        // First fit: only when the batches span at least 1 s of sensor time AND the newest 1 s bin is well populated (>= 20 batches, or batches over >= 0.4 s). A
         // bin with one sample has a "minimum" that is one raw INT1 latency (up to hundreds of us late), and the line through two minima
         // 1 s or less apart turns that into a slope error of thousands of ppm. Tried on every batch until it succeeds; afterwards refit every 20th batch.
         if (!env_.valid()) {
-            if (x - x_first_ >= 1000000000 && env_.newest_count() >= kFirstFitBatches) { since_fit_ = 0; env_.fit(); }
+            if (x - x_first_ >= 1000000000 && env_.newest_populated()) { since_fit_ = 0; env_.fit(); }
         } else if (++since_fit_ >= 20) { since_fit_ = 0; env_.fit(); }
     }
     // Pod time of a record's tick (call after observe_batch of the same or a later batch), group delay removed. Until
@@ -876,9 +882,9 @@ class ImuClock {
         int1_calibrated_ = true;
     }
     bool int1_calibrated() const { return int1_calibrated_; }
-    // A fit from fewer than 3 well-populated bins (>= 20 samples; two bins pass exactly through their minima, so their slack is 0 whatever the error (this was the case before the first-fit rule
+    // A fit from fewer than 3 well-populated bins (>= 20 samples or >= 0.4 s of batches each; two bins pass exactly through their minima, so their slack is 0 whatever the error (this was the case before the first-fit rule
     // too: 21 us was reported for any two-bin fit)). Its real error is the excess of those minima over the true floor, which the slack cannot
-    // see. Honest term for that case: twice the spread (highest - lowest residual) of the newest bin, which holds >= kFirstFitBatches samples: each of
+    // see. Honest term for that case: twice the spread (highest - lowest residual) of the well-populated bins of the fit (largest): each of
     // the two minima can be late by about the latency range seen in that bin, and the line through them carries both ends' errors.
     int64_t bound_ns() const {
         if (!env_.valid()) return kBoundInvalid;
@@ -897,7 +903,6 @@ class ImuClock {
     TickUnwrapper unwrap_;
     uint32_t period_ps_ = 21180000;
     int since_fit_ = 0;
-    static constexpr int kFirstFitBatches = 20;
     bool have_first_ = false;
     int64_t x_first_ = 0;
     bool int1_calibrated_ = false;

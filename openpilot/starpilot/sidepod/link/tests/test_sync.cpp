@@ -531,7 +531,7 @@ TEST(sync_schedule_is_random_in_range) {
 namespace {
 struct ImuSim {
     static constexpr double period_ps = 21180000.0;
-    static constexpr uint32_t ticks_per_batch = 944;   // about 20 ms
+    uint32_t ticks_per_batch = 944;   // about 20 ms
     ImuClock clk;
     int b = 0;
     static int64_t truth(int64_t n) { return 7000 * kSec + static_cast<int64_t>(static_cast<double>(n) * period_ps / 1000.0); }
@@ -573,7 +573,7 @@ TEST(imu_clock_one_late_sample_at_the_start_of_bin_two_does_not_spoil_the_first_
         if (s.clk.valid()) {
             // error over the whole span already seen, against the line "truth + 20 us"
             for (int k = 0; k <= i; k += 5) {
-                const int64_t n = static_cast<int64_t>(k) * ImuSim::ticks_per_batch;
+                const int64_t n = static_cast<int64_t>(k) * s.ticks_per_batch;
                 const double est = static_cast<double>(s.clk.sample_pod_time(static_cast<uint32_t>(n), 0));
                 worst = std::max(worst, fabs(est - static_cast<double>(ImuSim::truth(n) + 20 * kUs)));
             }
@@ -584,6 +584,26 @@ TEST(imu_clock_one_late_sample_at_the_start_of_bin_two_does_not_spoil_the_first_
     CHECK(s.clk.valid());
     printf("    imu first fit with a late sample at the start of bin 2: worst error %.1f us\n", worst / 1e3);
     CHECK(worst < 150e3);
+}
+
+// A supported batch period of 100 ms has only 10 batches per 1 s bin, one of 5 ms has 200: the "well populated" test must work for both.
+TEST(imu_clock_first_fit_at_100_ms_and_5_ms_batches) {
+    {
+        ImuSim s;
+        s.ticks_per_batch = 4721;   // ~100 ms
+        int first_valid = -1;
+        for (int i = 0; i < 100; i++) { s.step(30 * kUs); if (first_valid < 0 && s.clk.valid()) first_valid = i; }
+        CHECK(first_valid > 0 && first_valid <= 16);     // 1 s of data, then 0.4 s of batches in the newest bin (the 5th)
+        CHECK(s.clk.valid());
+        CHECK(s.clk.envelope().fit_good_bins() >= 3);   // and the same test calls the later bins well populated: the extra bound term goes away
+    }
+    {
+        ImuSim s;
+        s.ticks_per_batch = 236;    // ~5 ms
+        int first_valid = -1;
+        for (int i = 0; i < 600; i++) { s.step(30 * kUs); if (first_valid < 0 && s.clk.valid()) first_valid = i; }
+        CHECK(first_valid >= 200 && first_valid <= 260);   // 1 s = 200 batches, then 20 in the newest bin
+    }
 }
 
 TEST(imu_clock_bound_for_a_fit_from_two_bins_is_not_one_tick) {
