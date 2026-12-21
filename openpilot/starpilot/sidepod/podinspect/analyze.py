@@ -248,7 +248,7 @@ class Analysis:
         cur[0] = max(cur[0], u)
         cur[1] += max(1, e.get("upCount", 1))
 
-  def _unconverted(self, s, r, seg):
+  def _unconverted(self, s, r, seg=None):
     s.unconverted += 1
     first = self.pod(r["pod"]).first_lock
     if first is None or r["t"] < first:
