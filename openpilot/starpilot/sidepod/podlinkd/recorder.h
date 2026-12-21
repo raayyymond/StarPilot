@@ -49,6 +49,7 @@ class Recorder {
     struct Ring;
     struct CamFile;
     struct DirLock;
+    struct Pend;
     void thread_main();
     void process(int slot, const AuInfo& info, const uint8_t* data, size_t len);
     void on_route_change();
@@ -58,6 +59,14 @@ class Recorder {
     bool open_cam(int slot, CamFile& c, const AuInfo& info);
     void close_cam(CamFile& c);
     void close_all();
+    // Pre-roll (writer thread): while a camera has no file (no segment yet, route not known yet, directory locked, disk back-off) its units
+    // are held from the last keyframe with parameter sets, at most kPendBytes; the file opens at that keyframe and the held units are written
+    // first, so a recording starts on a decodable keyframe and loses no unit that arrived once the target existed.
+    void publish_idx(const AuInfo& info, bool written, int seg, uint64_t offset);
+    bool write_one(int slot, int ci, CamFile& c, const AuInfo& info, const uint8_t* data, size_t len);
+    void hold(int slot, int ci, const AuInfo& info, const uint8_t* data, size_t len, bool key);
+    void try_open_pending(int slot, int ci, bool count_skip);
+    void drop_pending(int slot, int ci);
     void check_grant();                    // writer thread: once per second, the age of <log root>/.grant
 
     Options opt_;
@@ -65,6 +74,7 @@ class Recorder {
     std::unique_ptr<Ring> ring_[kMaxPods];
     std::unique_ptr<CamFile[]> cams_;     // [slot * 2 + cam]
     std::unique_ptr<DirLock[]> dirs_;
+    std::unique_ptr<Pend[]> pend_;        // [slot * 2 + cam]: the units since the last keyframe while no file is open (writer thread only)
     std::unique_ptr<Publisher::Scratch> scratch_;
     std::thread th_;
     std::atomic<bool> stop_{false};

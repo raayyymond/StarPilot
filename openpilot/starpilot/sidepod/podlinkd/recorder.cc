@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <vector>
 
 #include "common/swaglog.h"
 #include "common/timing.h"
@@ -21,6 +22,7 @@ namespace {
 
 constexpr size_t kRingBytes = 4u << 20;     // per pod: 8 MiB in all (section 2.3)
 constexpr uint32_t kRingEntries = 256;      // power of two
+constexpr size_t kPendBytes = 2u << 20;     // per camera: the pre-roll held from the last keyframe (4 cameras: 8 MiB in all)
 constexpr int64_t kKeyRequestGapNs = 500000000;
 constexpr int64_t kGrantMaxAgeNs = 10000000000ll;     // video only while the grant file is younger than this
 constexpr int64_t kGrantCheckGapNs = 1000000000ll;    // the file is looked at once per second
@@ -57,13 +59,20 @@ struct Recorder::CamFile {
     bool bad = false;                  // a write failed: wait for the next keyframe to open a fresh file
 };
 
+struct Recorder::Pend {
+    struct Unit { AuInfo info; std::vector<uint8_t> data; };
+    std::vector<Unit> units;           // the first is a keyframe with parameter sets when valid
+    size_t bytes = 0;
+    bool valid = false;                // a keyframe with parameter sets starts the list; otherwise nothing is held
+};
+
 struct Recorder::DirLock {
     int seg = -1, fd = -1, refs = 0;
     std::string path;                  // identity of the lock: full directory path, so route changes never alias
 };
 
 Recorder::Recorder(const Options& opt, Publisher& pub)
-    : opt_(opt), pub_(pub), cams_(new CamFile[kMaxPods * 2]), dirs_(new DirLock[6]), scratch_(new Publisher::Scratch()) {
+    : opt_(opt), pub_(pub), cams_(new CamFile[kMaxPods * 2]), dirs_(new DirLock[6]), pend_(new Pend[kMaxPods * 2]), scratch_(new Publisher::Scratch()) {
     for (int i = 0; i < kMaxPods; i++) {
         ring_[i].reset(new Ring());
         kf_[i] = 0;
@@ -132,7 +141,6 @@ void Recorder::pod_gone(int slot) {
 }
 
 Recorder::Submit Recorder::submit(int slot, const AuInfo& info, const uint8_t* data, size_t len) {
-    if (!target_valid_.load(std::memory_order_relaxed)) return Submit::NoTarget;
     if (!granted_.load(std::memory_order_relaxed)) { dropped_[slot]++; return Submit::NoGrant; }
     Ring& r = *ring_[slot];
     const uint32_t eh = r.ehead.load(std::memory_order_relaxed);
@@ -175,8 +183,9 @@ void Recorder::thread_main() {
         if (route_ver_.load() != route_seen_) on_route_change();
         if (ifd_ >= 0) drain_inotify();
         for (int s = 0; s < kMaxPods; s++) {
-            if (gone_[s].exchange(false)) for (int c = 0; c < 2; c++) close_cam(cams_[s * 2 + c]);
+            if (gone_[s].exchange(false)) for (int c = 0; c < 2; c++) { close_cam(cams_[s * 2 + c]); drop_pending(s, s * 2 + c); }
         }
+        for (int i = 0; i < kMaxPods * 2; i++) try_open_pending(i / 2, i, false);   // a target that appeared now takes the held units without waiting for the next unit
         bool more = true;
         while (more && !stop_) {
             more = false;
@@ -192,6 +201,16 @@ void Recorder::thread_main() {
             }
         }
     }
+    // stop: the units still queued are processed (a recording ends on the last unit received), the held ones that no file took are reported
+    for (int s = 0; s < kMaxPods; s++) {
+        Ring& r = *ring_[s];
+        for (uint32_t et = r.etail.load(); et != r.ehead.load(std::memory_order_acquire); et++) {
+            const Ring::Entry& e = r.ent[et % kRingEntries];
+            process(s, e.info, r.buf.get() + e.off, e.info.len);
+            r.etail.store(et + 1, std::memory_order_release);
+        }
+    }
+    for (int i = 0; i < kMaxPods * 2; i++) { try_open_pending(i / 2, i, false); drop_pending(i / 2, i); }
     close_all();
 }
 
@@ -381,71 +400,140 @@ void Recorder::close_all() {
     for (int i = 0; i < kMaxPods * 2; i++) close_cam(cams_[i]);
 }
 
-void Recorder::process(int slot, const AuInfo& info, const uint8_t* data, size_t len) {
-    CamFile& c = cams_[slot * 2 + (info.cam & 1)];
-    const bool key = (info.flags & PL_AU_KEY) && (info.flags & PL_AU_PARAMS);
+void Recorder::publish_idx(const AuInfo& info, bool written, int seg, uint64_t offset) {
+    pub_.encode_idx(*scratch_, info, written, seg, offset, now_ns());
+    if (index_ && written)
+        fprintf(index_, "%d,%u,%u,%u,%d,%llu,%u,%u,%llu\n", info.slot, info.cam, info.au_seq, info.frame_id, seg,
+                static_cast<unsigned long long>(offset), info.len, info.flags, static_cast<unsigned long long>(info.mid_ns));
+    if (index_ && (info.au_seq % 20) == 0) fflush(index_);
+}
+
+// Writes one unit into the open file of camera `ci` and publishes its index entry. On a short write the file is cut back to the end of the
+// last complete unit and closed (a truncated unit can not be resumed); the camera then waits for the next keyframe with parameter sets.
+bool Recorder::write_one(int slot, int ci, CamFile& c, const AuInfo& info, const uint8_t* data, size_t len) {
     bool written = false;
     uint64_t offset = 0;
     int seg = -1;
+    if (opt_.test_write_delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(opt_.test_write_delay_ms));
+    size_t done = 0;
+    while (done < len) {
+        const ssize_t n = ::write(c.fd, data + done, len - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        done += static_cast<size_t>(n);
+    }
+    if (done == len) {
+        written = true;
+        if (fail_[ci].backoff) { fail_[ci].backoff = 0; fail_[ci].next_try = 0; backoff_until_[ci] = 0; }   // the disk works again (the log throttle stays)
+        offset = c.pos;
+        seg = c.seg;
+        c.pos += len;
+    } else {
+        // A short write leaves a truncated access unit at the end of the file, which no decoder can resume
+        // after. Policy: cut the file back to the end of the last complete unit (c.pos), say the unit was not
+        // written (the published index entry has written = false), close the file and wait for the next
+        // keyframe with parameter sets (opened again in append mode at the cut), with the disk back-off.
+        const int err = errno;
+        if (::ftruncate(c.fd, static_cast<off_t>(c.pos)) != 0) LOGE("podlinkd: cannot cut %s back to its last good unit: %s", c.dir_path.c_str(), strerror(errno));
+        partial_[slot]++;
+        disk_failed(slot, info.cam & 1, "writing a unit", err ? err : EIO, now_ns());
+        close_cam(c);
+        { std::lock_guard<std::mutex> lk(smu_); st_file_[ci].clear(); }
+    }
+    publish_idx(info, written, seg, offset);
+    return written;
+}
+
+// The units of a camera that has no file: the last keyframe with parameter sets and what followed it, bounded by kPendBytes. A new keyframe
+// replaces them (the replaced units are reported as not written); a unit before any keyframe, or one that overflows the bound, is reported
+// as not written and the camera waits for the next keyframe.
+void Recorder::hold(int slot, int ci, const AuInfo& info, const uint8_t* data, size_t len, bool key) {
+    Pend& p = pend_[ci];
+    if (key) drop_pending(slot, ci);
+    if (!key && !p.valid) {
+        if (target_valid_.load()) {
+            before_key_[slot]++;                       // nothing to write into: wait for a keyframe with parameter sets
+            if (now_ns() >= fail_[ci].next_try) request_key(slot, info.cam & 1);
+        }
+        publish_idx(info, false, -1, 0);
+        return;
+    }
+    if (p.bytes + len > kPendBytes) {
+        if (target_valid_.load()) dropped_[slot]++;
+        drop_pending(slot, ci);                        // too much to hold: the camera waits for the next keyframe
+        publish_idx(info, false, -1, 0);
+        return;
+    }
+    p.valid = true;
+    p.units.emplace_back();
+    p.units.back().info = info;
+    p.units.back().info.len = static_cast<uint32_t>(len);
+    p.units.back().data.assign(data, data + len);
+    p.bytes += len;
+}
+
+void Recorder::drop_pending(int slot, int ci) {
+    Pend& p = pend_[ci];
+    const bool counted = target_valid_.load();
+    for (auto& u : p.units) {
+        if (counted) dropped_[slot]++;
+        publish_idx(u.info, false, -1, 0);
+    }
+    p.units.clear();
+    p.bytes = 0;
+    p.valid = false;
+}
+
+// A target, a grant and no back-off: open the file at the held keyframe and write the held units, oldest first.
+void Recorder::try_open_pending(int slot, int ci, bool count_skip) {
+    Pend& p = pend_[ci];
+    if (!p.valid || p.units.empty() || !target_valid_.load() || !granted_.load()) return;
+    CamFile& c = cams_[ci];
+    const int64_t t_now = now_ns();
+    if (t_now < fail_[ci].next_try) {
+        if (count_skip) backoff_skipped_[slot]++;      // a disk error is being waited out: no open at this keyframe
+        return;
+    }
+    const AuInfo& first = p.units[0].info;
+    if (open_cam(slot, c, first)) {
+        std::lock_guard<std::mutex> lk(smu_);
+        char name[40];
+        snprintf(name, sizeof name, "pod_%s.%s", first.name, first.codec == PL_CODEC_H264 ? "h264" : "hevc");
+        st_file_[ci] = name;
+    } else {
+        disk_failed(slot, first.cam & 1, "opening the recording file", errno, t_now);
+        std::lock_guard<std::mutex> lk(smu_);
+        st_file_[ci].clear();
+        return;                                        // the units stay held: the next try, or the next keyframe, decides
+    }
+    std::vector<Pend::Unit> units;
+    units.swap(p.units);
+    p.bytes = 0;
+    p.valid = false;
+    for (auto& u : units) {
+        if (c.fd >= 0) write_one(slot, ci, c, u.info, u.data.data(), u.data.size());
+        else publish_idx(u.info, false, -1, 0);       // a write failed in the middle of the held units
+    }
+}
+
+void Recorder::process(int slot, const AuInfo& info, const uint8_t* data, size_t len) {
+    const int ci = slot * 2 + (info.cam & 1);
+    CamFile& c = cams_[ci];
+    const bool key = (info.flags & PL_AU_KEY) && (info.flags & PL_AU_PARAMS);
     if (target_valid_ && !granted_.load()) {
         dropped_[slot]++;                              // queued before the grant lapsed: not written (no file is open either)
-    } else if (target_valid_) {
-        const int ci = slot * 2 + (info.cam & 1);
-        const int64_t t_now = now_ns();
-        const bool stale = c.fd < 0 || c.dir_path != target_dir_ || c.codec != info.codec;
-        if (stale && key) {
-            close_cam(c);
-            if (t_now < fail_[ci].next_try) {
-                backoff_skipped_[slot]++;              // a disk error is being waited out: no open at this keyframe
-            } else if (open_cam(slot, c, info)) {
-                std::lock_guard<std::mutex> lk(smu_);
-                char name[40];
-                snprintf(name, sizeof name, "pod_%s.%s", info.name, info.codec == PL_CODEC_H264 ? "h264" : "hevc");
-                st_file_[ci] = name;
-            } else {
-                disk_failed(slot, info.cam & 1, "opening the recording file", errno, t_now);
-                std::lock_guard<std::mutex> lk(smu_);
-                st_file_[ci].clear();
-            }
-        }
-        if (c.fd < 0 || c.bad) {
-            before_key_[slot]++;                       // nothing to write into: wait for a keyframe with parameter sets
-            if (t_now >= fail_[ci].next_try) request_key(slot, info.cam & 1);
-        } else {
-            if (opt_.test_write_delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(opt_.test_write_delay_ms));
-            size_t done = 0;
-            while (done < len) {
-                const ssize_t n = ::write(c.fd, data + done, len - done);
-                if (n < 0 && errno == EINTR) continue;
-                if (n <= 0) break;
-                done += static_cast<size_t>(n);
-            }
-            if (done == len) {
-                written = true;
-                if (fail_[ci].backoff) { fail_[ci].backoff = 0; fail_[ci].next_try = 0; backoff_until_[ci] = 0; }   // the disk works again (the log throttle stays)
-                offset = c.pos;
-                seg = c.seg;
-                c.pos += len;
-            } else {
-                // A short write leaves a truncated access unit at the end of the file, which no decoder can resume
-                // after. Policy: cut the file back to the end of the last complete unit (c.pos), say the unit was not
-                // written (the published index entry has written = false), close the file and wait for the next
-                // keyframe with parameter sets (opened again in append mode at the cut), with the disk back-off.
-                const int err = errno;
-                if (::ftruncate(c.fd, static_cast<off_t>(c.pos)) != 0) LOGE("podlinkd: cannot cut %s back to its last good unit: %s", c.dir_path.c_str(), strerror(errno));
-                partial_[slot]++;
-                disk_failed(slot, info.cam & 1, "writing a unit", err ? err : EIO, now_ns());
-                close_cam(c);
-                { std::lock_guard<std::mutex> lk(smu_); st_file_[ci].clear(); }
-            }
-        }
+        drop_pending(slot, ci);
+        publish_idx(info, false, -1, 0);
+        return;
     }
-    const int64_t t_written = now_ns();
-    pub_.encode_idx(*scratch_, info, written, seg, offset, t_written);
-    if (index_ && written)
-        fprintf(index_, "%d,%u,%u,%u,%d,%llu,%u,%u,%llu\n", slot, info.cam, info.au_seq, info.frame_id, seg,
-                static_cast<unsigned long long>(offset), info.len, info.flags, static_cast<unsigned long long>(info.mid_ns));
-    if (index_ && (info.au_seq % 20) == 0) fflush(index_);
+    // a new segment (or codec): the file changes at a keyframe; until then the camera keeps writing into its old file
+    if (c.fd >= 0 && key && target_valid_ && (c.dir_path != target_dir_ || c.codec != info.codec)) close_cam(c);
+    if (c.fd >= 0) {
+        write_one(slot, ci, c, info, data, len);
+        return;
+    }
+    hold(slot, ci, info, data, len, key);
+    try_open_pending(slot, ci, key);
 }
 
 }  // namespace podlinkd
