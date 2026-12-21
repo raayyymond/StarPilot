@@ -526,23 +526,77 @@ TEST(sync_schedule_is_random_in_range) {
     CHECK(!SyncEstimator::up_eligible(1025));
 }
 
-// The IMU clock is valid as soon as the second 1 s bin of sensor time has a sample (not at the next 20th batch), and keeps
-// refitting every 20th batch afterwards.
-TEST(imu_clock_is_valid_at_the_second_bin) {
-    const double period_ps = 21180000.0;
-    const uint32_t ticks_per_batch = 944;   // about 20 ms
+// First fit of the IMU clock: the batches span >= 1 s of sensor time AND the newest 1 s bin holds >= 20 batches (a one-sample bin has a raw INT1
+// latency as its "minimum": thousands of ppm of slope error). Afterwards a refit every 20th batch.
+namespace {
+struct ImuSim {
+    static constexpr double period_ps = 21180000.0;
+    static constexpr uint32_t ticks_per_batch = 944;   // about 20 ms
     ImuClock clk;
-    int first_valid = -1;
-    for (int b = 0; b < 200; b++) {
+    int b = 0;
+    static int64_t truth(int64_t n) { return 7000 * kSec + static_cast<int64_t>(static_cast<double>(n) * period_ps / 1000.0); }
+    // one batch with the given INT1 latency (ns)
+    void step(int64_t latency) {
         const int64_t n = static_cast<int64_t>(b) * ticks_per_batch;
-        const int64_t t_int = 7000 * kSec + static_cast<int64_t>(static_cast<double>(n) * period_ps / 1000.0) + 30 * kUs;
-        clk.observe_batch(static_cast<uint32_t>(n), t_int, static_cast<uint32_t>(period_ps));
-        if (first_valid < 0 && clk.valid()) first_valid = b;
+        clk.observe_batch(static_cast<uint32_t>(n), truth(n) + latency, static_cast<uint32_t>(period_ps));
+        b++;
     }
-    // bin 1 begins at tick 47214 (1 s / 21.18 us): batch 51 (51 * 944 = 48144) is the first of the second bin
-    CHECK_EQ(first_valid, 51);
-    clk.reset();
-    CHECK(!clk.valid());
+};
+}  // namespace
+
+TEST(imu_clock_first_fit_needs_one_second_and_twenty_batches_in_the_newest_bin) {
+    ImuSim s;
+    int first_valid = -1;
+    for (int i = 0; i < 200; i++) {
+        s.step(30 * kUs);
+        if (first_valid < 0 && s.clk.valid()) first_valid = i;
+    }
+    // bin 1 begins at tick 47214 (1 s / 21.18 us): batch 51 is its first, batch 70 its 20th
+    CHECK_EQ(first_valid, 70);
+    s.clk.reset();
+    CHECK(!s.clk.valid());
+    // after a reset the rule starts over from the new first batch
+    s.b = 0;
+    int again = -1;
+    for (int i = 0; i < 200; i++) { s.step(30 * kUs); if (again < 0 && s.clk.valid()) again = i; }
+    CHECK_EQ(again, 70);
+}
+
+TEST(imu_clock_one_late_sample_at_the_start_of_bin_two_does_not_spoil_the_first_fit) {
+    Rng rng(5);
+    ImuSim s;
+    double worst = 0;
+    for (int i = 0; i < 90; i++) {
+        // batch 51 (the first of bin 2) is 600 us late, the others 20 us + noise
+        const int64_t lat = i == 51 ? 600 * kUs : 20 * kUs + static_cast<int64_t>(rng.expo(40 * kUs));
+        s.step(lat);
+        if (s.clk.valid()) {
+            // error over the whole span already seen, against the line "truth + 20 us"
+            for (int k = 0; k <= i; k += 5) {
+                const int64_t n = static_cast<int64_t>(k) * ImuSim::ticks_per_batch;
+                const double est = static_cast<double>(s.clk.sample_pod_time(static_cast<uint32_t>(n), 0));
+                worst = std::max(worst, fabs(est - static_cast<double>(ImuSim::truth(n) + 20 * kUs)));
+            }
+            // the reported bound covers what the fit can be off by
+            CHECK(static_cast<double>(s.clk.bound_ns()) >= worst - 20e3);
+        }
+    }
+    CHECK(s.clk.valid());
+    printf("    imu first fit with a late sample at the start of bin 2: worst error %.1f us\n", worst / 1e3);
+    CHECK(worst < 150e3);
+}
+
+TEST(imu_clock_bound_for_a_fit_from_two_bins_is_not_one_tick) {
+    Rng rng(9);
+    ImuSim s;
+    for (int i = 0; i < 75; i++) s.step(20 * kUs + static_cast<int64_t>(rng.expo(150 * kUs)));
+    CHECK(s.clk.valid());
+    CHECK(s.clk.envelope().fit_good_bins() < 3);
+    CHECK(s.clk.bound_ns() > 4 * 21180);   // the latency spread of the newest bin (hundreds of us) is in it, not the tick alone
+    // with three or more bins and a long run the extra term goes away
+    for (int i = 0; i < 400; i++) s.step(20 * kUs + static_cast<int64_t>(rng.expo(150 * kUs)));
+    CHECK(s.clk.envelope().fit_good_bins() >= 3);
+    CHECK(s.clk.bound_ns() < 400 * kUs);
 }
 
 TEST(imu_lower_envelope_tick_clock) {
