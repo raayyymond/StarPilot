@@ -467,6 +467,7 @@ void PodLink::new_pod_session(const pl::HelloInfo& h, int64_t now) {
     s.t_hello = now;
     s.sync.reset(now);
     s.imu_clock.reset();
+    s.imu_hold.reset_policy();
     s.tick_cont.reset();
     s.rt_gap.reset(); s.bulk_gap.reset(); s.batch_gap.reset();
     for (int i = 0; i < 2; i++) {
@@ -578,6 +579,7 @@ void PodLink::clock_violation(int64_t now) {
     s.violations++;
     usbev().emit(slot_, "clock_violation", usbev_fmt(",\"n\":%u", s.violations));
     flush_imu_hold(false, "clock_violation");   // held batches go out unconverted: the finding then reports the fault
+    s.imu_hold.reset_policy();
     s.imu_clock.reset();
     for (auto& st : s.stats) st.break_chain();
     {

@@ -110,9 +110,34 @@ TEST(imuhold_age_limit_publishes_everything_unconverted_in_order_and_holding_goe
     r.check_in_order(0, first_flush_at);
     for (const auto& o : r.out) CHECK(!o.convert_req && !o.converted);
     CHECK_EQ(r.hold.size(), 0u);
-    // holding starts again with the next batch (the clock may still come)
-    RxMsg m; m.h.seq = 200; m.t_rx_ns = r.t; m.payload = r.buf.data(); m.h.payload_len = 16;
-    r.hold.on_batch(m, 0, false, true, r.t, r.publisher());
+    // latched: the clock never fits, so no more holding: batches go out at once, unconverted, in order, with no further flush
+    const size_t before = r.out.size();
+    for (uint32_t k = 0; k < 300; k++) {
+        RxMsg m; m.h.seq = 200 + k; m.t_rx_ns = r.t; m.payload = r.buf.data(); m.h.payload_len = 16;
+        const auto g = r.hold.on_batch(m, 0, false, true, r.t, r.publisher());
+        CHECK_EQ(g.n, 0u);
+        CHECK_EQ(r.hold.size(), 0u);
+        CHECK_EQ(r.out.size(), before + k + 1);
+        CHECK(!r.out.back().held && !r.out.back().convert_req);
+        r.t += 20 * kMs;
+    }
+    CHECK_EQ(r.flushes.size(), 0u);   // (the loop above did not use the rig's flush list: the single age flush is the only one that ever happened)
+    // the clock becomes valid: normal service, and the latch is cleared (a new warm-up holds again)
+    RxMsg v; v.h.seq = 600; v.t_rx_ns = r.t; v.payload = r.buf.data(); v.h.payload_len = 16;
+    r.hold.on_batch(v, 0, true, true, r.t, r.publisher());
+    CHECK(r.out.back().convert_req);
+    v.h.seq++;
+    r.hold.on_batch(v, 0, false, true, r.t, r.publisher());
+    CHECK_EQ(r.hold.size(), 1u);
+    // a new session / clock violation also clears the latch
+    r.hold.flush(false, "session_end", r.t, r.publisher());
+    r.hold.on_batch(v, 0, false, true, r.t + 4 * kSec, r.publisher());   // 3 s later it is flushed with "age": latched
+    r.hold.on_batch(v, 0, false, true, r.t + 4 * kSec + 3 * kSec, r.publisher());
+    r.hold.on_batch(v, 0, false, true, r.t + 4 * kSec + 3 * kSec, r.publisher());
+    CHECK_EQ(r.hold.size(), 0u);
+    r.hold.reset_policy();
+    v.t_rx_ns = r.t + 20 * kSec;
+    r.hold.on_batch(v, 0, false, true, r.t + 20 * kSec, r.publisher());
     CHECK_EQ(r.hold.size(), 1u);
 }
 

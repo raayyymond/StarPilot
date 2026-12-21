@@ -42,17 +42,18 @@ class ImuHold {
         if (valid) {
             if (!q_.empty()) f = flush(true, "valid", now, publish);
             publish(m, lost, true, false);
+            latched_ = false;
             return f;
         }
-        if (can_hold) {
+        if (can_hold && !latched_) {
             q_.emplace_back();
             Held& h = q_.back();
             h.m = m;
             h.payload.assign(m.payload, m.payload + m.h.payload_len);
             h.m.payload = h.payload.data();
             h.lost = lost;
-            if (now - q_.front().m.t_rx_ns >= kMaxAgeNs) f = flush(false, "age", now, publish);
-            else if (q_.size() >= kMaxCount) f = flush(false, "count", now, publish);
+            if (now - q_.front().m.t_rx_ns >= kMaxAgeNs) f = flush(false, "age", now, publish, true);
+            else if (q_.size() >= kMaxCount) f = flush(false, "count", now, publish, true);
             return f;
         }
         if (!q_.empty()) f = flush(false, "no_estimate", now, publish);
@@ -64,13 +65,19 @@ class ImuHold {
     template <class Pub>
     Flush flush_if_old(int64_t now, Pub&& publish) {
         if (q_.empty() || now - q_.front().m.t_rx_ns < kMaxAgeNs) return Flush();
-        return flush(false, "age", now, publish);
+        return flush(false, "age", now, publish, true);
     }
+
+    // A new session or a clock violation starts the warm-up again.
+    void reset_policy() { latched_ = false; }
 
     // Everything held goes out now, in order. convert = false for a fault (session end, link down, clock violation).
     template <class Pub>
-    Flush flush(bool convert, const char* why, int64_t now, Pub&& publish) {
+    Flush flush(bool convert, const char* why, int64_t now, Pub&& publish, bool latch = false) {
         Flush f;
+        // latch: the clock did not get its fit in time (age / count). No more holding until it is valid, or a new session / clock violation starts the
+        // warm-up again: otherwise every batch would wait kMaxAgeNs and go out unconverted, in a cycle.
+        if (latch) latched_ = true;
         f.convert = convert;
         f.why = why;
         if (q_.empty()) return f;
@@ -90,6 +97,7 @@ class ImuHold {
 
  private:
     std::deque<Held> q_;
+    bool latched_ = false;   // an age / count flush was made: no holding until the clock is valid
 };
 
 }  // namespace podlinkd
