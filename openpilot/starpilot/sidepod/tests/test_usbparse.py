@@ -174,3 +174,41 @@ def test_interface_driver_and_other_hub_lines_are_not_host_lines(line):
 def test_controller_and_root_hub_problems_are_kept(line):
   out = feed(U.PortTracker(), [line])
   assert len(out) == 1 and out[0]["dev"] == "host"
+
+
+def hub_tracker():
+  t = U.PortTracker(resolver=lambda p: False if p == "1-1.3" else None)   # 1-1.3: a sibling (a keyboard), another device
+  feed(t, pod_enum("1-1.2"))                                              # the pod behind hub 1-1
+  return t
+
+
+def test_hub_upstream_of_a_pod_is_kept_and_tagged_without_identity_strings():
+  t = hub_tracker()
+  out = feed(t, ["3,300,70000000,-;usb 1-1: USB disconnect, device number 2", "3,301,70000100,-;hub 1-1:1.0: hub_ext_port_status failed (err = -71)",
+                 "6,302,70000200,-;usb 1-1: Product: Some Hub", "3,303,70000300,-;usb 1-1: over-current change"], start=5000)
+  assert [(r["ev"], r["dev"], r["port"]) for r in out] == [("disconnect", "hub", "1-1"), ("error", "hub", "1-1"), ("overcurrent", "hub", "1-1")]
+
+
+def test_hub_failure_just_after_the_pod_vanished_is_still_kept_and_expires_later():
+  t = hub_tracker()
+  feed(t, ["4,200,50000000,-;usb 1-1.2: USB disconnect, device number 4"], start=3000)       # the pod is gone ...
+  out = feed(t, ["3,201,50000100,-;hub 1-1:1.0: cannot reset hub, err -71"], start=4000)       # ... because its hub failed
+  assert [r["dev"] for r in out] == ["hub"]
+  assert t.feed(kr("3,202,60000000,-;usb 1-1: USB disconnect, device number 2"), U.HUB_KEEP_NS + 10_000, hist=False) == []   # long after: not ours any more
+
+
+def test_unrelated_hub_and_sibling_device_are_dropped():
+  t = hub_tracker()
+  assert feed(t, ["3,400,70000000,-;usb 2-1: USB disconnect, device number 2", "3,401,70000100,-;hub 2-1:1.0: hub_ext_port_status failed (err = -71)",
+                  "3,402,70000200,-;usb 2-1.2: device descriptor read/64, error -71"], start=5000) == []        # a hub that is not on a pod's path
+  assert feed(t, ["6,410,71000000,-;usb 1-1.3: new full-speed USB device number 9 using xhci-hcd", "3,411,71000100,-;usb 1-1.3: USB disconnect, device number 9",
+                  "3,412,71000200,-;usb 1-1.3: SerialNumber: KBD123456789"], start=6000) == []               # the sibling on the pod's hub
+  assert t.flush_due(10 * S) == []
+
+
+def test_port_failure_without_any_device_is_kept_as_unknown_but_other_lines_of_unknown_ports_are_not():
+  t = U.PortTracker()
+  assert feed(t, ["6,500,1,-;usb 5-2: USB disconnect, device number 3"]) == []
+  assert feed(t, ["3,501,2,-;hub 5-0:1.0: unable to enumerate USB device on port 2"], start=10) == []     # held
+  out = t.flush_due(10 * S)
+  assert [(r["ev"], r["dev"]) for r in out] == [("error", "unknown")]

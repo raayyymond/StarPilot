@@ -215,6 +215,7 @@ class UsbEventLog:
           self.tracker.state[name] = "other"
         continue
       seen.add(name)
+      self.tracker.note_pod(name, bt)
       if name not in self.tracker.held:
         self.tracker.state[name] = "pod"
       state = (rd("devnum"), rd("speed"), rd("power/runtime_status"), rd("power/control"), rd("authorized"))

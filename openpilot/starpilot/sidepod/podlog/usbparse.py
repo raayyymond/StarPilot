@@ -16,6 +16,9 @@ import re
 from openpilot.common import pod_isolation
 
 HOLD_NS = 1_000_000_000
+HUB_KEEP_NS = 600_000_000_000     # a hub upstream of a pod stays "ours" this long after the pod was last seen (its failure is what makes the pod vanish)
+PORT_FAIL = re.compile(r"unable to enumerate|connect-debounce failed|[Cc]annot enable|cannot reset|disabled by hub|over-?current", re.I)   # a port that never got as far as a device
+HUBSELF_RE = re.compile(r"hub (\d+-\d+(?:\.\d+)*):\d+\.\d+: (.*)", re.S)
 # host-level lines that name no device: the controllers and the ROOT hub / root-hub ports. Interface drivers (`usbhid 1-1.4:1.0`), other hubs and any
 # line with a device path are another device's and are never kept unless the port is a pod's.
 HOST_RE = re.compile(r"(?:xhci\S*|dwc3\S*|msm-dwc3|ehci\S*|ohci\S*) \S+: |hub \d+-0:\d+\.\d+: |usb usb\d+: ")
@@ -113,12 +116,34 @@ class PortTracker:
     self.resolver = resolver
     self.state = {}          # device path -> "pod" | "other"
     self.held = {}           # device path -> [first_bt, [records]]
+    self.hubs = {}           # device path of a hub upstream of a pod -> bt it was last on a pod's path
     self.known_serials = known_serials
 
   def _pod_string(self, key, val):
     if key in ("Product", "Manufacturer"):
       return pod_isolation.is_pod_usb(0, 0, manufacturer=val if key == "Manufacturer" else "", product=val if key == "Product" else "")
     return val in self.known_serials() and pod_isolation.is_pod_serial(val)
+
+  @staticmethod
+  def ancestors(path):
+    """`1-1.2.3` -> ['1-1.2', '1-1']: the hub devices a pod at that port hangs behind (a pod on a root port has none; the root hub is a host line)."""
+    bus, _, rest = path.partition("-")
+    parts = rest.split(".")
+    return [f"{bus}-{'.'.join(parts[:i])}" for i in range(len(parts) - 1, 0, -1)]
+
+  def note_pod(self, path, bt):
+    """The pod is (or was just) at `path`: its upstream hubs are on a pod's path for HUB_KEEP_NS from now."""
+    for h in self.ancestors(path):
+      self.hubs[h] = bt
+
+  def is_hub(self, path, bt):
+    t = self.hubs.get(path)
+    if t is None:
+      return False
+    if bt - t > HUB_KEEP_NS:
+      del self.hubs[path]
+      return False
+    return True
 
   def _release(self, path, dev):
     h = self.held.pop(path, None)
@@ -133,10 +158,22 @@ class PortTracker:
   def feed(self, kr, bt, hist=False):
     """kr: parse_kmsg dict; bt: CLOCK_BOOTTIME ns at the read. -> list of records to write."""
     path, msg = port_of(kr["text"])
+    hubself = None
+    if path is None:
+      m = HUBSELF_RE.fullmatch(kr["text"])      # a hub's own line (no port named): kept when that hub is upstream of a pod
+      if m and self.is_hub(m.group(1), bt):
+        hubself, msg = m.group(1), m.group(2)
+    elif self.is_hub(path, bt):
+      hubself = path
     ev, sev, extra = classify(msg)
     rec = {"src": "kern", "bt": None if hist else bt, "k": kr["k_us"], "q": kr["seq"], "ev": ev, "sev": sev, "txt": msg[:TEXT_MAX], **extra}
     if hist:
       rec["hist"] = 1
+    if hubself is not None:
+      if ev in ("string", "identity") or (ev == "other" and not HOST_ERR.search(msg)):
+        return []
+      rec.update(dev="hub", port=hubself)
+      return [rec]
     if path is None:
       if hist:
         return []                                      # boot-time probe chatter of the host controller
@@ -162,6 +199,7 @@ class PortTracker:
         self.state[path] = "other"
         return out
       self.state[path] = "pod"
+      self.note_pod(path, bt)
       out += self._release(path, "pod")
       rec["dev"] = "pod"
       out.append(rec)
@@ -169,6 +207,7 @@ class PortTracker:
     if st == "other":
       if ident is True:
         self.state[path] = "pod"
+        self.note_pod(path, bt)
         rec["dev"] = "pod"
         return [rec]
       return out
@@ -177,11 +216,14 @@ class PortTracker:
       self.state[path] = "other"
       self.held.pop(path, None)
       return out
+    if path not in self.held and not PORT_FAIL.search(msg):
+      return out             # no enumeration seen and not a port-level failure: a device we know nothing about is not the pod folder's business
     h = self.held.setdefault(path, [bt, []])
     h[1].append(rec)
     v = self.resolver(path)
     if v is True:
       self.state[path] = "pod"
+      self.note_pod(path, bt)
       return out + self._release(path, "pod")
     if v is False:
       self.state[path] = "other"
@@ -198,5 +240,6 @@ class PortTracker:
         continue
       if v is True:
         self.state[path] = "pod"
+        self.note_pod(path, bt)
       out += self._release(path, "pod" if v else "unknown")
     return out
