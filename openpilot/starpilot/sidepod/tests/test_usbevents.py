@@ -211,3 +211,52 @@ def test_a_failing_log_never_stops_podlogd(env):
   p = PodLog(root, stock, [], lambda: "", usb=Boom())
   p.step()
   p.close()
+
+
+class Raw:
+  """A fake RAW clock: 7 s ahead of the boot clock of Clock()."""
+
+  def __init__(self, clock):
+    self.clock = clock
+
+  def __call__(self):
+    return self.clock.t - 3_000_000_000
+
+
+def test_clk_pairs_clocks_read_at_the_same_instant_not_the_last_kernel_line(env):
+  """Review item 1: the old `clk` carried `k` of the LAST kernel line read, which may be hours old, as if it were the kernel time now."""
+  root, seg, sysroot = env
+  clk = Clock()
+  ring = Ring()
+  u = UE.UsbEventLog(root, sysfs_root=sysroot, kmsg_reader=ring, clock=clk, raw_clock=Raw(clk))
+  # a live kernel line stamped 1 s of kernel time, read when RAW says 6.9998 s: the reader was 0.0003 s late... then a long quiet time
+  u.step(seg)
+  raw_now = clk.t - 3_000_000_000
+  ring.q.append(f"4,5,{(raw_now - 400_000) // 1000},-;usb 1-1.2: USB disconnect, device number 4")
+  mkdev(sysroot, "1-1.2", "2207", "0020", product="pppilot side pod")
+  u.step(seg)
+  for _ in range(3000):
+    clk()                                          # hours pass with no kernel line
+  u.next_clk = 0
+  u.step(seg)
+  u.close()
+  clks = [r for r in lines(seg) if r.get("ev") == "clk"]
+  last = clks[-1]
+  assert "k" not in last and "mono" not in last                      # no stale kernel stamp, no NTP-slewed clock
+  assert abs(last["raw"] - (last["bt"] - 3_000_000_000)) <= 1_000_000          # both clocks were read within one fake tick of each other, now
+  assert 300_000 <= last["koff"] <= 8_000_000                       # the reader's lag, measured from the live line
+  assert clks[0]["koff"] is None                                     # before any live line there is none
+
+
+def test_clk_koff_is_the_smallest_lag(env):
+  root, seg, sysroot = env
+  clk = Clock()
+  ring = Ring()
+  u = UE.UsbEventLog(root, sysfs_root=sysroot, kmsg_reader=ring, clock=clk, raw_clock=Raw(clk))
+  u.step(seg)
+  for lag_us in (5000, 900, 3000):
+    raw_now = clk.t - 3_000_000_000
+    ring.q.append(f"4,5,{raw_now // 1000 - lag_us},-;hub 1-0:1.0: unable to enumerate USB device on port 1")
+    u.step(seg)
+  assert 900_000 <= u.koff < 3_000_000       # the smallest of the three lags (each also holds the fake clock's 1 ms ticks)
+  u.close()

@@ -16,7 +16,9 @@ import re
 from openpilot.common import pod_isolation
 
 HOLD_NS = 1_000_000_000
-HOST_PREFIX = ("usb", "hub", "xhci", "dwc3", "msm-dwc3", "ehci", "ohci")
+# host-level lines that name no device: the controllers and the ROOT hub / root-hub ports. Interface drivers (`usbhid 1-1.4:1.0`), other hubs and any
+# line with a device path are another device's and are never kept unless the port is a pod's.
+HOST_RE = re.compile(r"(?:xhci\S*|dwc3\S*|msm-dwc3|ehci\S*|ohci\S*) \S+: |hub \d+-0:\d+\.\d+: |usb usb\d+: ")
 TEXT_MAX = 160
 HOST_ERR = re.compile(r"error|fail|timeout|timed out|died|warn|over-?current|reset|disabled|babble|cannot|unable|TRB|halt|dead|unresponsive|stall|resume|suspend", re.I)
 
@@ -122,6 +124,8 @@ class PortTracker:
     h = self.held.pop(path, None)
     out = []
     for r in (h[1] if h else []):
+      if dev != "pod" and (r.get("hist") or r["ev"] in ("string", "identity")):
+        continue                       # another device's identity and anything from the history of an unresolved port is not the pod folder's business
       r["dev"] = dev
       out.append(r)
     return out
@@ -136,7 +140,7 @@ class PortTracker:
     if path is None:
       if hist:
         return []                                      # boot-time probe chatter of the host controller
-      if kr["text"].startswith(HOST_PREFIX) and HOST_ERR.search(msg):
+      if HOST_RE.match(kr["text"]) and HOST_ERR.search(msg):
         rec["dev"] = "host"
         return [rec]
       return []

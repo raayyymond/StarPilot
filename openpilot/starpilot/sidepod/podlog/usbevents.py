@@ -12,8 +12,8 @@ log tree, the stock uploader never looks into the pod tree (podlog/UPLOADS.md).
                were already there when podlogd started: `hist`).
   src "sysfs"  the pod device's sysfs state (speed, runtime power state, devnum), one line when it CHANGES, one `dev` heartbeat every 30 s with
                the kernel's URB counter; `dev_gone` when it disappears. A fallback that also works where the kernel log shows nothing.
-  src "usbev"  this recorder's own bookkeeping: `start`, `clk` (a pair of kernel time and boottime every 60 s and at each new file, to align `k` with
-               `bt`), and `suppressed` / `lost` when something was left out.
+  src "usbev"  this recorder's own bookkeeping: `start`, `clk` (CLOCK_MONOTONIC_RAW and CLOCK_BOOTTIME read back to back, with the bracket `w`,
+               plus `koff`, the reader's smallest lag behind the kernel clock: it maps `k` to `bt`, see UsbEventLog._clk; every 60 s and at each new file), and `suppressed` / `lost` when something was left out.
 
 Every line has `bt` (CLOCK_BOOTTIME ns, the clock of the Pod* messages' rxNs). Budget: at most MAX_FILE_BYTES per file (a `trunc` line ends a full file),
 kernel lines pass a token bucket (5 per second, burst 20) with one `suppressed` line per burst, link error events are rate-limited the same way on the
@@ -61,10 +61,15 @@ def boottime_ns():
   return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
 
 
+def raw_ns():
+  return time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+
+
 class UsbEventLog:
   def __init__(self, pod_root, known_serials=lambda: (), kmsg_path=KMSG_PATH, sysfs_root=SYSFS_ROOT, clock=boottime_ns, max_file_bytes=MAX_FILE_BYTES,
-               enable_socket=True, kmsg_reader=None):
+               enable_socket=True, kmsg_reader=None, raw_clock=raw_ns):
     self.root, self.clock, self.max_file = pod_root, clock, max_file_bytes
+    self.raw_clock = raw_clock
     self.sysfs_root = sysfs_root
     self.tracker = PortTracker(known_serials, self._ident)
     self.held = []                       # lines waiting for a segment directory
@@ -75,7 +80,7 @@ class UsbEventLog:
     self.kmsg_err = 0
     self.kmsg_lost = self.kmsg_lines = self.kmsg_kept = self.kmsg_suppressed = self.sock_bad = 0
     self.tokens, self.tok_t, self.sup_pending = KMSG_BURST, clock(), 0
-    self.last_k_us = 0
+    self.koff = None                     # min over live kernel lines of (RAW at read - kernel time): the lag of the reader, <= a few ms
     self.next_sysfs = self.next_clk = 0.0
     self.sys_state = {}                  # device path -> (state tuple, last heartbeat monotonic s)
     self.written = self.dropped_full = 0
@@ -152,8 +157,10 @@ class UsbEventLog:
       if kr is None:
         continue
       self.kmsg_lines += 1
-      self.last_k_us = max(self.last_k_us, kr["k_us"])
       bt = self.clock()
+      if not hist:
+        lag = self.raw_clock() - kr["k_us"] * 1000
+        self.koff = lag if self.koff is None else min(self.koff, lag)
       for rec in self.tracker.feed(kr, bt, hist=hist):
         if not self._take(bt):
           self.kmsg_suppressed += 1
@@ -223,6 +230,16 @@ class UsbEventLog:
       self._put({"src": "sysfs", "ev": "dev_gone", "port": name}, bt)
       del self.sys_state[name]
 
+  def _clk(self):
+    """CLOCK_MONOTONIC_RAW and CLOCK_BOOTTIME read back to back (RAW, BOOTTIME, RAW): `raw` is the midpoint, `w` the bracket (ns) = the error of the pair.
+    The kernel's printk time is the same free-running counter as RAW (not NTP-slewed): kernel time k (us) of a line is on the boot clock at
+    `bt = k * 1000 + koff + (bt - raw)` where `koff` (= min over live lines of RAW at read - k * 1000, null before the first live line) is the reader's
+    smallest lag, so the error is that lag (a few ms) plus a few ppm of the time since this pair."""
+    r0 = self.raw_clock()
+    bt = self.clock()
+    r1 = self.raw_clock()
+    return {"src": "usbev", "ev": "clk", "bt": bt, "raw": (r0 + r1) // 2, "w": r1 - r0, "koff": self.koff}
+
   # ---- output ----
   def _emit_raw(self, line):
     if self.file is None:
@@ -271,7 +288,7 @@ class UsbEventLog:
       self._write(json.dumps({"src": "usbev", "ev": "lost", "what": "held before a segment was open", "n": self.lost_held, "bt": self.clock()}, separators=(",", ":")))
       self.lost_held = 0
     held, self.held = self.held, []
-    self._write(json.dumps({"src": "usbev", "ev": "clk", "bt": self.clock(), "mono": time.monotonic_ns(), "k": self.last_k_us}, separators=(",", ":")))
+    self._write(json.dumps(self._clk(), separators=(",", ":")))
     for line in held:
       self._write(line)
 
@@ -300,7 +317,7 @@ class UsbEventLog:
       self._sysfs(bt, mono)
     if mono >= self.next_clk:
       self.next_clk = mono + CLK_PERIOD_S
-      self._put({"src": "usbev", "ev": "clk", "mono": time.monotonic_ns(), "k": self.last_k_us}, bt)
+      self._put(self._clk(), bt)
     self._open_for(seg_dir)             # lines produced above that arrived with the directory already known are written now
     if self.file is not None:
       self.file.flush()

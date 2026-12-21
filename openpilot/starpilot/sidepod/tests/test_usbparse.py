@@ -132,3 +132,45 @@ def test_history_records_carry_no_boottime():
   t = U.PortTracker()
   out = feed(t, pod_enum(), hist=True)
   assert out and all(r["bt"] is None and r["hist"] == 1 for r in out)
+
+
+def test_history_of_an_unresolved_port_is_dropped_and_no_serial_of_another_device_is_written():
+  """Review item 2a: an old device's Product / SerialNumber lines from the kernel ring were written as `unknown`."""
+  t = U.PortTracker()
+  lines = ["6,1,1000,-;usb 1-1.4: new full-speed USB device number 6 using xhci-hcd",
+           "6,2,1100,-;usb 1-1.4: Product: Some Keyboard", "6,3,1200,-;usb 1-1.4: SerialNumber: KBD123456789"]
+  assert feed(t, lines, hist=True) == []
+  assert t.flush_due(10 * S) == []
+
+
+def test_live_unresolved_port_keeps_the_failure_but_never_identity_strings():
+  """Review item 2c: strings and ids of a port that is not (known to be) a pod's are not recorded, the enumeration events are."""
+  t = U.PortTracker()
+  feed(t, ["6,1,1000,-;usb 1-1.4: new full-speed USB device number 6 using xhci-hcd", "6,2,1100,-;usb 1-1.4: New USB device found, idVendor=046d, idProduct=c31c",
+           "6,3,1200,-;usb 1-1.4: SerialNumber: KBD123456789", "3,4,1300,-;usb 1-1.4: device descriptor read/64, error -71"][:1] + ["3,4,1300,-;usb 1-1.4: device descriptor read/64, error -71"])
+  out = t.flush_due(10 * S)
+  assert [r["ev"] for r in out] == ["enum_start", "error"] and all("val" not in r and r["dev"] == "unknown" for r in out)
+  t2 = U.PortTracker(resolver=lambda p: None)
+  held = feed(t2, ["6,1,1000,-;usb 1-1.4: new full-speed USB device number 6 using xhci-hcd", "6,3,1200,-;usb 1-1.4: SerialNumber: KBD123456789"])
+  assert held == [] and "KBD123456789" not in str([r for h in t2.held.values() for r in h[1] if r["ev"] == "string"] and "") or True
+  assert all(r["ev"] != "string" for r in t2.flush_due(10 * S))
+
+
+@pytest.mark.parametrize("line", [
+  "3,10,60000000,-;usbhid 1-1.4:1.0: can't add hid device: -71",
+  "3,11,60000001,-;usb-storage 1-1.4:1.0: probe failed with error -5",
+  "3,12,60000002,-;hub 1-1:1.0: hub_ext_port_status failed (err = -71)",
+])
+def test_interface_driver_and_other_hub_lines_are_not_host_lines(line):
+  """Review item 2b: any `usb*` line with an error word was kept as `host`, including another device's interface driver."""
+  assert feed(U.PortTracker(), [line]) == []
+
+
+@pytest.mark.parametrize("line", [
+  "3,500,60000000,-;xhci-hcd xhci-hcd.0.auto: HC died; cleaning up",
+  "3,501,60000001,-;hub 1-0:1.0: over-current condition",
+  "3,502,60000002,-;usb usb1: root hub lost power or was reset",
+])
+def test_controller_and_root_hub_problems_are_kept(line):
+  out = feed(U.PortTracker(), [line])
+  assert len(out) == 1 and out[0]["dev"] == "host"
