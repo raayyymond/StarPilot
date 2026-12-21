@@ -51,8 +51,28 @@ def analyze(recs, limit=1000, damaged=0, files=0):
   live = [r["bt"] for r in recs if isinstance(r.get("bt"), int) and not r.get("hist")]
   t0 = min(live) if live else 0
 
+  # Kernel lines that were already in the ring when the recorder started (`hist`) carry no read time (`bt` null): their time is the kernel clock `k`
+  # mapped to the boot clock the way usbevents._clk documents (bt = k * 1000 + koff + (bt_pair - raw_pair)), from the clock pair nearest in time,
+  # never later than the recorder's own start. It is an estimate (`t_est`): its error is the reader's lag when `koff` is unknown, but it puts the line
+  # BEFORE the run, which is all the rows need.
+  clks = sorted((r for r in recs if r.get("src") == "usbev" and r.get("ev") == "clk" and isinstance(r.get("bt"), int) and isinstance(r.get("raw"), int)), key=lambda r: r["bt"])
+  starts = [r["bt"] for r in recs if r.get("src") == "usbev" and r.get("ev") == "start" and isinstance(r.get("bt"), int)]
+  koff = next((c["koff"] for c in clks if isinstance(c.get("koff"), int)), 0)
+
+  def hist_bt(r):
+    if not (r.get("hist") and isinstance(r.get("k"), int) and clks):
+      return None
+    c = clks[0]
+    bt = r["k"] * 1000 + koff + (c["bt"] - c["raw"])
+    first_live = min(live) if live else None
+    cap = min(starts) if starts else first_live
+    return min(bt, cap) if cap is not None else bt
+
   def rel(r):
-    return round((r["bt"] - t0) / 1e9, 3) if isinstance(r.get("bt"), int) else None
+    if isinstance(r.get("bt"), int):
+      return round((r["bt"] - t0) / 1e9, 3)
+    est = hist_bt(r)
+    return None if est is None else round((est - t0) / 1e9, 3)
   recs = sorted(recs, key=lambda r: (r["bt"] if isinstance(r.get("bt"), int) else -1, r["seg"]))
   timeline, finds, per_pod = [], {}, defaultdict(lambda: {"ctr": [], "link_ups": 0, "closes": 0})
   err_times = defaultdict(list)
@@ -65,7 +85,7 @@ def analyze(recs, limit=1000, damaged=0, files=0):
     if ev == "clk":
       continue
     row = {k: v for k, v in r.items() if k not in ("seg", "bt", "src", "ev")}
-    timeline.append({"t": t, "src": src, "ev": ev, "pod": pod, "seg": r["seg"], **row})
+    timeline.append({"t": t, "src": src, "ev": ev, "pod": pod, "seg": r["seg"], **row, **({"t_est": True} if t is not None and not isinstance(r.get("bt"), int) else {})})
     if src == "link":
       if ev == "open":
         per_pod[pod]["link_ups"] += 1
@@ -111,13 +131,17 @@ def analyze(recs, limit=1000, damaged=0, files=0):
         _finding(finds, "usb_error_burst", "error", pod, ts[i], n=1)
         break
   # re-enumeration: more enumerations on one port than the first
-  enums = defaultdict(int)
+  # Every enumeration after the first on a port is a re-enumeration, with ITS time (a pre-run one has a negative time: t is seconds after the first
+  # live record) and `before_run` = how many of them were already in the kernel ring when the recorder started (history: they happened before the run).
+  enums = defaultdict(list)
   for r in timeline:
     if r["src"] == "kern" and r["ev"] == "enum_start" and r.get("port"):
-      enums[r["port"]] += 1
-  for port, n in enums.items():
-    if n > 1:
-      _finding(finds, "usb_reenumeration", "warn", None, 0.0, n=n - 1, port=port)
+      enums[r["port"]].append(r)
+  for port, rs in enums.items():
+    for r in rs[1:]:
+      _finding(finds, "usb_reenumeration", "warn", None, r["t"] if r["t"] is not None else 0.0, n=1, port=port)
+      f = finds[("usb_reenumeration", None)]
+      f["before_run"] = f.get("before_run", 0) + (1 if r.get("hist") else 0)
   # counters per pod: totals, rates, queue and drops, stalled endpoints
   pods = []
   for pod, d in sorted(per_pod.items(), key=lambda kv: (kv[0] is None, kv[0] or 0)):

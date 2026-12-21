@@ -111,3 +111,20 @@ def test_route_without_usb_records_says_so(tmp_path_factory, pod_root_env):
     rc = cli.main(["usb", r.route, "--root", r.root, "--pod-root", r.pod_root, "--json"])
   doc = json.loads(out.getvalue())
   assert rc == 0 and doc["files"] == 0 and doc["notes"] and doc["findings"] == []
+
+
+def test_pre_run_reenumerations_get_times_before_the_run():
+    # 4 enumerations of one port were already in the kernel ring when the recorder started (hist, no read time); the recorder's clock pair maps their
+    # kernel time to the boot clock: they come out BEFORE the first live record, flagged as history, and the live one stays a re-enumeration of the run
+    raw0, bt0 = 900 * S, T0 - 40 * S                     # the clock pair of the recorder's start: boot clock = raw + 4100 s
+    hist = [{"src": "kern", "bt": None, "hist": 1, "k": int((raw0 - (30 - 5 * i) * S) // 1000), "q": i, "ev": "enum_start", "sev": "info", "port": "1-1.2", "dev": "pod", "txt": "x"} for i in range(4)]
+    recs = hist + [{"src": "usbev", "bt": bt0, "ev": "start"}, {"src": "usbev", "bt": bt0, "raw": raw0, "w": 1000, "ev": "clk", "koff": 0},
+                   link(0, "open", serial="S", transport="usb", linkUps=1, speed=3), ctr(2, 10), kern(5, "enum_start", port="1-1.2")]
+    doc = usbview.analyze(recs)
+    f = {x["code"]: x for x in doc["findings"]}["usb_reenumeration"]
+    assert f["count"] == 4 and f["before_run"] == 3          # the first of the four history lines is "the first enumeration"; the next three and the live one are re-enumerations
+    pre = [e for e in doc["timeline"] if e.get("hist")]
+    assert len(pre) == 4 and all(e["t"] is not None and e["t"] < 0 and e.get("t_est") for e in pre), pre
+    assert [e["t"] for e in pre] == sorted(e["t"] for e in pre)
+    assert [round(e["t"]) for e in pre] == [-30, -25, -20, -15]       # 30 .. 15 s before the recorder's start (t = 0 is its first live record, the start line)
+    assert f["times"][-1] == pytest.approx(40.0 + 5.0, abs=0.01) and f["times"][0] < 0
