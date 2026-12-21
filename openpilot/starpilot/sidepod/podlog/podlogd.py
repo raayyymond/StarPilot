@@ -40,6 +40,7 @@ MIN_FREE_BYTES = 2**30             # no write is granted below this
 FLUSH_S = 1.0                      # a zstd frame is cut at least this often, so a crash loses at most this much
 RETENTION_S = 2.0
 ROUTE_POLL_S = 0.2
+DRIVE_END_GRACE_S = 1.5            # > podlinkd's 0.5 s route poll + its writer pass: the last video records of a drive land in its last segment
 OFFROAD_SERVICES = ("podLinkState", "podCalibration")
 OFFROAD_ROTATE_S = 600.0
 LEVELS = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40}
@@ -145,6 +146,7 @@ class PodLog:
     self.dropped = self.written = 0
     self.granted = True
     self.offroad = False
+    self.drive_end_at = None                      # clock() when the route went away; the segment closes DRIVE_END_GRACE_S later
     self.offroad_label = time.strftime("%Y%m%d-%H%M%S", time.gmtime(self.wall()))   # the UTC time of this start
     self.offroad_n, self.offroad_since = -1, -1e9
     os.makedirs(self.root, exist_ok=True)
@@ -203,6 +205,17 @@ class PodLog:
 
   def follow(self):
     route = self.route_fn() or ""
+    if not route and self.route:
+      # A drive just ended. podlinkd follows the route at 2 Hz and keeps writing video into this segment until it sees the end; the index and
+      # metadata records of those last units belong in this segment's log, not in the offroad one (which keeps only the low-rate services).
+      # So the segment stays open, with every service, for DRIVE_END_GRACE_S before it closes.
+      now = self.clock()
+      if self.drive_end_at is None:
+        self.drive_end_at = now
+      if now - self.drive_end_at < DRIVE_END_GRACE_S:
+        self.offroad = False
+        return
+    self.drive_end_at = None
     self.offroad = not route
     if self.offroad:
       if self.route:                               # a drive just ended: close its segment; an offroad directory opens with the next message

@@ -873,9 +873,7 @@ void PodLink::process_video(const pl::RxMsg& m) {
     if (!s.skip_to_key[cam]) {
         const Recorder::Submit r = rec_.submit(slot_, a, v.data, v.len);
         queued = r == Recorder::Submit::Queued;
-        if (r == Recorder::Submit::NoGrant) {
-            dropped = true;     // counted in the recording's dropped; nothing is open, so the writer itself waits for a keyframe when the grant returns
-        } else if (r == Recorder::Submit::Full) {
+        if (r == Recorder::Submit::Full) {     // (no grant yet / no target: queued all the same; the writer holds the units from the last keyframe)
             dropped = true;
             s.skip_to_key[cam] = true;
             rec_.request_key(slot_, static_cast<int>(cam), true);

@@ -142,6 +142,8 @@ def _stream_doc(a, s, limit, full=False):
        "cam_index": s.cam, "count": s.count, "rate_hz": round((s.count - len(s.presence)) / dur, 3) if dur else None,
        "lost": dict(s.lost), "unconverted": s.unconverted,
        "unconverted_before_first_lock": s.unconverted_prelock}   # information: no clock model yet, expected
+  if s.kind == "video":           # not written before the camera's recording started (preStart): reported, not a loss
+    d["before_start"] = s.before_start
   if s.kind in ("det", "lane"):   # outputs the pod dropped by design (a newer frame replaced the waiting input); `lost.missing` is what that does not explain
     seen = s.count + s.missing_raw
     d["replaced_by_design"] = {"count": s.replaced, "share": round(s.replaced / seen, 5) if seen else 0.0, "counter": s.counter}

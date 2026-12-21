@@ -54,7 +54,8 @@ class Publisher {
                   int64_t mid_pod, bool mid_valid);
     int64_t imu(Scratch&, int slot, uint8_t side, const pl::ImuView&, uint32_t seq, uint64_t tx_pod, int64_t rx, const Times&,
                 const int64_t* sample_pod_ns /* n entries, or nullptr when the tick clock is not valid yet */);
-    int64_t encode_idx(Scratch&, const AuInfo&, bool written, int32_t segment, uint64_t offset, int64_t written_ns);
+    // pre_start (written == false only): the camera had not started recording in this route yet; not a loss
+    int64_t encode_idx(Scratch&, const AuInfo&, bool written, int32_t segment, uint64_t offset, int64_t written_ns, bool pre_start = false);
     int64_t link_state(Scratch&, const PodSnapshot* snaps, int n, int64_t adjtimex_freq);
 
  private:

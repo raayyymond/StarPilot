@@ -1,9 +1,10 @@
 """podlinkd recorder start/stop race (M1): a recording loses no video unit at its start or end when the pod is already streaming.
 
-Rule under test (recorder.cc, "pre-roll"): a camera without a file (no segment directory yet, route not known yet, directory locked) holds its
-units from the last keyframe with parameter sets (at most 2 MiB per camera); the file opens at that keyframe and the held units are written first.
-A unit is reported `written = false` only when it is really lost: before any keyframe, replaced by a newer keyframe while nothing could take it,
-over the bound, queue full / no grant, or the file can not be opened."""
+Rule under test (recorder.cc, "pre-roll"): a camera without a file (no segment directory yet, route not known yet, directory locked, no space
+grant yet) holds its units from the last keyframe with parameter sets (bounded); the file opens at that keyframe and the held units are written
+first. A unit is reported `written = false` when it is not in a file: before any keyframe, replaced by a newer keyframe while nothing could take
+it, over the bound, queue full, or the file can not be opened. Before the camera's first file of the route such a unit is pre-start
+(`preStart = true`, counted in recording.notStarted, not a loss); after it, a loss (counted in recording.dropped / before-keyframe)."""
 import fcntl
 import os
 import time
@@ -231,5 +232,44 @@ def test_real_losses_are_still_reported_unwritten(make_bench):
     for key, units in per.items():
       assert not any(u.written for u in units), key
       assert sum(1 for u in units if not u.written) > 20, key   # keyframes replaced the held group of pictures: reported, not silent
+      assert all(u.preStart for u in units if not u.written), key   # nothing was ever written: outside the recording, flagged as such
+    assert b.pod_state("PA").recording.dropped == 0 and b.pod_state("PA").recording.notStarted > 40
   finally:
     os.close(fd)
+
+
+@pytest.mark.parametrize("grant_after_s", [0.4, 1.7])
+def test_device_start_order_grant_after_the_pod_streams(make_bench, grant_after_s):
+  """The start order of dr1-smoke on the comma (2026-12-21): the route and its first segment directory exist, podlinkd starts BEFORE podlogd
+  has touched the grant file (the file left by the last session is stale), the pod connects and streams at once, and the grant appears a
+  moment later (podlogd's first pass). podlinkd used to refuse every unit while the grant was missing (Submit::NoGrant): the first 4 / 3
+  units of the two cameras were lost and counted as writer drops. Now they are held from the last keyframe and written when the grant
+  appears; a group of pictures replaced before that is pre-start (flagged preStart, counted in notStarted), never a loss."""
+  b = make_bench()
+  b.add_pod("PA")
+  b.set_prefs(prefs_doc({"PA": "left"}, video="record"))
+  d0 = seg_dir(b.logroot, ROUTE, 0)
+  b.set_onroad(True, ROUTE)
+  b.grant.pause(age_s=60)                                       # the previous session's grant file: too old
+  b.start()
+  b.wait_active("PA")
+  time.sleep(grant_after_s)
+  t_grant = _boot_ns()
+  b.grant.resume()
+  time.sleep(3.0)
+  b.daemon.stop()
+  time.sleep(0.3)
+  _assert_no_loss(b, 2)
+  per = _streams(b)
+  for key, units in per.items():
+    written = [u for u in units if u.written]
+    lost = [u.auSeq for u in units if not u.written and not u.preStart]
+    assert not lost, (key, "not written and not pre-start", lost)
+    # every unit received after the grant appeared is in the file, and so is the group of pictures in progress at that moment
+    late = [u.auSeq for u in units if u.rxNs != RX_INVALID and u.rxNs >= t_grant + 300_000_000 and not u.written]
+    assert not late, (key, late)
+    assert written[0].rxNs < t_grant + 300_000_000, key        # the file started from the held keyframe, at most one grant poll (200 ms) late
+  p = b.pod_state("PA")
+  assert p.recording.dropped == 0 and p.loss.writerDropped == 0, (p.recording.dropped, p.loss.writerDropped)
+  assert p.recording.granted
+  check_files_decodable(b, lambda x: d0 / f"pod_l{'f' if x.cam == 0 else 'r'}.hevc")

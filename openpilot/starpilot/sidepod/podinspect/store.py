@@ -250,7 +250,7 @@ def _imu(f, t):
 
 def _video(f, t):
   return {"k": "video", "t": t, "pod": f.pod, "side": str(f.side), "cam": f.cam, "fid": f.frameId, "au": f.auSeq,
-          "seq": f.seq, "codec": str(f.codec), "flags": f.flags, "written": f.written, "segnum": f.segmentNum,
+          "seq": f.seq, "codec": str(f.codec), "flags": f.flags, "written": f.written, "pre": f.preStart, "segnum": f.segmentNum,
           "offset": f.fileOffset, "length": f.length, "w": f.width, "h": f.height, "sof_p": f.sofPodNs,
           "enc_p": f.encPodNs, "tx_p": f.txPodNs, "conv": f.timesConverted, "mid_ok": f.midExposureValid, "sof": f.sofNs,
           "mid": f.midExposureNs, "enc": f.encNs, "tx": f.txNs, "rx": f.rxNs, "written_ns": f.writtenNs,

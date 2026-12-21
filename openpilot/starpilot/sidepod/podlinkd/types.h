@@ -110,11 +110,13 @@ struct RecStatus {
     char files[2][32] = {};            // file open for each camera of this pod ("" = none), e.g. "pod_lf.hevc"
     uint32_t queue_depth = 0;          // access units waiting for the writer now
     uint32_t queue_peak = 0;           // most ever waiting
-    uint64_t dropped = 0;              // units refused because the queue was full
+    uint64_t dropped = 0;              // units lost after their camera started recording (queue full, overflow, replaced, grant lapse)
     uint64_t disk_errors = 0;          // failed opens and writes
     uint64_t partial_writes = 0;       // writes cut short: the file was truncated back to the last good unit
     uint64_t backoff_skipped = 0;      // keyframes on which no open was tried because of the back-off
     bool backing_off = false;          // a camera of this pod is waiting out a disk error
+    uint64_t not_started = 0;          // units not written before their camera started recording in this route (not a loss)
+    bool granted = false;              // the space grant is fresh now
 };
 
 struct PodSnapshot {

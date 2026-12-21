@@ -20,7 +20,8 @@ namespace podlinkd {
 
 class Recorder {
  public:
-    enum class Submit { Queued, NoTarget, Full, NoGrant };   // NoGrant: video is not allowed now (see check_grant); counted in dropped
+    // Full: the ring is full (counted in dropped). Without a grant or a target a unit is queued all the same: the writer holds it (pre-roll).
+    enum class Submit { Queued, Full };
 
     Recorder(const Options& opt, Publisher& pub);
     ~Recorder();
@@ -65,7 +66,10 @@ class Recorder {
     // Pre-roll (writer thread): while a camera has no file (no segment yet, route not known yet, directory locked, disk back-off) its units
     // are held from the last keyframe with parameter sets, at most kPendBytes; the file opens at that keyframe and the held units are written
     // first, so a recording starts on a decodable keyframe and loses no unit that arrived once the target existed.
-    void publish_idx(const AuInfo& info, bool written, int seg, uint64_t offset);
+    void publish_idx(const AuInfo& info, bool written, int seg, uint64_t offset, bool pre_start = false);
+    // A unit that is not written: before its camera started recording in this route it is pre-start (counted in not_started_, index
+    // entry preStart = true; not a loss); after the start it is a loss (counted in dropped_ unless `count` is false).
+    void not_written(int slot, int ci, const AuInfo& info, bool count = true);
     bool write_one(int slot, int ci, CamFile& c, const AuInfo& info, const uint8_t* data, size_t len);
     void hold(int slot, int ci, const AuInfo& info, const uint8_t* data, size_t len, bool key);
     void try_open_pending(int slot, int ci, bool count_skip);
@@ -111,6 +115,10 @@ class Recorder {
     std::string st_file_[kMaxPods * 2];
     void disk_failed(int slot, int cam, const char* what, int err, int64_t t);
     std::atomic<int64_t> last_kf_req_[kMaxPods * 2];
+    // Per camera: a file has been opened in the current route (the camera's recording has started). Writer thread writes; reset at a
+    // route change. A unit not written before this is pre-start, after it a loss.
+    std::atomic<bool> started_[kMaxPods * 2];
+    std::atomic<uint64_t> not_started_[kMaxPods];
     FILE* index_ = nullptr;
 };
 

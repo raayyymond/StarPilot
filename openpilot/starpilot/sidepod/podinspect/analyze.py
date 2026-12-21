@@ -73,6 +73,7 @@ class Stream:
     self.count = self.unconverted = self.bytes = self.keyframes = self.flagged = 0
     self.t_first = self.t_last = None
     self.lost = defaultdict(int)
+    self.before_start = 0           # video: units not written because the camera had not started recording yet (preStart); not a loss
     self.lat = defaultdict(lambda: array("d"))
     self.sof_d, self.rx_d = array("d"), array("d")
     self.tot_t, self.jit_t = array("d"), array("d")   # times of the total-latency samples / of the arrival differences
@@ -308,6 +309,8 @@ class Analysis:
     self._epoch_check(s, r["au"], seg, r["t"], "au_seq_gap")
     if r["written"]:
       s.bytes += r["length"]
+    elif r.get("pre"):
+      s.before_start += 1          # the camera's recording had not started (no segment, no grant yet, before its first keyframe): no finding
     else:
       s.lost["not_written"] += 1
       self.event("video_not_written", r["pod"], r["cam"], seg, r["t"], 1, frame_id=r["fid"])

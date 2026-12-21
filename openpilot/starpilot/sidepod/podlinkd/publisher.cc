@@ -258,7 +258,7 @@ int64_t Publisher::imu(Scratch& s, int slot, uint8_t side, const pl::ImuView& v,
         [&](cereal::Event::Builder& e, uint64_t t) { e.getPodImu().setPubNs(t); });
 }
 
-int64_t Publisher::encode_idx(Scratch& s, const AuInfo& a, bool written, int32_t segment, uint64_t offset, int64_t written_ns) {
+int64_t Publisher::encode_idx(Scratch& s, const AuInfo& a, bool written, int32_t segment, uint64_t offset, int64_t written_ns, bool pre_start) {
     return emit(s, "podEncodeIdx", a.converted,
         [&](cereal::Event::Builder& e) {
             auto m = e.initPodEncodeIdx();
@@ -292,6 +292,7 @@ int64_t Publisher::encode_idx(Scratch& s, const AuInfo& a, bool written, int32_t
             m.setSyncBoundNs(a.converted ? a.bound : UINT64_MAX);
             m.setStampBoundNs(a.stamp_bound);
             m.setTimeFlags(a.time_flags);
+            m.setPreStart(!written && pre_start);
         },
         [&](cereal::Event::Builder& e, uint64_t t) { e.getPodEncodeIdx().setPubNs(t); });
 }
@@ -368,6 +369,7 @@ int64_t Publisher::link_state(Scratch& s, const PodSnapshot* snaps, int n, int64
                     rc.setQueueDepth(p.rec.queue_depth); rc.setQueuePeak(p.rec.queue_peak); rc.setDropped(p.rec.dropped);
                     rc.setDiskErrors(p.rec.disk_errors); rc.setPartialWrites(p.rec.partial_writes);
                     rc.setBackoffSkipped(p.rec.backoff_skipped); rc.setBackingOff(p.rec.backing_off);
+                    rc.setNotStarted(p.rec.not_started); rc.setGranted(p.rec.granted);
                 }
                 o.setRecoveryStep(static_cast<cereal::PodLinkState::Pod::RecoveryStep>(p.recovery));
                 o.setLinkUpCount(p.link_up_count);

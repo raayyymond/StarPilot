@@ -1744,6 +1744,11 @@ struct PodLinkState @0x84af66a5a77e60f1 {
       partialWrites @8 :UInt64;          # writes cut short: file truncated back to the last good unit, unit marked not written
       backoffSkipped @9 :UInt64;         # keyframes on which no open was tried because of the disk-error back-off
       backingOff @10 :Bool;              # waiting out a disk error now
+      # Units not written because a camera had not started recording yet in the current route (no segment directory, no space
+      # grant yet, or before its first keyframe with parameter sets). Not a loss: a recording starts at the first keyframe it can
+      # take. `dropped` counts only units lost after the camera started.
+      notStarted @11 :UInt64;
+      granted @12 :Bool;                 # podlogd's space grant is fresh now (video may be written)
     }
 
     enum State {
@@ -2132,6 +2137,9 @@ struct PodEncodeIdx @0xbf18a11f4f96b5d5 {
   # 3 exposureUncertain, 4 videoFrameIdUnverified, 5 imuInt1Uncalibrated, 6 imuGroupDelayFromDatasheet,
   # 7 clockModelUnverified, 8 clockModelViolated.
   timeFlags @30 :UInt16;
+  # written == false only: the camera had not started recording yet in this route (no segment directory, no space grant yet,
+  # before its first keyframe). Such a unit is legitimately outside the recording, not a loss. False for a unit lost after the start.
+  preStart @31 :Bool;
 
   enum Codec {
     h264 @0;

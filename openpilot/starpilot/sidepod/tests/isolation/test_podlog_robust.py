@@ -213,6 +213,47 @@ def test_off_going_onroad_switches_to_the_stock_route_segment(tmp_path):
   assert [e.which() for e in read_podlog_dir(str(tmp_path / "pod" / "r--0"))[0]] == ["podFrame"]
 
 
+def test_off_drive_end_keeps_the_segment_open_for_the_last_video_records(tmp_path):
+  """dr1-smoke on the comma: at the drive's end podlogd went offroad at once (podFrame not recorded) while podlinkd, which follows the route at
+  2 Hz, still wrote 5-6 units per camera into the segment's video file: their records were lost. The segment now stays open with every service
+  for DRIVE_END_GRACE_S, then the offroad rules apply."""
+  now = [0.0]
+  state = {"route": "r"}
+  pl = make_podlog(tmp_path, route=lambda: state["route"], clock=lambda: now[0], wall=lambda: 1_800_000_000.0)
+  pl.follow()
+  pl.add(event("podFrame", 1))
+  state["route"] = ""                                              # the drive ends
+  now[0] += 0.2
+  pl.follow()
+  pl.add(event("podFrame", 2))                                     # podlinkd has not seen the end yet: still recorded in r--0
+  now[0] += podlogd.DRIVE_END_GRACE_S - 0.3
+  pl.follow()
+  pl.add(event("podFrame", 3))
+  now[0] += 0.4
+  pl.follow()                                                      # grace over: offroad
+  assert pl.offroad
+  pl.add(event("podLinkState"))
+  pl.close()
+  assert [e.podFrame.frameId for e in read_podlog_dir(str(tmp_path / "pod" / "r--0"))[0]] == [1, 2, 3]
+  assert any(p.name.startswith("offroad_") for p in (tmp_path / "pod").iterdir())
+
+
+def test_off_a_new_route_during_the_drive_end_grace_opens_it_at_once(tmp_path):
+  now = [0.0]
+  state = {"route": "r"}
+  pl = make_podlog(tmp_path, route=lambda: state["route"], segments=("r--0", "s--0"), clock=lambda: now[0])
+  pl.follow()
+  state["route"] = ""
+  now[0] += 0.2
+  pl.follow()
+  state["route"] = "s"
+  now[0] += 0.2
+  pl.follow()
+  pl.add(event("podFrame", 7))
+  pl.close()
+  assert [e.podFrame.frameId for e in read_podlog_dir(str(tmp_path / "pod" / "s--0"))[0]] == [7]
+
+
 # ------------------------------------------------------------------------------------------------------------------------------- R-RET
 GIB = 2**30
 

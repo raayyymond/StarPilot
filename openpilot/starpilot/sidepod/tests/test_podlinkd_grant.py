@@ -113,12 +113,20 @@ def test_stale_or_missing_grant_writes_no_video_counts_the_drops_and_ml_imu_stat
     assert 1.5 < rate["podLinkState"] < 2.5, (mode, rate)
     p = b.pod_state("PA")
     assert p.state == "active"
-    if mode != "stops":
-      assert _video_bytes(d0) == 0, (mode, [f.name for f in d0.iterdir()])
-    assert p.recording.dropped > 0 and p.loss.writerDropped > 0, (mode, p.recording.dropped)
-    assert p.recording.diskErrors == 0
+    assert not p.recording.granted, mode
     evs = [e.podEncodeIdx for _, e in b.collector.events("podEncodeIdx")]
     assert evs and not any(x.written for x in evs[-20:])            # every unit of the silent period is published as not written
+    if mode != "stops":
+      # never granted: the cameras never started recording; the units are pre-start (reported, flagged), not losses (dr1-smoke, recrace2)
+      assert _video_bytes(d0) == 0, (mode, [f.name for f in d0.iterdir()])
+      assert p.recording.dropped == 0 and p.loss.writerDropped == 0, (mode, p.recording.dropped, p.loss.writerDropped)
+      assert p.recording.notStarted > 0, mode
+      assert all(x.preStart for x in evs if not x.written), mode
+    else:
+      # the grant lapsed after the cameras had started: a loss, counted and flagged as such
+      assert p.recording.dropped > 0, (mode, p.recording.dropped)
+      assert not any(x.preStart for x in evs[-20:]), mode
+    assert p.recording.diskErrors == 0
     det = [s for s in p.streams if s.kind == "detections"]
     assert all(s.total.p99Ns < 20_000_000 for s in det), (mode, [s.total.p99Ns for s in det])
     b.close()

@@ -25,7 +25,8 @@ constexpr uint32_t kRingEntries = 256;      // power of two
 constexpr uint32_t kPendMin = 2u << 20, kPendMax = 6u << 20;   // per camera: the pre-roll held from the last keyframe (4 cameras: 24 MiB at most)
 constexpr int64_t kKeyRequestGapNs = 500000000;
 constexpr int64_t kGrantMaxAgeNs = 10000000000ll;     // video only while the grant file is younger than this
-constexpr int64_t kGrantCheckGapNs = 1000000000ll;    // the file is looked at once per second
+constexpr int64_t kGrantCheckGapNs = 1000000000ll;    // the file is looked at once per second while the grant holds,
+constexpr int64_t kGrantWaitGapNs = 200000000ll;      // every 200 ms while it is missing (podlogd starts after podlinkd: the first grant comes late)
 
 inline int64_t now_ns() { return static_cast<int64_t>(nanos_since_boot()); }
 
@@ -84,6 +85,8 @@ Recorder::Recorder(const Options& opt, Publisher& pub)
         backoff_until_[i * 2] = backoff_until_[i * 2 + 1] = 0;
         last_kf_req_[i * 2] = 0;
         last_kf_req_[i * 2 + 1] = 0;
+        started_[i * 2] = started_[i * 2 + 1] = false;
+        not_started_[i] = 0;
     }
     if (!opt.log_root.empty()) grant_path_ = opt.log_root + "/.grant";   // no log root: no grant, no video (closed by default)
     root_ = opt.record_dir.empty() ? (opt.log_root.empty() ? std::string() : opt.log_root) : std::string();
@@ -152,7 +155,8 @@ void Recorder::pod_gone(int slot) {
 }
 
 Recorder::Submit Recorder::submit(int slot, const AuInfo& info, const uint8_t* data, size_t len) {
-    if (!granted_.load(std::memory_order_relaxed)) { dropped_[slot]++; return Submit::NoGrant; }
+    // No grant (yet) is no reason to refuse: podlogd may simply not have touched the grant file yet (it starts after podlinkd). The writer holds
+    // the units from the last keyframe while it may not write and opens the file at that keyframe once the grant is there (pre-roll).
     Ring& r = *ring_[slot];
     const uint32_t eh = r.ehead.load(std::memory_order_relaxed);
     if (eh - r.etail.load(std::memory_order_acquire) >= kRingEntries || len > kRingBytes / 2) { dropped_[slot]++; return Submit::Full; }
@@ -233,7 +237,7 @@ void Recorder::thread_main() {
 void Recorder::check_grant() {
     const int64_t t = now_ns();
     if (t < next_grant_check_) return;
-    next_grant_check_ = t + kGrantCheckGapNs;
+    next_grant_check_ = t + (granted_.load() ? kGrantCheckGapNs : kGrantWaitGapNs);
     bool ok = false;
     struct stat st;
     if (!grant_path_.empty() && stat(grant_path_.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
@@ -246,7 +250,8 @@ void Recorder::check_grant() {
     if (ok == granted_.load()) return;
     granted_ = ok;
     if (ok) {
-        LOGW("podlinkd: video grant present: recording resumes at the next keyframe");
+        next_grant_check_ = t + kGrantCheckGapNs;
+        LOGW("podlinkd: video grant present: recording starts at the held keyframe");
     } else {
         LOGW("podlinkd: video grant missing or older than 10 s: video is dropped until it returns");
         close_all();
@@ -269,6 +274,7 @@ void Recorder::on_route_change() {
     target_dir_.clear();
     target_valid_ = false;
     close_all();   // the old route's files and directory locks go now; a new route never inherits them
+    for (auto& st : started_) st = false;   // a new route is a new recording: its cameras start again at a keyframe
     { std::lock_guard<std::mutex> lk(smu_); st_dir_.clear(); }
     if (route_.empty()) return;
     if (ifd_ >= 0 && !root_.empty()) inotify_add_watch(ifd_, root_.c_str(), IN_CREATE | IN_MOVED_TO | IN_ONLYDIR);  // no-op if watched
@@ -399,6 +405,8 @@ Recorder::Status Recorder::status(int slot) const {
     s.backoff_skipped = backoff_skipped_[slot].load();
     const int64_t t = now_ns();
     s.backing_off = t < backoff_until_[slot * 2].load() || t < backoff_until_[slot * 2 + 1].load();
+    s.not_started = not_started_[slot].load();
+    s.granted = granted_.load();
     {
         std::lock_guard<std::mutex> lk(smu_);
         strncpy(s.directory, st_dir_.c_str(), sizeof s.directory - 1);
@@ -411,8 +419,8 @@ void Recorder::close_all() {
     for (int i = 0; i < kMaxPods * 2; i++) close_cam(cams_[i]);
 }
 
-void Recorder::publish_idx(const AuInfo& info, bool written, int seg, uint64_t offset) {
-    pub_.encode_idx(*scratch_, info, written, seg, offset, now_ns());
+void Recorder::publish_idx(const AuInfo& info, bool written, int seg, uint64_t offset, bool pre_start) {
+    pub_.encode_idx(*scratch_, info, written, seg, offset, now_ns(), pre_start);
     if (index_ && written)
         fprintf(index_, "%d,%u,%u,%u,%d,%llu,%u,%u,%llu\n", info.slot, info.cam, info.au_seq, info.frame_id, seg,
                 static_cast<unsigned long long>(offset), info.len, info.flags, static_cast<unsigned long long>(info.mid_ns));
@@ -462,18 +470,15 @@ void Recorder::hold(int slot, int ci, const AuInfo& info, const uint8_t* data, s
     Pend& p = pend_[ci];
     if (key) drop_pending(slot, ci);
     if (!key && !p.valid) {
-        if (target_valid_.load()) {
-            before_key_[slot]++;                       // nothing to write into: wait for a keyframe with parameter sets
-            if (now_ns() >= fail_[ci].next_try) request_key(slot, info.cam & 1);
-        }
-        publish_idx(info, false, -1, 0);
+        if (target_valid_.load() && now_ns() >= fail_[ci].next_try) request_key(slot, info.cam & 1);   // nothing to write into: ask for a keyframe
+        if (started_[ci].load()) before_key_[slot]++;
+        not_written(slot, ci, info, false);           // after the start a loss (counted in before_key_), before it pre-start
         return;
     }
     // (the first unit, a keyframe, is always held: at most one message, 1 MiB, so a hold limit below one keyframe cannot stop a file from opening)
     if (!p.units.empty() && p.bytes + len > hold_limit_[ci].load()) {
-        if (target_valid_.load()) dropped_[slot]++;
         drop_pending(slot, ci);                        // too much to hold: the camera waits for the next keyframe
-        publish_idx(info, false, -1, 0);
+        not_written(slot, ci, info);
         return;
     }
     p.valid = true;
@@ -484,13 +489,19 @@ void Recorder::hold(int slot, int ci, const AuInfo& info, const uint8_t* data, s
     p.bytes += len;
 }
 
+void Recorder::not_written(int slot, int ci, const AuInfo& info, bool count) {
+    if (started_[ci].load()) {
+        if (count) dropped_[slot]++;
+        publish_idx(info, false, -1, 0, false);
+    } else {
+        not_started_[slot]++;
+        publish_idx(info, false, -1, 0, true);
+    }
+}
+
 void Recorder::drop_pending(int slot, int ci) {
     Pend& p = pend_[ci];
-    const bool counted = target_valid_.load();
-    for (auto& u : p.units) {
-        if (counted) dropped_[slot]++;
-        publish_idx(u.info, false, -1, 0);
-    }
+    for (auto& u : p.units) not_written(slot, ci, u.info);
     p.units.clear();
     p.bytes = 0;
     p.valid = false;
@@ -508,6 +519,7 @@ void Recorder::try_open_pending(int slot, int ci, bool count_skip) {
     }
     const AuInfo& first = p.units[0].info;
     if (open_cam(slot, c, first)) {
+        started_[ci] = true;                           // the camera's recording starts here: from now on an unwritten unit is a loss
         std::lock_guard<std::mutex> lk(smu_);
         char name[40];
         snprintf(name, sizeof name, "pod_%s.%s", first.name, first.codec == PL_CODEC_H264 ? "h264" : "hevc");
@@ -532,12 +544,8 @@ void Recorder::process(int slot, const AuInfo& info, const uint8_t* data, size_t
     const int ci = slot * 2 + (info.cam & 1);
     CamFile& c = cams_[ci];
     const bool key = (info.flags & PL_AU_KEY) && (info.flags & PL_AU_PARAMS);
-    if (target_valid_ && !granted_.load()) {
-        dropped_[slot]++;                              // queued before the grant lapsed: not written (no file is open either)
-        drop_pending(slot, ci);
-        publish_idx(info, false, -1, 0);
-        return;
-    }
+    // No grant: check_grant closed every file, so the unit goes to the pre-roll below and waits there (bounded) for the grant; a unit the hold
+    // gives up is a loss once the camera had started (a grant lapse in the middle of a drive), pre-start before that.
     // a new segment (or codec): the file changes at a keyframe; until then the camera keeps writing into its old file
     if (c.fd >= 0 && key && target_valid_ && (c.dir_path != target_dir_ || c.codec != info.codec)) close_cam(c);
     if (c.fd >= 0) {

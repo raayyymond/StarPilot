@@ -83,7 +83,8 @@ def _text(doc):
       out.append(f"pod {p['pod']} {p['side']} serial={p['serial']} sw={p['sw_version']} sessions={p['sessions']} share={p['state_share']}")
       out.append(_temp_line(p["temperature"]))
       for s in p["streams"]:
-        out.append(f"  {s['kind']:<11} {s['cam'] or '-':<3} n={s['count']:<6} {s['rate_hz']} Hz lost={s['lost']}")
+        out.append(f"  {s['kind']:<11} {s['cam'] or '-':<3} n={s['count']:<6} {s['rate_hz']} Hz lost={s['lost']}"
+                   + (f" before_start={s['before_start']}" if s.get("before_start") else ""))
         if s.get("replaced_by_design", {}).get("count"):
           r = s["replaced_by_design"]
           out.append(f"    replaced: {r['count']} ({100 * r['share']:.2f} % of the frames; by design, the pod's mlReplaced counter says {r['counter']})")
