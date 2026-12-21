@@ -17,6 +17,7 @@
 #include "../link/transport_usb.hpp"
 #endif
 #include "common/swaglog.h"
+#include "imuhold.h"
 #include "prefs.h"
 #include "usbev.h"
 
@@ -29,6 +30,7 @@ constexpr int64_t kSnapshotEveryNs = 500 * kMs;
 constexpr int64_t kLadderHoldNs = 700 * kMs;     // a ladder step stays visible for at least one 2 Hz publication
 constexpr int kBuckets = 12;
 constexpr int64_t kMetaWaitNs = 30 * kMs;        // a video unit waits at most this long for the FRAME_META of its frame (see on_video)
+constexpr int64_t kImuHoldMaxNs = 5 * kSec;      // IMU batches held for the IMU clock go out unconverted after this long (a stream that stopped mid warm-up)
 constexpr size_t kMaxPendingAu = 16;             // per camera; beyond this the oldest is released unresolved
 constexpr uint32_t kFaultClockAdj = PL_FAULT_CLOCK_ADJ;
 
@@ -95,6 +97,7 @@ struct PodLink::Session {
     // time
     pl::SyncClient sync{0x2545F4914F6CDD1Dull};   // schedule, tokens, estimator: the same code podbench runs
     pl::ImuClock imu_clock;
+    ImuHold imu_hold;                      // IMU batches waiting for imu_clock to become valid (imuhold.h)
     pl::TickContinuity tick_cont;
     uint32_t violations = 0;               // times the estimate was discarded by a clock violation
     // loss accounting
@@ -264,6 +267,7 @@ void PodLink::thread_main() {
 void PodLink::flush_pending_at_end() {
     if (!s_) return;
     Session& s = *s_;
+    flush_imu_hold(false, "session_end");
     uint64_t n = 0;
     no_mid_ = true;
     for (int c = 0; c < 2; c++) {
@@ -464,6 +468,7 @@ void PodLink::new_pod_session(const pl::HelloInfo& h, int64_t now) {
     s.t_hello = now;
     s.sync.reset(now);
     s.imu_clock.reset();
+    s.imu_hold.reset_policy();
     s.tick_cont.reset();
     s.rt_gap.reset(); s.bulk_gap.reset(); s.batch_gap.reset();
     for (int i = 0; i < 2; i++) {
@@ -574,6 +579,8 @@ void PodLink::clock_violation(int64_t now) {
     Session& s = *s_;
     s.violations++;
     usbev().emit(slot_, "clock_violation", usbev_fmt(",\"n\":%u", s.violations));
+    flush_imu_hold(false, "clock_violation");   // held batches go out unconverted: the finding then reports the fault
+    s.imu_hold.reset_policy();
     s.imu_clock.reset();
     for (auto& st : s.stats) st.break_chain();
     {
@@ -691,7 +698,7 @@ void PodLink::on_imu(const pl::RxMsg& m) {
     Session& s = *s_;
     pl::ImuView v;
     if (!pl::parse_imu(m.payload, m.h.payload_len, &v)) return;
-    Times tm = make_times(m.t_rx_ns, m.t_rx_boot_ns, m.t_rx_end_ns);
+    // receive-time bookkeeping: always now, whether the batch is held or not
     const uint32_t lost = s.batch_gap.observe(v.h.batch_seq);
     if (v.h.tick_period_ps) {
         const unsigned odr = s.have_effective && s.effective.imu_odr_hz ? s.effective.imu_odr_hz : 240;
@@ -699,7 +706,22 @@ void PodLink::on_imu(const pl::RxMsg& m) {
         s.imu_clock.observe_batch(v.h.tick_int, u2i(v.h.t_int_ns), v.h.tick_period_ps);
     }
     for (unsigned i = 0; i < v.h.count; i++) s.tick_cont.observe(pl::imu_at(v, i).tick);
-    const bool times = tm.ok && s.imu_clock.valid() && v.h.count <= kMaxImuRecs;
+    // While the IMU clock has no fit (the first ~1 s of a session) a batch with a sound link estimate waits (imuhold.h) and goes out
+    // converted when the fit exists; without an estimate it could not be converted later either, so it goes out as it always did.
+    const bool can_hold = s.sync.estimate(m.t_rx_ns).valid && v.h.tick_period_ps && v.h.count <= kMaxImuRecs;
+    const ImuHold::Flush f = s.imu_hold.on_batch(m, lost, s.imu_clock.valid(), can_hold, clk_.now_ns(),
+                                                 [this](const pl::RxMsg& hm, uint32_t hl, bool conv) { return publish_imu(hm, hl, conv); });
+    report_imu_flush(f);
+}
+
+// Publish one IMU batch with its own receive stamps; converted when `convert`, the link estimate of that receive time is valid and the IMU
+// clock has a fit. Returns whether it went out converted.
+bool PodLink::publish_imu(const pl::RxMsg& m, uint32_t lost, bool convert) {
+    Session& s = *s_;
+    pl::ImuView v;
+    if (!pl::parse_imu(m.payload, m.h.payload_len, &v)) return false;
+    Times tm = make_times(m.t_rx_ns, m.t_rx_boot_ns, m.t_rx_end_ns);
+    const bool times = convert && tm.ok && s.imu_clock.valid() && v.h.count <= kMaxImuRecs;
     if (times) for (unsigned i = 0; i < v.h.count; i++) imu_ns_[i] = s.imu_clock.sample_pod_time(pl::imu_at(v, i).tick, v.h.group_delay_us);
     // (design 5.7: that term is stampBoundNs, not part of syncBoundNs; the INT1 floor is not calibrated, so no correction and a bit)
     tm.stamp_bound_ns = times ? s.imu_clock.bound_ns() : 0;
@@ -707,6 +729,24 @@ void PodLink::on_imu(const pl::RxMsg& m) {
     const int64_t t_pub = pub_.imu(scratch_, slot_, snap_side(), v, m.h.seq, m.h.t_tx_ns, m.t_rx_ns, tm, times ? imu_ns_.get() : nullptr);
     const int64_t ref = times && v.h.count ? imu_ns_[v.h.count - 1] : u2i(v.h.t_int_ns);
     note(S_IMU, m.t_rx_ns, lost, times, tm, u2i(m.h.t_tx_ns), t_pub, ref, u2i(v.h.t_int_ns), v.h.batch_seq);
+    return times;
+}
+
+// Held IMU batches go out now (convert = false: a fault; see imuhold.h).
+void PodLink::flush_imu_hold(bool convert, const char* why) {
+    if (!s_) return;
+    report_imu_flush(s_->imu_hold.flush(convert, why, clk_.now_ns(),
+                                        [this](const pl::RxMsg& hm, uint32_t hl, bool conv) { return publish_imu(hm, hl, conv); }));
+}
+
+// One usage event per flush (count, converted, how long the oldest was held); one log line too when batches went out unconverted.
+void PodLink::report_imu_flush(const ImuHold::Flush& f) {
+    if (!f.n) return;
+    usbev().emit(slot_, "imu_hold_flush", usbev_fmt(",\"n\":%zu,\"converted\":%zu,\"heldMs\":%lld,\"why\":\"%s\"", f.n, f.converted,
+                                                  static_cast<long long>(f.held_ns / kMs), f.why));
+    if (f.converted < f.n)
+        LOGW("podlinkd[%d]: %zu held IMU batch(es) published unconverted (%s), oldest held %lld ms", slot_, f.n - f.converted, f.why,
+             static_cast<long long>(f.held_ns / kMs));
 }
 
 void PodLink::on_health(const pl::RxMsg& m) {
@@ -1012,6 +1052,7 @@ void PodLink::service(int64_t now) {
     Session& s = *s_;
     sample_map();
     for (int c = 0; c < 2; c++) if (!s.pend[c].empty()) release_pending(c, now);
+    if (s.imu_hold.size() && now - s.imu_hold.oldest_rx_ns() > kImuHoldMaxNs) flush_imu_hold(false, "timeout");
     if (!s.have_pod) {
         if (now - s.last_hello_sent >= kSec) send_hello();   // pod HELLO not seen yet
     } else if (!s.incompatible) {
