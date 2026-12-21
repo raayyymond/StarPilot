@@ -50,6 +50,7 @@ bool parse_args(int argc, char** argv, Options* o) {
         else if (a == "--log-root") { if (!val(&o->log_root)) return false; }
         else if (a == "--calibration-dir") { if (!val(&o->calibration_dir)) return false; }
         else if (a == "--fault-write-delay-ms") { if (!val(&v)) return false; o->test_write_delay_ms = atoi(v.c_str()); }
+        else if (a == "--fault-hold-bytes") { if (!val(&v)) return false; o->test_hold_bytes = atoi(v.c_str()); }
         else if (a == "--no-realtime") o->realtime = false;
         else if (a == "--check-prefs") { if (!val(&o->check_prefs)) return false; }
         else { fprintf(stderr, "podlinkd: unknown argument %s\n", a.c_str()); return false; }

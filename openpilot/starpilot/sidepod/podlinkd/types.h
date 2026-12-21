@@ -31,6 +31,7 @@ struct Options {
     std::string log_root;            // default: the tree's log root (LOG_ROOT or the device path)
     std::string calibration_dir = "/data/sidepod/calibration";
     std::string check_prefs;         // test hook: parse this file as the preferences document and exit
+    int test_hold_bytes = 0;         // fault injection: the pre-roll hold limit of every camera (0: sized from the configured bitrate)
     int test_write_delay_ms = 0;     // fault injection: the writer sleeps this long before every disk write
     bool realtime = true;            // ask for SCHED_FIFO for the libusb event thread
 };

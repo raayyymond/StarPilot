@@ -22,7 +22,7 @@ namespace {
 
 constexpr size_t kRingBytes = 4u << 20;     // per pod: 8 MiB in all (section 2.3)
 constexpr uint32_t kRingEntries = 256;      // power of two
-constexpr size_t kPendBytes = 2u << 20;     // per camera: the pre-roll held from the last keyframe (4 cameras: 8 MiB in all)
+constexpr uint32_t kPendMin = 2u << 20, kPendMax = 6u << 20;   // per camera: the pre-roll held from the last keyframe (4 cameras: 24 MiB at most)
 constexpr int64_t kKeyRequestGapNs = 500000000;
 constexpr int64_t kGrantMaxAgeNs = 10000000000ll;     // video only while the grant file is younger than this
 constexpr int64_t kGrantCheckGapNs = 1000000000ll;    // the file is looked at once per second
@@ -79,6 +79,7 @@ Recorder::Recorder(const Options& opt, Publisher& pub)
         gone_[i] = false;
         before_key_[i] = 0;
         queue_peak_[i] = 0;
+        hold_limit_[i * 2] = hold_limit_[i * 2 + 1] = opt.test_hold_bytes > 0 ? static_cast<uint32_t>(opt.test_hold_bytes) : kPendMin;
         dropped_[i] = partial_[i] = backoff_skipped_[i] = disk_errors_[i] = 0;
         backoff_until_[i * 2] = backoff_until_[i * 2 + 1] = 0;
         last_kf_req_[i * 2] = 0;
@@ -132,6 +133,16 @@ void Recorder::set_route(const std::string& route) {
     }
     uint64_t one = 1;
     if (efd_ >= 0 && write(efd_, &one, sizeof one) < 0) {}
+}
+
+void Recorder::set_hold(int slot, uint32_t kbps_cam0, uint32_t kbps_cam1, uint32_t gop, uint32_t fps) {
+    if (opt_.test_hold_bytes > 0 || fps == 0) return;
+    const uint32_t kbps[2] = {kbps_cam0, kbps_cam1};
+    for (int c = 0; c < 2; c++) {
+        const double gop_bytes = kbps[c] * 125.0 * gop / fps;                // the cap rate over one group of pictures
+        const double want = std::min<double>(kPendMax, std::max<double>(kPendMin, 1.25 * gop_bytes));
+        hold_limit_[slot * 2 + c] = static_cast<uint32_t>(want);
+    }
 }
 
 void Recorder::pod_gone(int slot) {
@@ -444,7 +455,7 @@ bool Recorder::write_one(int slot, int ci, CamFile& c, const AuInfo& info, const
     return written;
 }
 
-// The units of a camera that has no file: the last keyframe with parameter sets and what followed it, bounded by kPendBytes. A new keyframe
+// The units of a camera that has no file: the last keyframe with parameter sets and what followed it, bounded by hold_limit_ (see set_hold). A new keyframe
 // replaces them (the replaced units are reported as not written); a unit before any keyframe, or one that overflows the bound, is reported
 // as not written and the camera waits for the next keyframe.
 void Recorder::hold(int slot, int ci, const AuInfo& info, const uint8_t* data, size_t len, bool key) {
@@ -458,7 +469,8 @@ void Recorder::hold(int slot, int ci, const AuInfo& info, const uint8_t* data, s
         publish_idx(info, false, -1, 0);
         return;
     }
-    if (p.bytes + len > kPendBytes) {
+    // (the first unit, a keyframe, is always held: at most one message, 1 MiB, so a hold limit below one keyframe cannot stop a file from opening)
+    if (!p.units.empty() && p.bytes + len > hold_limit_[ci].load()) {
         if (target_valid_.load()) dropped_[slot]++;
         drop_pending(slot, ci);                        // too much to hold: the camera waits for the next keyframe
         publish_idx(info, false, -1, 0);

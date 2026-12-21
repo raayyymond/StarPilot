@@ -137,6 +137,59 @@ def test_stop_mid_stream_writes_every_received_unit(make_bench):
   check_files_decodable(b, lambda x: d0 / f"pod_l{'f' if x.cam == 0 else 'r'}.hevc")
 
 
+def test_stop_with_units_still_queued_writes_them_all(make_bench):
+  """The writer is slower than the pod (30 ms per write, 40 units/s), so units are queued when SIGTERM arrives; they must still be written
+  and indexed. Without the drain at stop they are neither."""
+  b = make_bench()
+  b.daemon_args = ["--fault-write-delay-ms", "30"]
+  b.add_pod("PA")
+  b.set_prefs(prefs_doc({"PA": "left"}, video="record"))
+  d0 = seg_dir(b.logroot, ROUTE, 0)
+  b.set_onroad(True, ROUTE)
+  b.start()
+  b.wait_active("PA")
+  b.wait_for(lambda: b.pod_state("PA").recording.queueDepth >= 12, 20, "units queued behind the slow writer")
+  n_before = b.collector.count("podEncodeIdx")
+  depth = b.pod_state("PA").recording.queueDepth
+  b.daemon.stop(timeout=20)
+  time.sleep(0.3)
+  n_after = b.collector.count("podEncodeIdx")
+  assert n_after - n_before >= depth // 2, (n_before, n_after, depth)       # the queued units got their index entries (and files) at stop
+  files = {(0, cam): d0 / f"pod_l{'f' if cam == 0 else 'r'}.hevc" for cam in (0, 1)}
+  check_files_decodable(b, lambda x: files[(0, x.cam)])
+
+
+def test_hold_overflow_is_reported_and_a_large_keyframe_still_opens_the_file(make_bench):
+  """Hold limit 1 byte (--fault-hold-bytes): nothing but a lone keyframe can be held. A target that appears mid-group loses that group, and
+  every lost unit is reported written = false; the next keyframe arrives with the target present, opens the file directly although it alone
+  exceeds the limit, and nothing is lost from there on."""
+  b = make_bench()
+  b.daemon_args = ["--fault-hold-bytes", "1"]
+  b.add_pod("PA")
+  b.set_prefs(prefs_doc({"PA": "left"}, video="record"))
+  b.set_onroad(True, ROUTE)
+  b.start()
+  b.wait_active("PA")
+  time.sleep(3.5)
+  _wait_mid_gop(b)
+  d0 = seg_dir(b.logroot, ROUTE, 0)
+  t_dir = _boot_ns()
+  time.sleep(3.0)
+  b.daemon.stop()
+  time.sleep(0.3)
+  per = _streams(b)
+  assert len(per) == 2
+  for key, units in per.items():
+    written = [u for u in units if u.written]
+    assert written, key                                                   # opened on a keyframe larger than the limit
+    first = written[0]
+    assert (first.flags & 3) == 3 and first.fileOffset == 0, key
+    assert first.rxNs >= t_dir, key                                       # no pre-roll: it could not be held
+    assert [u.auSeq for u in units if not u.written and u.auSeq > first.auSeq] == [], key
+    assert sum(1 for u in units if not u.written and u.rxNs != RX_INVALID and u.rxNs < t_dir) > 5, key   # the lost start is reported
+  check_files_decodable(b, lambda x: d0 / f"pod_l{'f' if x.cam == 0 else 'r'}.hevc")
+
+
 def test_segment_rotation_loses_no_unit(make_bench):
   b = make_bench()
   b.add_pod("PA")

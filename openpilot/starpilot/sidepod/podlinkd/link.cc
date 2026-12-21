@@ -723,6 +723,7 @@ void PodLink::on_config_state(const pl::RxMsg& m) {
     s.rejected_valid = false;
     s.effective = cs.effective;
     s.have_effective = true;
+    rec_.set_hold(slot_, cs.effective.video_kbps[0], cs.effective.video_kbps[1], cs.effective.video_gop, cs.effective.cam_fps);
     { std::lock_guard<std::mutex> lk(tmu_); snap_.have_effective = true; snap_.effective = cs.effective; }
     s.applied_ns = m.t_rx_ns;
     // nominal periods for the jitter statistics

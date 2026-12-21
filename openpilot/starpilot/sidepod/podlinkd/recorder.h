@@ -38,6 +38,9 @@ class Recorder {
     void pod_gone(int slot);
     // Ask for a keyframe of camera `cam` (rate limited unless `now`); the link thread sends the KEYFRAME_REQ.
     void request_key(int slot, int cam, bool now = false);
+    // Link thread, when the pod's effective configuration is known: the pre-roll hold of its cameras is sized to 1.25 x the largest group of
+    // pictures the encoder can produce (cap kbps x gop / fps), at least 2 MiB, at most 6 MiB per camera (4 cameras: 24 MiB at most).
+    void set_hold(int slot, uint32_t kbps_cam0, uint32_t kbps_cam1, uint32_t gop, uint32_t fps);
     bool recording() const { return target_valid_.load(); }
     uint64_t before_keyframe(int slot) const { return before_key_[slot].load(); }
     uint64_t write_errors() const { return write_errors_.load(); }
@@ -74,6 +77,7 @@ class Recorder {
     std::unique_ptr<Ring> ring_[kMaxPods];
     std::unique_ptr<CamFile[]> cams_;     // [slot * 2 + cam]
     std::unique_ptr<DirLock[]> dirs_;
+    std::atomic<uint32_t> hold_limit_[kMaxPods * 2];
     std::unique_ptr<Pend[]> pend_;        // [slot * 2 + cam]: the units since the last keyframe while no file is open (writer thread only)
     std::unique_ptr<Publisher::Scratch> scratch_;
     std::thread th_;
