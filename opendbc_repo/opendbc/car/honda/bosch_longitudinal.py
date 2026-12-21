@@ -5,7 +5,7 @@ import numpy as np
 from opendbc.car import ACCEL_MAX_TAKEOFF
 
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, structs
-from opendbc.car.honda.values import CAR, HondaFlags
+from opendbc.car.honda.values import CAR, CarControllerParams, HondaFlags
 
 LongCtrlState = structs.CarControl.Actuators.LongControlState
 BOSCH_BRAKE_FORCE_ON = -0.12
@@ -45,6 +45,15 @@ HONDA_BOSCH_RADARLESS = frozenset((
 # Below 2 m/s the Accord's idle creep holds or gains speed with no gas (flat ground, driver off both pedals, 1,426
 # logged segments: +0.30 m/s^2 at 0.5-1 m/s, ~0 at 1-2 m/s); a coast only decelerates like cruise (-0.27) from 3 m/s.
 ACCORD_COAST_BAND_BP = [2.0, 3.0]
+
+# The Accord's PCM shuts out ACC gas for the rest of the drive if the gas command starts while its own brake switch
+# (POWERTRAIN_DATA BRAKE_SWITCH) is on and the VSA stopped braking a second or more before.  Routes bd, c2, c4, c7
+# (2026-12-18/19): all 4 such gas starts latched it (VSA idle 1.0-8.9 s, residual pressure 0.03-0.08); the PCM then
+# held torque at fuel cut against any GAS_COMMAND and dropped ACC_STATUS whenever no gas was sent, braking still
+# worked, and only a new drive cleared it.  70 starts with the switch on but the VSA braking within 0.65 s, and 652
+# with the switch off, were all fine.  So no gas command while the switch is on: it clears 0.2 s (max 0.55 s, 74
+# releases) after the brake request ends.  Not at a crawl, where the VSA holds the car until it sees torque.
+ACCORD_GAS_HOLD_MIN_SPEED = 2.0  # m/s
 
 
 def bosch_brake_force_thresholds(fingerprint, v_ego: float) -> tuple[float, float]:
@@ -248,6 +257,7 @@ class BoschLongitudinal:
     self.accel = 0.0
     self.gas = 0.0
     self.bosch_braking = False
+    self.gas_hold = False
     self.bosch_last_gas = 0.0
     self.command_accel = 0.0
     self.gas_table = self.brake_table = None
@@ -332,6 +342,12 @@ class BoschLongitudinal:
     brake_on, brake_release = bosch_brake_force_thresholds(self.CP.carFingerprint, v_ego)
     self.bosch_braking = update_honda_bosch_braking(self.bosch_braking, gas_pedal_force, stopping, CC.longActive,
                                                     brake_on, brake_release)
+    self.gas_hold = (self.CP.carFingerprint == CAR.HONDA_ACCORD and not self.bosch_braking and
+                     v_ego >= ACCORD_GAS_HOLD_MIN_SPEED and bool(getattr(CS, 'pcm_brake_switch', False)))
+    if self.gas_hold:
+      # a force at the gas floor sends GAS_COMMAND -30000 (create_acc_commands); the ramp restarts from zero
+      self.gas = self.bosch_last_gas = 0.0
+      gas_pedal_force = min(gas_pedal_force, CarControllerParams.BOSCH_GAS_LOOKUP_BP[0])
     self.command_accel = self.accel
     if self.brake_table is not None and self.bosch_braking and not stopping:
       self.command_accel = float(np.clip(brake_command(self.accel, self.brake_table.value(v_ego)),

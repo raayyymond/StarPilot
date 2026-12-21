@@ -195,6 +195,58 @@ def test_accord_holds_the_brake_and_sends_no_gas_creeping_up_a_slight_grade_behi
   assert not cruise.update(cc, cs, -0.15)[3]
 
 
+def _acc_control(controller, packer, command, gas, force, braking):
+  sent = hondacan.create_acc_commands(packer, hondacan.CanBus(controller.CP), True, True, command, gas, 0,
+                                      controller.CP, gas_force=force, braking=braking)
+  dat = next(m[1] for m in sent if m[0] == 0x1DF)  # ACC_CONTROL
+  return int.from_bytes(dat[0:2], 'big', signed=True), (dat[4] >> 2) & 1
+
+
+def test_accord_sends_no_gas_while_the_pcm_brake_switch_is_on():
+  # route c4 t=113023-113031: braking at 20 m/s, the VSA idle from 113029.3 with the switch still on; gas went out at
+  # 113030.3 and the PCM shut ACC gas out for the drive.  The gas now waits for the switch, then ramps from zero.
+  controller = owner()
+  packer = CANPacker(DBC[CAR.HONDA_ACCORD][Bus.pt])
+  cc, cs = inputs(speed=18.8, measured=-0.2)
+  cs.pcm_brake_switch = True
+  assert controller.update(cc, cs, -0.8)[3]
+  for _ in range(5):  # the request rises past the release threshold, the switch stays on
+    command, gas, force, braking = controller.update(cc, cs, 0.3)
+    assert not braking and controller.gas_hold and gas == 0.0
+    assert _acc_control(controller, packer, command, gas, force, braking) == (-30000, 0)
+  cs.pcm_brake_switch = False
+  gases = []
+  for _ in range(3):
+    command, gas, force, braking = controller.update(cc, cs, 0.3)
+    assert not controller.gas_hold
+    gases.append(gas)
+    assert _acc_control(controller, packer, command, gas, force, braking) == (int(round(gas)), 0)
+  assert gases == [60.0, 120.0, 180.0]
+
+
+def test_accord_gas_hold_leaves_braking_launches_and_other_cars_alone():
+  packer = CANPacker(DBC[CAR.HONDA_ACCORD][Bus.pt])
+  # braking: the switch is expected on, the brake request is unchanged
+  controller = owner()
+  cc, cs = inputs(speed=20.0)
+  cs.pcm_brake_switch = True
+  command, gas, force, braking = controller.update(cc, cs, -1.0)
+  assert braking and not controller.gas_hold
+  assert _acc_control(controller, packer, command, gas, force, braking)[1] == 1
+  # a crawl or launch: the VSA holds the car until it sees torque, so the gas goes out with the switch on
+  launch = owner()
+  cc, cs = inputs(speed=0.0)
+  cs.pcm_brake_switch = True
+  command, gas, force, braking = launch.update(cc, cs, 1.0)
+  assert not launch.gas_hold and gas == 60.0
+  assert _acc_control(launch, packer, command, gas, force, braking) == (60, 0)
+  # other Bosch cars keep sending gas
+  civic = owner(CAR.HONDA_CIVIC_BOSCH)
+  cc, cs = inputs(speed=20.0)
+  cs.pcm_brake_switch = True
+  assert civic.update(cc, cs, 1.0)[1] == 60.0 and not civic.gas_hold
+
+
 def test_gas_learner_frozen_while_the_last_gas_sat_on_the_rail():
   controller = owner(CAR.HONDA_CIVIC_BOSCH)
   rail = controller.params.BOSCH_GAS_LOOKUP_V[-1]
