@@ -3,18 +3,15 @@
 Car frame follows modelV2 (device frame): x forward, y right, meters; heights are z up from the road. radarState
 yRel is left-positive and must be negated before it is mapped here.
 
-The view is a pinhole camera above and behind the car, looking forward and down by `pitch`, with no roll or yaw.
-Its place follows from what the view must show: the ground at x_min lands on the bottom edge of the rect and the
-ground at x_max on the top edge, so with the two edge rays `pitch + fov / 2` and `pitch - fov / 2` below the horizon
-
-  height = (x_max - x_min) / (cot(pitch - fov / 2) - cot(pitch + fov / 2))
-  x      = x_min - height * cot(pitch + fov / 2)
+The view is a fixed pinhole camera above and behind the car, looking forward and down by `pitch`, with no roll or
+yaw. Its place is set directly (BirdsEyeConfig), whatever the speed or the leads: the horizon is in view, so the
+whole road ahead always is, and it dissolves into fog (fog) well before the horizon.
 
 ViewParams.matrix maps (x, y, z, 1) to (X, Y, Z, W) with the pixel at (X / W, Y / W). The renderer hands the same
 matrix to raylib as its modelview, so road geometry stays in meters and the GPU projects it; car_to_widget is the
 CPU form for the few points that need pixels (car bodies, labels).
 """
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import math
 
 import numpy as np
@@ -22,104 +19,40 @@ import numpy as np
 
 @dataclass(frozen=True)
 class BirdsEyeConfig:
-  """What the view shows and how steeply it looks down.
+  """Where the camera is and how it looks.
 
-  - x_min -6.9: the ground 6.9 m behind the camera is the bottom edge, so the whole ego car (rear bumper at
-    -3.1 m) and its shadow sit above it.
-  - x_max 102: the highway preset, not a ceiling. The renderer zooms this config (zoomed_config) between
-    ZOOM_NEAR_X_MAX and far_x_max (ZOOM_FAR_X_MAX, 120 m) to keep a radar lead on screen, and its sample_grid
-    spans that widest zoom.
-  - pitch 32, fov 42: the edge rays are 53 and 11 degrees below the horizon, so the horizon is never in view and
-    the far end of the road is drawn about a quarter as wide as the road beside the car. At the highway preset the
-    camera is 25 m up and 26 m behind; at the city preset 12 m up and 16 m behind.
-  - These replace pitch 36 with x_min -7 and presets of 36 / 80 m: the camera tilted up 4 degrees and lowered so
-    that the ego car keeps its size and place on screen (within 0.1 % of the view height) at every speed while the
-    top edge reaches 27 % further.
+  - back 20, height 9.5, pitch 16, fov 38: solved from the operator's reference picture (2026-12-20). The horizon
+    is 3 degrees inside the top edge and the ground 6.4 m behind the device is the bottom edge, so the whole ego car
+    (rear bumper at -3.1 m) and its shadow sit above it.
+  - pull_back: moves the camera straight back to show more road behind the car at the same angle. 12 m puts the
+    ground 15 m behind the rear bumper on the bottom edge, for cars seen beside and behind the ego.
   """
-  x_min: float = -6.9          # meters of ground behind the device shown at the bottom edge
-  x_max: float = 102.0         # meters ahead at the top edge
-  pitch: float = 32.0          # degrees the camera looks below the horizon
-  fov: float = 42.0            # vertical field of view, degrees
+  back: float = 20.0           # meters the camera is behind the device
+  height: float = 9.5          # meters above the road
+  pitch: float = 16.0          # degrees the camera looks below the horizon
+  fov: float = 38.0            # vertical field of view, degrees
+  pull_back: float = 0.0       # extra meters behind the device
   sample_step: float = 1.5     # meters between resampled line points near the car
+
+  @property
+  def x_min(self) -> float:
+    """The ground at the bottom edge of the view (m, negative behind the device)."""
+    return self.height / math.tan(math.radians(self.pitch + self.fov / 2.0)) - self.back - self.pull_back
 
 
 DEFAULT_CONFIG = BirdsEyeConfig()
 
-# Speed-based zoom. The view shows the next few seconds of travel: 45 m ahead at city speed (<= 10 m/s) widening
-# linearly to the default 102 m at highway speed (>= 30 m/s). A radar leadOne always stays on screen: when its front
-# bumper plus ZOOM_LEAD_BUFFER is beyond the speed preset the view widens to it (up to ZOOM_FAR_X_MAX); a nearer
-# lead never tightens the view below the preset.
-ZOOM_NEAR_X_MAX = 45.0
-ZOOM_FAR_X_MAX = 120.0  # m, the widest zoom: radar and model leads are reported out to ~100+ m
-ZOOM_SLOW_SPEED = 10.0
-ZOOM_FAST_SPEED = 30.0
-ZOOM_TAU = 1.0    # s, first-order filter time constant
-ZOOM_MAX_RATE = 12.0  # m/s, the most x_max may move per second: a lead appearing 20 m ahead on the highway takes ~3 s
-ZOOM_STEP = 0.5   # m, x_max quantum of ZoomFilter.x_max (the camera itself follows the unquantized ZoomFilter.value)
-ZOOM_LEAD_BUFFER = 6.0  # m shown beyond a lead's front bumper
-MIN_FAR_RAY = math.radians(4.0)  # the top edge ray stays at least this far below the horizon
+# Distance fog: everything on the ground is solid up to FOG_START and gone at FOG_END (m ahead of the device).
+# It starts this close because perspective squeezes the far road into few pixels: 60-140 m is a tenth of the view.
+FOG_START = 25.0
+FOG_END = 140.0
 NEAR_DEPTH = 0.5  # m: points nearer the camera plane than this (or behind it) are projected as if at it
 
 
-def zoom_x_max(v_ego: float, cfg: BirdsEyeConfig = DEFAULT_CONFIG) -> float:
-  """Unfiltered top-edge distance for an ego speed: ZOOM_NEAR_X_MAX up to ZOOM_SLOW_SPEED, cfg.x_max from ZOOM_FAST_SPEED."""
-  if not math.isfinite(v_ego):
-    return cfg.x_max
-  near = min(ZOOM_NEAR_X_MAX, cfg.x_max)
-  t = (v_ego - ZOOM_SLOW_SPEED) / (ZOOM_FAST_SPEED - ZOOM_SLOW_SPEED)
-  return near + (cfg.x_max - near) * min(1.0, max(0.0, t))
-
-
-def far_x_max(cfg: BirdsEyeConfig = DEFAULT_CONFIG) -> float:
-  """The widest zoom: ZOOM_FAR_X_MAX (or cfg.x_max if that is further)."""
-  return max(cfg.x_max, ZOOM_FAR_X_MAX)
-
-
-def lead_zoom_x_max(v_ego: float, lead_front: float | None, cfg: BirdsEyeConfig = DEFAULT_CONFIG) -> float:
-  """zoom_x_max, widened to lead_front + ZOOM_LEAD_BUFFER (at most far_x_max) when a lead is given beyond it.
-
-  A lead never tightens the view below the speed preset, so it widens it only.
-  lead_front: the lead's front bumper ahead of the camera (m), dRel + ego front + lead length; None without a lead."""
-  preset = zoom_x_max(v_ego, cfg)
-  if lead_front is None or not math.isfinite(lead_front):
-    return preset
-  return min(far_x_max(cfg), max(preset, lead_front + ZOOM_LEAD_BUFFER))
-
-
-def zoomed_config(cfg: BirdsEyeConfig, x_max: float) -> BirdsEyeConfig:
-  """cfg showing x_max ahead: same x_min, pitch and fov, so the camera rises and backs away as the view widens."""
-  if x_max == cfg.x_max:
-    return cfg
-  return replace(cfg, x_max=x_max)
-
-
-class ZoomFilter:
-  """First-order filtered, rate-limited x_max for the speed-based (and lead-widened) zoom.
-
-  The filter never moves faster than max_rate (m/s) however far the target jumps (a lead appearing or vanishing),
-  so the view always glides. `value` is the filtered distance the camera follows; `x_max` is that distance
-  quantized to `step`, moving only once the filter is more than 3/4 of a step away from it, for callers that key
-  work on the zoom (speed noise near a step boundary does not toggle it back and forth)."""
-  def __init__(self, cfg: BirdsEyeConfig = DEFAULT_CONFIG, tau: float = ZOOM_TAU, step: float = ZOOM_STEP,
-               max_rate: float = ZOOM_MAX_RATE):
-    self.cfg, self.tau, self.step, self.max_rate = cfg, tau, step, max_rate
-    self.value: float | None = None
-    self.x_max = cfg.x_max
-
-  def update(self, v_ego: float | None, dt: float, lead_front: float | None = None) -> float:
-    if v_ego is None or not math.isfinite(v_ego):
-      return self.x_max
-    target = lead_zoom_x_max(v_ego, lead_front, self.cfg)
-    if self.value is None:
-      self.value = target
-    else:
-      dt = max(0.0, min(dt, 0.5))
-      alpha = 1.0 - math.exp(-dt / self.tau)
-      delta = (target - self.value) * alpha
-      self.value += max(-self.max_rate * dt, min(self.max_rate * dt, delta))
-    if abs(self.value - self.x_max) >= 0.75 * self.step:
-      self.x_max = min(far_x_max(self.cfg), round(self.value / self.step) * self.step)
-    return self.x_max
+def fog(xs) -> np.ndarray:
+  """How much of a ground point survives the fog at forward distance xs: 1 to FOG_START, easing to 0 at FOG_END."""
+  t = np.clip((np.asarray(xs, dtype=np.float64) - FOG_START) / (FOG_END - FOG_START), 0.0, 1.0)
+  return 1.0 - t * t * (3.0 - 2.0 * t)
 
 
 @dataclass(frozen=True, eq=False)
@@ -131,25 +64,21 @@ class ViewParams:
   cos_pitch: float
   sin_pitch: float
   x_min: float
-  x_max: float
 
 
 def view_params(rect, cfg: BirdsEyeConfig = DEFAULT_CONFIG) -> ViewParams:
-  """The camera that puts the ground at cfg.x_min on the rect's bottom edge and at cfg.x_max on its top edge."""
+  """The camera for a rect. The rect's height sets the scale; a wider rect shows more to the sides."""
   width, height = float(rect.width), float(rect.height)
-  half = math.radians(min(max(cfg.fov, 5.0), 120.0)) / 2.0
-  pitch = max(math.radians(cfg.pitch), half + MIN_FAR_RAY)
-  near, far = pitch + half, pitch - half
-  span = max(1e-3, cfg.x_max - cfg.x_min)
-  cam_h = span / (1.0 / math.tan(far) - 1.0 / math.tan(near))
-  cam_x = cfg.x_min - cam_h / math.tan(near)
+  half = math.radians(cfg.fov) / 2.0
+  pitch = math.radians(cfg.pitch)
+  cam_h, cam_x = cfg.height, -(cfg.back + cfg.pull_back)
   focal = max(1.0, height) / 2.0 / math.tan(half)
   c, s = math.cos(pitch), math.sin(pitch)
   depth = np.array([c, 0.0, -s, -cam_x * c + cam_h * s])  # distance along the optical axis
   up = np.array([s, 0.0, c, -cam_x * s - cam_h * c])       # offset along the camera's up axis
   px, py = float(rect.x) + width / 2.0, float(rect.y) + height / 2.0
   matrix = np.stack((px * depth + focal * np.array([0.0, 1.0, 0.0, 0.0]), py * depth - focal * up, -0.5 * depth, depth))
-  return ViewParams(matrix, (cam_x, 0.0, cam_h), focal, c, s, cfg.x_min, cfg.x_max)
+  return ViewParams(matrix, (cam_x, 0.0, cam_h), focal, c, s, cfg.x_min)
 
 
 def ground_matrix(view: ViewParams, ground_z: float = -1.0) -> np.ndarray:
@@ -217,13 +146,13 @@ def widget_y_for_distance(x: float, rect, cfg: BirdsEyeConfig = DEFAULT_CONFIG) 
 
 
 def sample_grid(cfg: BirdsEyeConfig = DEFAULT_CONFIG) -> np.ndarray:
-  """Forward distances to sample: sample_step near the car, coarser far away where perspective shrinks it."""
+  """Forward distances to sample, to FOG_END: sample_step near the car, coarser far away where perspective shrinks it."""
   # Start a little behind the view so lanes run off the bottom edge instead of stopping short of it.
-  near = np.arange(cfg.x_min - 4.0, min(15.0, cfg.x_max), cfg.sample_step)
-  mid = np.arange(near[-1] + cfg.sample_step if near.size else cfg.x_min, min(40.0, cfg.x_max), cfg.sample_step * 2)
-  start = mid[-1] + cfg.sample_step * 2 if mid.size else (near[-1] + cfg.sample_step if near.size else cfg.x_min)
-  far = np.arange(start, cfg.x_max, cfg.sample_step * 3)
-  return np.concatenate((near, mid, far, [cfg.x_max]))
+  # On multiples of sample_step, so that the points near the car stay the same wherever the camera is.
+  near = np.arange(math.floor((cfg.x_min - 4.0) / cfg.sample_step), math.ceil(15.0 / cfg.sample_step)) * cfg.sample_step
+  mid = np.arange(near[-1] + cfg.sample_step, 40.0, cfg.sample_step * 2)
+  far = np.arange(mid[-1] + cfg.sample_step * 2, FOG_END, cfg.sample_step * 3)
+  return np.concatenate((near, mid, far, [FOG_END]))
 
 
 def resample_line(xs, ys, grid: np.ndarray, *, extend_back: bool = True) -> np.ndarray:
@@ -357,6 +286,58 @@ def time_to_collision(d_rel: float, v_rel: float) -> float:
   return max(0.0, d_rel) / -v_rel
 
 
+class LeadTracker:
+  """Steadies the lead's drawn position, and makes it jump when the lead becomes a different car.
+
+  When a car joins or leaves the lane, the driving model does not switch its lead from one car to the other: its
+  distance slides between them over 0.5-2 s, much faster than the relative speed it reports with it. That mismatch
+  is the sign of a new lead. While it lasts the drawn car stays with the old lead, moving at that lead's own speed;
+  once the distance settles again (or HOLD seconds have passed) it is drawn at the new place, never in between."""
+  GAIN = 0.35             # of the difference from each new distance taken while following one car
+  GATE_MIN, GATE = 4.0, 0.12  # m and fraction of the distance: further off than the larger of these is not noise
+  SETTLED = 4             # distances in a row that must agree with the reported speed
+  HOLD = 0.8              # s, the longest a lead is held; HOLD_CLOSER when the new one is nearer (a cut-in)
+  HOLD_CLOSER = 0.4
+  PERIOD = 0.05           # s, radarState's
+
+  def __init__(self):
+    self.reset()
+
+  def reset(self) -> None:
+    self.d: float | None = None
+    self.y = self.v = 0.0
+    self._last: tuple | None = None
+    self._time: float | None = None
+    self._held = 0.0
+    self._recent: list[float] = []  # the latest distances, each moved to now at the reported speed
+
+  def update(self, d: float, y: float, v: float, now: float) -> tuple[float, float]:
+    """(distance, lateral) to draw for a lead measured at (d, y) with relative speed v. A measurement seen again
+    within PERIOD (the screen draws faster than radarState arrives) changes nothing."""
+    if (d, y, v) == self._last and self.d is not None and self._time is not None and now - self._time < 0.9 * self.PERIOD:
+      return self.d, self.y
+    dt = self.PERIOD if self._time is None or now <= self._time else min(now - self._time, 0.25)
+    self._last, self._time = (d, y, v), now
+    speed = v if math.isfinite(v) else 0.0
+    self._recent = [r + speed * dt for r in self._recent[1 - self.SETTLED:]] + [d]
+    if self.d is None:
+      self.d, self.y, self.v = d, y, speed
+      return d, y
+    self.d += self.v * dt
+    gate = max(self.GATE_MIN, self.GATE * min(d, self.d))
+    if abs(d - self.d) <= gate and abs(y - self.y) < 1.5:
+      self._held = 0.0
+      self.d += (d - self.d) * self.GAIN
+      self.y += (y - self.y) * self.GAIN
+      self.v += (speed - self.v) * self.GAIN
+    else:
+      self._held += dt
+      settled = len(self._recent) == self.SETTLED and max(self._recent) - min(self._recent) <= gate / 2
+      if settled or self._held >= (self.HOLD_CLOSER if d < self.d else self.HOLD) - 1e-6:
+        self.d, self.y, self.v, self._held = d, y, speed, 0.0
+    return self.d, self.y
+
+
 NEUTRAL_LEAD = (214, 219, 228)
 ALERT_LEAD = (240, 64, 56)
 CAUTION_LEAD = (246, 184, 64)
@@ -466,30 +447,33 @@ def std_end(grid: np.ndarray, y_std: np.ndarray | None, limit: float = LINE_STD_
   return float(grid[over[0]]) if over.size else math.inf
 
 
-def line_rows(grid: np.ndarray, ys: np.ndarray, end: float, start: float, step: float = 0.75, top: float = math.inf):
-  """Rows to draw a resampled line up to `end` with a soft end: its grid rows before the fade, then every `step`
-  metres over the fade (bem.end_fade_length from `start`, the view's bottom), the last row exactly at the end.
+def soft_rows(xs: np.ndarray, end: float, fade: float, fog_step: float = 2.0, end_step: float = 0.5) -> np.ndarray:
+  """Row distances for a ribbon drawn to `end`: xs where it is solid, then every fog_step metres through the fog and
+  every end_step metres over its last `fade` metres, the last row exactly at the end."""
+  soft = max(end - fade, float(xs[0]))
+  solid = min(FOG_START, soft)
+  return np.concatenate((xs[(xs < solid) & (xs < end)], np.arange(solid, soft, fog_step), np.arange(soft, end - 1e-6, end_step), [end]))
 
-  Returns (xs, lateral, valid, end, fade length) or None with nothing to draw. The end is also cut at the line's
-  own data (no fade when that is the grid's end, or when the whole fade is beyond `top`, the view's top edge);
-  rows inside a gap of the line are invalid."""
+
+def line_rows(grid: np.ndarray, ys: np.ndarray, end: float, start: float):
+  """Rows to draw a resampled line up to `end`, dissolving into the fog and, where the line itself stops before the
+  fog has hidden it, over its last end_fade_length metres (counted from `start`, the view's bottom).
+
+  Returns (xs, lateral, valid, alpha) or None with nothing to draw. The end is also cut at the line's own data; rows
+  inside a gap of the line are invalid."""
   ok = np.isfinite(ys)
   if np.count_nonzero(ok) < 2:
     return None
   gx = grid[ok]
-  end = min(end, float(gx[-1]))
+  end = min(end, float(gx[-1]), FOG_END)
   first = float(gx[0])
   if end - first < 1e-3:
     return None
-  # A line running to the grid's end runs off the widest view: no soft end there.
-  fade = 0.0 if end >= grid[-1] - 1e-6 else end_fade_length(max(start, first), end)
-  if end - fade >= top:  # the soft end is off the top of the view
-    fade = 0.0
-  body = grid[(grid >= first) & (grid < end - fade)]
-  xs = np.concatenate((body, np.arange(end - fade, end, step), [end]))
+  fade = 0.0 if end >= FOG_END else end_fade_length(max(start, first), end)
+  xs = soft_rows(grid[grid >= first], end, fade)
   lateral = np.interp(xs, gx, ys[ok])
   valid = np.interp(xs, grid, ok.astype(np.float64)) > 0.999
-  return xs, lateral, valid, end, fade
+  return xs, lateral, valid, fog(xs) * taper(xs, end, fade)
 
 
 def taper(xs, end: float, length: float) -> np.ndarray:
