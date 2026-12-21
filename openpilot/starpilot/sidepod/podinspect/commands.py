@@ -16,7 +16,7 @@ from openpilot.starpilot.sidepod.podinspect.store import (CAMS, KIND_NAMES, SCHE
 DEFAULT_LIMIT = 1000
 FINDING_COMMANDS = ("summary", "streams", "sync", "usb")
 STREAM_CODES = {"frame": ("frame_id_gap",), "det": ("missing_detections",), "lane": ("missing_lanes",),
-                "video": ("au_seq_gap", "video_not_written"), "imu": ("batch_seq_gap", "tick_discontinuity")}
+                "video": ("au_seq_gap", "video_not_written", "video_never_written", "video_start_late", "video_end_late", "video_before_start_inside"), "imu": ("batch_seq_gap", "tick_discontinuity")}
 def _zone_geometry():
   """the zone the tracker uses for the generic car (podcal.car.zone_config: ONE definition, vehicle frame, origin on the rear-axle centre)"""
   from openpilot.starpilot.sidepod.podcal import car as car_mod
@@ -144,6 +144,11 @@ def _stream_doc(a, s, limit, full=False):
        "unconverted_before_first_lock": s.unconverted_prelock}   # information: no clock model yet, expected
   if s.kind == "video":           # not written before the camera's recording started (preStart): reported, not a loss
     d["before_start"] = s.before_start
+    # the pre-start units by place (windows: analyze.VIDEO_START_WINDOW_S before the first written unit, VIDEO_END_WINDOW_S after the last):
+    # written = units in a file; head / tail / inside = pre-start units before the first written / after the last / between; *_s = their span
+    d["written"] = s.n_written
+    d["before_start_head"], d["before_start_tail"], d["before_start_inside"] = s.pre_head, s.pre_tail, s.pre_mid
+    d["before_start_head_s"], d["before_start_tail_s"] = round(s.pre_head_s, 3), round(s.pre_tail_s, 3)
   if s.kind in ("det", "lane"):   # outputs the pod dropped by design (a newer frame replaced the waiting input); `lost.missing` is what that does not explain
     seen = s.count + s.missing_raw
     d["replaced_by_design"] = {"count": s.replaced, "share": round(s.replaced / seen, 5) if seen else 0.0, "counter": s.counter}

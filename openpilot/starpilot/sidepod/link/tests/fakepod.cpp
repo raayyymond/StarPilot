@@ -69,6 +69,7 @@ struct Options {
                         PL_FEAT_H265 | PL_FEAT_IMU | PL_FEAT_INTR_RT | PL_FEAT_STANDBY;
     int det_count = 9, lane_lines = 7, lane_pts = 42;
     bool once = false;
+    bool no_key = false;            // --no-key 1: never send a key frame (a pod whose encoder gives none: the recorder cannot open a file)
 };
 
 void say(const char* s) { printf("%s\n", s); fflush(stdout); }
@@ -466,7 +467,7 @@ struct Pod {
                         }
                     }
                     if (c.streams & (1u << cam)) {
-                        const bool key = frames_since_key[cam] >= c.video_gop || (s.force_key & (1u << cam));
+                        const bool key = !opt.no_key && (frames_since_key[cam] >= c.video_gop || (s.force_key & (1u << cam)));
                         if (key) { frames_since_key[cam] = 0; s.force_key &= static_cast<uint8_t>(~(1u << cam)); }
                         frames_since_key[cam]++;
                         const size_t want = static_cast<size_t>(c.video_kbps[cam]) * 125u / c.cam_fps * (key ? 6u : 1u);
@@ -632,6 +633,7 @@ bool parse_args(int argc, char** argv, Options* o) {
         std::string v;
         if (val("--socket", &o->socket) || val("--truth-file", &o->truth_file) || val("--serial", &o->serial)) continue;
         if (val("--factory", &o->factory)) continue;
+        if (val("--no-key", &v)) { o->no_key = v != "0"; continue; }
         if (val("--session-id", &v)) { o->session_id = static_cast<uint32_t>(strtoul(v.c_str(), nullptr, 0)); continue; }
         if (val("--proto-version", &v)) { o->proto_version = static_cast<unsigned>(strtoul(v.c_str(), nullptr, 0)); continue; }
         if (val("--features", &v)) { o->features = static_cast<uint32_t>(strtoul(v.c_str(), nullptr, 16)); continue; }

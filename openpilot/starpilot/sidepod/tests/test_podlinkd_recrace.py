@@ -273,3 +273,88 @@ def test_device_start_order_grant_after_the_pod_streams(make_bench, grant_after_
   assert p.recording.dropped == 0 and p.loss.writerDropped == 0, (p.recording.dropped, p.loss.writerDropped)
   assert p.recording.granted
   check_files_decodable(b, lambda x: d0 / f"pod_l{'f' if x.cam == 0 else 'r'}.hevc")
+
+
+# ---- a camera that never records: the four ways it can happen, each seen by the inspector as a finding (not as "lost = 0")
+
+def _assert_nothing_written_and_inspected(b, monkeypatch, n_streams=2):
+  """Every unit received is flagged preStart, none is written, no loss counter moves; the inspector turns each camera into video_never_written."""
+  from openpilot.starpilot.sidepod.tests.prestart_util import analysis_of, units_from_index
+  per = _streams(b)
+  assert len(per) == n_streams
+  for key, units in per.items():
+    assert len(units) > 20, key
+    assert not any(u.written for u in units), key
+    assert all(u.preStart for u in units), key
+  p = b.pod_state("PA")
+  assert p.recording.dropped == 0 and p.recording.notStarted > 40
+  a = analysis_of({cam: units_from_index(units) for (pod, cam), units in per.items()}, monkeypatch)
+  found = {f["cam"]: f for f in a.findings() if f["code"] == "video_never_written"}
+  assert set(found) == {0, 1}, a.findings()
+  for cam, units in ((c, u) for (_, c), u in per.items()):
+    assert found[cam]["count"] == len(units)
+    assert a.streams[("video", 0, cam)].lost.get("not_written", 0) == 0     # the loss counters alone would have shown nothing
+
+
+def test_never_recorded_no_grant_all_drive(make_bench, monkeypatch):
+  """Cause 1: the grant is stale for the whole drive (podlogd dead, or under 1 GiB free)."""
+  b = make_bench()
+  b.add_pod("PA")
+  b.set_prefs(prefs_doc({"PA": "left"}, video="record"))
+  seg_dir(b.logroot, ROUTE, 0)
+  b.set_onroad(True, ROUTE)
+  b.grant.pause(age_s=60)
+  b.start()
+  b.wait_active("PA")
+  time.sleep(4.0)
+  b.daemon.stop()
+  time.sleep(0.3)
+  assert not b.pod_state("PA").recording.granted
+  _assert_nothing_written_and_inspected(b, monkeypatch)
+
+
+def test_never_recorded_first_open_fails(make_bench, monkeypatch):
+  """Cause 2: the first open of the file fails every time (here: the file name is a directory). Only recording.diskErrors shows it otherwise."""
+  b = make_bench()
+  b.add_pod("PA")
+  b.set_prefs(prefs_doc({"PA": "left"}, video="record"))
+  d0 = seg_dir(b.logroot, ROUTE, 0)
+  for n in ("pod_lf.hevc", "pod_lr.hevc"):
+    (d0 / n).mkdir()
+  b.set_onroad(True, ROUTE)
+  b.start()
+  b.wait_active("PA")
+  time.sleep(4.0)
+  b.daemon.stop()
+  time.sleep(0.3)
+  assert b.pod_state("PA").recording.diskErrors >= 1
+  _assert_nothing_written_and_inspected(b, monkeypatch)
+
+
+def test_never_recorded_segment_folder_never_appears(make_bench, monkeypatch):
+  """Cause 3: the route is known, its segment directory is never created."""
+  b = make_bench()
+  b.add_pod("PA")
+  b.set_prefs(prefs_doc({"PA": "left"}, video="record"))
+  b.set_onroad(True, ROUTE)
+  b.start()
+  b.wait_active("PA")
+  time.sleep(4.0)
+  b.daemon.stop()
+  time.sleep(0.3)
+  _assert_nothing_written_and_inspected(b, monkeypatch)
+
+
+def test_never_recorded_pod_sends_no_key_frame(make_bench, monkeypatch):
+  """Cause 4: the pod never sends a key frame (its encoder gives none, whatever the comma asks for): the recorder cannot open a file."""
+  b = make_bench()
+  b.add_pod("PA", no_key=1)
+  b.set_prefs(prefs_doc({"PA": "left"}, video="record"))
+  seg_dir(b.logroot, ROUTE, 0)
+  b.set_onroad(True, ROUTE)
+  b.start()
+  b.wait_active("PA")
+  time.sleep(4.0)
+  b.daemon.stop()
+  time.sleep(0.3)
+  _assert_nothing_written_and_inspected(b, monkeypatch)

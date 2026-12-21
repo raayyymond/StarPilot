@@ -231,9 +231,10 @@ void Recorder::thread_main() {
 
 // The grant: podlogd touches <log root>/.grant on every pass that allows writing. Younger than 10 s (and not from the future by more than
 // that: a clock set back must not keep an old file alive): video may be written. Otherwise every open file is closed (so its segment
-// directory is released to the deleter and no unit can follow a gap inside a file) and units are dropped: submit() refuses new ones, process()
-// drops those already queued. When the grant returns the cameras have no file, so each waits for a keyframe with parameter sets (the writer
-// asks the pod for one) and opens a new file at it: a decoder always starts on a keyframe.
+// directory is released to the deleter and no unit can follow a gap inside a file). Units are NOT refused meanwhile: they are held from the
+// last keyframe (bounded, see hold()); what the hold gives up is pre-start before the camera's first file of the route and a loss after it.
+// When the grant returns the cameras have no file, so each opens a new one at the held (or next) keyframe with parameter sets (the writer
+// asks the pod for one): a decoder always starts on a keyframe. Looked at once per second while granted, every 200 ms while it is missing.
 void Recorder::check_grant() {
     const int64_t t = now_ns();
     if (t < next_grant_check_) return;

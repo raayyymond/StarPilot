@@ -21,7 +21,19 @@ SEVERITY = {"sync_never_locked": "error", "frame_id_gap": "error", "missing_dete
             "batch_seq_gap": "error", "tick_discontinuity": "error", "rt_seq_gap": "error", "crc_errors": "error",
             "pod_disconnect": "error", "stream_stale": "error", "fault": "error", "sync_lost": "error",
             "pod_overtemp_protection": "warn", "pod_temp_near_limit": "warn", "sync_holdover": "warn", "sync_step": "warn", "video_not_written": "warn", "writer_dropped": "warn",
-            "video_before_keyframe": "warn", "resyncs": "warn", "times_not_converted": "warn", "recovery": "warn"}
+            "video_before_keyframe": "warn", "video_never_written": "warn", "video_start_late": "warn", "video_end_late": "warn",
+            "video_before_start_inside": "warn", "resyncs": "warn", "times_not_converted": "warn", "recovery": "warn"}
+# Units a camera received but did not write because its recording had not started (preStart: not a loss) are expected only in two windows of
+# a route. Anything outside them is a hole that "before start" would otherwise hide: no grant for the whole drive, the first file open failing,
+# a segment folder that never appears, a pod that never sends a key frame (a camera that records nothing shows lost = 0). The window lengths:
+#  start: a camera's first written unit may come at most this long after its first received unit: 3.0 s = 2.0 s for the grant (podlinkd looks every
+#         0.2 s while it is missing, kGrantWaitGapNs, and podlogd starts after podlinkd and touches the grant on its first pass; 2.0 s with
+#         start-up margin) + 1.0 s for one key interval (the pod's default video_gop 20 at 20 frames/s: the key frame the file opens on; the
+#         pod is asked for one at the route start). A longer configured gop is not known to the inspector.
+#  end:   units after the camera's last written unit are the route's tail; podlinkd follows the route at 2 Hz (0.5 s) and podlogd keeps logging
+#         for DRIVE_END_GRACE_S = 1.5 s after the route is gone, so no tail unit is logged later than 2.0 s after the last written one.
+VIDEO_START_WINDOW_S = 3.0
+VIDEO_END_WINDOW_S = 2.0
 LOSS_DELTAS = {"rtSeqGaps": "rt_seq_gap", "crcErrors": "crc_errors", "resyncs": "resyncs", "writerDropped": "writer_dropped",
                "videoBeforeKeyframe": "video_before_keyframe"}
 # Pod chip temperature (health.cpuTempC) and its over-temperature protection (health.throttleLevel 0..3). THE one place for the numbers:
@@ -74,6 +86,12 @@ class Stream:
     self.t_first = self.t_last = None
     self.lost = defaultdict(int)
     self.before_start = 0           # video: units not written because the camera had not started recording yet (preStart); not a loss
+    self.n_written = 0              # video: units in a file
+    self.t_written_first = self.t_written_last = None   # video: log times of the first / last written unit
+    self.pre_t, self.pre_seg = array("q"), array("i")   # video: log time and segment of every preStart unit (judged against the windows at the end)
+    self.pre_head = self.pre_tail = self.pre_mid = 0    # video: preStart units before the first / after the last / between written units
+    self.pre_head_s = self.pre_tail_s = 0.0             # ... and the time they span, back from the first / on from the last written unit
+    self.first_unconv_t = self.first_unconv_seg = None  # the first unconverted message after the pod's first lock (time of the finding)
     self.lat = defaultdict(lambda: array("d"))
     self.sof_d, self.rx_d = array("d"), array("d")
     self.tot_t, self.jit_t = array("d"), array("d")   # times of the total-latency samples / of the arrival differences
@@ -230,11 +248,13 @@ class Analysis:
         cur[0] = max(cur[0], u)
         cur[1] += max(1, e.get("upCount", 1))
 
-  def _unconverted(self, s, r):
+  def _unconverted(self, s, r, seg):
     s.unconverted += 1
     first = self.pod(r["pod"]).first_lock
     if first is None or r["t"] < first:
       s.unconverted_prelock += 1
+    elif s.first_unconv_t is None:
+      s.first_unconv_t, s.first_unconv_seg = r["t"], seg
 
   def _epoch_check(self, s, ident, seg, t, code):
     """Advance the id of a stream; returns the number of ids lost (a decrease is a restart: new epoch, nothing lost)."""
@@ -275,7 +295,7 @@ class Analysis:
         s.stage("publish", r["pub"] - r["rx"], r["t"])
       s.stage("total", r["pub"] - r["mid"], r["t"])
     else:
-      self._unconverted(s, r)
+      self._unconverted(s, r, seg)
     self._up_sample(r)
 
   def _model(self, r, seg, kind):
@@ -285,7 +305,7 @@ class Analysis:
     key = (fs.epoch if fs else 0, r["fid"])
     self.det_seen[(kind, r["pod"], r["cam"])].add(key)
     if not r["conv"]:
-      self._unconverted(s, r)
+      self._unconverted(s, r, seg)
       return
     fr = self.fr[(r["pod"], r["cam"])].get(key)
     if fr and fr[1]:
@@ -309,14 +329,20 @@ class Analysis:
     self._epoch_check(s, r["au"], seg, r["t"], "au_seq_gap")
     if r["written"]:
       s.bytes += r["length"]
+      s.n_written += 1
+      if s.t_written_first is None:
+        s.t_written_first = r["t"]
+      s.t_written_last = r["t"]
     elif r.get("pre"):
-      s.before_start += 1          # the camera's recording had not started (no segment, no grant yet, before its first keyframe): no finding
+      s.before_start += 1          # the camera's recording had not started (no segment, no grant yet, before its first keyframe): judged in _book_video
+      s.pre_t.append(r["t"])
+      s.pre_seg.append(seg)
     else:
       s.lost["not_written"] += 1
       self.event("video_not_written", r["pod"], r["cam"], seg, r["t"], 1, frame_id=r["fid"])
     s.keyframes += r["flags"] & 1
     if not r["conv"]:
-      self._unconverted(s, r)
+      self._unconverted(s, r, seg)
       return
     fs = self.streams.get(("frame", r["pod"], r["cam"]))
     fr = self.fr[(r["pod"], r["cam"])].get((fs.epoch if fs else 0, r["fid"]))
@@ -347,7 +373,7 @@ class Analysis:
         s.stage("publish", r["pub"] - r["rx"], r["t"])
       s.stage("total", r["pub"] - r["ns1"], r["t"])
     else:
-      self._unconverted(s, r)
+      self._unconverted(s, r, seg)
     self._up_sample(r)
 
   def _tracks(self, r, seg):
@@ -595,13 +621,57 @@ class Analysis:
       self._flush(run_key, run)
     for (pod, p) in self.pods.items():
       # messages before the pod's first lock are expected (no clock model yet): information, not a finding; findings start after it
-      n = sum(s.unconverted - s.unconverted_prelock for s in self.streams.values() if s.pod == pod)
-      if n:
-        self.event("times_not_converted", pod, None, self.sel.segs[0], self.t_end, n)
+      mine = [s for s in self.streams.values() if s.pod == pod]
+      n = sum(s.unconverted - s.unconverted_prelock for s in mine)
+      if n:   # timed at the first such message (it used to be the end of the data, so first_t came out as the run length)
+        firsts = [(s.first_unconv_t, s.first_unconv_seg) for s in mine if s.first_unconv_t is not None]
+        t, seg = min(firsts) if firsts else (self.t_end, self.sel.segs[0])
+        self.event("times_not_converted", pod, None, seg, t, n)
       if p.rows_connected and p.first_lock is None:
         self.event("sync_never_locked", pod, None, self.sel.segs[0], p.series[0][0], 1, rows=p.rows_connected)
     self._book_replaced()
+    self._book_video()
     self.events.sort(key=lambda e: e["t"])
+
+  def _book_video(self):
+    """Judge the units a camera did not write because its recording had not started (preStart) against the two windows where that is
+    expected (VIDEO_START_WINDOW_S before the first written unit, VIDEO_END_WINDOW_S after the last one). Outside them it is a finding:
+      video_never_written        the camera received units in this route and wrote none (count = units received)
+      video_start_late           its first written unit came later than the start window after its first received unit (count = pre-start units
+                                 older than the window)
+      video_end_late             pre-start units later than the end window after its last written unit
+      video_before_start_inside  pre-start units between two written units (the recorder makes that impossible: a recorder fault)
+    The per-stream counters (pre_head / pre_tail / pre_mid and their spans) go into the stream's summary either way."""
+    lim_s, lim_e = int(VIDEO_START_WINDOW_S * 1e9), int(VIDEO_END_WINDOW_S * 1e9)
+    for (kind, pod, cam), s in self.streams.items():
+      if kind != "video":
+        continue
+      if s.n_written == 0:
+        if s.count:
+          seg = s.pre_seg[0] if len(s.pre_seg) else self.sel.segs[0]
+          self.event("video_never_written", pod, cam, seg, s.t_first, s.count, pre_start=s.before_start)
+        continue
+      w0, w1 = s.t_written_first, s.t_written_last
+      for t, seg in zip(s.pre_t, s.pre_seg):
+        if t <= w0:
+          s.pre_head += 1
+          s.pre_head_s = max(s.pre_head_s, (w0 - t) / 1e9)
+        elif t >= w1:
+          s.pre_tail += 1
+          s.pre_tail_s = max(s.pre_tail_s, (t - w1) / 1e9)
+        else:
+          s.pre_mid += 1
+      late_head = [(t, g) for t, g in zip(s.pre_t, s.pre_seg) if t <= w0 and w0 - t > lim_s]
+      late_tail = [(t, g) for t, g in zip(s.pre_t, s.pre_seg) if t >= w1 and t - w1 > lim_e]
+      mid = [(t, g) for t, g in zip(s.pre_t, s.pre_seg) if w0 < t < w1]
+      if late_head:
+        self.event("video_start_late", pod, cam, late_head[0][1], late_head[0][0], len(late_head), span_s=round(s.pre_head_s, 3),
+                   limit_s=VIDEO_START_WINDOW_S)
+      if late_tail:
+        self.event("video_end_late", pod, cam, late_tail[0][1], late_tail[0][0], len(late_tail), span_s=round(s.pre_tail_s, 3),
+                   limit_s=VIDEO_END_WINDOW_S)
+      if mid:
+        self.event("video_before_start_inside", pod, cam, mid[0][1], mid[0][0], len(mid))
 
   def _book_replaced(self):
     """The pod replaces a waiting model input by a newer frame when its processor is busy (design: latest frame wins) and counts it in
