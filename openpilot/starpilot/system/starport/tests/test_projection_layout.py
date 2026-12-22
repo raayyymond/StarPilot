@@ -800,7 +800,7 @@ class TestProjectionHudWidgetsAndPresets(unittest.TestCase):
     self.assertEqual(decode_layout_for_viewport(raw, viewport)['widgets'][HUD_WIDGETS[0]]['enabled'], False)
 
   def test_presets_are_valid_saved_layouts(self):
-    from openpilot.starpilot.system.starport.projection_layout import (BIRDS_EYE, CAR_EXIT, HUD_WIDGETS, NOW_PLAYING_WIDGET,
+    from openpilot.starpilot.system.starport.projection_layout import (BIRDS_EYE, CAR_EXIT, HUD_WIDGETS, NOW_PLAYING_WIDGET, POD_WIDGET,
                                                                       layout_presets_for_viewport)
     for viewport in self.VIEWPORTS:
       with self.subTest(viewport=viewport):
@@ -814,7 +814,7 @@ class TestProjectionHudWidgetsAndPresets(unittest.TestCase):
         self.assertEqual(presets[0]['widgets'], default['widgets'])
         render = presets[1]['widgets']
         self.assertEqual({key for key, placed in render.items() if placed['enabled']},
-                         {BIRDS_EYE, NOW_PLAYING_WIDGET, CAR_EXIT, *HUD_WIDGETS})
+                         {BIRDS_EYE, NOW_PLAYING_WIDGET, CAR_EXIT, POD_WIDGET, *HUD_WIDGETS})
         self.assertEqual(render[BIRDS_EYE]['display'], 'full')
         width, height = viewport
         # The render-sim look: acceleration bar at the left edge, torque bar bottom centre, speed top left with the

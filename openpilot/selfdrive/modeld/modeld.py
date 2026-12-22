@@ -542,8 +542,8 @@ def main(demo=False):
     isinstance(running, ChronosModelState) and running.has_road_context for running in (model, small_model)
   ) else []
   sm = SubMaster(["deviceState", "carState", "narrowRoadCameraState", "extrinsicsCalibration", "driverMonitoringState",
-                   "carControl", "controlsState", "lateralDelay", "starpilotNavigation", "longitudinalPlan", "podTracks", *road_context_services],
-                  ignore_alive=["podTracks"], ignore_avg_freq=["podTracks"], ignore_valid=["podTracks"])  # podTracks: own freshness test
+                  "carControl", "controlsState", "lateralDelay", "starpilotNavigation", "longitudinalPlan", "podTracks", *road_context_services],
+                 ignore_alive=["podTracks"], ignore_avg_freq=["podTracks"], ignore_valid=["podTracks"])  # podTracks: own freshness test
 
   publish_state = PublishState()
   params = Params()

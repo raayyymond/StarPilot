@@ -169,3 +169,12 @@ def test_frame_cost_with_pods_is_small():
     view.rl.calls.clear()
     view.render(1860, 1080)
   assert (time.perf_counter() - start) / 200 < 0.005
+
+
+def test_the_render_sim_preset_keeps_the_side_pod_pair_over_the_full_view():
+  """The full-screen view's pods come from the composition's side-pod widget, so the preset must leave it enabled."""
+  from openpilot.starpilot.system.starport.projection_layout import BIRDS_EYE, POD_WIDGET, layout_presets_for_viewport
+  for viewport in CANVASES:
+    render = next(p for p in layout_presets_for_viewport(viewport) if p['id'] == 'render_sim')
+    assert render['widgets'][BIRDS_EYE]['display'] == 'full' and render['widgets'][POD_WIDGET]['enabled'] is True
+    assert render['widgetOrder'].index(POD_WIDGET) > render['widgetOrder'].index(BIRDS_EYE)
