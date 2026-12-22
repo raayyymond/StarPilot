@@ -9,8 +9,10 @@ from openpilot.starpilot.ui.onroad_state import AlertSize, OnroadAlert, OnroadSt
 from openpilot.starpilot.ui.presentation import Profile
 
 
-def state():
-  return OnroadState(True, True, 20, 80, SpeedLimitObservation(), alert=OnroadAlert('Take Control', 'x', AlertSize.FULL))
+def state(choice=None):
+  customization = {} if choice is None else {'driveRender': choice}
+  return OnroadState(True, True, 20, 80, SpeedLimitObservation(), alert=OnroadAlert('Take Control', 'x', AlertSize.FULL),
+                     customization=customization)
 
 
 def view(profile, active):
@@ -43,6 +45,31 @@ def test_inactive_lease_keeps_the_normal_view(profile):
   v.render(state())
   (v._large if profile == Profile.LARGE else v._compact).assert_called_once()
   v.alert.render.assert_not_called()
+
+
+@pytest.mark.parametrize('profile', [Profile.COMPACT, Profile.LARGE])
+def test_always_on_ignores_an_active_lease(profile):
+  v = view(profile, True)
+  s = state('on')
+  assert not v.streaming_blackout_active(s)
+  v.render(s)
+  (v._large if profile == Profile.LARGE else v._compact).assert_called_once()
+  v.alert.render.assert_not_called()
+
+
+@pytest.mark.parametrize('choice', [None, 'normal', 'off', 'starport', 'render', 'device', 'hidden', 'bogus'])
+def test_other_choices_black_out_with_an_active_lease(choice):
+  v = view(Profile.COMPACT, True)
+  assert v.streaming_blackout_active(state(choice))
+  assert not view(Profile.COMPACT, False).streaming_blackout_active(state(choice))
+
+
+def test_session_blackout_follows_comma_screen():
+  from openpilot.starpilot.ui.runtime_app import StarShellSession
+  session = NS(view=NS(onroad=view(Profile.LARGE, True)))
+  assert StarShellSession._streaming_blackout(session, state('on')) is False
+  assert StarShellSession._streaming_blackout(session, state()) is True
+  assert StarShellSession._streaming_blackout(session) is True
 
 
 def test_native_session_wires_the_cached_lease_reader():

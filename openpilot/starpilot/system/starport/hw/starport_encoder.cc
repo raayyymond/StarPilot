@@ -118,6 +118,12 @@ struct Encoder {
     v4l2_control c = {}; c.id = id; c.value = value;
     call(fd, VIDIOC_S_CTRL, &c, "encoder control");
   }
+  bool try_control(unsigned id, int value) {
+    v4l2_control c = {}; c.id = id; c.value = value;
+    int rc;
+    do { rc = ioctl(fd, VIDIOC_S_CTRL, &c); } while (rc < 0 && errno == EINTR);
+    return rc >= 0;
+  }
   unsigned buffers(v4l2_buf_type type, unsigned count) {
     v4l2_requestbuffers req = {}; req.type = type; req.memory = V4L2_MEMORY_USERPTR; req.count = count;
     call(fd, VIDIOC_REQBUFS, &req, "request buffers");
@@ -163,7 +169,12 @@ struct Encoder {
         in.fmt.pix_mp.plane_fmt[0].sizeimage > 16 * 1024 * 1024 ||
         out.fmt.pix_mp.plane_fmt[0].sizeimage > MAX_PACKET) throw std::runtime_error("Unexpected encoder buffer layout");
     control(V4L2_CID_MPEG_VIDEO_BITRATE, bitrate);
-    control(V4L2_CID_MPEG_VIDC_VIDEO_NUM_P_FRAMES, fps - 1);
+    // ABI 5: no periodic IDR. Keyframes come only from REQUEST_IFRAME (Python asks on every focus/reset), because a
+    // forced IDR every fps frames (~70 KB, ~3x the per-frame budget) showed as a visible hitch every 1-2 s on a slow link.
+    // Largest P-frame count the driver accepts; the last fallback is the previous fixed GOP.
+    // (1 << 24 frames is days at 30 fps; INT_MAX is avoided because the driver adds the B and I counts to it.)
+    if (!try_control(V4L2_CID_MPEG_VIDC_VIDEO_NUM_P_FRAMES, 1 << 24) &&
+        !try_control(V4L2_CID_MPEG_VIDC_VIDEO_NUM_P_FRAMES, 36000)) control(V4L2_CID_MPEG_VIDC_VIDEO_NUM_P_FRAMES, fps - 1);
     control(V4L2_CID_MPEG_VIDC_VIDEO_NUM_B_FRAMES, 0);
     control(V4L2_CID_MPEG_VIDEO_HEADER_MODE, V4L2_MPEG_VIDEO_HEADER_MODE_SEPARATE);
     control(V4L2_CID_MPEG_VIDC_VIDEO_RATE_CONTROL, options & AA_ENCODER_CBR ? V4L2_CID_MPEG_VIDC_VIDEO_RATE_CONTROL_CBR_CFR
@@ -290,7 +301,7 @@ struct Encoder {
 }
 
 extern "C" {
-int starport_encoder_abi() { return 4; }
+int starport_encoder_abi() { return 5; }  // 5: on-demand IDR only (no periodic GOP), rate-control fps 20 or 30
 void starport_encoder_timing(void *ptr, double *output) {
   if (ptr && output) std::copy_n(static_cast<Encoder *>(ptr)->timing, 3, output);
 }
@@ -301,7 +312,7 @@ void *starport_encoder_create(int width, int height, int fps, int bitrate, int m
     // it). UNVERIFIED on the comma 4 above 720p.
     const int short_side = std::min(width, height), long_side = std::max(width, height);
     if (short_side < 2 || short_side > 1080 || long_side > 1920 || width % 2 || height % 2 ||
-        fps != 30 || bitrate < 1000000 || bitrate > 20000000 || margin_height < 0 ||
+        (fps != 30 && fps != 20) || bitrate < 1000000 || bitrate > 20000000 || margin_height < 0 ||
         margin_height >= height || margin_height % 4 || (options & ~(AA_ENCODER_CBR | AA_ENCODER_HEVC)))
       throw std::runtime_error("Unsupported encoder configuration");
     auto encoder = std::make_unique<Encoder>(width, height, fps, margin_height, options);

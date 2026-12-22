@@ -21,6 +21,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+# The old Polestar 2 fix, now the Unacknowledged video toggle for every car; a comma that had it on keeps it on.
+LEGACY_UNACKED_RULE = "polestar_ps2_aar_301433653"
+
 
 def boot_id() -> str:
   try:
@@ -185,8 +188,8 @@ DEFAULT_CONFIG = {
   "hw_encoder_max_height": 720,  # comma hardware encoder limit, 720 or 1080. 1080 is an UNVERIFIED opt-in (BELIEF:
                                  # the Qualcomm encoder should do 1080p30, never tested on a comma 4); it needs
                                  # libstarport_encoder.so rebuilt from this source. Desktop software encoding allows 1080.
-  "stream_content": "birds_eye",  # what the car screen shows while driving: "birds_eye" draws only the birds-eye view over
-                                  # the whole frame (no camera, no overlay widgets; cheapest), "full" the camera composition
+  "stream_content": "birds_eye",  # legacy, only reported: the car screen always composes from the StarPort layout,
+                                  # whose Render sim preset is the full-screen birds-eye view with its HUD widgets
   "comma_screen_while_streaming": "black",  # the comma's own screen while Android Auto is streaming: "black" draws only
                                             # alerts (frees the GPU for the stream), "normal" keeps the usual onroad UI
   "wifi_interface": "wlan0",
@@ -260,8 +263,10 @@ def load_config(path: Path | None = None) -> dict:
   config["wired_handsfree"] = config["wired_handsfree"] is True
   config["usb_phone"] = config["usb_phone"] is True
   config["head_unit_experiments"] = config["head_unit_experiments"] is True
-  config["head_unit_experiment_rules"] = sorted({str(rule)[:64] for rule in config["head_unit_experiment_rules"]
-                                                 if isinstance(rule, str)})[:16]
+  rules = {str(rule)[:64] for rule in config["head_unit_experiment_rules"] if isinstance(rule, str)}
+  if config["head_unit_experiments"] and LEGACY_UNACKED_RULE in rules:
+    config["unacked_video"] = True
+  config["head_unit_experiment_rules"] = sorted(rules - {LEGACY_UNACKED_RULE})[:16]
   if config["rate_control"] not in ("cbr", "vbr"):
     config["rate_control"] = "cbr"
   config["render_profile_kb"] = max(16, min(4096, int(config["render_profile_kb"])))

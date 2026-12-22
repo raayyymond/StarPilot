@@ -1,45 +1,50 @@
-"""The "3D drive render" setting: which screen draws the rendered road view while driving.
+"""The "Comma Screen" setting: what the comma's own onroad screen shows.
 
-One saved choice with three values, so the car screen (StarPort) and the comma's own screen can never both be
-chosen. It is the ``driveRender`` field of the OnroadCustomizations document; an absent field is the default.
-The comma's own screen only offers it on the large profile (comma 3 / 3X); elsewhere a saved ``device`` acts as off.
+It is the ``driveRender`` field of the OnroadCustomizations document; an absent field is the default. StarPort's car
+screen does not read it: StarPort always composes from its own layout (Galaxy's StarPort layout editor and its presets).
+
+- ``normal`` (Auto, the default): the usual camera composition; the screen goes dark (alerts only) while StarPort streams.
+- ``on`` (Always On): the usual camera composition, and it stays on while StarPort streams.
+- ``render`` (3D Render): the 3D drive render in place of the camera; only on the large profile (comma 3 / 3X),
+  elsewhere it acts as normal. Goes dark while StarPort streams, like Auto.
+- ``hidden``: a black screen with the safety alerts only, on every profile.
+
+Documents saved by older builds carry the former values: ``off`` and ``starport`` (the render on the car screen,
+which is now a StarPort layout preset) read as normal, ``device`` as render.
 """
 
 FIELD = "driveRender"
-OFF, STARPORT, DEVICE = "off", "starport", "device"
-VALUES = (OFF, STARPORT, DEVICE)
-DEFAULT = STARPORT
+NORMAL, ON, RENDER, HIDDEN = "normal", "on", "render", "hidden"
+VALUES = (NORMAL, ON, RENDER, HIDDEN)
+LEGACY = {"off": NORMAL, "starport": NORMAL, "device": RENDER}
+STORED = (*VALUES, *LEGACY)   # what a saved document may hold
+DEFAULT = NORMAL
 
 KEY = "DriveRender"
-LABEL = "3D drive render"
-LABELS = {OFF: "Off", STARPORT: "StarPort", DEVICE: "Comma display"}
+LABEL = "Comma Screen"
+LABELS = {NORMAL: "Auto", ON: "Always On", RENDER: "3D Render", HIDDEN: "Hidden"}
 
 
 def normalize(value) -> str:
-  """A saved value, or the default when it is absent or not one of the three choices."""
-  return value if type(value) is str and value in VALUES else DEFAULT
+  """A saved value as one of the choices; the default when it is absent or unknown."""
+  if type(value) is not str:
+    return DEFAULT
+  return value if value in VALUES else LEGACY.get(value, DEFAULT)
 
 
 def effective(value, large_profile: bool) -> str:
-  """The choice this device acts on: ``device`` needs the large profile."""
+  """The choice this device acts on: ``render`` needs the large profile."""
   value = normalize(value)
-  return OFF if value == DEVICE and not large_profile else value
+  return NORMAL if value == RENDER and not large_profile else value
 
 
 def choices(large_profile: bool) -> tuple[str, ...]:
-  return VALUES if large_profile else (OFF, STARPORT)
+  return VALUES if large_profile else (NORMAL, ON, HIDDEN)
 
 
 def description(large_profile: bool) -> str:
-  device = " Comma display shows it on the comma 3 or 3X screen and the camera in the car." if large_profile else ""
-  return ("Draws a rendered 3D view of the road, lanes and traffic in place of the front camera. " +
-          "StarPort shows it on the car screen." + device + " Off shows the front camera everywhere. " +
-          "StarPort uses the choice from its next connection.")
-
-
-def stream_content(value) -> str:
-  """What StarPort's car screen draws for a saved choice: the render only when StarPort is chosen, else the camera."""
-  return "birds_eye" if normalize(value) == STARPORT else "full"
+  render = " 3D Render shows a rendered road view." if large_profile else ""
+  return "Auto goes dark while StarPort streams, to save GPU. Always On stays on." + render + " Hidden shows only alerts."
 
 
 def read(params) -> str:

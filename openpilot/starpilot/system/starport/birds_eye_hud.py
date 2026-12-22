@@ -5,8 +5,10 @@ blinking turn-signal arrows at the side edges, a speed / set-speed readout at th
 Acceleration bar: a vertical track hugging the left edge, zero at its middle, accelerating up, braking down. Only while
 carControl.longActive is it coloured: the fill is the planner's target (longitudinalPlan.aTarget; the 100 Hz
 carControl.actuators.accel adds the long PID on measured aEgo and jitters, so it is only the fallback while the plan is
-unseen or older than PLAN_MAX_AGE_NS), green accelerating, neutral below zero, red while braking (target below
-BRAKE_ACCEL, or the brake pedal). The scale is fixed: +/-ACCEL_RANGE at the bar's ends, engaged or not, with a line
+unseen or older than PLAN_MAX_AGE_NS), green accelerating, neutral below zero, red while braking: the brake pedal, or
+on a car that publishes its controller's brake decision (Honda Bosch longitudinal: starpilotCarState.brakeLights, the
+ACC_CONTROL brake request) that decision, else a target below BRAKE_ACCEL. The Accord coasts down to -0.45 m/s^2 at
+speed before it brakes, so there the target's sign is not the brake. The scale is fixed: +/-ACCEL_RANGE at the bar's ends, engaged or not, with a line
 at zero and no other graduations. While
 longActive a tick marks each of the planner's published cruise limits (starpilotLongitudinalPlan.accelLimitMin/Max,
 the floor and ceiling the StarPilot profile toggles and overrides leave in force) and moves along the bar as they
@@ -44,6 +46,10 @@ music card: a smoked tint under a bright rim.
   TRAFFIC in its own colour while starpilotCarState.trafficModeEnabled, and the measured time gap to
   radarState.leadOne (dRel / vEgo) while a lead is present and the car moves.
 A widget whose service has not been seen is not drawn.
+
+Each piece also draws by itself at a rect (render_widget): StarPort's layout places them as ordinary widgets
+(HUD_WIDGETS, sized by widget_sizes), over the camera or the full-screen birds-eye view. render() draws them all at
+their original places for the comma 3 / 3X's own 3D drive render.
 
 Per frame this is a handful of rectangles, a few cached-text draws and at most three texture quads; nothing allocates.
 """
@@ -97,6 +103,14 @@ POD_ICON, POD_TEXT, POD_LINE = 56, ANGLE_SIZE, 36   # side-pod icon, its percent
 POD_GAP = 8                                           # icon to number, line to icon
 POD_PALETTE = {'gray': (140, 140, 140), 'green': (64, 220, 120), 'yellow': (255, 184, 0), 'red': (255, 72, 72)}
 PERSONALITIES = ('AGGRESSIVE', 'STANDARD', 'RELAXED')   # log.LongitudinalPersonality by raw value
+LABEL_ROOM = 60                                # rows under the acceleration bar for its label, as a widget
+SPEED_WIDTH = 4.6                              # the speed readout widget's width over its number size
+CLOCK_WIDTH = 5.2                              # the clock widget's width over its text size
+
+# The HUD pieces as StarPort layout widgets (projection_layout), in drawing order.
+HUD_ACCEL, HUD_TORQUE, HUD_SIGNALS = 'render_accel_bar', 'render_torque_bar', 'render_signals'
+HUD_SPEED, HUD_CLOCK, HUD_WHEEL, HUD_STATUS = 'render_speed', 'render_clock', 'render_wheel', 'render_status'
+HUD_WIDGETS = (HUD_ACCEL, HUD_TORQUE, HUD_SIGNALS, HUD_SPEED, HUD_CLOCK, HUD_WHEEL, HUD_STATUS)
 
 BACKGROUND = (0, 0, 0)                                       # birds_eye_renderer's solid background
 GLASS_FILL, GLASS_RIM, GLASS_RIM_PX = (46, 50, 60, 218), (255, 255, 255, 112), 1.5   # birds_eye_math's glass panel
@@ -153,6 +167,7 @@ class AccelReading:
   actual: float | None
   long_active: bool
   brake_pressed: bool
+  brake_applied: bool | None = None   # the controller's brake decision; None where the car does not publish one
 
 
 @dataclass(frozen=True)
@@ -203,6 +218,14 @@ def accel_geometry(height: float) -> AccelGeometry:
   return AccelGeometry(strip, strip / 2 - width / 2, width, grown, top, bottom, (top + bottom) / 2)
 
 
+def accel_geometry_in(x: float, y: float, w: float, h: float, k: float) -> AccelGeometry:
+  """The acceleration bar as a widget: the track centred in (x, y, w, h), its label in the bottom LABEL_ROOM rows."""
+  width = max(6.0, round(ACCEL_WIDTH * k))
+  grown = max(width, round(ACCEL_GROWN * k))
+  top, bottom = y, y + h - LABEL_ROOM * k
+  return AccelGeometry(w, x + w / 2 - width / 2, width, grown, top, bottom, (top + bottom) / 2)
+
+
 def dock_height(height: float) -> float:
   """Bottom band reserved for the torque bar at its grown thickness, so the view never draws under it."""
   return round((TORQUE_MAX + 2 * TORQUE_MARGIN) * height / 1080)
@@ -241,6 +264,27 @@ def torque_geometry(width: float, height: float) -> TorqueGeometry:
   return TorqueGeometry(cx, cx - half, cx + half, height - TORQUE_MARGIN * k, TORQUE_MIN * k, TORQUE_MAX * k)
 
 
+def torque_geometry_in(x: float, y: float, w: float, h: float, k: float) -> TorqueGeometry:
+  """The torque bar as a widget: the whole width of (x, y, w, h), growing up from its bottom edge."""
+  return TorqueGeometry(x + w / 2, x, x + w, y + h, TORQUE_MIN * k, TORQUE_MAX * k)
+
+
+def widget_sizes(width: float, height: float) -> dict[str, tuple[int, int]]:
+  """Each HUD widget's (width, height) on a frame this size, at the proportions render() draws them."""
+  k = height / 1080
+  strip = accel_geometry(height).strip
+  size = readout_size(width, height)
+  clock = size * CLOCK_SCALE
+  margin = SIGNAL_MARGIN * k
+  return {HUD_ACCEL: (round(strip), round(0.75 * height + LABEL_ROOM * k)),
+          HUD_TORQUE: (round(LENGTH_FRACTION * width), round(TORQUE_MAX * k)),
+          HUD_SIGNALS: (round(width - 2 * (strip + margin)), round(SIGNAL_HEIGHT * k)),
+          HUD_SPEED: (round(SPEED_WIDTH * size), round(READOUT_ROWS * size)),
+          HUD_CLOCK: (round(CLOCK_WIDTH * clock), round(CLOCK_ROWS * clock)),
+          HUD_WHEEL: (round(WHEEL_BADGE * k), round((WHEEL_BADGE + ANGLE_ROW) * k)),
+          HUD_STATUS: (round(FOLLOW_WIDTH * k), round((2 * CHIP_HEIGHT + STATUS_ROW_GAP) * k))}
+
+
 def torque_strength(utilization: float) -> float:
   """The arc's growth: 0 up to |utilization| 0.5, 1 at full."""
   return _clamp((abs(utilization) - 0.5) * 2)
@@ -267,11 +311,23 @@ def _current(sm, name: str, now_ns: int | None, max_age_ns: int):
   return sm[name]
 
 
-def read_accel(sm, now_ns: int | None = None) -> AccelReading | None:
+def publishes_brake_decision(car_params) -> bool:
+  """The car's controller publishes its brake decision in starpilotCarState.brakeLights (card.bosch_brake_lights)."""
+  if car_params is None:
+    return False
+  try:
+    from opendbc.car.honda.bosch_longitudinal import qualified
+    return bool(qualified(car_params))
+  except Exception:
+    return False
+
+
+def read_accel(sm, now_ns: int | None = None, car_params=None) -> AccelReading | None:
   """The planner's target and measured accel from the SubMaster; None before carState has been seen.
 
   The setpoint is longitudinalPlan.aTarget while longActive (carControl.actuators.accel while the plan is unseen or
-  stale) and 0.0 otherwise: the plan's accel is not shown while openpilot is not commanding.
+  stale) and 0.0 otherwise: the plan's accel is not shown while openpilot is not commanding. brake_applied is the
+  controller's brake decision while longActive on a car that publishes it, None otherwise or while it is stale.
   """
   seen = sm.seen
   if not seen['carState']:
@@ -288,7 +344,15 @@ def read_accel(sm, now_ns: int | None = None) -> AccelReading | None:
       except (AttributeError, KeyError, TypeError):
         target = None
       desired = target if target is not None else _finite(control.actuators.accel)
-  return AccelReading(desired, _finite(car_state.aEgo), long_active, bool(car_state.brakePressed))
+  brake_applied = None
+  if long_active and publishes_brake_decision(car_params):
+    try:
+      companion = _current(sm, 'starpilotCarState', now_ns, PLAN_MAX_AGE_NS)
+    except (AttributeError, KeyError, TypeError):
+      companion = None
+    if companion is not None:
+      brake_applied = bool(getattr(companion, 'brakeLights', False))
+  return AccelReading(desired, _finite(car_state.aEgo), long_active, bool(car_state.brakePressed), brake_applied)
 
 
 def read_limits(sm, now_ns: int | None = None) -> AccelLimits | None:
@@ -332,6 +396,9 @@ def read_speeds(sm, metric: bool) -> tuple[str, str] | None:
       return None
     car_state = sm['carState']
     v_ego = _finite(getattr(car_state, 'vEgo', None))
+    # The dash number is vEgoCluster (the onroad HUD's rule); vEgo reads ~1 mph high.
+    v_cluster = _finite(getattr(car_state, 'vEgoCluster', None), 0.0)
+    v_ego = v_cluster if v_cluster else v_ego
     if v_ego is None:
       return None
     # Only while cruise is engaged: lateral-only and disengaged show "--", not the last set speed the car still reports.
@@ -435,6 +502,16 @@ class StatusGeometry:
     return self.wheel, self.mode, self.follow
 
 
+def status_geometry_at(mode_x: float, mode_y: float, wheel_x: float, wheel_y: float, k: float) -> StatusGeometry:
+  """The drive-mode row at (mode_x, mode_y) over the follow-distance row; the wheel badge at (wheel_x, wheel_y)."""
+  row_h = CHIP_HEIGHT * k
+  mode = (mode_x, mode_y, MODE_WIDTH * k, row_h)
+  follow = (mode_x, mode_y + row_h + STATUS_ROW_GAP * k, FOLLOW_WIDTH * k, row_h)
+  side = WHEEL_BADGE * k
+  wheel = (wheel_x, wheel_y, side, side + ANGLE_ROW * k)
+  return StatusGeometry(wheel, (wheel_x + side / 2, wheel_y + side / 2, side / 2), mode, follow)
+
+
 def status_geometry(width: float, height: float) -> StatusGeometry:
   """Top left, under the speed readout: the drive-mode row over the follow-distance row, left-aligned with it. Top
   right, under the clock: the wheel badge with its degrees. All end above the turn arrows (mid height) and the
@@ -442,13 +519,9 @@ def status_geometry(width: float, height: float) -> StatusGeometry:
   k = height / 1080
   vx, _, vw, _ = view_rect(width, height)
   margin, gap, size = SIGNAL_MARGIN * k, STATUS_GAP * k, readout_size(width, height)
-  x = vx + margin
-  row_h = CHIP_HEIGHT * k
-  mode = (x, margin + READOUT_ROWS * size + gap, MODE_WIDTH * k, row_h)
-  follow = (x, mode[1] + row_h + STATUS_ROW_GAP * k, FOLLOW_WIDTH * k, row_h)
   side = WHEEL_BADGE * k
-  wheel = (vx + vw - margin - side, margin + CLOCK_ROWS * CLOCK_SCALE * size + gap, side, side + ANGLE_ROW * k)
-  return StatusGeometry(wheel, (wheel[0] + side / 2, wheel[1] + side / 2, side / 2), mode, follow)
+  return status_geometry_at(vx + margin, margin + READOUT_ROWS * size + gap,
+                            vx + vw - margin - side, margin + CLOCK_ROWS * CLOCK_SCALE * size + gap, k)
 
 
 def clock_text(now: float | None = None) -> str:
@@ -468,7 +541,11 @@ def braking(reading: AccelReading | None, was_braking: bool = False) -> bool:
     return False
   if reading.brake_pressed:
     return True
-  if not reading.long_active or reading.desired is None:
+  if not reading.long_active:
+    return False
+  if reading.brake_applied is not None:
+    return reading.brake_applied
+  if reading.desired is None:
     return False
   return reading.desired < (BRAKE_RELEASE if was_braking else BRAKE_ACCEL)
 
@@ -568,17 +645,55 @@ class BirdsEyeHud:
     return self._geometry
 
   def render(self, width: float, height: float) -> None:
+    """Every piece at its original place over a (width, height) frame (the comma's own 3D drive render)."""
     sm, car_params = self.source()
     geometry = self.geometry(height)
+    k = height / 1080
+    margin = SIGNAL_MARGIN * k
+    strip = geometry.strip
     now_ns = time.monotonic_ns()
-    self._draw_accel(geometry, read_accel(sm, now_ns), read_limits(sm, now_ns), height)
-    self._draw_torque(sm, car_params, width, height)
-    self._draw_signals(sm, width, height, geometry.strip)
-    self._draw_readout(sm, width, height, geometry.strip)
+    self._draw_accel(geometry, read_accel(sm, now_ns, car_params), read_limits(sm, now_ns), height)
+    self._draw_torque(sm, car_params, torque_geometry(width, height), k)
+    h = SIGNAL_HEIGHT * k
+    self._draw_signals(sm, strip + margin, height / 2 - h / 2, width - margin - (strip + margin), h)
+    size = readout_size(width, height)
+    self._draw_readout(sm, strip + margin, margin, size, k)
     self._draw_status(sm, width, height)
-    self._draw_clock(width, height)
+    self._draw_clock(width - margin, margin, size * CLOCK_SCALE)
     if self._pods is not None:
       self._draw_pods(sm, width, height, now_ns)
+
+  def render_widget(self, key: str, rect, width: float, height: float) -> None:
+    """One HUD piece (a HUD_WIDGETS key) inside rect (x, y, width, height) on a (width, height) frame: what StarPort's
+    layout draws for that widget. Sizes follow the frame height, as in render()."""
+    sm, car_params = self.source()
+    x, y, w, h = rect
+    k = height / 1080
+    if key == HUD_ACCEL:
+      now_ns = time.monotonic_ns()
+      self._draw_accel(accel_geometry_in(x, y, w, h, k), read_accel(sm, now_ns, car_params), read_limits(sm, now_ns),
+                       height, background=False)
+    elif key == HUD_TORQUE:
+      self._draw_torque(sm, car_params, torque_geometry_in(x, y, w, h, k), k)
+    elif key == HUD_SIGNALS:
+      self._draw_signals(sm, x, y, w, h)
+    elif key == HUD_SPEED:
+      self._draw_readout(sm, x, y, readout_size(width, height), k)
+    elif key == HUD_CLOCK:
+      self._draw_clock(x + w, y, readout_size(width, height) * CLOCK_SCALE)
+    elif key in (HUD_WHEEL, HUD_STATUS):
+      g = status_geometry_at(x, y, x, y, k)
+      if key == HUD_WHEEL:
+        steering = read_steering(sm)
+        if steering is not None:
+          self._draw_wheel(steering, g, k)
+      else:
+        mode = read_drive_mode(sm)
+        if mode is not None:
+          self._draw_mode(mode, g.mode, k)
+        follow = read_follow(sm)
+        if follow is not None:
+          self._draw_follow(follow, g.follow, k)
 
   def _glass_rim(self, rect, roundness, segments=8) -> None:
     """The bright hairline rim that makes a filled rounded rectangle read as glass."""
@@ -597,11 +712,13 @@ class BirdsEyeHud:
       return None
     return AccelLimits(self._lower.update(self._limits.lower), self._upper.update(self._limits.upper))
 
-  def _draw_accel(self, g: AccelGeometry, reading: AccelReading | None, limits: AccelLimits | None, height: float) -> None:
+  def _draw_accel(self, g: AccelGeometry, reading: AccelReading | None, limits: AccelLimits | None, height: float,
+                  background: bool = True) -> None:
     rl = self.rl
     strip = int(g.strip)
     k = height / 1080
-    rl.draw_rectangle(0, 0, strip, int(height), rl.Color(*BACKGROUND, 255))
+    if background:
+      rl.draw_rectangle(0, 0, strip, int(height), rl.Color(*BACKGROUND, 255))
     long_active = reading is not None and reading.long_active
     limits = self._held_limits(limits, long_active)
     rl.draw_rectangle_rounded(rl.Rectangle(g.x, g.top, g.width, g.bottom - g.top), 1.0, 8, rl.Color(*GLASS_FILL))
@@ -650,10 +767,10 @@ class BirdsEyeHud:
       w, h = self.text.measure(text, size)
       self._label, self._label_key = (text, w, h), key
     text, w, _ = self._label
-    self.text.draw(text, size, g.strip / 2 - w / 2, g.bottom + 16 * k, color)
+    self.text.draw(text, size, g.center - w / 2, g.bottom + 16 * k, color)
 
   # --- torque bar ---
-  def _draw_torque(self, sm, car_params, width, height) -> None:
+  def _draw_torque(self, sm, car_params, g: TorqueGeometry, k: float) -> None:
     try:
       feedback = self._feedback(sm, car_params)
     except (AttributeError, KeyError, TypeError, ValueError):
@@ -663,7 +780,6 @@ class BirdsEyeHud:
     # Inactive: the indicator settles back to the centre and fades; the track stays.
     torque = self._torque.update(_clamp(utilization, -1.0, 1.0) if active else 0.0)
     alpha = self._torque_alpha.update(1.0 if active else 0.0) if self._torque_alpha.x is not None else self._torque_alpha.update(0.0)
-    g = torque_geometry(width, height)
     strength = torque_strength(torque) * alpha
     thickness = g.thin + (g.thick - g.thin) * strength
     top = g.bottom - thickness
@@ -677,7 +793,6 @@ class BirdsEyeHud:
       rl.draw_rectangle_rounded(rl.Rectangle(x, top, abs(reach), thickness), 1.0, 12, rl.Color(*torque_color(torque, alpha)))
     if abs(torque) < 0.5 or not active:
       # The arc's centre dot, as a short notch across the bar.
-      k = height / 1080
       rl.draw_rectangle_rounded(rl.Rectangle(g.cx - 3 * k, top - 4 * k, 6 * k, thickness + 8 * k), 1.0, 6,
                                 rl.Color(*DOT, 230))
 
@@ -720,7 +835,8 @@ class BirdsEyeHud:
       self._wheel_failed = True
     return self._wheel
 
-  def _draw_signals(self, sm, width, height, strip) -> None:
+  def _draw_signals(self, sm, x, y, width, h) -> None:
+    """The arrows `h` tall at the left and right ends of (x, y, width, h)."""
     left, right = read_blinkers(sm)
     if not (left or right):
       self._signal_since = None
@@ -729,29 +845,23 @@ class BirdsEyeHud:
     if self._signal_since is None or now < self._signal_since:
       self._signal_since = now
     alpha = signal_alpha(now - self._signal_since)
-    k = height / 1080
-    h = SIGNAL_HEIGHT * k
     icon = self._load_icon(h)
     w = h * (icon.width / icon.height if icon is not None else 208 / 192)
-    margin = SIGNAL_MARGIN * k
-    for on, x, flip in ((left, strip + margin, False), (right, width - margin - w, True)):
+    for on, ax, flip in ((left, x, False), (right, x + width - w, True)):
       if on:
-        self._draw_arrow(icon, x, height / 2 - h / 2, w, h, flip, alpha)
+        self._draw_arrow(icon, ax, y, w, h, flip, alpha)
 
   # --- speed readout ---
-  def _draw_readout(self, sm, width, height, strip) -> None:
-    """Current speed, then the set speed, at the top left of the view; numbers bottom-aligned, captions under them."""
+  def _draw_readout(self, sm, x, y, size, k) -> None:
+    """Current speed, then the set speed, from (x, y) at number size `size`; numbers bottom-aligned, captions under them."""
     if self.text is None:
       return
     speeds = read_speeds(sm, self.metric)
     if speeds is None:
       return
-    key = (speeds, self.metric, width, height)
+    key = (speeds, self.metric, x, y, size)
     if key != self._readout_key:
-      k = height / 1080
-      size = readout_size(width, height)
       caption = size * CAPTION_SCALE
-      x, y = strip + SIGNAL_MARGIN * k, SIGNAL_MARGIN * k
       items = []
       for value, unit, gap in ((speeds[0], 'km/h' if self.metric else 'mph', 0.0), (speeds[1], 'SET', 0.6 * size)):
         x += gap
@@ -863,17 +973,15 @@ class BirdsEyeHud:
       self._follow, self._follow_key = (follow.label, size, round(left), round(y + (h - th) / 2)), key
     self.text.draw(*self._follow, rl.Color(*rgb, 255))
 
-  def _draw_clock(self, width, height) -> None:
-    """The time of day at the top right of the view, on the readout's top margin."""
+  def _draw_clock(self, right, y, size) -> None:
+    """The time of day, right-aligned to `right`, its top at `y`."""
     if self.text is None:
       return
     text = clock_text(self._wall_clock())
-    key = (text, width, height)
+    key = (text, right, y, size)
     if key != self._clock_key:
-      size = readout_size(width, height) * CLOCK_SCALE
-      margin = SIGNAL_MARGIN * height / 1080
       w, _ = self.text.measure(text, size)
-      self._clock_draw, self._clock_key = (text, size, round(width - margin - w), round(margin)), key
+      self._clock_draw, self._clock_key = (text, size, round(right - w), round(y)), key
     self.text.draw(*self._clock_draw, self.rl.Color(*ACTUAL, 255))
 
   # --- side pods ---

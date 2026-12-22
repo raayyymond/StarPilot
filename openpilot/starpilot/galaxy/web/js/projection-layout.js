@@ -27,10 +27,14 @@ export function editorSnapshot(raw) {
   const document = (value) => {
     if (![4, 5, 6, 7].includes(value.version) || value.canvas?.width !== raw.metadata.width || value.canvas?.height !== raw.metadata.height)
       throw new Error("The saved StarPort layout does not match its screen. Reload before editing.")
-    return { version: 8, clock24Hour: value.clock24Hour === true, largeUiGammaTrial: value.largeUiGammaTrial === true, blindSpotBorder: value.blindSpotBorder === true, signalBorder: value.signalBorder === true, blindSpotCamera: value.blindSpotCamera === true, hidePersonalityAlerts: value.hidePersonalityAlerts === true, wheelPedalFeedback: value.wheelPedalFeedback === true, leadIndicator: value.leadIndicator === true, leadInfo: LEAD_INFO.includes(value.leadInfo) ? value.leadInfo : "Off", speedSources: value.speedSources === true, speedSourcesCard: value.speedSourcesCard === true, speedAlign: ["center", "right"].includes(value.speedAlign) ? value.speedAlign : "left", showMaxSpeed: value.showMaxSpeed !== false, ...(value.widgetOrder ? { widgetOrder: { large: clone(value.widgetOrder) } } : {}), palette: clone(colors.palette), layouts: { large: clone(value.widgets) },
+    return { version: 8, clock24Hour: value.clock24Hour === true, largeUiGammaTrial: value.largeUiGammaTrial === true, blindSpotBorder: value.blindSpotBorder === true, signalBorder: value.signalBorder === true, blindSpotCamera: value.blindSpotCamera === true, hidePersonalityAlerts: value.hidePersonalityAlerts === true, wheelPedalFeedback: value.wheelPedalFeedback === true, leadIndicator: value.leadIndicator === true, mapNorthUp: value.mapNorthUp === true, leadInfo: LEAD_INFO.includes(value.leadInfo) ? value.leadInfo : "Off", speedSources: value.speedSources === true, speedSourcesCard: value.speedSourcesCard === true, speedAlign: ["center", "right"].includes(value.speedAlign) ? value.speedAlign : "left", showMaxSpeed: value.showMaxSpeed !== false, hideCurrentSpeed: value.hideCurrentSpeed === true, ...(value.widgetOrder ? { widgetOrder: { large: clone(value.widgetOrder) } } : {}), palette: clone(colors.palette), layouts: { large: clone(value.widgets) },
       widgetColors: { large: clone(colors.widgetColors) }, roadColors: { large: clone(colors.roadColors) } }
   }
-  return { ...raw, projection: true, activeProfile: "large", document: document(raw.document), defaults: document(raw.defaults),
+  // projection_layout.layout_presets: each replaces the widget placements and their order; malformed ones are dropped.
+  const presets = (Array.isArray(raw.presets) ? raw.presets : []).filter(preset => preset && typeof preset.id === "string" &&
+    typeof preset.label === "string" && preset.widgets && typeof preset.widgets === "object" && Array.isArray(preset.widgetOrder))
+    .map(preset => ({ id: preset.id, label: preset.label, layout: clone(preset.widgets), widgetOrder: clone(preset.widgetOrder) }))
+  return { ...raw, projection: true, activeProfile: "large", presets, document: document(raw.document), defaults: document(raw.defaults),
     metadata: { projection: true, profiles: { large: clone(raw.metadata) },
       paletteFields: Object.entries(colors.palette).map(([id, value]) => ({ id, label: id, default: value })),
       roadColorFields: [{ id: "path", label: "Path", default: "#30FF9CFF" },
@@ -48,11 +52,39 @@ export function projectionPayload(body, metadata) {
     hidePersonalityAlerts: body.document.hidePersonalityAlerts === true,
     wheelPedalFeedback: body.document.wheelPedalFeedback === true,
     leadIndicator: body.document.leadIndicator === true,
+    mapNorthUp: body.document.mapNorthUp === true,
     leadInfo: LEAD_INFO.includes(body.document.leadInfo) ? body.document.leadInfo : "Off",
     speedSources: body.document.speedSources === true,
     speedSourcesCard: body.document.speedSourcesCard === true,
     speedAlign: ["center", "right"].includes(body.document.speedAlign) ? body.document.speedAlign : "left",
     showMaxSpeed: body.document.showMaxSpeed !== false,
+    hideCurrentSpeed: body.document.hideCurrentSpeed === true,
     ...(body.document.widgetOrder?.large ? { widgetOrder: clone(body.document.widgetOrder.large) } : {}),
     widgets: clone(body.document.layouts.large) } }
+}
+
+// Deep equality that ignores object key order (saved layouts and presets list their fields in different orders).
+function sameValue(a, b) {
+  if (a === b) return true
+  if (Array.isArray(a) || Array.isArray(b))
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((value, index) => sameValue(value, b[index]))
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false
+  const keys = Object.keys(a)
+  return keys.length === Object.keys(b).length && keys.every(key => Object.hasOwn(b, key) && sameValue(a[key], b[key]))
+}
+
+// The editor draft with a preset's widget placements and order; display switches and colors stay as they are.
+export function presetDocument(draft, preset) {
+  const next = clone(draft)
+  next.layouts.large = clone(preset.layout)
+  next.widgetOrder = { ...(next.widgetOrder || {}), large: clone(preset.widgetOrder) }
+  return next
+}
+
+// The id of the preset the draft's placements and order match, or null (Custom).
+export function matchingPreset(draft, presets, metadata) {
+  if (!draft?.layouts?.large) return null
+  const order = draft.widgetOrder?.large ?? metadata?.profiles?.large?.widgetOrder
+  const found = (presets || []).find(preset => sameValue(draft.layouts.large, preset.layout) && sameValue(order, preset.widgetOrder))
+  return found ? found.id : null
 }

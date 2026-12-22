@@ -2,7 +2,7 @@
 
 Frames are rendered only while requested. Touch input controls navigation favorites and drive bookmarks.
 Onroad, each new camera frame is drawn exactly once, as soon as it lands (see
-CameraPacer). With stream_content "birds_eye" (Galaxy's "3D drive render" set to StarPort, the default) no camera is drawn,
+CameraPacer). While the layout shows the birds-eye view full screen (the Render sim preset) no camera is drawn,
 so frames follow the encoder interval. When the encoder takes NV12, the frame is converted on the GPU,
 and it can be read back without stalling the renderer.
 """
@@ -142,12 +142,6 @@ def wait_for_request(producer: FrameProducer) -> FrameRequest:
   raise TimeoutError("Android Auto did not request current UI frames")
 
 
-def saved_stream_content(params) -> str:
-  """The car screen's content for the saved "3D drive render" choice; ``params`` needs only the read interface."""
-  from openpilot.starpilot.ui import drive_render
-  return drive_render.stream_content(drive_render.read(params))
-
-
 def run(frames_path: str, touch_path: str | None = None, control_path: str | None = None,
         stream_content: str | None = None) -> int:
   if os.geteuid() == 0:
@@ -199,13 +193,9 @@ def run(frames_path: str, touch_path: str | None = None, control_path: str | Non
     from openpilot.starpilot.system.starport.projection_layout_runtime import ProjectionLayoutWatcher, comma_display_seed
     from openpilot.starpilot.system.starport import identity as identity_store
     config = identity_store.load_config()
-    # A preview (./aapreview --stream-content) may override the saved choice; starportd never passes it.
-    content_override = stream_content
+    # Legacy: what the car screen draws comes from the StarPort layout (its presets include the render-sim look);
+    # the config value and ./aapreview --stream-content are only reported.
     stream_content = stream_content or config["stream_content"]
-    if content_override is None:
-      # Galaxy's "3D drive render" choice decides for this connection: the render only when StarPort is chosen,
-      # the front camera when it is off or drawn on the comma's own screen.
-      stream_content = saved_stream_content(ui_state.params)
     viewport = (geometry.logical_width, geometry.logical_height)
     watcher = ProjectionLayoutWatcher(viewport, display_seed=comma_display_seed)
     layout = ProjectionOnroad(viewport=viewport, customization=watcher.load(),
@@ -276,9 +266,9 @@ def run(frames_path: str, touch_path: str | None = None, control_path: str | Non
       resources.callback(sampler.close)
     summary = RenderSummary(time.monotonic(), content=stream_content)
     pipeline_summary = RenderPipelineSummary(time.monotonic_ns()) if sampler is not None else None
-    # Operator-requested video optimization: birds-eye-only draws no camera (layout.camera_stream stays None),
-    # so it never subscribes a CameraState; frames follow the encoder interval.
-    camera_pacer = CameraPacer() if stream_content == "full" else None
+    # Operator-requested video optimization: a frame that draws no camera (the birds-eye view full screen) leaves
+    # layout.camera_stream None, so it is not paced; frames follow the encoder interval.
+    camera_pacer = CameraPacer()
     in_flight_ns = 0
     submitted_ns = 0
     in_flight_camera = None
@@ -333,6 +323,7 @@ def run(frames_path: str, touch_path: str | None = None, control_path: str | Non
       if pending is None:
         touch.drain()
         layout.cancel_touch()
+        layout.reset_transient_state()  # focus lost: the next visit starts from the configured display
         if readback.pending:
           readback.release()
         if sampler is not None:
@@ -449,7 +440,7 @@ def main() -> int:
   parser.add_argument("--frames", required=True)
   parser.add_argument("--touch")
   parser.add_argument("--control")
-  parser.add_argument("--stream-content", choices=("birds_eye", "full"), help="override config stream_content (desktop preview)")
+  parser.add_argument("--stream-content", choices=("birds_eye", "full"), help="legacy; the StarPort layout decides what is drawn")
   args = parser.parse_args()
   return run(args.frames, args.touch, args.control, args.stream_content)
 

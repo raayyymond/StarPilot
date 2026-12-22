@@ -63,7 +63,7 @@ class FakeSM:
 
 
 def sm(*, desired=0.0, actual=0.0, long_active=True, brake=False, plan=None, limits=None, left=False, right=False,
-       v_ego=None, v_cruise=255.0, cruise=True):
+       v_ego=None, v_cruise=255.0, cruise=True, brake_lights=None):
   """plan=None: no longitudinalPlan, so the bar falls back to the actuators' accel (`desired`)."""
   car_state = SimpleNamespace(aEgo=actual, brakePressed=brake, leftBlinker=left, rightBlinker=right,
                               vCruise=v_cruise, vCruiseCluster=v_cruise,
@@ -76,6 +76,8 @@ def sm(*, desired=0.0, actual=0.0, long_active=True, brake=False, plan=None, lim
     messages['longitudinalPlan'] = SimpleNamespace(accels=[plan], aTarget=plan)
   if limits is not None:
     messages['starpilotLongitudinalPlan'] = SimpleNamespace(accelLimitMin=limits[0], accelLimitMax=limits[1])
+  if brake_lights is not None:
+    messages['starpilotCarState'] = SimpleNamespace(brakeLights=brake_lights, trafficModeEnabled=False)
   return FakeSM(**messages)
 
 
@@ -148,6 +150,61 @@ def test_braking(reading, expected):
 def test_braking_hysteresis():
   assert braking(AccelReading(-0.18, 0, True, False), was_braking=True)
   assert not braking(AccelReading(-0.18, 0, True, False), was_braking=False)
+
+
+def accord_params():
+  from opendbc.car.honda.values import CAR, HondaFlags
+  return SimpleNamespace(brand='honda', carFingerprint=CAR.HONDA_ACCORD, flags=int(HondaFlags.BOSCH),
+                         openpilotLongitudinalControl=True, passive=False, dashcamOnly=False, notCar=False)
+
+
+def test_publishes_brake_decision_only_on_honda_bosch_longitudinal():
+  assert hud_module.publishes_brake_decision(accord_params())
+  stock_long = accord_params()
+  stock_long.openpilotLongitudinalControl = False
+  assert not hud_module.publishes_brake_decision(stock_long)
+  assert not hud_module.publishes_brake_decision(SimpleNamespace(brand='toyota'))
+  assert not hud_module.publishes_brake_decision(None)
+
+
+@pytest.mark.parametrize('brake_lights', [True, False])
+def test_reading_carries_the_controllers_brake_decision(brake_lights):
+  reading = read_accel(sm(plan=-0.3, brake_lights=brake_lights), car_params=accord_params())
+  assert reading.brake_applied is brake_lights
+  assert read_accel(sm(plan=-0.3, brake_lights=brake_lights)).brake_applied is None, 'no CarParams: not trusted'
+  assert read_accel(sm(plan=-0.3, brake_lights=brake_lights, long_active=False),
+                    car_params=accord_params()).brake_applied is None, 'not commanding'
+
+
+def test_stale_brake_decision_falls_back_to_the_target():
+  messages = sm(plan=-0.3, brake_lights=False)
+  messages.recv_time = {'starpilotCarState': 10.0}
+  assert read_accel(messages, now_ns=int(10.5e9), car_params=accord_params()).brake_applied is False
+  assert read_accel(messages, now_ns=int(11.2e9), car_params=accord_params()).brake_applied is None, 'older than 1 s'
+
+
+@pytest.mark.parametrize('desired, applied, expected', [
+  (-0.3, False, False),   # the Accord's coast band: the plan decelerates, the car does not brake
+  (-0.1, True, True),     # the controller braking (stopping, crawl thresholds) shows even on a small target
+  (0.5, False, False),
+])
+def test_braking_is_the_controllers_decision_where_published(desired, applied, expected):
+  assert braking(AccelReading(desired, 0.0, True, False, applied)) is expected
+  assert braking(AccelReading(desired, 0.0, True, False, applied), was_braking=True) is expected, 'no target hysteresis'
+  assert braking(AccelReading(desired, 0.0, True, True, applied)), 'the pedal always is'
+
+
+def test_accord_coast_is_not_red_on_screen():
+  g = accel_geometry(LOGICAL_720P[1])
+  view, rl, _ = hud(lambda: (sm(plan=-0.3, brake_lights=False), accord_params()))
+  view.render(*LOGICAL_720P)
+  assert accel_fills(rl, g)[0][-1][:3] == hud_module.NEUTRAL
+  view, rl, _ = hud(lambda: (sm(plan=-0.3, brake_lights=True), accord_params()))
+  view.render(*LOGICAL_720P)
+  assert accel_fills(rl, g)[0][-1][:3] == RED
+  view, rl, _ = hud(lambda: (sm(plan=-0.3), None))
+  view.render(*LOGICAL_720P)
+  assert accel_fills(rl, g)[0][-1][:3] == RED, 'a car that does not publish keeps the target rule'
 
 
 def test_fill_is_coloured_only_while_engaged():
@@ -490,6 +547,14 @@ class SizedText(FakeText):
     self.drawn.append((text, size, x, y))
 
 
+def test_speed_readout_uses_the_dash_speed_vEgoCluster_when_nonzero():
+  s = sm(v_ego=26.8224, v_cruise=112.654)  # vEgo 60.0 mph
+  s['carState'].vEgoCluster = 26.0  # dash 58.2 mph
+  assert read_speeds(s, metric=False)[0] == '58'
+  s['carState'].vEgoCluster = 0.0  # no cluster speed: fall back to vEgo
+  assert read_speeds(s, metric=False)[0] == '60'
+
+
 def test_speed_readout_shows_speed_and_set_speed_at_twice_the_lead_label():
   from openpilot.selfdrive.ui.onroad.birds_eye_math import label_font_size
   assert read_speeds(sm(v_ego=26.8224, v_cruise=112.654), metric=False) == ('60', '70')
@@ -610,7 +675,7 @@ def overlap(a, b):
 @pytest.mark.parametrize('width, height', [(1920, 1080), LOGICAL_720P, (1280, 720), (2880, 1080)])
 def test_status_widgets_overlap_nothing(width, height):
   from openpilot.starpilot.system.starport.birds_eye_hud import status_geometry
-  from openpilot.starpilot.system.starport.projection_onroad import birds_eye_card_placement
+  from openpilot.starpilot.system.starport.projection_layout import NOW_PLAYING_SIZE, NOW_PLAYING_WIDGET, render_sim_positions
   k = height / 1080
   g = status_geometry(width, height)
   strip = accel_geometry(height).strip
@@ -635,12 +700,8 @@ def test_status_widgets_overlap_nothing(width, height):
   cx, cy, r = g.badge
   assert (cx - r, cx + r, cy - r) == pytest.approx((g.wheel[0], g.wheel[0] + g.wheel[2], g.wheel[1])), 'the badge is the top of its box'
   assert cy + r < g.wheel[1] + g.wheel[3], 'rows left under the badge for the degrees'
-  # The now-playing card where the birds-eye screen draws it: bottom left, small and big.
-  cards = []
-  for card_size in ('small', 'big'):
-    placed = {'x': width - 30 - 520, 'y': height - 30 - 96, 'enabled': True, 'size': card_size}   # the layout's default
-    placed = birds_eye_card_placement(placed, width, height, (vx, vy, vw, vh))
-    cards.append((placed['x'], placed['y'], *((520, 96) if card_size == 'small' else (640, 264))))
+  # The now-playing card where the Render sim preset places it: bottom left, above the torque bar.
+  cards = [(*render_sim_positions((width, height))[NOW_PLAYING_WIDGET], *NOW_PLAYING_SIZE)]
   pills = g.pills
   for index, pill in enumerate(pills):
     assert pill[0] >= strip and pill[0] + pill[2] <= width and pill[1] >= 0
@@ -857,3 +918,56 @@ def test_cpu_cost_per_frame_with_the_status_cluster_is_small():
   for _ in range(300):
     view.render(*LOGICAL_720P)
   assert (time.perf_counter() - start) / 300 < 0.001
+
+
+# --- the pieces as StarPort layout widgets ---
+def test_widget_sizes_follow_the_frame_like_render():
+  sizes = hud_module.widget_sizes(*LOGICAL_720P)
+  assert set(sizes) == set(hud_module.HUD_WIDGETS)
+  g = accel_geometry(LOGICAL_720P[1])
+  assert sizes[hud_module.HUD_ACCEL] == (g.strip, round(0.75 * LOGICAL_720P[1] + hud_module.LABEL_ROOM))
+  assert sizes[hud_module.HUD_TORQUE] == (round(hud_module.LENGTH_FRACTION * LOGICAL_720P[0]), hud_module.TORQUE_MAX)
+  assert sizes[hud_module.HUD_SIGNALS][1] == hud_module.SIGNAL_HEIGHT
+  size = readout_size(*LOGICAL_720P)
+  assert sizes[hud_module.HUD_SPEED][1] == round(hud_module.READOUT_ROWS * size)
+  big = hud_module.widget_sizes(3840, 2160)
+  assert big[hud_module.HUD_WHEEL] == (2 * hud_module.WHEEL_BADGE, 2 * (hud_module.WHEEL_BADGE + hud_module.ANGLE_ROW))
+
+
+def test_each_widget_draws_only_inside_its_rect():
+  source = sm(desired=1.0, actual=0.5, left=True, right=True, v_ego=20.0, v_cruise=100.0)
+  source.messages['selfdriveState'] = SimpleNamespace(experimentalMode=True, enabled=True, personality=1)
+  source.messages['carState'].steeringAngleDeg = 12.0
+  source.seen['selfdriveState'] = True
+  sizes = hud_module.widget_sizes(*LOGICAL_720P)
+  for key in hud_module.HUD_WIDGETS:
+    h, rl, text = hud(lambda: (source, None))
+    w_, h_ = sizes[key]
+    rect = (400, 120, w_, h_)
+    h.render_widget(key, rect, *LOGICAL_720P)
+    assert rl.calls or text.drawn, key
+    for call in rl.calls:
+      if call[0] in ('draw_rectangle_rounded', 'draw_rectangle_rec', 'draw_texture_pro'):
+        box = call[1] if call[0] != 'draw_texture_pro' else call[3]
+        if call[0] == 'draw_texture_pro' and key == hud_module.HUD_WHEEL:
+          continue  # drawn about its centre (origin offset)
+        assert 400 - 40 <= box[0] and box[0] + box[2] <= 400 + w_ + 40, (key, call)
+    if key == hud_module.HUD_ACCEL:
+      assert not any(call[0] == 'draw_rectangle' for call in rl.calls), 'no black strip behind the bar as a widget'
+
+
+def test_clock_widget_is_right_aligned_in_its_rect():
+  h, rl, text = hud(lambda: (sm(), None))
+  h._wall_clock = lambda: time.mktime((2026, 1, 1, 16, 7, 0, 0, 0, -1))
+  calls = []
+  h.text.draw = lambda *args: calls.append(args)
+  h.render_widget(hud_module.HUD_CLOCK, (1000, 40, 300, 70), *LOGICAL_720P)
+  label, size, x, y, _ = calls[0]
+  assert label == '4:07 PM' and y == 40
+  assert x + len(label) * size * 0.5 == pytest.approx(1300, abs=1)
+
+
+def test_unknown_widget_draws_nothing():
+  h, rl, text = hud(lambda: (sm(), None))
+  h.render_widget('nav_card', (0, 0, 10, 10), *LOGICAL_720P)
+  assert rl.calls == [] and text.drawn == []

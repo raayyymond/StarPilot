@@ -4,6 +4,7 @@ import json
 import math
 from pathlib import Path
 
+from openpilot.starpilot.system.starport import birds_eye_hud as hud
 from openpilot.starpilot.system.starport.identity import DATA_DIR
 from openpilot.starpilot.system.starport.display_profile import screen_geometry
 from openpilot.starpilot.ui.onroad_customization import (CEM_GAUGE_WIDGET, CLOCK_WIDGET, JETLINK_WIDGET, MODE_WIDGET, SIGNAL_OPACITY, SIGNAL_WIDGET,
@@ -16,8 +17,8 @@ from openpilot.starpilot.ui.pod_icon import widget_size as pod_widget_size
 from openpilot.starpilot.ui.onroad_torque_geometry import maximum_footprint
 from openpilot.starpilot.ui.onroad_customization import (SPEED_LAYOUT_V7, migrate_speed_layout, migrate_large_sign_layout,
                                                         migrate_confirmation_layout)
-from openpilot.starpilot.ui.large_speed_geometry import (CRUISE_OPACITY_RANGE, cruise_size, migrate_legacy_cruise,
-                                                         sources_extent, valid_cruise_scale)
+from openpilot.starpilot.ui.large_speed_geometry import (CRUISE_OPACITY_RANGE, CRUISE_SCALE_RANGE, SPEED_CARD_WIDGETS, SPEED_DISPLAY_RECTS,
+                                                         cruise_size, migrate_legacy_cruise, sources_extent, speed_size, valid_cruise_scale)
 
 MAX_BYTES = 16384
 DOCUMENT_KEY = 'projection'
@@ -52,8 +53,50 @@ BIRDS_EYE_MIN_SIZE = (240, 240)
 BIRDS_EYE_OPACITY = (20, 100, 90)
 BIRDS_EYE_DISPLAYS = ('overlay', 'full')
 BOX_WIDGETS = (NAV_MAP, BIRDS_EYE)
+# The render-sim HUD pieces (birds_eye_hud) as ordinary widgets: off by default, each at its render-sim place.
+HUD_WIDGETS = hud.HUD_WIDGETS
+HUD_LABELS = {hud.HUD_ACCEL: 'Render: acceleration bar', hud.HUD_TORQUE: 'Render: torque bar',
+              hud.HUD_SIGNALS: 'Render: turn signals', hud.HUD_SPEED: 'Render: speed and set speed',
+              hud.HUD_CLOCK: 'Render: clock', hud.HUD_WHEEL: 'Render: steering wheel',
+              hud.HUD_STATUS: 'Render: drive mode and follow distance'}
+HUD_NOTES = {hud.HUD_ACCEL: "The planner's acceleration target, the measured acceleration and the cruise limits.",
+             hud.HUD_TORQUE: 'How much of the steering limit openpilot is using, left or right.',
+             hud.HUD_SIGNALS: 'Large turn-signal arrows at both ends while a blinker is on.',
+             hud.HUD_SPEED: 'Current speed and the cruise set speed.',
+             hud.HUD_CLOCK: 'The time of day.',
+             hud.HUD_WHEEL: 'The steering wheel turned by the steering angle; green while openpilot steers.',
+             hud.HUD_STATUS: 'Experimental or chill, and the following distance.'}
 PROJECTION_WIDGETS = (NAV_CARD, NAV_MAP, *DISPLAY_WIDGETS, STOPPED_TIMER_WIDGET, POD_WIDGET, NOW_PLAYING_WIDGET, JETLINK_WIDGET, SIGNAL_WIDGET, UNIDEN_WIDGET, CAR_EXIT,
-                      'following_distance', BIRDS_EYE)
+                      'following_distance', BIRDS_EYE, *HUD_WIDGETS)
+# Layout presets the StarPort layout editor offers; each replaces the widget placements and their order.
+PRESET_DEFAULT, PRESET_RENDER_SIM = 'default', 'render_sim'
+PRESET_LABELS = {PRESET_DEFAULT: 'Default StarPort', PRESET_RENDER_SIM: 'Render sim'}
+# Render sim: the full-screen birds-eye view with the HUD pieces, music and the exit button; everything else is off
+# except the side-pod pair, which draws nothing while pods are disabled.
+RENDER_SIM_ENABLED = (BIRDS_EYE, NOW_PLAYING_WIDGET, CAR_EXIT, POD_WIDGET, *HUD_WIDGETS)
+
+
+def render_sim_positions(viewport):
+  """Where each render-sim widget sits on this canvas: the original birds-eye screen's look, inside the editor's
+  30 px bounds (acceleration bar at the left edge, torque bar bottom centre, the arrows at the sides, speed top left
+  with the status rows under it, clock top right with the wheel under it, music bottom left)."""
+  width, height = viewport
+  k = height / 1080
+  sizes = hud.widget_sizes(width, height)
+  strip = sizes[hud.HUD_ACCEL][0]
+  inner = round(strip + hud.SIGNAL_MARGIN * k)
+  gap = round(hud.STATUS_GAP * k)
+  torque_w, torque_h = sizes[hud.HUD_TORQUE]
+  speed_h = sizes[hud.HUD_SPEED][1]
+  clock_w, clock_h = sizes[hud.HUD_CLOCK]
+  return {hud.HUD_ACCEL: (30, round(0.10 * height)),
+          hud.HUD_TORQUE: (round((width - torque_w) / 2), height - 30 - torque_h),
+          hud.HUD_SIGNALS: (inner, round(height / 2 - sizes[hud.HUD_SIGNALS][1] / 2)),
+          hud.HUD_SPEED: (inner, 30),
+          hud.HUD_CLOCK: (width - 30 - clock_w, 30),
+          hud.HUD_STATUS: (inner, 30 + speed_h + gap),
+          hud.HUD_WHEEL: (width - 30 - sizes[hud.HUD_WHEEL][0], 30 + clock_h + gap),
+          NOW_PLAYING_WIDGET: (inner, height - 30 - torque_h - round(20 * k) - NOW_PLAYING_SIZE[1])}
 
 
 class ProjectionLayoutSource:
@@ -90,9 +133,10 @@ def layout_metadata_for_viewport(viewport):
   for widget in widgets.values():
     for field in ('bounds', 'anchorShift', 'expandable', 'rotateToggle', 'horizonHome'):
       widget.pop(field, None)
-  widgets['current_speed'].update(label='Current speed', width=580, height=300)
+  widgets['current_speed'].update(label='Speed and MAX', width=580, height=300,
+                                  speedRects={layout: dict(SPEED_DISPLAY_RECTS['projection']) for layout in ('left', 'centered')})
   widgets['current_speed']['default'].update(x=640 + (width - 1860) / 2, y=30)
-  widgets['cruise_limits'].update(label='Cruise and speed limit')
+  widgets['cruise_limits'].update(label='Speed limit')
   widgets['cruise_limits']['default'].update(x=88, y=75)
   widgets[MODE_WIDGET]['default']['x'] += (width - 1860) / 2
   widgets[CLOCK_WIDGET]['default']['x'] += (width - 1860) / 2
@@ -161,6 +205,11 @@ def layout_metadata_for_viewport(viewport):
                         'displayModes': list(BIRDS_EYE_DISPLAYS),
                         'default': {'x': width - 30 - eye_w, 'y': 290, 'width': eye_w, 'height': eye_h, 'enabled': True,
                                     'opacity': BIRDS_EYE_OPACITY[2], 'display': 'overlay'}}
+  hud_sizes, hud_places = hud.widget_sizes(width, height), render_sim_positions(viewport)
+  for key in HUD_WIDGETS:
+    (w, h), (x, y) = hud_sizes[key], hud_places[key]
+    widgets[key] = {'label': HUD_LABELS[key], 'kind': key, 'width': w, 'height': h, 'colors': {}, 'note': HUD_NOTES[key],
+                    'default': {'x': x, 'y': y, 'enabled': False}}
   exit_w, exit_h = CAR_EXIT_SIZE
   widgets[CAR_EXIT] = {'label': 'Exit to car', 'kind': CAR_EXIT, 'width': exit_w, 'height': exit_h, 'colors': {},
                        'required': True, 'frontmost': True,
@@ -171,7 +220,7 @@ def layout_metadata_for_viewport(viewport):
     widgets[key].update(opacity={'min': CAR_EXIT_MIN_OPACITY if key == CAR_EXIT else 0, 'max': 100, 'default': opacity}, backgroundToggle=True)
     widgets[key]['default'].update(opacity=opacity, background=key != CAR_EXIT)
   cameras = ('pip_left', 'pip_right')
-  profile["widgetOrder"] = [BIRDS_EYE, NAV_MAP,
+  profile["widgetOrder"] = [BIRDS_EYE, NAV_MAP, *HUD_WIDGETS,
                             *[key for key in profile["widgetOrder"] if key not in (NAV_MAP, NAV_CARD, STOPPED_TIMER_WIDGET, *cameras)],
                             STOPPED_TIMER_WIDGET, NAV_CARD, *DISPLAY_WIDGETS, NOW_PLAYING_WIDGET, JETLINK_WIDGET, *cameras, CAR_EXIT]
   profile["runtimePreviewWidgets"].extend(key for key in SPRITE_WIDGETS if key in widgets and key not in profile["runtimePreviewWidgets"])
@@ -183,7 +232,8 @@ def layout_metadata_for_viewport(viewport):
 DISPLAY_DEFAULTS = {'blindSpotBorder': False, 'signalBorder': False, 'blindSpotCamera': False,
                     'hidePersonalityAlerts': False, 'wheelPedalFeedback': False,
                     'leadIndicator': False, 'leadInfo': 'Off', 'speedSources': False,
-                    'speedSourcesCard': False, 'speedAlign': 'left', 'showMaxSpeed': True}
+                    'speedSourcesCard': False, 'speedAlign': 'left', 'showMaxSpeed': True, 'hideCurrentSpeed': False,
+                    'mapNorthUp': False}
 # Lead info shown below the lead line, in LeadInfoMode order.
 LEAD_INFO_CHOICES = ('Off', 'Distance', 'Speed', 'Relative speed')
 
@@ -228,14 +278,37 @@ def default_layout_for_viewport(viewport, display=None):
                       for key, widget in metadata['widgets'].items()}}
 
 
+def layout_presets_for_viewport(viewport):
+  """The editor's presets for this canvas: [{'id', 'label', 'widgets', 'widgetOrder'}], each valid as a saved layout's
+  widgets and order. Default StarPort is the default layout; Render sim the full-screen birds-eye view with the HUD."""
+  metadata = layout_metadata_for_viewport(viewport)
+  default = default_layout_for_viewport(viewport)['widgets']
+  render = copy.deepcopy(default)
+  for key, placed in render.items():
+    placed['enabled'] = key in RENDER_SIM_ENABLED
+  render[BIRDS_EYE]['display'] = 'full'
+  for key, (x, y) in render_sim_positions(viewport).items():
+    render[key].update(x=x, y=y)
+  order = list(metadata['widgetOrder'])
+  return [{'id': PRESET_DEFAULT, 'label': PRESET_LABELS[PRESET_DEFAULT], 'widgets': default, 'widgetOrder': order},
+          {'id': PRESET_RENDER_SIM, 'label': PRESET_LABELS[PRESET_RENDER_SIM], 'widgets': render, 'widgetOrder': list(order)}]
+
+
+def layout_presets(screen):
+  geometry = screen_geometry(screen)
+  return layout_presets_for_viewport((geometry.logical_width, geometry.logical_height))
+
+
 def now_playing_size(placement):
   """The card's (width, height); layouts saved before the size choice are small."""
   return NOW_PLAYING_SIZES.get((placement or {}).get('size'), NOW_PLAYING_SIZE)
 
 
-def placement_size(key, widget, placement):
+def placement_size(key, widget, placement, document=None):
   if key == 'cruise_limits':
     return cruise_size(placement)
+  if key == 'current_speed':
+    return speed_size(document or {}, placement, projection=True)
   if key == NOW_PLAYING_WIDGET:
     return now_playing_size(placement)
   if key == SIGNAL_WIDGET:
@@ -298,7 +371,12 @@ def validate_layout_for_viewport(value, viewport, *, _legacy_geometry=False):
       # The birds-eye view is a backdrop: a layout saved before it existed gains it underneath, not on top.
       order = [*([BIRDS_EYE] if BIRDS_EYE not in order else []), *order,
                *(key for key in (CEM_GAUGE_WIDGET, MODE_WIDGET, CLOCK_WIDGET, WEATHER_WIDGET, *PROJECTION_WIDGETS)
-                 if key not in order and key != BIRDS_EYE)]
+                 if key not in order and key != BIRDS_EYE and key not in HUD_WIDGETS)]
+      # The render HUD pieces sit just above the birds-eye view (they draw over it), under the other widgets.
+      missing = [key for key in HUD_WIDGETS if key not in order]
+      if missing and BIRDS_EYE in order:
+        at = order.index(BIRDS_EYE) + 1
+        order[at:at] = missing
     order = validate_widget_order(order, metadata['widgets'])
     # Older or hand-edited documents may put the escape control underneath
     # another widget. Preserve their order while restoring this safety layer.
@@ -319,6 +397,9 @@ def validate_layout_for_viewport(value, viewport, *, _legacy_geometry=False):
         placement['opacity'] = CRUISE_OPACITY_RANGE[2]
       if placement.get('size') in ('horizontal', 'vertical') or any(field not in placement for field in ('scale', 'opacity')):
         migrate_legacy_cruise(placement)
+    if key == 'current_speed' and type(placement) is dict:
+      placement.setdefault('scale', CRUISE_SCALE_RANGE[2])
+      placement.setdefault('opacity', CRUISE_OPACITY_RANGE[2])
     if key in CARD_WIDGETS and type(placement) is dict:
       placement.setdefault('opacity', CARD_WIDGETS[key][2])
     if key == NOW_PLAYING_WIDGET and type(placement) is dict:
@@ -346,7 +427,7 @@ def validate_layout_for_viewport(value, viewport, *, _legacy_geometry=False):
               ({'display'} if key in DISPLAY_WIDGETS else set()) |
               ({'opacity', 'background'} if key in ACTION_WIDGETS else set()) |
               ({'opacity'} if key in CARD_WIDGETS else set()) |
-              ({'opacity', 'scale'} if key == 'cruise_limits' else set()) |
+              ({'opacity', 'scale'} if key in SPEED_CARD_WIDGETS else set()) |
               ({'collapse', 'size'} if key == NOW_PLAYING_WIDGET else set()) |
               ({'size', 'scale', 'bluetooth', 'wifiName'} if key == SIGNAL_WIDGET else set()) |
               (UNIDEN_DISPLAY_FIELDS if key == UNIDEN_WIDGET else set()) |
@@ -364,10 +445,10 @@ def validate_layout_for_viewport(value, viewport, *, _legacy_geometry=False):
     if key in ACTION_WIDGETS and (type(placement['opacity']) is not int or not 0 <= placement['opacity'] <= 100 or
                                   type(placement['background']) is not bool):
       raise ValueError('Invalid action widget appearance')
-    if key == 'cruise_limits' and (type(placement['opacity']) is not int or not 0 <= placement['opacity'] <= 100):
-      raise ValueError('Invalid cruise card opacity')
-    if key == 'cruise_limits' and not valid_cruise_scale(placement):
-      raise ValueError('Invalid cruise scale')
+    if key in SPEED_CARD_WIDGETS and (type(placement['opacity']) is not int or not 0 <= placement['opacity'] <= 100):
+      raise ValueError('Invalid speed card opacity')
+    if key in SPEED_CARD_WIDGETS and not valid_cruise_scale(placement):
+      raise ValueError('Invalid speed scale')
     if key in CARD_WIDGETS and (type(placement['opacity']) is not int or
                                 not CARD_WIDGETS[key][0] <= placement['opacity'] <= CARD_WIDGETS[key][1]):
       raise ValueError('Invalid card opacity')
@@ -400,7 +481,7 @@ def validate_layout_for_viewport(value, viewport, *, _legacy_geometry=False):
       validate_map_box(placement, widget)
     if key == BIRDS_EYE and placement['display'] not in BIRDS_EYE_DISPLAYS:
       raise ValueError('Invalid birds-eye display')
-    dimensions = placement_size(key, widget, placement)
+    dimensions = placement_size(key, widget, placement, value)
     if value['version'] < 4 and key in SPEED_LAYOUT_V7['large']:
       v7 = SPEED_LAYOUT_V7['large'][key][:2]
       dimensions = (min(v7[0], dimensions[0]), v7[1]) if key == 'cruise_limits' else v7
@@ -496,7 +577,7 @@ def _salvage_layout(value, viewport):
     merged = {**defaults[key], **{field: placement[field] for field in placement if field in defaults[key]}}
     clamped = dict(merged)
     try:
-      bounds, size = metadata['bounds'], placement_size(key, metadata['widgets'][key], merged)
+      bounds, size = metadata['bounds'], placement_size(key, metadata['widgets'][key], merged, result)
       for (axis, extent), dimension in zip((('x', 'width'), ('y', 'height')), size, strict=True):
         clamped[axis] = max(bounds[axis], min(clamped[axis], bounds[axis] + bounds[extent] - dimension))
     except (KeyError, TypeError, ValueError):
@@ -538,7 +619,7 @@ def projection_customization(document, base_customization):
   for key, placement in document['widgets'].items():
     dx, dy = shifts.get(key, (0, 0))
     result['layouts']['large'][key] = {**placement, 'x': placement['x'] - dx, 'y': placement['y'] - dy}
-  for key in ('speedSources', 'speedSourcesCard', 'speedAlign', 'showMaxSpeed'):
+  for key in ('speedSources', 'speedSourcesCard', 'speedAlign', 'showMaxSpeed', 'hideCurrentSpeed', 'mapNorthUp'):
     if key in document:
       result[key] = document[key]
   return result

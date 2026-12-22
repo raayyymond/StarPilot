@@ -247,7 +247,7 @@ class TestProjectionLayout(unittest.TestCase):
     document = default_layout(SCREEN)
     self.assertIs(document['blindSpotBorder'], False)
     self.assertIs(document['signalBorder'], False)
-    for key in ('blindSpotBorder', 'signalBorder', 'hidePersonalityAlerts', 'wheelPedalFeedback', 'leadIndicator'):
+    for key in ('blindSpotBorder', 'signalBorder', 'hidePersonalityAlerts', 'wheelPedalFeedback', 'leadIndicator', 'mapNorthUp'):
       older = {k: v for k, v in document.items() if k != key}
       self.assertEqual(validate_layout(older, SCREEN)[key], document[key], 'older layouts get the defaults')
       flipped = validate_layout({**document, key: not document[key]}, SCREEN)
@@ -391,7 +391,7 @@ class TestProjectionLayout(unittest.TestCase):
     document = default_layout(SCREEN)
     converted = projection_customization(document, base)
     own = (*PROJECTION_WIDGETS, 'jetlink_status', 'pip_left', 'pip_right', 'current_speed', 'cruise_limits')
-    self.assertEqual(converted['layouts']['large']['current_speed'], {'x': 640, 'y': 30, 'enabled': True})
+    self.assertEqual(converted['layouts']['large']['current_speed'], {'x': 640, 'y': 30, 'enabled': True, 'scale': 100, 'opacity': 0})
     self.assertEqual(converted['layouts']['large']['cruise_limits'], {'x': 88, 'y': 75, 'enabled': True, 'scale': 100, 'opacity': 0})
     native = {key: value for key, value in converted['layouts']['large'].items() if key not in own}
     self.assertEqual(native, {key: value for key, value in base['layouts']['large'].items() if key not in own})
@@ -402,6 +402,28 @@ class TestProjectionLayout(unittest.TestCase):
     self.assertEqual(converted['layouts']['large']['current_speed']['x'], 740)
     self.assertEqual(converted['layouts']['compact'], base['layouts']['compact'])
     self.assertEqual(base, before)
+
+  def test_speed_widget_takes_size_background_and_display_choice(self):
+    document = default_layout(SCREEN)
+    legacy = copy.deepcopy(document)
+    for field in ('scale', 'opacity'):
+      del legacy['widgets']['current_speed'][field]
+    del legacy['hideCurrentSpeed']
+    restored = validate_layout(legacy, SCREEN)
+    self.assertEqual((restored['widgets']['current_speed']['scale'], restored['widgets']['current_speed']['opacity']), (100, 0))
+    self.assertFalse(restored['hideCurrentSpeed'])
+    document['widgets']['current_speed'].update(scale=60, opacity=40)
+    document.update(hideCurrentSpeed=True, showMaxSpeed=True)
+    metadata = layout_metadata(SCREEN)['widgets']['current_speed']
+    self.assertEqual(placement_size('current_speed', metadata, document['widgets']['current_speed']), (348, 180))
+    converted = projection_customization(validate_layout(document, SCREEN), default_document())
+    self.assertTrue(converted['hideCurrentSpeed'])
+    self.assertEqual(converted['layouts']['large']['current_speed']['scale'], 60)
+    for field, bad in (('scale', 40), ('scale', 151), ('opacity', 101), ('opacity', '50')):
+      broken = copy.deepcopy(document)
+      broken['widgets']['current_speed'][field] = bad
+      with self.assertRaises(ValueError):
+        validate_layout(broken, SCREEN)
 
   def test_projection_clock_format_is_independent_and_migrates(self):
     document = default_layout(SCREEN)
@@ -722,3 +744,89 @@ def test_resize_rejects_distortion_and_invalid_sizes():
     doc['widgets']['pip_left'].update(x=30, y=30, width=width, height=height)
     with pytest.raises(ValueError):
       validate_layout_for_viewport(doc, (1860, 1080))
+
+
+class TestProjectionHudWidgetsAndPresets(unittest.TestCase):
+  """The render-sim HUD pieces are ordinary StarPort widgets, and the editor's presets are valid saved layouts."""
+  VIEWPORTS = ((1860, 1080), (1920, 1080), (2880, 1080), (1860, 1860), (4096, 2160))
+
+  def test_hud_widgets_are_off_by_default_inside_the_canvas_and_above_the_birds_eye_view(self):
+    from openpilot.starpilot.system.starport.projection_layout import BIRDS_EYE, HUD_WIDGETS
+    from openpilot.starpilot.system.starport.birds_eye_hud import widget_sizes
+    for viewport in self.VIEWPORTS:
+      with self.subTest(viewport=viewport):
+        metadata = layout_metadata_for_viewport(viewport)
+        self.assertLessEqual(len(metadata['widgets']), 32, 'the editor accepts at most 32 widgets')
+        order = metadata['widgetOrder']
+        self.assertEqual(order[:2 + len(HUD_WIDGETS)][2:], list(HUD_WIDGETS))
+        self.assertEqual(order[0], BIRDS_EYE)
+        for key in HUD_WIDGETS:
+          widget = metadata['widgets'][key]
+          self.assertEqual((widget['kind'], (widget['width'], widget['height'])), (key, widget_sizes(*viewport)[key]))
+          self.assertEqual(set(widget['default']), {'x', 'y', 'enabled'})
+          self.assertFalse(widget['default']['enabled'])
+          self.assertNotIn(key, metadata['runtimePreviewWidgets'])
+        document = default_layout_for_viewport(viewport)
+        self.assertEqual(validate_layout_for_viewport(document, viewport), document)
+
+  def test_hud_widgets_toggle_and_move_like_any_widget(self):
+    from openpilot.starpilot.system.starport.projection_layout import HUD_WIDGETS
+    viewport = (1920, 1080)
+    for key in HUD_WIDGETS:
+      with self.subTest(key=key):
+        document = default_layout_for_viewport(viewport)
+        widget = layout_metadata_for_viewport(viewport)['widgets'][key]
+        document['widgets'][key].update(enabled=True, x=30, y=1050 - widget['height'])
+        self.assertEqual(validate_layout_for_viewport(document, viewport)['widgets'][key], {'x': 30, 'y': 1050 - widget['height'], 'enabled': True})
+        for bad in ({'x': 1891 - widget['width']}, {'enabled': 1}, {'opacity': 50}):
+          broken = copy.deepcopy(document)
+          broken['widgets'][key].update(bad)
+          with self.assertRaises(ValueError):
+            validate_layout_for_viewport(broken, viewport)
+
+  def test_layouts_saved_before_the_hud_widgets_gain_them_off_just_above_the_birds_eye_view(self):
+    from openpilot.starpilot.system.starport.projection_layout import BIRDS_EYE, HUD_WIDGETS
+    viewport = (1920, 1080)
+    old = default_layout_for_viewport(viewport)
+    for key in HUD_WIDGETS:
+      del old['widgets'][key]
+    old['widgetOrder'] = [key for key in layout_metadata_for_viewport(viewport)['widgetOrder'] if key not in HUD_WIDGETS]
+    result = validate_layout_for_viewport(old, viewport)
+    self.assertEqual({key: result['widgets'][key]['enabled'] for key in HUD_WIDGETS}, dict.fromkeys(HUD_WIDGETS, False))
+    at = result['widgetOrder'].index(BIRDS_EYE)
+    self.assertEqual(result['widgetOrder'][at + 1:at + 1 + len(HUD_WIDGETS)], list(HUD_WIDGETS))
+    raw = json.dumps({k: v for k, v in old.items() if k != 'widgetOrder'}).encode()
+    from openpilot.starpilot.system.starport.projection_layout import decode_layout_for_viewport
+    self.assertEqual(decode_layout_for_viewport(raw, viewport)['widgets'][HUD_WIDGETS[0]]['enabled'], False)
+
+  def test_presets_are_valid_saved_layouts(self):
+    from openpilot.starpilot.system.starport.projection_layout import (BIRDS_EYE, CAR_EXIT, HUD_WIDGETS, NOW_PLAYING_WIDGET,
+                                                                      layout_presets_for_viewport)
+    for viewport in self.VIEWPORTS:
+      with self.subTest(viewport=viewport):
+        presets = layout_presets_for_viewport(viewport)
+        self.assertEqual([(preset['id'], preset['label']) for preset in presets],
+                         [('default', 'Default StarPort'), ('render_sim', 'Render sim')])
+        default = default_layout_for_viewport(viewport)
+        for preset in presets:
+          document = {**default, 'widgets': preset['widgets'], 'widgetOrder': preset['widgetOrder']}
+          self.assertEqual(validate_layout_for_viewport(document, viewport)['widgets'], preset['widgets'])
+        self.assertEqual(presets[0]['widgets'], default['widgets'])
+        render = presets[1]['widgets']
+        self.assertEqual({key for key, placed in render.items() if placed['enabled']},
+                         {BIRDS_EYE, NOW_PLAYING_WIDGET, CAR_EXIT, *HUD_WIDGETS})
+        self.assertEqual(render[BIRDS_EYE]['display'], 'full')
+        width, height = viewport
+        # The render-sim look: acceleration bar at the left edge, torque bar bottom centre, speed top left with the
+        # status under it, clock top right with the wheel under it, music bottom left.
+        self.assertEqual(render['render_accel_bar']['x'], 30)
+        torque = layout_metadata_for_viewport(viewport)['widgets']['render_torque_bar']
+        self.assertAlmostEqual(render['render_torque_bar']['x'] + torque['width'] / 2, width / 2, delta=1)
+        self.assertEqual(render['render_torque_bar']['y'] + torque['height'], height - 30)
+        self.assertEqual(render['render_speed']['y'], render['render_clock']['y'])
+        self.assertLess(render['render_speed']['y'], render['render_status']['y'])
+        self.assertLess(render['render_clock']['y'], render['render_wheel']['y'])
+        self.assertLess(render['render_speed']['x'], width / 2)
+        self.assertGreater(render['render_clock']['x'], width / 2)
+        self.assertLess(render[NOW_PLAYING_WIDGET]['x'], width / 2)
+        self.assertGreater(render[NOW_PLAYING_WIDGET]['y'], height / 2)

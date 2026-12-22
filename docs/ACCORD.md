@@ -20,11 +20,20 @@ the source of truth if they drift.
 - Rate limit 250 deg/s (2.5 deg/frame); lateral accel and jerk limits 3.589.
 - Actuator delay 0.15 s (model value; lagd learns the rest).
 
+## Angle setpoint lead (`latcontrol_angle.py`, `AccordSetpointLead`, 2026-12-10, undriven)
+
+- Measured setpoint-to-wheel lag (route 000000a7) is ~0.15 s below 12 m/s, ~0.47 s at 12-17.5, ~0.2 s on
+  the highway, but the model gets one delay. The setpoint leads by `ACCORD_LEAD_T(v) * rate`, plus 0.14 deg
+  the way it is moving against EPS friction. The carcontroller's limits still apply after it.
+- `angleState.steeringAngleDesiredDeg` stays the pre-lead angle; `carControl.actuators.steeringAngleDeg` is led.
+- Check on the next drive (5+ min hands-off at 10-18 m/s): desired-to-wheel lag at 12-17.5 m/s under 0.25 s,
+  spread across speeds under 0.1 s, no new ring or grind.
+
 ## Bosch longitudinal (`bosch_longitudinal.py`)
 
 - Gas and brake gains are per-speed tables (`SpeedTable`, Accord only; other Bosch cars keep the single
-  integrating factor). Gas knots 0/3/6/10/20/30/35 m/s = 0.64/0.64/0.55/0.52/0.50/0.49/0.37, brake
-  ratio knots 0/5/15/25/35 m/s = 0.95/1.08/1.13/1.07/1.10: medians of steady-command pid frames over
+  integrating factor). Gas knots: see "Gas shape" below (until 2026-12-11 a factor through the origin,
+  0.64/0.64/0.55/0.52/0.50/0.49/0.37 at 0/3/6/10/20/30/35 m/s). Brake ratio knots 0/5/15/25/35 m/s = 0.95/1.08/1.13/1.07/1.10: medians of steady-command pid frames over
   1,422 segments (5.7 h, 2026-11-06). The Bosch brake tracks vehicle accel itself, so grade is not
   added back on the brake side; the gas side is open loop, so it is.
 - Each knot remembers ~30 min of driving near its speed (decay on every 50 Hz frame near the knot,
@@ -34,6 +43,19 @@ the source of truth if they drift.
   (the Params key set is a prebuilt library), written every 60 s when changed. Undriven.
 - Brake arms at force −0.45, releases at −0.20 (stock −0.12 / −0.02 was the set-speed ping-pong: the
   brake floor fired on tiny requests and the car never coasted).
+- Gas shape, 2026-12-11 (routes 000000a4/a7/a8/a9, 42 min of long; undriven): the gas for zero table
+  force already gives 0.08 m/s² (0 by 30 m/s), force above that costs the factor, below it 0.35
+  (`accord_gas_table_force`). Factor knots 0/1.5/3/6/10/20/30/35 m/s are now
+  0.7/1.3/0.9/0.75/0.65/0.63/0.61/0.6 and are learned against force beyond the free force; the old
+  saved factors are not read (new key `gas_over_free`). EVIDENCE: the old through-origin factor was
+  +0.08 over the request near zero and 0.22-0.39 under it at 0.9-1.4 m/s²; brake tracking was already
+  0.95-1.01 of command. BELIEF: steady gas error 0.18 -> 0.14 m/s² rms (predicted from the logged gas).
+  Check on the next drive: accel 0.9-1.4 m/s² at 3-15 m/s delivered within 0.1.
+
+## Radar
+
+- None, since 2026-12-17: the Accord is `radarUnavailable` as upstream has it, leads are vision-only.
+  The Bosch-A object feed, Array B (XCP) reads and the Bosch-A long law were removed (727d8c8d4b, 9ce1823532).
 
 ## Following distance
 

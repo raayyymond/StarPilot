@@ -1,61 +1,74 @@
-"""StarPort's car screen follows Galaxy's "3D drive render" choice: the render only for StarPort, else the camera."""
+"""StarPort's car screen no longer follows the comma's "Comma Screen" choice: it always composes from
+its own layout, and the legacy stream_content (config or ./aapreview --stream-content) is only reported."""
 import ast
 import json
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
-from openpilot.starpilot.system.starport import current_car_ui
-from openpilot.starpilot.ui import drive_render
-from openpilot.starpilot.ui.onroad_customization import default_document
+from openpilot.starpilot.system.starport import current_car_ui, projection_onroad
+from openpilot.starpilot.system.starport import identity as identity_store
+from openpilot.starpilot.system.starport.render_profile import RenderSummary
 
 
-def read_only_params(tmp_path):
-  """Only what the projection's ProjectionParams offers that a saved-document read needs."""
-  return SimpleNamespace(get_param_path=lambda key: str(tmp_path / key))
-
-
-def save(tmp_path, choice):
-  document = default_document()
-  if choice is not None:
-    document[drive_render.FIELD] = choice
-  (tmp_path / 'OnroadCustomizations').write_text(json.dumps(document))
-
-
-def test_unsaved_setting_keeps_the_render_on_the_car_screen(tmp_path):
-  assert current_car_ui.saved_stream_content(read_only_params(tmp_path)) == 'birds_eye'
-
-
-@pytest.mark.parametrize('choice,content', [(None, 'birds_eye'), ('starport', 'birds_eye'), ('off', 'full'), ('device', 'full')])
-def test_each_choice_selects_the_car_screen_content(tmp_path, choice, content):
-  save(tmp_path, choice)
-  assert current_car_ui.saved_stream_content(read_only_params(tmp_path)) == content
-
-
-def test_unreadable_setting_falls_back_to_the_default(tmp_path):
-  (tmp_path / 'OnroadCustomizations').write_text('{broken')
-  assert current_car_ui.saved_stream_content(read_only_params(tmp_path)) == 'birds_eye'
-
-
-def test_projection_params_expose_what_the_read_needs():
-  from openpilot.selfdrive.ui.ui_state import ProjectionParams
-  assert callable(ProjectionParams.get_param_path)
-
-
-@pytest.mark.parametrize('override', ['birds_eye', 'full'])
-@pytest.mark.parametrize('choice', ['off', 'starport', 'device'])
-def test_preview_override_wins_over_the_saved_choice(tmp_path, override, choice):
-  """Run the session's content decision as run() writes it, with the saved choice and the CLI override."""
-  save(tmp_path, choice)
+def test_the_session_reads_no_comma_display_choice():
   source = Path(current_car_ui.__file__).read_text()
-  start = source.index('    content_override = stream_content\n')
-  end = source.index('    viewport = (geometry.logical_width, geometry.logical_height)\n')
-  block = '\n'.join(line[4:] for line in source[start:end].splitlines())
-  ast.parse(block)
-  ui_state = SimpleNamespace(params=read_only_params(tmp_path))
-  for given, expected in ((override, override), (None, drive_render.stream_content(choice))):
-    scope = {'stream_content': given, 'config': {'stream_content': 'birds_eye'}, 'ui_state': ui_state,
-             'saved_stream_content': current_car_ui.saved_stream_content}
-    exec(block, scope)
-    assert scope['stream_content'] == expected
+  ast.parse(source)
+  assert not hasattr(current_car_ui, 'saved_stream_content')
+  assert 'drive_render' not in source
+
+
+def test_every_frame_may_be_camera_paced():
+  """Pacing follows the camera the frame actually drew (layout.camera_stream), not a configured content."""
+  source = Path(current_car_ui.__file__).read_text()
+  assert '    camera_pacer = CameraPacer()\n' in source
+  assert 'camera_paced = layout.camera_stream is not None and camera_pacer is not None' in source
+
+
+@pytest.mark.parametrize('override', [None, 'birds_eye', 'full'])
+def test_legacy_content_is_only_reported(override):
+  source = Path(current_car_ui.__file__).read_text()
+  start = source.index('    stream_content = stream_content or config["stream_content"]\n')
+  block = source[start:source.index('\n', start)].strip()
+  scope = {'stream_content': override, 'config': {'stream_content': 'birds_eye'}}
+  exec(block, scope)
+  assert scope['stream_content'] == (override or 'birds_eye')
+  assert set(projection_onroad.CONTENTS) == {'birds_eye', 'full'}
+
+
+def test_preview_passes_the_content_override_to_the_renderer():
+  from openpilot.tools.starport import preview
+  assert preview.parse_args([]).stream_content is None
+  assert preview.parse_args(['--stream-content', 'full']).stream_content == 'full'
+  assert preview.renderer_command('f', 't', 'c', 'full')[-2:] == ['--stream-content', 'full']
+  assert '--stream-content' not in preview.renderer_command('f', 't', 'c')
+
+
+def test_stream_content_config_defaults_and_validation(tmp_path):
+  path = tmp_path / 'config.json'
+  assert identity_store.load_config(path)['stream_content'] == 'birds_eye'
+  path.write_text(json.dumps({'config_version': identity_store.CONFIG_VERSION, 'stream_content': 'full'}))
+  assert identity_store.load_config(path)['stream_content'] == 'full'
+  for bad in ('camera', '', 3, None):
+    path.write_text(json.dumps({'config_version': identity_store.CONFIG_VERSION, 'stream_content': bad}))
+    assert identity_store.load_config(path)['stream_content'] == 'birds_eye'
+
+
+def test_render_summary_reports_phases_drops_content_and_pacing():
+  summary = RenderSummary(0.0, interval=1.0, content='birds_eye')
+  for began in (0.0, 0.5):
+    summary.add('update', 0.001)
+    summary.add('prepare', 0.0005)
+    summary.add('draw', 0.010)
+    summary.add('submit', 0.002)
+    summary.add('readback_wait', 0.004)
+    assert summary.frame_done(began, began + 0.02) is None
+  summary.drop()
+  report = summary.frame_done(0.98, 1.0, camera_paced=True)
+  assert report == {'event': 'render_stats', 'fps': 3.0, 'frame_ms': 20.0, 'update_ms': 0.67, 'prepare_ms': 0.33,
+                    'draw_ms': 6.67, 'submit_ms': 1.33, 'readback_wait_ms': 2.67, 'dropped': 1,
+                    'content': 'birds_eye', 'paced': 'interval'}
+  for began in (1.0, 1.5):
+    summary.frame_done(began, began + 0.01, camera_paced=True)
+  report = summary.frame_done(1.99, 2.0, camera_paced=True)
+  assert report['paced'] == 'camera' and report['dropped'] == 0 and report['draw_ms'] == 0.0

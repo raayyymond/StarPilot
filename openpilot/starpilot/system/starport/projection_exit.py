@@ -42,10 +42,17 @@ class ProjectionExit:
   def render(self, state) -> None:
     self.draw(self.placement(state.customization))
 
+  # A fingertip on a car screen lands a few pixels off the 96 px box; the slop claims those taps.
+  HIT_SLOP = 36
+  MOVE_TOLERANCE = 32
+
   @staticmethod
-  def _inside(placed, x, y) -> bool:
+  def near(placed, x, y, slop=HIT_SLOP) -> bool:
+    """True when the point is in the exit box grown by slop pixels on every side."""
+    if placed is None:
+      return False
     width, height = CAR_EXIT_SIZE
-    return placed['x'] <= x < placed['x'] + width and placed['y'] <= y < placed['y'] + height
+    return placed['x'] - slop <= x < placed['x'] + width + slop and placed['y'] - slop <= y < placed['y'] + height + slop
 
   def touch(self, kind: str, x: float, y: float, placed) -> bool:
     """Handle one pointer event; True means the escape widget owns the gesture."""
@@ -54,12 +61,12 @@ class ProjectionExit:
       self._press = None
       return claimed
     if kind == 'down':
-      self._press = (x, y) if placed is not None and self._inside(placed, x, y) else None
+      self._press = (x, y) if self.near(placed, x, y) else None
       return self._press is not None
     if self._press is None:
       return False
     px, py = self._press
-    if placed is None or abs(x - px) > 15 or abs(y - py) > 15 or not self._inside(placed, x, y):
+    if placed is None or abs(x - px) > self.MOVE_TOLERANCE or abs(y - py) > self.MOVE_TOLERANCE or not self.near(placed, x, y):
       self._press = None
       return True
     if kind == 'up':

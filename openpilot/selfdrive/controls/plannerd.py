@@ -396,16 +396,14 @@ def starpilot_main():
   if conditional_host is not None:
     subscribed_services.append('starpilotRadarState')
   optional_slc = slc_lifecycle.source_services() if slc_available else []
-  if force_stop_owner is not None or drive_mode_capable(CP):
+  from openpilot.starpilot.car.tesla.follow_dial import capable as follow_dial_capable
+  if (force_stop_owner is not None or drive_mode_capable(CP) or follow_dial_capable(CP)) and 'starpilotCarState' not in optional_slc:
     optional_slc.append('starpilotCarState')
   if force_stop_owner is not None and 'slcVisionObservation' not in optional_slc:
     optional_slc.append('slcVisionObservation')
   subscribed_services.extend(optional_slc)
   subscribed_services.append('starpilotNavigation')
-  # radarTracks: raw track lateral positions for the Bosch-A turn-off let-off confirm (bosch_a_turnoff.py). Optional:
-  # missing or stale tracks only keep the base let-off, so they never gate planning.
-  subscribed_services.append('radarTracks')
-  optional_conditional = ['starpilotNavigation', 'radarTracks'] + (['starpilotRadarState'] if conditional_host is not None else []) + optional_slc
+  optional_conditional = ['starpilotNavigation'] + (['starpilotRadarState'] if conditional_host is not None else []) + optional_slc
   if downhill_available:
     subscribed_services.append('deviceMotion')
     optional_conditional.append('deviceMotion')

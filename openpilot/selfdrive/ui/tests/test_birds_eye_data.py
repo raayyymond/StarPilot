@@ -153,22 +153,20 @@ def _standstill_view():
   view.ingest(short, radar, SimpleNamespace(steeringAngleDeg=0.0, leftBlinker=False, rightBlinker=False, vEgo=0.0))
   view.scene.leads = []
   stream = SimpleNamespace(x=0.0, y=0.0, width=1280.0, height=720.0)
-  return view, stream, view._reference(stream.height, bem.ZOOM_NEAR_X_MAX)
+  return view, stream, view._reference(stream.height)
 
 
-def test_every_line_and_the_path_end_with_a_hard_cut_at_the_draw_distance():
-  from openpilot.selfdrive.ui.onroad import birds_eye_renderer as ber
-  assert ber.SOFT_ENDS is False, 'no fades in the design'
+def test_at_a_standstill_the_road_still_reaches_the_fog_and_the_short_path_fades_out():
   view, stream, reference = _standstill_view()
   road = view._road_draw(view.scene, reference)
   for ops in (road.road, road.lines):
-    assert max(_op_points(op)[:, 0].max() for op in _draw_ops(ops)) == pytest.approx(10.0, abs=0.1), 'cut at the 10 m draw distance'
-  lines = _draw_ops(road.lines)
-  assert len(lines) == 6 and len(_draw_ops(road.road)) == 1, 'one strip per line and for the road: no stepped fade'
+    assert max(_op_points(op)[:, 0].max() for op in _draw_ops(ops)) > 100.0, 'the 10 m plan does not cut the road'
   path = view._path_draw(view.scene, reference)
   strips = _draw_ops(path.strips)
-  assert len(strips) == 1, 'the path is one strip of one alpha'
-  assert _op_points(strips[-1])[:, 0].max() <= 10.0 + 0.1, 'and still ends by the draw distance'
+  assert path.end is not None and path.end[0] == pytest.approx(3.0), 'where the shouldStop bar goes'
+  assert max(_op_points(op)[:, 0].max() for op in strips) <= 10.0 + 0.1, 'the path ends with the plan'
+  alphas = [op[3].a for op in strips]
+  assert alphas == sorted(alphas, reverse=True) and alphas[-1] < 60, 'softly'
 
 
 def test_each_line_ends_at_its_own_uncertainty_distance():
@@ -183,7 +181,7 @@ def test_each_line_ends_at_its_own_uncertainty_distance():
   ends = [bem.std_end(grid, std) for std in view.scene.lane_ystds]
   assert ends[0] == ends[3] == math.inf, 'no yStd published: the global cutoff only'
   assert 33.0 <= ends[1] < 37.0 and 50.0 <= ends[2] < 55.0
-  road = view._build_road(view.scene, view._reference(720.0, view.config.x_max), 100.0)
+  road = view._build_road(view.scene, view._reference(720.0))
   styles = view._line_styles(view.scene)
   first_lane = len(view.scene.edges)
   reached = []
@@ -199,10 +197,12 @@ def test_each_line_ends_at_its_own_uncertainty_distance():
 def test_far_lines_are_widened_to_a_minimum_pixel_width():
   from openpilot.selfdrive.ui.onroad import birds_eye_renderer as ber
   view, _ = _renderer_with_scene()
-  reference = view._reference(720.0, view.config.x_max)
+  reference = view._reference(720.0)
   road = view._road_draw(view.scene, reference)
-  body = [op for op in road.lines if op[0] is not ber._keep and op[3].a == max(o[3].a for o in road.lines[-6:] if o[0] is not ber._keep)][-1]
-  points = _op_points(body)  # the last lane line's body strip (its most opaque one): [L0, R0, L1, R1, ..]
+  # Every strip of the last lane line, its body then its steps through the fog: [L0, R0, L1, R1, ..]
+  ops = [op for op in road.lines if op[0] is not ber._keep]
+  first = max(i for i, op in enumerate(ops) if _op_points(op)[0, 0] < view.config.x_min)
+  points = np.concatenate([_op_points(op) for op in ops[first:]])
   xs, widths = points[0::2, 0], np.abs(points[0::2, 1] - points[1::2, 1])
   near, far = np.argmin(np.abs(xs - 0.0)), np.argmax(xs)
   assert widths[near] == pytest.approx(max(ber.LANE_WIDTH, ber.LANE_MIN_PX * float(bem.meters_per_pixel(xs[near], reference.view))), rel=1e-3)
@@ -304,7 +304,7 @@ def test_curve_mark_is_hidden_but_still_ingested(monkeypatch):
   assert view.scene.curve == ber.CurveMark(18.0, 40.0, True, True)
   view.scene.should_stop = True
   path = SimpleNamespace(end=(20.0, 0.0, 0.0))
-  reference = view._reference(RECT.height, view.config.x_max)
+  reference = view._reference(RECT.height)
   bars = view._marks(view.scene, reference, path)
   view._curve_label(view.scene, RECT, reference.view)
   assert len(bars) == 1 and drawn == [], 'only the shouldStop bar; no curve bar or tag'

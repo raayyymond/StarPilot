@@ -1,4 +1,4 @@
-"""The "3D drive render" choice: its saved field, and the comma 3 / 3X screen drawing the render instead of the camera."""
+"""The "Comma Screen" choice: its saved field, the 3D drive render on the comma 3 / 3X and the hidden screen."""
 from collections import namedtuple
 from dataclasses import replace
 from types import SimpleNamespace as NS
@@ -37,32 +37,39 @@ def view(profile=Profile.LARGE, *, ready=True, projection=None):
   return view
 
 
-def test_default_is_starport_and_absent_from_the_default_document():
-  assert drive_render.DEFAULT == drive_render.STARPORT
+def test_default_is_normal_and_absent_from_the_default_document():
+  assert drive_render.DEFAULT == drive_render.NORMAL
   assert drive_render.FIELD not in default_document()
-  assert drive_render.normalize(default_document().get(drive_render.FIELD)) == 'starport'
+  assert drive_render.normalize(default_document().get(drive_render.FIELD)) == 'normal'
   for bad in (None, '', 'Off', 'camera', 1, True, ['device']):
-    assert drive_render.normalize(bad) == 'starport'
+    assert drive_render.normalize(bad) == 'normal'
 
 
-def test_device_only_acts_on_the_large_profile():
-  assert drive_render.effective('device', True) == 'device'
-  assert drive_render.effective('device', False) == 'off'
-  for value in ('off', 'starport'):
-    assert drive_render.effective(value, True) == drive_render.effective(value, False) == value
-  assert drive_render.choices(True) == ('off', 'starport', 'device')
-  assert drive_render.choices(False) == ('off', 'starport')
-  assert 'Comma display' in drive_render.description(True) and 'Comma display' not in drive_render.description(False)
-  assert all('next connection' in drive_render.description(large) for large in (True, False))
+def test_legacy_values_map_to_the_new_choices():
+  # "starport" put the render on the car screen; that is a StarPort layout preset now, so the comma shows normal.
+  assert drive_render.normalize('off') == drive_render.normalize('starport') == 'normal'
+  assert drive_render.normalize('device') == 'render'
+  for value in drive_render.VALUES:
+    assert drive_render.normalize(value) == value
 
 
-def test_stream_content_is_the_render_only_for_starport():
-  assert drive_render.stream_content('starport') == 'birds_eye'
-  assert drive_render.stream_content('off') == drive_render.stream_content('device') == 'full'
-  assert drive_render.stream_content(None) == 'birds_eye'
+def test_render_only_acts_on_the_large_profile_and_hidden_everywhere():
+  assert drive_render.effective('render', True) == drive_render.effective('device', True) == 'render'
+  assert drive_render.effective('render', False) == drive_render.effective('device', False) == 'normal'
+  for large in (True, False):
+    assert drive_render.effective('hidden', large) == 'hidden'
+    assert drive_render.effective('normal', large) == drive_render.effective('starport', large) == 'normal'
+  assert drive_render.choices(True) == ('normal', 'on', 'render', 'hidden')
+  assert drive_render.choices(False) == ('normal', 'on', 'hidden')
+  assert '3D Render' in drive_render.description(True) and '3D Render' not in drive_render.description(False)
+  assert all('Always On stays on' in drive_render.description(large) for large in (True, False))
+  assert drive_render.LABEL == 'Comma Screen'
+  assert drive_render.LABELS == {'normal': 'Auto', 'on': 'Always On', 'render': '3D Render', 'hidden': 'Hidden'}
+  for large in (True, False):
+    assert drive_render.effective('on', large) == 'on'
 
 
-@pytest.mark.parametrize('choice', drive_render.VALUES)
+@pytest.mark.parametrize('choice', drive_render.STORED)
 def test_document_keeps_a_valid_choice(choice):
   document = default_document()
   document[drive_render.FIELD] = choice
@@ -71,11 +78,11 @@ def test_document_keeps_a_valid_choice(choice):
   assert fit_to_road(validated, 1560)[drive_render.FIELD] == choice
 
 
-@pytest.mark.parametrize('bad', ['', 'Off', 'camera', None, True, 1, ['device']])
+@pytest.mark.parametrize('bad', ['', 'Off', 'camera', 'Hidden', None, True, 1, ['device']])
 def test_document_rejects_an_unknown_choice(bad):
   document = default_document()
   document[drive_render.FIELD] = bad
-  with pytest.raises(ValueError, match='3D drive render'):
+  with pytest.raises(ValueError, match='comma display'):
     validate_document(document)
 
 
@@ -83,18 +90,19 @@ def test_read_needs_only_the_param_path(tmp_path):
   import json
   path = tmp_path / 'OnroadCustomizations'
   params = NS(get_param_path=lambda key: str(path))
-  assert drive_render.read(params) == 'starport'
-  for choice in drive_render.VALUES:
+  assert drive_render.read(params) == 'normal'
+  for choice in drive_render.STORED:
     path.write_text(json.dumps({**default_document(), drive_render.FIELD: choice}))
-    assert drive_render.read(params) == choice
+    assert drive_render.read(params) == drive_render.normalize(choice)
   path.write_text(json.dumps({**default_document(), drive_render.FIELD: 'camera'}))
-  assert drive_render.read(params) == 'starport'
+  assert drive_render.read(params) == 'normal'
   path.write_text('{broken')
-  assert drive_render.read(params) == 'starport'
+  assert drive_render.read(params) == 'normal'
 
 
-def test_large_device_choice_draws_the_render_with_alerts_and_no_camera():
-  v, current = view(), state('device')
+@pytest.mark.parametrize('choice', ['render', 'device'])
+def test_large_render_choice_draws_the_render_with_alerts_and_no_camera(choice):
+  v, current = view(), state(choice)
   with patch.object(onroad, 'rl') as rl, patch.object(onroad, 'clip'), patch.object(onroad, 'render_live_sidebar'), \
        patch.object(onroad, 'render_large_half_borders') as borders, patch.object(onroad, 'axis_status_color', return_value='edge'):
     rl.Rectangle = Rect
@@ -109,7 +117,7 @@ def test_large_device_choice_draws_the_render_with_alerts_and_no_camera():
   borders.assert_called_once()
 
 
-@pytest.mark.parametrize('choice', [None, 'off', 'starport', 'camera'])
+@pytest.mark.parametrize('choice', [None, 'normal', 'off', 'starport', 'camera'])
 def test_other_choices_keep_the_camera_composition(choice):
   v = view()
   v.render(state(choice))
@@ -195,3 +203,35 @@ def test_native_large_session_wires_the_layer_and_closes_pip_for_it():
   assert StarShellSession._drive_render_active(session, state('device')) is True
   assert StarShellSession._drive_render_active(session, replace(state('device'), reverse_driver_camera=True)) is False
   assert StarShellSession._drive_render_active(NS(view=NS()), state('device')) is False
+
+
+@pytest.mark.parametrize('profile', [Profile.COMPACT, Profile.LARGE])
+def test_hidden_draws_black_and_only_the_alert_on_every_profile(profile):
+  v, current = view(profile), state('hidden')
+  assert v.display_hidden(current)
+  with patch.object(onroad, 'rl') as rl, patch.object(onroad, 'clip'):
+    v.render(current)
+  v.camera_layer.assert_not_called()
+  v._large.assert_not_called()
+  v._compact.assert_not_called()
+  v.drive_render.render.assert_not_called()
+  v.alert.render.assert_called_once()
+  assert (rl.draw_rectangle.call_args or rl.draw_rectangle_rec.call_args).args[-1] is rl.BLACK
+
+
+def test_hidden_never_blanks_the_projection_a_preview_or_the_reverse_camera():
+  for v, current in ((view(projection=(1860, 1080)), state('hidden')),
+                     (view(), state('hidden', visual_preview=OnroadVisualPreview(layout_sample=True))),
+                     (view(Profile.COMPACT), state('hidden', reverse_driver_camera=True))):
+    assert not v.display_hidden(current)
+    v.render(current)
+    (v._large if v.fonts.profile == Profile.LARGE else v._compact).assert_called_once()
+    v.alert.render.assert_not_called()
+
+
+def test_runtime_closes_pip_while_hidden():
+  import ast
+  from pathlib import Path
+  source = Path(onroad.__file__).with_name('runtime_app.py').read_text()
+  ast.parse(source)
+  assert 'self._display_hidden(snapshot.onroad) or self._drive_render_active(snapshot.onroad)' in source

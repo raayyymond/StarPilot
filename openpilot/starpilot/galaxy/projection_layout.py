@@ -11,7 +11,8 @@ from openpilot.starpilot.system.starport.display_profile import (
   SCREEN_PATH, MAX_BYTES as SCREEN_MAX_BYTES, record_screen, validate_screen,
 )
 from openpilot.starpilot.system.starport.projection_layout import (
-  DOCUMENT_KEY, MAX_BYTES, ProjectionLayoutSource, comma_display, decode_layout, default_layout, layout_metadata, validate_layout,
+  DOCUMENT_KEY, MAX_BYTES, ProjectionLayoutSource, comma_display, decode_layout, default_layout, layout_metadata, layout_presets,
+  validate_layout,
 )
 from openpilot.starpilot.ui.appearance_preferences import onroad_appearance
 from openpilot.starpilot.ui.onroad_customization import read_customization
@@ -85,6 +86,8 @@ class ProjectionLayoutOwner:
     metadata = layout_metadata(screen) if screen is not None else None
     return {'version': 1, 'document': document, 'defaults': defaults,
             'metadata': metadata,
+            # The editor's Preset choices: each replaces the widget placements and their order in the draft.
+            'presets': layout_presets(screen) if screen is not None else [],
             'screen': screen, 'revision': _revision(screen_raw, raw),
             'available': available, 'editable': bool(available and self.parked()), 'valid': valid,
             'reason': reason, 'retainedLayout': raw is not None,

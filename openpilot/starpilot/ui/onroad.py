@@ -11,6 +11,7 @@ from dataclasses import replace
 from functools import cached_property
 from datetime import datetime
 from pathlib import Path
+import time
 import hashlib
 import json
 from typing import Protocol
@@ -25,10 +26,10 @@ from openpilot.starpilot.ui.onroad_customization import (CLOCK_WIDGET, MODE_WIDG
                                                          widget_order, widget_size)
 from openpilot.starpilot.ui.appearance_preferences import CameraViewChoice
 
-from openpilot.starpilot.ui.status_edge import StatusEdge
+from openpilot.starpilot.ui.status_edge import CRUISE, EXPERIMENTAL, StatusEdge
 from openpilot.starpilot.ui.onroad_alerts import AlertRenderer
 from openpilot.starpilot.ui.onroad_border import compact_border, compact_roundness, half_colors
-from openpilot.starpilot.ui.onroad_compact_widgets import CompactHudRenderer, MiciSidebarWidgets, compact_wheel_warning
+from openpilot.starpilot.ui.onroad_compact_widgets import CompactHudRenderer, MiciSidebarWidgets, RailMotion, compact_wheel_warning
 from openpilot.starpilot.ui.onroad_personality import PersonalityWidget
 from openpilot.starpilot.ui.onroad_curve import (GlowPhase, active_curve_curvature, controlling as curve_controlling,
                                                 glow_color, intensity, render_glow, status_label)
@@ -135,12 +136,27 @@ def displayed_edge_color(state: OnroadState) -> rl.Color:
 def compact_edge_state(state: OnroadState) -> OnroadState:
   """Keep transient profile notices from resetting the native C4 border."""
   alert = state.alert
-  info_notice = (alert.alert_type in ("driveModeChanged/warning", "userBookmark/permanent") and
+  info_notice = (alert.alert_type in ("driveModeChanged/warning", "userBookmark/permanent", "turnLeft/info", "turnRight/info") and
                  alert.size in (AlertSize.SMALL, AlertSize.MID) and not alert.critical and
                  not alert.user_prompt and alert.visual_alert == 0)
   if is_personality_notice(alert) or info_notice:
     return replace(state, alert=OnroadAlert())
   return state
+
+
+def render_large_half_borders(state: OnroadState, time_s: float, content: rl.Rectangle, frame_height: int, stroke: int = 30) -> None:
+  """The drive render's edge: tint each half like the C4 half borders. Upstream's camera composition moved its halves
+  into StatusEdge (7.1, 8dc8731698) and dropped this helper from onroad_border; the drive render keeps its plain edge."""
+  left, right = half_colors(state, time_s)
+  middle = int(content.x + content.width / 2)
+  for x, width, color in ((0, middle, left), (middle, int(content.x * 2 + content.width) - middle, right)):
+    if color is None:
+      continue
+    clip.begin_scissor_mode(x, 0, width, frame_height)
+    try:
+      rl.draw_rectangle_rounded_lines_ex(content, 0.12, 10, stroke, color)
+    finally:
+      clip.end_scissor_mode()
 
 
 class JetlinkRenderLayer(Protocol):
@@ -151,6 +167,7 @@ class JetlinkRenderLayer(Protocol):
 
 class OnroadView:
   boost_display: BoostDisplay | None = None
+  rail_motion: RailMotion | None = None
 
   preview_pip_layer: PipLayer | None
   jetlink_status: JetlinkRenderLayer
@@ -177,8 +194,12 @@ class OnroadView:
     # The native screen sets this while Android Auto streams the car view: draw black + alerts only.
     self.streaming_blackout: Callable[[], bool] | None = None
     # The native comma 3 / 3X screen sets this (an onroad_drive_render.DriveRenderLayer): the 3D drive render
-    # replaces the camera composition while Galaxy's "3D drive render" is set to Comma display.
+    # replaces the camera composition while Galaxy's "Comma Screen" is set to 3D drive render.
     self.drive_render = None
+    # StarPort sets these: HUD pieces drawn as layout widgets (key -> layer(content, state)), and whether this frame
+    # is drawn edge to edge (the birds-eye view full screen: no border, glow or top scrim).
+    self.hud_layers: dict[str, Callable] | None = None
+    self.full_bleed: Callable[[], bool] | None = None
     self.pip_layer = pip_layer
     self.stock_confidence_layer: OverlayLayer | None = None
     self.stock_confidence_reset: Callable[[], None] | None = None
@@ -206,6 +227,11 @@ class OnroadView:
       self.uniden = UnidenWidget(fonts)
     else:
       self.compact_hud = CompactHudRenderer(fonts, asset_directory)
+      # The live software framebuffer can skip the transparent interior on each sign pass.
+      if camera_layer is not None and getattr(getattr(rl, "cpu", None), "software", False):
+        self.compact_hud._speed_limit_widget.shapes.split_outline = True
+      # Operation Redshift: shade the full camera, keeping text and arrows inside the HUD.
+      self.alert.background_width = 536
       self.compact_sidebar = MiciSidebarWidgets(fonts)
       self.personality = self.compact_sidebar.personality
       self._fade_path = asset_directory / "icons_mici/onroad/onroad_fade.png"
@@ -222,7 +248,9 @@ class OnroadView:
       uniden.feed.set_enabled(uniden.runtime_active)
     if state.camera_available and self.camera_layer is None:
       raise ValueError("Camera observation requires a camera renderer")
-    if (blackout := getattr(self, "streaming_blackout", None)) is not None and blackout():
+    if self.streaming_blackout_active(state):
+      self._alerts_only(state)
+    elif self.display_hidden(state):
       self._alerts_only(state)
     elif self.drive_render_active(state):
       self._drive_render(state)
@@ -233,6 +261,14 @@ class OnroadView:
     else:
       self._compact(state)
 
+  def streaming_blackout_active(self, state: OnroadState) -> bool:
+    """StarPort is streaming and the Comma Screen choice is not Always On (read from the cached customization)."""
+    blackout = getattr(self, "streaming_blackout", None)
+    if blackout is None or not blackout():
+      return False
+    customization = getattr(state, "customization", None) or {}
+    return drive_render.normalize(customization.get(drive_render.FIELD)) != drive_render.ON
+
   def drive_render_active(self, state: OnroadState) -> bool:
     """The comma's own large screen draws the 3D drive render in place of the camera for this frame.
 
@@ -242,8 +278,17 @@ class OnroadView:
     layer = getattr(self, "drive_render", None)
     return bool(layer is not None and self.fonts.profile == Profile.LARGE and self.projection_viewport is None and
                 state.visual_preview is None and not state.reverse_driver_camera and
-                drive_render.effective(state.customization.get(drive_render.FIELD), True) == drive_render.DEVICE and
+                drive_render.effective(state.customization.get(drive_render.FIELD), True) == drive_render.RENDER and
                 layer.ready())
+
+  def display_hidden(self, state: OnroadState) -> bool:
+    """Galaxy's "Comma Screen" is Hidden: the comma's own screen draws black with alerts only.
+
+    Every profile. Never the projection or a layout / replay preview; the reverse driver camera still shows.
+    """
+    return bool(self.projection_viewport is None and getattr(state, 'visual_preview', None) is None and
+                not getattr(state, 'reverse_driver_camera', False) and
+                drive_render.normalize(state.customization.get(drive_render.FIELD)) == drive_render.HIDDEN)
 
   def _drive_render(self, state: OnroadState) -> None:
     """The 3D drive render over the content area: no camera receive/upload, model overlay, widgets, map or PiP work.
@@ -394,7 +439,7 @@ class OnroadView:
       self._weather_client = WeatherClient()
     render_weather(self.fonts, state, self._weather_client, center_shift)
 
-  def _ordered_widgets(self, content, state, *, driver_camera=False, stock_layer=None, only_widget=None):
+  def _ordered_widgets(self, content, state, *, driver_camera=False, stock_layer=None, only_widget=None, late_rail=None):
     profile = str(self.fonts.profile)
     large = profile == "large"
     width = self.projection_viewport[0] if self.projection_viewport else state.viewport_width
@@ -433,6 +478,10 @@ class OnroadView:
         if exit_layer := getattr(self, "projection_exit_layer", None):
           submit("car_exit", lambda: exit_layer(state))
       if state.alert.size != AlertSize.FULL:
+        for key, hud_layer in (getattr(self, "hud_layers", None) or {}).items():
+          if key in state.customization["layouts"]["large"]:
+            submit(key, lambda hud_layer=hud_layer: hud_layer(content, state))
+      if state.alert.size != AlertSize.FULL:
         if placement(state.customization, profile, "cruise_limits")["enabled"]:
           submit("cruise_limits", lambda: self.unified_speed.render(content, state))
         if gauge := getattr(self, "cem_gauge", None):
@@ -466,7 +515,7 @@ class OnroadView:
           submit("following_distance", lambda: self.compact_sidebar.render_personality(rl.Rectangle(0, 0, 536, 240), state))
         else:
           for key in RAIL_WIDGETS:
-            submit(key, lambda key=key: self.compact_sidebar.render(rl.Rectangle(0, 0, 536, 240), state, widget=key))
+            submit(key, lambda key=key: self.compact_sidebar.render(rl.Rectangle(0, 0, 536, 240), state, widget=key, sprite=only_widget is not None))
     if monitor := getattr(self, "driver_monitor_layer", None):
       submit("driver_monitor", lambda: monitor(content, state))
     submit(MODE_WIDGET, lambda: self._driving_mode(state, (width - 1860) / 2 if large else 0))
@@ -481,7 +530,10 @@ class OnroadView:
       if only_widget is not None and key != only_widget:
         continue
       if draw := callbacks.get(key):
-        draw()
+        if late_rail is not None and key in RAIL_WIDGETS:
+          late_rail.append(draw)
+        else:
+          draw()
     if pending and (only_widget is None or only_widget == ('cruise_limits' if large else 'speed_limit')) and not driver_camera:
       self._slc_actions(state)
 
@@ -495,6 +547,9 @@ class OnroadView:
     frame = rl.Rectangle(0, 0, width, height)
     content = rl.Rectangle(30, 30, width - 60, height - 60)
     stroke = (30 * state.customization.get("borderWidth", 100) + 50) // 100
+    bleed = (full_bleed := getattr(self, "full_bleed", None)) is not None and full_bleed()
+    if bleed:
+      stroke = 0
     road = content if stroke == 30 else rl.Rectangle(stroke, stroke, width - 2 * stroke, height - 2 * stroke)
     # Current CameraView's no-frame placeholder stays at the disengaged blue.
     color = rl.Color(18, 40, 57, 255)
@@ -506,10 +561,11 @@ class OnroadView:
         self.camera_layer(road, state)
       elif self.background_layer is not None:
         self.background_layer(road, state)
-      draw_top_scrim(content)
+      if not bleed:
+        draw_top_scrim(road)
       if state.horizon_layout:
-        height = content.height * .46
-        horizon.draw_art('bottom-feather.png', rl.Rectangle(content.x, content.y + content.height - height, content.width, height))
+        feather_height = road.height * .46
+        horizon.draw_art('bottom-feather.png', rl.Rectangle(road.x, road.y + road.height - feather_height, road.width, feather_height))
       ordered = bool(state.customization.get("widgetOrder", {}).get("large"))
       if ordered:
         self._ordered_widgets(content, state)
@@ -595,6 +651,9 @@ class OnroadView:
       self.fonts.draw(label, FontRole.SEMI_BOLD, 29, 1390 + right_shift, 56,
                       curve_color)
     self._traffic_badge(state, 56 + 45 * int(label is not None))
+    if bleed:
+      self._preview_badge(state)
+      return
     curvature = active_curve_curvature(state)
     if curvature is None and not state.alert.critical and state.alert.size == AlertSize.NONE:
       render_glow(road, state, border_width=stroke, time_s=state.observed_ns / 1e9 if state.observed_ns else rl.get_time(),
@@ -615,15 +674,22 @@ class OnroadView:
     visible = self.boost_display.update(now, sample if sample is not None and allowed else 0.)
     return replace(state, extra_boost_active=visible) if sample is not None and visible != state.extra_boost_active else state
 
+  def _compact_model_source(self, rect, state):
+    if self.extra_overlays is not None and not state.alert.critical and state.alert.size != AlertSize.FULL:
+      self.extra_overlays(rect, state)
+
   def _compact(self, state: OnroadState) -> None:
     state = self._boost_state(state, compact_edge_state(state))
     edge_state = compact_edge_state(state) if self.boost_display is not None else state
-    frame = rl.Rectangle(0, 0, 476, 240)
+    # Operation Redshift keeps the camera and path together while preserving saved HUD positions.
+    frame = rl.Rectangle(0, 0, 536, 240)
+    hud = rl.Rectangle(0, 0, 476, 240)
     driver_camera = state.appearance.camera_view == CameraViewChoice.DRIVER or state.reverse_driver_camera
     stock_layer = getattr(self, "stock_confidence_layer", None)
     source_ns = state.stock_confidence_source_stamp_ns if state.stock_confidence_source_fresh else None
     use_stock = (not driver_camera and state.appearance.camera_view != CameraViewChoice.NONE and
-                 state.appearance.show_stock_confidence_ball and source_ns is not None and stock_layer is not None)
+                 state.e2e_preview_slowdown != 'Curve' and state.appearance.show_stock_confidence_ball and
+                 source_ns is not None and stock_layer is not None)
     if use_stock:
       last_source_ns = getattr(self, "_stock_confidence_last_source_ns", None)
       last_drive_frame = getattr(self, "_stock_confidence_last_drive_frame", None)
@@ -637,39 +703,60 @@ class OnroadView:
     else:
       self._stock_confidence_last_source_ns = None
     color = displayed_edge_color(edge_state)
+    source_rect = hud
+    if motion := self.rail_motion:
+      layout = state.customization["layouts"]["compact"]
+      # Custom widget coordinates and the optional stock renderer stay absolute.
+      motion.floating = not driver_camera and not use_stock and all(
+        layout[k]["x"] == 476 and layout[k]["y"] == i * 80 for i, k in enumerate(RAIL_WIDGETS))
+      sign = layout["speed_limit"]
+      move_pair = motion.floating and (sign["x"], sign["y"]) == (314, 10)
+      self.compact_sidebar.frame_cue = None
+      confirming = manual_slc_confirmation(Profile.COMPACT, state)
+      if motion.floating:
+        mode = (color.r, color.g, color.b) if edge_state.alert.size == AlertSize.NONE else motion.mode
+        if mode == CRUISE and self.status_edge.cruise_mode == EXPERIMENTAL:
+          mode = EXPERIMENTAL  # Respect the existing orange-to-green dwell.
+        cue = self.compact_sidebar._cue_name(state)
+        self.compact_sidebar.frame_cue = cue
+        motion.update(state, mode, cue, time.monotonic(), pinned=confirming)
+      self.compact_sidebar.slide_x = round(motion.rail) if motion.floating else 0
+      travel = round(motion.pair * .875)
+      shift = 22 + travel if move_pair and not confirming else 0
+      self.compact_hud._speed_limit_widget.compact_shift = shift
+      if move_pair:
+        # HUDRenderer insets the source icon 10 px. Align its right edge with the US sign.
+        source_rect = rl.Rectangle(0, 0, 470 + travel, 240)
     rl.draw_rectangle(0, 0, 536, 240, rl.BLACK)
-    clip.begin_scissor_mode(0, 0, 476, 240)
+    clip.begin_scissor_mode(0, 0, 536, 240)
     try:
       if self.camera_layer is not None and state.camera_available:
         self.camera_layer(frame, state)
       elif self.background_layer is not None:
         self.background_layer(frame, state)
-      ordered = bool(state.customization.get("widgetOrder", {}).get("compact"))
+      ordered = state.customization.get("widgetOrder", {}).get("compact")
+      fade = self._prepare_compact_fade()
+      rl.draw_texture_pro(fade, rl.Rectangle(0, 0, fade.width, fade.height), frame, rl.Vector2(0, 0), 0, rl.WHITE)
+      # Keep the floating rail above ordinary notices throughout their fade.
+      late_rail = [] if (ordered and motion and motion.floating and not state.alert.critical and state.alert.size != AlertSize.FULL
+                         and (state.alert.size != AlertSize.NONE or self.alert.fading)) else None
+      if late_rail is None and not driver_camera and not use_stock and ordered != ["backdrop"]:
+        self.compact_sidebar.background(state)
       if ordered:
-        fade = self._prepare_compact_fade()
-        rl.draw_texture_ex(fade, rl.Vector2(0, 0), 0, 1, rl.WHITE)
-        clip.end_scissor_mode()
-        clip.begin_scissor_mode(0, 0, 536, 240)
-        self._ordered_widgets(frame, state, driver_camera=driver_camera, stock_layer=stock_layer if use_stock else None)
-        clip.end_scissor_mode()
-        clip.begin_scissor_mode(0, 0, 476, 240)
-        if self.extra_overlays is not None:
-          self.extra_overlays(frame, state)
+        self._ordered_widgets(hud, state, driver_camera=driver_camera, stock_layer=stock_layer if use_stock else None, late_rail=late_rail)
+        self._compact_model_source(source_rect, state)
       else:
-        fade = self._prepare_compact_fade()
-        rl.draw_texture_ex(fade, rl.Vector2(0, 0), 0, 1, rl.WHITE)
         if state.alert.size == AlertSize.NONE and not driver_camera:
           self.compact_hud.render(state)
           if placement(state.customization, "compact", "torque_bar")["enabled"]:
-            self.torque_bar.render(frame, state, 536)
+            self.torque_bar.render(hud, state, 536)
           if state.stopped_duration_s is not None:
             self._stopped_timer(state, state.stopped_duration_s)
         elif not driver_camera and compact_wheel_warning(state):
           self.compact_hud.render_steering_wheel(state)
-        if self.extra_overlays is not None:
-          self.extra_overlays(frame, state)
+        self._compact_model_source(source_rect, state)
         if monitor_layer := getattr(self, "driver_monitor_layer", None):
-          monitor_layer(frame, state)
+          monitor_layer(hud, state)
       if not ordered:
         self.navigation.render(state)
         self.navigation.render_chip(state)
@@ -686,19 +773,23 @@ class OnroadView:
         render_pod_calibration(self.fonts, state, "compact")
       if not ordered and not driver_camera and state.appearance.camera_view != CameraViewChoice.NONE and \
          (pip_layer := self._legacy_pip_layer(state)) is not None:
-        pip_layer(frame, state)
-      self.alert.render(frame, state.alert, signal_direction=direction)
+        pip_layer(hud, state)
+      self.alert.render(frame if state.alert.critical or state.alert.size == AlertSize.FULL else hud, state.alert, signal_direction=direction)
+      if late_rail:
+        self.compact_sidebar.background(state)
+        for draw in late_rail:
+          draw()
     finally:
       clip.end_scissor_mode()
     self._preview_badge(state)
-    if not driver_camera and not state.customization.get("widgetOrder", {}).get("compact"):
+    if not driver_camera and not ordered and not state.alert.critical and state.alert.size != AlertSize.FULL:
       rail = rl.Rectangle(0, 0, 536, 240)
       if use_stock:
         stock_layer(rail, state)
         self.compact_sidebar.render_personality(rail, state)
       else:
         self.compact_sidebar.render(rail, state)
-    clip.begin_scissor_mode(0, 0, 476, 240)
+    clip.begin_scissor_mode(0, 0, 536, 240)
     try:
       border, stroke = compact_border(state.customization)
       rl.draw_rectangle_lines_ex(frame, stroke, rl.BLACK)

@@ -28,8 +28,6 @@ DESCRIPTIONS = {
   'IsMetric': 'On displays speed and distance in kilometers; Off uses miles. Saved speed-limit offsets keep their physical values.',
   'IsRhdDetected': 'Sets the initial steering-wheel side used by driver monitoring. Applies next drive; automatic side detection continues.',
   'lane_change:automatic_turn_initiation': 'Allows the model to anticipate a signaled intersection turn.',
-  'AlphaHondaXcpRadarAssist': ("Reads the Bosch radar's Array B track list over XCP and fuses its 20 Hz Doppler velocity and " +
-                               'acceleration into verified radar tracks to reduce lead lag. Off sends the radar nothing.'),
   'AlphaLongitudinalEnabled': ('Let StarPilot control acceleration and braking instead of factory ACC. ' +
                               'Takes effect next drive. May disable factory Automatic Emergency Braking.'),
   'lane_change:enabled': 'Enables lane-change assistance after you signal. With Automatic Lane Changes off, give the wheel a nudge to begin.',
@@ -162,6 +160,8 @@ DESCRIPTIONS = {
   'ScreenBrightnessOnroad': 'Sets screen brightness while driving. Auto follows the normal brightness policy.',
   'ScreenTimeout': 'Sets how long the parked screen remains on after interaction.',
   'ScreenTimeoutOnroad': 'Sets the wait after interaction before returning to the driving view or turning off the screen if configured.',
+  'OnroadScreenOffMinutes': 'Turns off the screen after this many minutes without a touch, an engagement change, or a new alert.',
+  'RetainCameraSaturation': 'Keeps the road camera colors at the fully engaged grade in every on-road driving state.',
   'KeepScreenOnGpuLoading': 'Keeps the driving screen visible while an eGPU model loads. Manual Screen Off still works.',
   'TurnOffCommaScreen': 'Pauses comma UI rendering to reduce CPU and GPU use. Tap once to wake the screen.',
   'LoudBlindspotAlert': 'Uses the soft-warning sound when a lane change is blocked by a detected blind-spot vehicle.',
@@ -183,11 +183,11 @@ DESCRIPTIONS = {
   'pip:mask:size': 'Sets the size of each camera-image crop shown in the preview.',
   'pip:mask:editor': 'Edits the source-image crop for the vehicle left and right camera views.',
   'pip:reset': 'Restores the default source-image camera crops.',
-  'vasm:enabled': 'Enables visual spot-monitor warnings for the configured camera regions when qualified camera observations are available.',
-  'vasm:confidence': 'Sets the model confidence needed for a visual spot-monitor warning.',
-  'vasm:smooth': 'Sets how slowly visual spot-monitor warnings change.',
-  'vasm:annotation': 'Selects the camera-image regions corresponding to the vehicle windows for visual spot monitoring.',
-  'vasm:reset': 'Turns off visual spot monitoring and clears its configured camera regions.',
+  'vasm:enabled': 'Shows a warning when a vehicle is detected in the selected window areas.',
+  'vasm:confidence': 'Higher values may reduce false warnings but can miss some vehicles.',
+  'vasm:smooth': 'Sets how long a vehicle must be detected before a warning appears. Longer waits may reduce false warnings.',
+  'vasm:annotation': 'Annotate the window areas where the camera should look for vehicles.',
+  'vasm:reset': 'Turns off visual spot monitoring and clears the selected window areas.',
   'sentry:enabled': 'Monitors parked motion and stores detected events when fresh parked sensor evidence is available.',
   'sentry:sensitivity': 'Sets how large an acceleration change must be to count as parked motion. Lower values detect smaller changes.',
   'sentry:warning': 'Sets how long detected motion must persist before a warning is recorded.',
@@ -227,7 +227,6 @@ INITIALIZATION = {
   'LateralControllerSelection': ('Applies when driving processes next start: the controller class, vehicle policy and ' +
     'PID/filter state are constructed together.'),
   'UseStarPilotLongitudinalPlanner': 'Applies when the planner next starts: each choice runs a different planner process with its own subscriptions and state.',
-  'AlphaHondaXcpRadarAssist': 'Applies on the next drive: the car interface and radard each read this setting once when they start.',
   'TurnAssist': ('Applies when driving processes next start: the selected torque controller creates its ' +
     'low-speed feedback controller and filter state at initialization.'),
   'ToyotaAutoHold': 'Requires the next vehicle startup to configure the brake-hold permission in CarParams and Panda safety.',

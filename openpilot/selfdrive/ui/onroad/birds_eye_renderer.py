@@ -3,19 +3,19 @@
 The road is drawn by raylib through a camera matrix (birds_eye_math.view_params): for the ground pass the camera
 is raylib's modelview, so road fill, lane lines, edges, path, shadows and the ego's glow are plain 2D raylib
 shapes in meters (x forward, y right) that the GPU projects onto the ground plane. Their geometry is resampled
-onto one forward-distance grid, built once per model frame and replayed from cache; the camera moving (the
-speed zoom gliding) changes one matrix and rebuilds nothing. Cars are low-poly bodies whose few dozen vertices
+onto one forward-distance grid, built once per model frame and replayed from cache; the camera is fixed. Cars are low-poly bodies whose few dozen vertices
 go through the same matrix on the CPU, drawn as flat-shaded fans in painter's order, so no depth buffer is used.
 Labels and the speed-limit sign are ordinary 2D drawing in pixels.
 
-The look is flat: a solid black background, no gradients, and panels (the lead label, the overlay card) drawn as
+The road, its lines and the path dissolve into fog in the distance (bem.fog) instead of ending at an edge.
+
+The look is flat: a solid black background, and panels (the lead label, the overlay card) drawn as
 glass: a smoked tint under a bright hairline rim (bem.GLASS_FILL / GLASS_RIM).
 
 Drawing cost: a frame issues O(ribbons) C calls, not O(vertices). Each road edge, lane line and the road fill is
-one single-coloured DrawTriangleStrip per valid run plus a few constant-alpha strips for its soft end (each line
-ends at its own distance, bem.line_rows). The path is a handful of constant-alpha strips that step through its
-soft end; only the per-row colour modes (experimental accel tint, rainbow, colour gradient) replay per-vertex
-quads, for the path alone. A car is one DrawTriangleFan per face that looks toward the camera (about ten).
+one single-coloured DrawTriangleStrip per valid run plus constant-alpha strips that step through the fog and the
+line's own end (bem.line_rows). The path is built the same way; only the per-row colour modes (experimental accel
+tint, rainbow, colour gradient) replay per-vertex quads, for the path alone. A car is one DrawTriangleFan per face that looks toward the camera (about ten).
 """
 from collections.abc import Callable
 import ctypes
@@ -98,9 +98,7 @@ LANE_MIN_PX = 3.0
 EGO_LANE_MIN_PX = 3.5
 EDGE_MIN_PX = 3.5
 PATH_MIN_PX = 3.0
-WIDTH_REFERENCE_STEP = 8.0  # m of zoom per width reference: the minimum widths are sized for the zoom rounded up to it
-TAIL_STEP = 0.5             # m between rows in a ribbon's soft end
-SOFT_ENDS = False           # lines and the path end with a hard cut: the design has no fades
+LEAD_FOG_FLOOR = 0.35       # a lead is never darkened further than this by the fog, so a tracked one stays visible
 # model_renderer.MIN/MAX_DRAW_DISTANCE (not imported: that module needs Params and the UI state at import).
 MIN_DRAW_DISTANCE = 10.0
 MAX_DRAW_DISTANCE = 100.0
@@ -123,7 +121,7 @@ BACKGROUND = (0, 0, 0)                # the full-frame view's background: solid 
 ROAD = (30, 34, 44)                   # the road surface between the edges
 PANEL_FILL = (0, 0, 0, 170)           # the overlay card over the camera: smoked glass, under the glass rim
 PANEL_RADIUS = 28                     # px, the overlay panel's corner radius
-LINE_ALPHA_STEP = 0.1                 # each line's soft end: strips within +/-5 % of a linear fade
+LINE_ALPHA_STEP = 0.05                # fog and soft ends: strips within +/-2.5 % of the smooth alpha
 PATH_ALPHA_STEP = 0.04                # the path's stepped fade: each strip within +/-2 % of the smooth alpha
 LEAD_LATERAL_GATE = 1.6               # a lead within this of the path (m) ends it 1 m short of its rear bumper
 LEAD_PATH_GAP = 1.0
@@ -195,9 +193,9 @@ class BirdsEyeScene:
   # lane_feedback.direction(): -1 the correction pulls toward the left line (laneLines[1]), +1 toward the right
   # line (laneLines[2]), 0 none. Only that line turns blue, as in the camera view.
   lane_centering_direction: int = 0
-  v_ego: float | None = None      # carState.vEgo: drives the speed-based zoom
+  v_ego: float | None = None      # carState.vEgo: the ego speed
   braking: bool = False           # carState.brakePressed, or decelerating harder than BRAKE_LIGHT_ACCEL
-  draw_distance: float = MAX_DRAW_DISTANCE  # camera-view visibility: modelV2.position.x[-1] clipped
+  draw_distance: float = MAX_DRAW_DISTANCE  # how far the path goes: modelV2.position.x[-1] clipped
   lead_one_d: float | None = None  # radarState.leadOne.dRel while present: where the camera view cuts the path
   valid: bool = False
 
@@ -272,7 +270,7 @@ def model_extras(model, grid) -> ModelExtras:
 
 
 def camera_draw_distance(model) -> float:
-  """How far the camera view draws lane lines, edges and path: modelV2.position.x[-1], clipped (model_renderer)."""
+  """How far the camera view draws the path: modelV2.position.x[-1], clipped (model_renderer)."""
   xs = list(model.position.x)
   last = float(xs[-1]) if xs else math.nan
   return float(np.clip(last, MIN_DRAW_DISTANCE, MAX_DRAW_DISTANCE)) if math.isfinite(last) else MAX_DRAW_DISTANCE
@@ -288,21 +286,26 @@ def camera_path_end(lead_d_rel: float | None, draw_distance: float) -> float:
 
 def scene_leads(radar_state, model, tracks=None) -> list[BirdsEyeLead]:
   """Radar leads first, then each confident model lead (leadsV3 prob >= MODEL_LEAD_PROB) where no drawn lead is
-  within 6 m / 2 m of it (the three entries are the lead at three probability horizons, usually one car).
+  within 6 m / 2 m of it (the three entries are the lead at three probability horizons, usually one car). leadTwo is
+  held to the same rule: without a radar it is the same car as leadOne, a metre or two off.
 
   A radar (radard-fused) lead's lateral position is -yRel and nothing else: it is drawn where radard puts it,
   unclamped, so a lead changing lanes moves across the lane lines."""
   if tracks is None:
     tracks = bem.model_lead_tracks(getattr(model, 'leadsV3', []), MODEL_LEAD_PROB) if model is not None else []
   leads: list[BirdsEyeLead] = []
+
+  def drawn(d, y):
+    return any(abs(o.d_rel - d) < 6.0 and abs(o.y - y) < 2.0 for o in leads)
+
   if radar_state is not None:
     for lead in (radar_state.leadOne, radar_state.leadTwo):
-      if lead.present and math.isfinite(lead.dRel) and lead.dRel > 0:
+      if lead.present and math.isfinite(lead.dRel) and lead.dRel > 0 and not drawn(float(lead.dRel), -float(lead.yRel)):
         # radarState yRel is left-positive.
         leads.append(BirdsEyeLead(float(lead.dRel), -float(lead.yRel), float(lead.vRel), radar=True))
   for xs, ys in tracks:
     d, y = float(xs[0]) - EGO_FRONT, float(ys[0])
-    if d > 0 and not any(abs(o.d_rel - d) < 6.0 and abs(o.y - y) < 2.0 for o in leads):
+    if d > 0 and not drawn(d, y):
       # leadsV3 speed is absolute; without ego speed here the closing rate is unknown.
       leads.append(BirdsEyeLead(d, y, math.nan, radar=False))
   return leads
@@ -533,8 +536,7 @@ class PathDraw(NamedTuple):
 
 
 class Reference(NamedTuple):
-  """The camera that line widths are sized against: the view's height and config at the zoom rounded up to
-  WIDTH_REFERENCE_STEP, so road geometry is rebuilt only when the zoom crosses a step, never as it glides."""
+  """The camera that line widths are sized against: the view at the rect's height, wherever the rect is."""
   key: tuple
   view: bem.ViewParams
 
@@ -569,14 +571,13 @@ class BirdsEyeRenderer(Widget):
     self.parent_clip: rl.Rectangle | None = None
     self.clock = time.monotonic
     self.clock_ns = time.monotonic_ns  # the logMonoTime clock lane-centering freshness is judged against
-    self.scene = BirdsEyeScene(grid=bem.sample_grid(bem.zoomed_config(self.config, bem.far_x_max(self.config))))
+    self.scene = BirdsEyeScene(grid=bem.sample_grid(self.config))
     self._throttle_blend = 1.0
     self._last_model_frame = -1
     self._rainbow = None
     self._lead_model = None
     self._cache: dict[str, tuple] = {}
-    self._zoom = bem.ZoomFilter(self.config)
-    self._zoom_clock: float | None = None
+    self._lead_tracker = bem.LeadTracker()
     self._labels: list[tuple[float, float]] = []  # last drawn label positions, for the jitter filter
     self._limit_frame: tuple[tuple, float | None] | None = None
 
@@ -613,9 +614,17 @@ class BirdsEyeRenderer(Widget):
     if radar_state is not None:
       one = radar_state.leadOne
       scene.lead_one_d = float(one.dRel) if one.present and math.isfinite(one.dRel) else None
+      if scene.lead_one_d is None or scene.lead_one_d <= 0:
+        self._lead_tracker.reset()
     if radar_state is not None or model is not None:
-      scene.leads = self._smooth_leads(scene.leads, scene_leads(radar_state, self._lead_model,
-                                                                scene.model_leads if tracks is None else tracks))
+      leads = scene_leads(radar_state, self._lead_model, scene.model_leads if tracks is None else tracks)
+      first = []
+      if radar_state is not None and scene.lead_one_d is not None and scene.lead_one_d > 0:
+        one = leads.pop(0)
+        d_rel, y = self._lead_tracker.update(one.d_rel, one.y, one.v_rel, self.clock())
+        first = [BirdsEyeLead(d_rel, y, self._lead_tracker.v, one.radar)]
+        scene.lead_one_d = d_rel
+      scene.leads = first + self._smooth_leads(scene.leads[len(first):], leads)
     if car_state is not None:
       scene.steering_deg = float(car_state.steeringAngleDeg)
       scene.left_blinker, scene.right_blinker = bool(car_state.leftBlinker), bool(car_state.rightBlinker)
@@ -721,40 +730,22 @@ class BirdsEyeRenderer(Widget):
       self.poll(sm, started_frame)
     self.draw(rect)
 
-  def view_config(self) -> bem.BirdsEyeConfig:
-    """self.config zoomed for the current speed, widened to keep a radar leadOne on screen (filtered and quantized: see
-    bem.ZoomFilter). Calling it advances the zoom filter by the time since the last call."""
-    if self._zoom.cfg is not self.config:
-      self._zoom = bem.ZoomFilter(self.config)
-    now = self.clock()
-    dt = 0.0 if self._zoom_clock is None else now - self._zoom_clock
-    self._zoom_clock = now
-    lead = self.scene.lead_one_d
-    lead_front = lead + EGO_FRONT + LEAD_LENGTH if lead is not None else None
-    return bem.zoomed_config(self.config, self._zoom.update(self.scene.v_ego, dt, lead_front))
+  def _views(self, rect) -> tuple[bem.ViewParams, Reference]:
+    """The camera for this rect and the reference that line widths are sized against."""
+    key = (float(rect.x), float(rect.y), float(rect.width), float(rect.height), self.config)
+    return self._cached('view', key, lambda: bem.view_params(rect, self.config)), self._reference(rect.height)
 
-  def _views(self, rect, cfg: bem.BirdsEyeConfig) -> tuple[bem.ViewParams, Reference]:
-    """The camera for this frame and the reference that line widths are sized against.
-
-    The camera follows the zoom filter's unquantized value, so it glides; only the matrix changes with it."""
-    value = self._zoom.value
-    x_max = cfg.x_max if value is None else round(min(value, bem.far_x_max(self.config)), 2)
-    key = (float(rect.x), float(rect.y), float(rect.width), float(rect.height), x_max, self.config)
-    view = self._cached('view', key, lambda: bem.view_params(rect, bem.zoomed_config(self.config, x_max)))
-    return view, self._reference(rect.height, x_max)
-
-  def _reference(self, height: float, x_max: float) -> Reference:
-    step = math.ceil(x_max / WIDTH_REFERENCE_STEP - 1e-9) * WIDTH_REFERENCE_STEP
-    key = (float(height), step, self.config)
+  def _reference(self, height: float) -> Reference:
+    key = (float(height), self.config)
 
     def build():
       square = SimpleNamespace(x=0.0, y=0.0, width=float(height), height=float(height))
-      return Reference(key, bem.view_params(square, bem.zoomed_config(self.config, step)))
+      return Reference(key, bem.view_params(square, self.config))
     return self._cached('reference', key, build)
 
   def draw(self, rect: rl.Rectangle) -> None:
     from openpilot.starpilot.ui import clip
-    view, reference = self._views(rect, self.view_config())
+    view, reference = self._views(rect)
     self._background(rect)
     clip.begin_scissor_mode(rect.x, rect.y, rect.width, rect.height)
     _raw.rlDisableBackfaceCulling()
@@ -839,15 +830,14 @@ class BirdsEyeRenderer(Widget):
   # ---- road and lines ---------------------------------------------------------------------------
 
   def _road_draw(self, scene, reference: Reference) -> RoadDraw:
-    """Road, edges and lane lines; rebuilt only when the geometry, the draw distance, the width reference or a
-    setting changes. The camera is not part of the key: the ops are in meters."""
-    reach = round(scene.draw_distance * 2) / 2  # 0.5 m steps steady the cache key
+    """Road, edges and lane lines; rebuilt only when the geometry, the width reference or a setting changes. The
+    camera is not part of the key: the ops are in meters."""
     style = self.road_style
     arrays = (scene.grid, *scene.lanes, *scene.edges, scene.lane_probs, scene.lane_stds, scene.edge_stds,
               *scene.lane_ystds, *scene.edge_ystds)
-    key = (reference.key, self.opacity, style.get('laneLines'), tuple(map(id, arrays)), reach,
+    key = (reference.key, self.opacity, style.get('laneLines'), tuple(map(id, arrays)),
            scene.lat_active, scene.lane_centering_direction)
-    return self._cached('road', key, lambda: self._build_road(scene, reference, reach), keep=arrays)
+    return self._cached('road', key, lambda: self._build_road(scene, reference), keep=arrays)
 
   def _road_pair(self, scene) -> list:
     """(offsets, yStd) of the two lines bounding the road fill: the road edges, else the outer lane lines."""
@@ -900,44 +890,42 @@ class BirdsEyeRenderer(Widget):
                     (color.a if color is default else min(255, color.a / 0.7)) * certainty * self.opacity, lane_ystds[i]))
     return lines
 
-  def _build_road(self, scene, reference: Reference, reach=MAX_DRAW_DISTANCE) -> RoadDraw:
-    """The road fill, edges and lane lines as ground-plane strips in meters, each ending at its own distance
-    (with SOFT_ENDS off, a hard cut there: one strip per unbroken line).
+  def _build_road(self, scene, reference: Reference) -> RoadDraw:
+    """The road fill, edges and lane lines as ground-plane strips in meters, dissolving into the fog.
 
-    Each line stops at min(reach, where its own yStd passes bem.LINE_STD_LIMIT, its data end) and fades out over its
-    last bem.end_fade_length metres as a few constant-alpha strips (LINE_ALPHA_STEP), unless that soft end starts
-    beyond the reference zoom's top edge, where it could not be seen."""
+    The model sees the lanes to its full range whatever the speed, so nothing but the fog ends them; a line whose own
+    yStd passes bem.LINE_STD_LIMIT, or whose data stops, fades out there first (bem.line_rows)."""
     grid = scene.grid
-    start, top = self.config.x_min, reference.view.x_max if SOFT_ENDS else -math.inf
+    start = self.config.x_min
     road_ops: list = []
     pair = self._road_pair(scene)
     if pair:
       (a, a_std), (b, b_std) = pair
-      end = min(reach, bem.std_end(grid, a_std), bem.std_end(grid, b_std))
-      rows = bem.line_rows(grid, np.where(np.isfinite(b), a, np.nan), end, start, TAIL_STEP, top)
+      end = min(bem.std_end(grid, a_std), bem.std_end(grid, b_std))
+      rows = bem.line_rows(grid, np.where(np.isfinite(b), a, np.nan), end, start)
       if rows is not None:
-        xs, ya, ok, end, fade = rows
+        xs, ya, ok, alpha = rows
         ok_b = np.isfinite(b)
         yb = np.interp(xs, grid[ok_b], b[ok_b]) if np.count_nonzero(ok_b) >= 2 else np.full(xs.shape, np.nan)
         road_ops = self._faded_strips(np.stack((xs, ya), axis=1), np.stack((xs, yb), axis=1), ok & np.isfinite(yb),
-                                      bem.alpha_groups(bem.taper(xs, end, fade), LINE_ALPHA_STEP), ROAD, 215 * self.opacity)
+                                      bem.alpha_groups(alpha, LINE_ALPHA_STEP), ROAD, 215 * self.opacity)
     # Lines with the same rows (the usual case: one model frame, one end) share one ribbon pass.
     styles = self._line_styles(scene)
-    rows = [bem.line_rows(grid, line[0], min(reach, bem.std_end(grid, line[5])), start, TAIL_STEP, top) for line in styles]
+    rows = [bem.line_rows(grid, line[0], bem.std_end(grid, line[5]), start) for line in styles]
     batches: dict = {}
     for i, r in enumerate(rows):
       if r is not None:
-        batches.setdefault((r[0].size, float(r[0][0]), r[3], r[4]), []).append(i)
+        batches.setdefault((r[0].size, float(r[0][0]), float(r[0][-1])), []).append(i)
     sides: dict = {}
     for members in batches.values():
-      xs, _, _, end, fade = rows[members[0]]
+      xs, _, _, alpha = rows[members[0]]
       lateral = np.stack([rows[i][1] for i in members])
       ok = np.stack([rows[i][2] for i in members])
       centre = np.stack((np.broadcast_to(xs, lateral.shape), lateral), axis=-1)
       width_m, min_px = np.array([(styles[i][1], styles[i][2]) for i in members]).T
       half = np.maximum(width_m[:, None], min_px[:, None] * bem.meters_per_pixel(xs, reference.view)[None, :]) / 2
       left, right = bem.ribbon_sides(centre, half, ok)
-      groups = bem.alpha_groups(bem.taper(xs, end, fade), LINE_ALPHA_STEP)
+      groups = bem.alpha_groups(alpha, LINE_ALPHA_STEP)
       for k, i in enumerate(members):
         sides[i] = (left[k], right[k], ok[k], groups)
     line_ops: list = []
@@ -949,7 +937,7 @@ class BirdsEyeRenderer(Widget):
 
   @staticmethod
   def _faded_strips(left, right, valid, groups, rgb, alpha) -> list:
-    """Strip ops for one ribbon: rows in the constant-alpha groups of its soft end (bem.alpha_groups), each split
+    """Strip ops for one ribbon: rows in the constant-alpha groups of its fade (bem.alpha_groups), each split
     at gaps."""
     runs, colors = [], []
     for s, e, f in groups:
@@ -963,29 +951,32 @@ class BirdsEyeRenderer(Widget):
 
   # ---- path -------------------------------------------------------------------------------------
 
-  def _path_end(self, scene, reach: float) -> float:
-    """min(camera rule, reach, a lead's rear bumper - 1 m for each lead within LEAD_LATERAL_GATE of the path)."""
-    end = min(camera_path_end(scene.lead_one_d, scene.draw_distance), reach)
+  def _path_end(self, scene) -> tuple[float, bool]:
+    """(where the path ends, whether at a lead): min(camera rule, a lead's rear bumper - 1 m for each lead within
+    LEAD_LATERAL_GATE of the path)."""
+    end, at_lead = camera_path_end(scene.lead_one_d, scene.draw_distance), False
     profile = self._path_profile(scene) if scene.leads else None
     for lead in scene.leads:
       x = lead.d_rel + EGO_FRONT
       lateral = lead.y if profile is None or x < profile[0][0] or x > profile[0][-1] else float(np.interp(x, profile[0], profile[1]))
       if abs(lead.y - lateral) < LEAD_LATERAL_GATE:
-        end = min(end, x - LEAD_PATH_GAP)
-    return end
+        if x - LEAD_PATH_GAP < end:
+          end, at_lead = x - LEAD_PATH_GAP, True
+    return end, at_lead
 
   def _path_draw(self, scene, reference: Reference) -> PathDraw:
     from openpilot.starpilot.ui.road_colors import path_mode
     if scene.path is None:
       return NO_PATH
-    end = round(self._path_end(scene, scene.draw_distance) * 4) / 4  # 0.25 m steps: a lead's jitter replays the cache
+    end, at_lead = self._path_end(scene)
+    end = round(end * 4) / 4  # 0.25 m steps: a lead's jitter replays the cache
     style = self.road_style
     mode = path_mode(style)
-    build = lambda: self._build_path(scene, reference, end)  # noqa: E731
+    build = lambda: self._build_path(scene, reference, end, at_lead)  # noqa: E731
     if scene.engaged and mode == 'rainbow':  # animated: rebuilt every frame
       return build()
     arrays = (scene.grid, scene.path, scene.path_accel, scene.path_curvature)
-    key = (reference.key, self.opacity, tuple(map(id, arrays)), end, self._throttle_blend, scene.engaged, scene.experimental,
+    key = (reference.key, self.opacity, tuple(map(id, arrays)), end, at_lead, self._throttle_blend, scene.engaged, scene.experimental,
            mode, style.get('path'))
     return self._cached('path', key, build, keep=arrays)
 
@@ -1009,12 +1000,12 @@ class BirdsEyeRenderer(Widget):
     rgb = tuple(n + (th - n) * blend for n, th in zip(NO_THROTTLE[0], THROTTLE[0], strict=True))
     return rgb, 210 * a
 
-  def _build_path(self, scene, reference: Reference, end: float) -> PathDraw:
-    """The path from just ahead of the ego to `end` as a ground-plane ribbon in meters, ending softly over its last
-    bem.end_fade_length metres.
+  def _build_path(self, scene, reference: Reference, end: float, at_lead: bool = False) -> PathDraw:
+    """The path from just ahead of the ego to `end` as a ground-plane ribbon in meters, dissolving into the fog and
+    over its last bem.end_fade_length metres; a path that ends at a lead stops there without the soft end.
 
-    Single-colour modes step that fade through constant-alpha strips (rows every TAIL_STEP in the fade, so each
-    strip is within PATH_ALPHA_STEP / 2 of the smooth alpha); per-row colour modes keep per-vertex quads."""
+    Single-colour modes step the fade through constant-alpha strips (each within PATH_ALPHA_STEP / 2 of the smooth
+    alpha); per-row colour modes keep per-vertex quads."""
     grid, ys_all = scene.grid, scene.path
     x0 = EGO_FRONT - 0.5
     runs = bem.valid_runs(np.isfinite(ys_all) & (grid >= x0) & (grid <= end))
@@ -1027,13 +1018,12 @@ class BirdsEyeRenderer(Widget):
       gy = np.append(gy, np.interp(end, grid[hi - 1:hi + 1], ys_all[hi - 1:hi + 1]))
     if gx.size < 2:
       return NO_PATH
-    fade = bem.end_fade_length(gx[0], gx[-1]) if SOFT_ENDS else 0.0
-    body = gx[gx < gx[-1] - fade - 1e-6]
-    xs = np.concatenate((body, np.arange(gx[-1] - fade, gx[-1] - 1e-6, TAIL_STEP), [gx[-1]]))
+    fade = 0.0 if at_lead else bem.end_fade_length(gx[0], gx[-1])
+    xs = bem.soft_rows(gx, float(gx[-1]), fade)
     ys = np.interp(xs, gx, gy)
     ok = np.ones(xs.size, dtype=bool)
     left, right = bem.ribbon_sides(np.stack((xs, ys), axis=1), self._half_width(PATH_WIDTH, PATH_MIN_PX, xs, reference), ok)
-    taper = bem.taper(xs, xs[-1], fade)
+    taper = bem.fog(xs) * bem.taper(xs, xs[-1], fade)
     strips: list = []
     quads: Layer = EMPTY
     if self._per_vertex_path(scene):
@@ -1165,7 +1155,7 @@ class BirdsEyeRenderer(Widget):
                            _rgba(STOP_RED, 235 * a)))
     curve = scene.curve
     if curve is not None and SHOW_CURVE_MARK:
-      x, y, heading = self._curve_place(scene, reference.view.x_max)
+      x, y, heading = self._curve_place(scene, bem.FOG_END)
       rgb = CURVE_CONTROLLING if curve.controlling else CURVE_CEILING if curve.ceiling else CURVE_CANDIDATE
       ops.append(self._bar(x, y, heading, max(0.45, 3.0 * float(bem.meters_per_pixel(x, reference.view))), PATH_WIDTH * 1.9,
                            _rgba(rgb, 225 * a)))
@@ -1177,7 +1167,7 @@ class BirdsEyeRenderer(Widget):
     if curve is None or not SHOW_CURVE_MARK:
       return
     a = self.opacity
-    x, y, heading = self._curve_place(scene, view.x_max)
+    x, y, heading = self._curve_place(scene, bem.FOG_END)
     rgb = CURVE_CONTROLLING if curve.controlling else CURVE_CEILING if curve.ceiling else CURVE_CANDIDATE
     pts = bem.car_to_widget(bem.segment_quad(x, y, heading, 0.5, PATH_WIDTH * 1.9), rect, view=view)
     text = f"{bem.speed_text(curve.speed_mps, self.metric)} {'km/h' if self.metric else 'mph'}"
@@ -1263,8 +1253,8 @@ class BirdsEyeRenderer(Widget):
     return self._cached('ghost', (self.opacity, side, width, rgb, alpha), build)
 
   def _lead_poses(self, scene, view) -> list[tuple]:
-    """(lead, (x, y, heading) of its centre), far to near, for the leads whose rear bumper is inside the view."""
-    leads = [lead for lead in sorted(scene.leads, key=lambda lead: -lead.d_rel) if lead.d_rel + EGO_FRONT <= view.x_max]
+    """(lead, (x, y, heading) of its centre), far to near, for the leads the fog has not hidden."""
+    leads = [lead for lead in sorted(scene.leads, key=lambda lead: -lead.d_rel) if lead.d_rel + EGO_FRONT < bem.FOG_END]
     poses = []
     for lead in leads:
       # The body's rear bumper is at dRel ahead of the ego front bumper: exactly the gap the label prints.
@@ -1282,8 +1272,10 @@ class BirdsEyeRenderer(Widget):
     palettes, rgbs = [], []
     for lead, _ in leads:
       rgb = bem.lead_color(lead.d_rel, lead.v_rel if math.isfinite(lead.v_rel) else 0.0)
+      # Darkened toward the black background rather than made transparent, which would show the far side of the body.
+      k = max(LEAD_FOG_FLOOR, float(bem.fog(lead.d_rel + EGO_FRONT)))
       alpha = 255 * (1.0 if lead.radar else 0.7) * self.opacity
-      palettes.append(((rgb, alpha), (LEAD_GLASS, alpha), (LEAD_LIGHT, alpha)))
+      palettes.append(tuple((tuple(c * k for c in part), alpha) for part in (rgb, LEAD_GLASS, LEAD_LIGHT)))
       rgbs.append(rgb)
     cars, screens = self._cars(view, [pose for _, pose in leads], _car_mesh(LEAD_LENGTH, LEAD_WIDTH), palettes)
     previous, self._labels = self._labels, []

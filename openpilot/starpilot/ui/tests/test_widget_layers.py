@@ -61,8 +61,10 @@ def test_legacy_projection_order_adds_upstream_mode_widget():
   projection['widgetOrder'] = [key for key in DEFAULT_WIDGET_ORDER['large'] if key not in (MODE_WIDGET, 'jetlink_status')]
   migrated = validate_layout_for_viewport(projection, (2880, 1080))
   assert migrated['widgets'][MODE_WIDGET]['enabled'] is False
-  # The birds-eye backdrop joins an older order underneath; the other projection widgets join on top.
-  assert migrated['widgetOrder'] == ['birds_eye', *projection['widgetOrder'], MODE_WIDGET, 'nav_home', 'nav_work',
+  # The birds-eye backdrop joins an older order underneath with the render HUD pieces just above it; the other
+  # projection widgets join on top.
+  from openpilot.starpilot.system.starport.projection_layout import HUD_WIDGETS
+  assert migrated['widgetOrder'] == ['birds_eye', *HUD_WIDGETS, *projection['widgetOrder'], MODE_WIDGET, 'nav_home', 'nav_work',
                                      'bookmark', 'now_playing', 'jetlink_status', CAR_EXIT]
 
 
@@ -134,7 +136,7 @@ def test_renderer_dispatches_each_widget_in_saved_order(profile, viewport):
   view.compact_hud = NS(_speed_limit_sign=lambda state: seen.append('speed_limit'),
                         render_max_speed=lambda state: seen.append('max_speed'),
                         render_steering_wheel=lambda state: seen.append('steering_wheel'))
-  view.compact_sidebar = NS(render=lambda *args, widget: seen.append(widget))
+  view.compact_sidebar = NS(render=lambda *args, widget, sprite: seen.append(widget))
   document = default_document()
   order = list(reversed(DEFAULT_WIDGET_ORDER[profile]))
   if viewport:
@@ -154,6 +156,8 @@ def test_renderer_dispatches_each_widget_in_saved_order(profile, viewport):
     view.jetlink_status = NS(render=lambda state: seen.append('jetlink_status'))
     view.network_signal = NS(render=lambda state: seen.append('network_signal'))
     view.uniden = NS(render=lambda state: seen.append('uniden_alerts'))
+    from openpilot.starpilot.system.starport.projection_layout import HUD_WIDGETS
+    view.hud_layers = {key: (lambda content, state, key=key: seen.append(key)) for key in HUD_WIDGETS}
   document['widgetOrder'] = {profile: order}
   state = NS(customization=document, camera_available=True, viewport_width=1860, alert=NS(size='none'), stopped_duration_s=65,
              appearance=NS(camera_view='road'))

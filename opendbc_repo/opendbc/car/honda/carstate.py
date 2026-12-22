@@ -42,6 +42,7 @@ class CarState(CarStateBase):
 
     self.brake_switch_prev = False
     self.brake_switch_active = False
+    self.pcm_brake_switch = False  # POWERTRAIN_DATA BRAKE_SWITCH as sent, for the Bosch gas hold (bosch_longitudinal)
     self.low_speed_alert = False
 
     self.dynamic_v_cruise_units = bool(self.CP.flags & (HondaFlags.BOSCH_RADARLESS | HondaFlags.BOSCH_ALT_RADAR | HondaFlags.BOSCH_CANFD))
@@ -201,6 +202,7 @@ class CarState(CarStateBase):
     else:
       ret.cruiseState.speed = cp.vl["CRUISE"]["CRUISE_SPEED_PCM"] * CV.KPH_TO_MS
 
+    self.pcm_brake_switch = bool(cp.vl["POWERTRAIN_DATA"].get("BRAKE_SWITCH", 0))
     if self.CP.flags & HondaFlags.BOSCH_ALT_BRAKE:
       ret.brakePressed = cp.vl["BRAKE_MODULE"]["BRAKE_PRESSED"] != 0
     else:
