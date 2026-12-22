@@ -28,6 +28,7 @@ constexpr int64_t kMs = 1000000, kSec = 1000000000;
 constexpr size_t kMaxImuRecs = 2048;
 constexpr int64_t kSnapshotEveryNs = 500 * kMs;
 constexpr int64_t kLadderHoldNs = 700 * kMs;     // a ladder step stays visible for at least one 2 Hz publication
+constexpr int64_t kOwnStallNs = 250 * kMs;       // a longer gap between two ladder passes (normally ms): this thread was not watching
 constexpr int kBuckets = 12;
 constexpr int64_t kMetaWaitNs = 30 * kMs;        // a video unit waits at most this long for the FRAME_META of its frame (see on_video)
 constexpr size_t kMaxPendingAu = 16;             // per camera; beyond this the oldest is released unresolved
@@ -137,6 +138,7 @@ struct PodLink::Session {
     pl_health health{};
     int64_t health_rx = 0, applied_ns = 0, health_rx_boot = -1;
     // recovery ladder
+    int64_t ladder_ns = 0;          // the last ladder pass
     bool step1 = false, step2 = false, step3 = false;
     uint8_t recovery = REC_NONE;
     int64_t recovery_set = 0, last_snapshot = 0;
@@ -305,7 +307,7 @@ bool PodLink::run_session(pl::Transport& t) {
     Session& s = *s_;
     sample_map();   // the map must hold a reading older than the session's first stamp (t_connect), or that stamp is never convertible
     const int64_t now = clk_.now_ns();
-    s.t_connect = s.last_rt_in = now;
+    s.t_connect = s.last_rt_in = s.ladder_ns = now;
     s.last_rt_in_boot = boot_.now_checked_ns();
     s.settings_ver = ~0ull;
     s.sync.set_asymmetry_ns(0);
@@ -1091,6 +1093,14 @@ void PodLink::set_recovery(uint8_t step, int64_t now) {
 
 bool PodLink::ladder(int64_t now) {
     Session& s = *s_;
+    // Silence that builds up while this thread does not run (podlinkd stopped or starved) is not the pod's: what it sent may still be on
+    // its way up.  Move the silence clock on by that gap, so that every step needs its time of silence with us watching.
+    const int64_t gap = now - s.ladder_ns;
+    s.ladder_ns = now;
+    if (gap > kOwnStallNs) {
+        s.last_rt_in = std::min(now, s.last_rt_in + gap);
+        usbev().emit(slot_, "own_stall", usbev_fmt(",\"gapMs\":%lld", static_cast<long long>(gap / kMs)));
+    }
     const int64_t silence = now - s.last_rt_in;
     // expected period of RT_IN traffic: the SYNC period (1 s in STANDBY, about 50 ms otherwise)
     const bool standby = !(s.have_effective && s.effective.mode == PL_MODE_ACTIVE);

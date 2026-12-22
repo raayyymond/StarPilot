@@ -189,6 +189,52 @@ def test_pause_of_3_s_recovers_smoke(make_bench):
   _pause_podlinkd(make_bench, 2000, 3.0)
 
 
+# ---- the recovery ladder must not take OUR stall for the pod's silence ------------------------------------------------
+def _sigstop(b, seconds):
+  b.daemon.proc.send_signal(signal.SIGSTOP)
+  try:
+    time.sleep(seconds)
+  finally:
+    b.daemon.proc.send_signal(signal.SIGCONT)
+
+
+# The device case: at the resume the ladder looks before the first message is in.  On a PC the receive thread often wins that race, so the pod is
+# kept quiet (`stall`: its writes block) from `lead` seconds before the pause until 0.3 s after it: then the order is the same on every run.
+# `lead` moves the pause against the ladder's timers (the silence already there when the pause begins).
+@pytest.mark.parametrize("lead", [0.0, 0.25, 0.5])
+@pytest.mark.parametrize("pause_s", [3.0, 10.0])
+def test_ladder_does_not_count_the_time_podlinkd_was_stopped(make_bench, pause_s, lead):
+  b, pod = _start(make_bench, host_silence_ms=2000)
+  up0, n0 = b.pod_state("PA").linkUpCount, b.collector.count("podLinkState")
+  pod.cmd(f"stall {int((lead + pause_s + 0.3) * 1000)}")
+  time.sleep(lead)
+  _sigstop(b, pause_s)
+  time.sleep(2.0)
+  b.wait_active("PA", 3)
+  assert _frames_flow(b)
+  assert not any("restart-command" in ln for ln in pod.out)
+  assert not {step for _, step, _ in _steps_since(b, n0)} & {"restartCommand", "usbReset"}
+  assert b.pod_state("PA").linkUpCount == up0
+
+
+# A pod that really is silent, with podlinkd stopped in the middle of it: the ladder still climbs, later by the time podlinkd was stopped.
+@pytest.mark.parametrize("pause_s", [3.0, 10.0])
+def test_silent_pod_still_gets_the_ladder_after_podlinkd_was_stopped(make_bench, pause_s):
+  b, pod = _start(make_bench)
+  up0, n0 = b.pod_state("PA").linkUpCount, b.collector.count("podLinkState")
+  lead = 0.5
+  pod.cmd("stall 60000")
+  time.sleep(lead)
+  _sigstop(b, pause_s)
+  t0 = time.monotonic()
+  pod.wait_out("restart-command", 8)
+  restart_after = time.monotonic() - t0
+  assert 3.0 - lead - 0.4 < restart_after < 3.0 - lead + 0.8, restart_after      # step 2: 3 s of silence with podlinkd watching
+  b.wait_for(lambda: b.pod_state("PA").linkUpCount > up0, 15, "the USB reset and the link again")
+  steps = [step for _, step, _ in _steps_since(b, n0)]
+  assert "usbReset" in steps and steps.index("restartCommand") < steps.index("usbReset"), steps
+
+
 def test_reassert_backs_off_while_the_pod_stays_in_standby_and_resets_when_it_runs(make_bench):
   b, pod = _start(make_bench)
   pod.cmd("standby 1000")                                    # accepts every configuration and stays in STANDBY
