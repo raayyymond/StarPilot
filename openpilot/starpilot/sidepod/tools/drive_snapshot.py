@@ -43,6 +43,9 @@ ACTIVE_S = 15.0                      # a drive is being recorded if its pod segm
 BYTES_PER_MINUTE = 53e6              # one pod, measured on the bench (tracker-path PLAN.md section 6)
 TAIL_FRAMES = 40                     # zstd frames (at most 1 s each) read back from the end of a log
 PROGRAMS = ("podlinkd",)
+# what "uncommitted changes" looks at: hand-written sources. A build rewrites tracked products (libraries, generated code), which would make
+# every built tree "dirty" and hide the one edited file among them
+SOURCES = ("*.py", "*.cc", "*.cpp", "*.h", "*.hpp", "*.capnp", "*.sh", ":(exclude)*c_generated_code/*", ":(exclude)*models/generated/*")
 
 SHEET_NUMBERS = ("height_forward_start_cm", "height_rear_start_cm", "height_forward_end_cm", "height_rear_end_cm",
                  "lens_to_front_wheel_cm", "lens_outward_cm")
@@ -168,15 +171,15 @@ def git(tree: Path, *args: str) -> tuple[str | None, str]:
 
 
 def git_state(tree: Path, missing: Missing) -> dict:
-  """The commit of the code tree and whether tracked files differ from it (the Python programs run from those files)."""
+  """The commit of the code tree and whether tracked SOURCE files (SOURCES) differ from it (the Python programs run from those files)."""
   head, why = git(tree, "rev-parse", "HEAD")
-  out = {"gitHead": head.strip() if head else missing.why("comma.gitHead", why), "gitDirty": None, "gitChanged": []}
-  status, why = git(tree, "status", "--porcelain", "--untracked-files=no")
+  out = {"gitHead": head.strip() if head else missing.why("comma.gitHead", why), "gitSourcesDirty": None, "gitSourcesChanged": [], "gitSourcesScope": list(SOURCES)}
+  status, why = git(tree, "status", "--porcelain", "--untracked-files=no", "--", *SOURCES)
   if status is None:
-    missing.why("comma.gitDirty", why)
+    missing.why("comma.gitSourcesDirty", why)
   else:
     lines = status.splitlines()
-    out.update(gitDirty=bool(lines), gitChanged=[ln[3:] for ln in lines[:20]])
+    out.update(gitSourcesDirty=bool(lines), gitSourcesChanged=[ln[3:] for ln in lines[:20]])
   return out
 
 

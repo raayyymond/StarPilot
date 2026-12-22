@@ -116,18 +116,25 @@ def test_stamp_only_for_the_folder_that_runs_and_a_damaged_one_costs_nothing_els
   assert s["comma"]["deployStamp"] is None and "comma.deployStamp" in s["missing"] and s["recording"]["route"] == ROUTE
 
 
-def test_snapshot_says_whether_the_code_tree_has_uncommitted_changes(device):
+def test_snapshot_says_whether_source_files_have_uncommitted_changes(device):
   d = device
   tree_ = d.tmp / "code"
-  put(tree_ / "a.py", b"1\n")
+  products = ["lib/a.so", "x/c_generated_code/gen.h", "y/models/generated/car.cpp"]     # tracked, rewritten by a build
+  sources = ["a.py", "link/msg.hpp"]
+  for name in products + sources:
+    put(tree_ / name, b"1\n")
   env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
-  for args in (["init", "-q"], ["add", "a.py"], ["commit", "-q", "-m", "t"]):
+  for args in (["init", "-q"], ["add", "."], ["commit", "-q", "-m", "t"]):
     subprocess.run(["git", "-C", str(tree_), *args], check=True, env=env)
+  for name in products:
+    (tree_ / name).write_text("built\n")
   _, s = snap(d, "start", **{"--code-tree": tree_})
-  assert s["comma"]["gitDirty"] is False and len(s["comma"]["gitHead"]) == 40
-  (tree_ / "a.py").write_text("2\n")
+  assert s["comma"]["gitSourcesDirty"] is False and s["comma"]["gitSourcesChanged"] == [] and len(s["comma"]["gitHead"]) == 40
+  for name in sources:
+    (tree_ / name).write_text("2\n")
   _, s = snap(d, "start", **{"--code-tree": tree_})
-  assert s["comma"]["gitDirty"] is True and s["comma"]["gitChanged"] == ["a.py"]
+  assert s["comma"]["gitSourcesDirty"] is True and s["comma"]["gitSourcesChanged"] == sources
+  assert "*.py" in s["comma"]["gitSourcesScope"]
 
 
 def test_snapshot_start_without_a_recording_claims_no_route_and_end_keeps_the_last_one(device):
