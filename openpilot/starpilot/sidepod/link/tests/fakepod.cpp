@@ -444,6 +444,7 @@ struct Pod {
             {
                 std::lock_guard<std::mutex> lk(s.mu);
                 if (opt.host_silence_ms > 0 && s.state == PL_STATE_ACTIVE && base.now_ns() - s.last_host_ns.load() > opt.host_silence_ms * 1000000ll) {
+                    s.rtq.reset(); s.vq.reset();   // podd flushes its transmit queues here: nothing older follows the STANDBY report
                     leave_to(s, PL_STATE_STANDBY);
                     say("host-silent");
                 }

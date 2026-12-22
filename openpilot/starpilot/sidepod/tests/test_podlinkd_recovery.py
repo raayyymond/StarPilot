@@ -2,8 +2,6 @@
 import signal
 import time
 
-import pytest
-
 UINT64_MAX = 2**64 - 1
 
 from openpilot.starpilot.sidepod.tests.test_podlinkd_util import make_bench, podlinkd_bin, fakepod_bin, prefs_doc  # noqa: F401
@@ -162,12 +160,10 @@ def test_pod_that_fell_back_to_standby_is_activated_again(make_bench):
   assert b.pod_state("PA").linkUpCount == up0
 
 
-# (2000, 3.0) is the case seen on the device.  There the recovery ladder may or may not fire at the resume (it depends on which thread runs
-# first), which can hide the fault; (500, 0.8) stays under the ladder's 1 s of silence, so only the comparison of modes can recover it.
-@pytest.mark.parametrize("timeout_ms, pause_s", [(2000, 3.0), (500, 0.8)])
-def test_podlinkd_paused_longer_than_the_host_timeout(make_bench, timeout_ms, pause_s):
+def _pause_podlinkd(make_bench, timeout_ms, pause_s):
   b, pod = _start(make_bench, host_silence_ms=timeout_ms)
   assert not any("host-silent" in ln for ln in pod.out)
+  up0 = b.pod_state("PA").linkUpCount
   b.daemon.proc.send_signal(signal.SIGSTOP)
   try:
     time.sleep(pause_s)
@@ -177,6 +173,18 @@ def test_podlinkd_paused_longer_than_the_host_timeout(make_bench, timeout_ms, pa
   time.sleep(1.0)
   b.wait_active("PA", 3)
   assert _frames_flow(b)
+  assert b.pod_state("PA").linkUpCount == up0                # the same link session
+
+
+# The regression test of the pause: 0.8 s stays under the recovery ladder's 1 s of silence, so only the comparison of modes can recover it.
+def test_pause_under_the_ladder_longer_than_the_host_timeout(make_bench):
+  _pause_podlinkd(make_bench, 500, 0.8)
+
+
+# No-regression smoke test of the case seen on the device (pod default 2 s, 3 s pause).  It does NOT catch the missing re-send on a PC:
+# whether the recovery ladder fires at the resume depends on which podlinkd thread runs first, and here it nearly always does and hides the fault.
+def test_pause_of_3_s_recovers_smoke(make_bench):
+  _pause_podlinkd(make_bench, 2000, 3.0)
 
 
 def test_reassert_backs_off_while_the_pod_stays_in_standby_and_resets_when_it_runs(make_bench):
