@@ -134,6 +134,7 @@ struct Pod {
         std::vector<std::thread> workers;
     };
     Session* ss = nullptr;
+    uint32_t kept_faults = 0;   // a link drop does not clear podd's fault bits (a restart does)
     Caps caps;
 
     rawboot::Counters pair_counters;
@@ -296,6 +297,7 @@ struct Pod {
                         s.cfg = c; s.have_seq = true; s.last_seq = s.applied_seq = c.config_seq;
                         if (s.state != PL_STATE_FAULT) s.state = c.mode == PL_MODE_ACTIVE ? PL_STATE_ACTIVE : PL_STATE_STANDBY;
                         if (opt.thermal_guard && hot() && s.state == PL_STATE_ACTIVE) {   // refused: too hot to start
+                            s.fault_bits &= ~static_cast<uint32_t>(PL_FAULT_CAM0 | PL_FAULT_CAM1 | PL_FAULT_ISP);
                             s.fault_bits |= PL_FAULT_OVERTEMP; s.heat_fault = true; s.cfg.mode = PL_MODE_STANDBY; s.state = PL_STATE_FAULT;
                         }
                         if (standby_left.load() > 0) { standby_left--; s.cfg.mode = PL_MODE_STANDBY; s.state = PL_STATE_STANDBY; }
@@ -609,6 +611,11 @@ struct Pod {
         if (!accepted) return false;
         say("CONNECTED");
         ss = &s;
+        {
+            std::lock_guard<std::mutex> lk(s.mu);
+            s.fault_bits = kept_faults;
+            apply_temp(s);   // the over-temperature bit follows the temperature, as after podd's link_disable
+        }
         send_hello(s);
         std::thread t1([&] { rt_rx(s); }), t2([&] { rt_tx(s); }), t3([&] { bulk_tx(s); }), t5([&] { generator(s); });
         const int64_t t_start = base.now_ns();
@@ -631,6 +638,7 @@ struct Pod {
         }
         s.stop = true;
         ss = nullptr;
+        { std::lock_guard<std::mutex> lk(s.mu); kept_faults = s.fault_bits; }
         s.rtq.close();
         s.vq.close();
         s.tp->close();

@@ -383,12 +383,13 @@ def test_lost_clear_faults_is_retried_with_the_back_off_and_ends_in_overheating(
   assert b.pod_state("PA").state == "fault"
 
 
-def test_heat_fault_after_a_restart_is_not_mistaken_for_the_remembered_camera_fault(make_bench):
+@pytest.mark.parametrize("route", ["restart", "disconnect"])   # a link drop keeps the pod's fault bits, a new podd has none
+def test_heat_fault_after_a_new_session_is_not_mistaken_for_the_remembered_camera_fault(make_bench, route):
   b, pod = _thermal(make_bench)
   pod.cmd("fault 3")                                         # both cameras
   b.wait_for(lambda: b.pod_state("PA").state == "fault", 3, "fault")
   pod.cmd(f"temp {HOT}")
-  pod.cmd("restart")                                         # a new podd, hot: STANDBY, then FAULT when told to start, nothing in between
+  pod.cmd(route)                                             # hot: STANDBY, then FAULT when told to start, nothing in between
   b.wait_for(lambda: b.pod_state("PA").state == "fault" and b.pod_state("PA").faultBits == OVERTEMP, 5, "heat fault")
   pod.cmd(f"temp {COOL}")
   _cleared_after(b, pod, time.monotonic(), 0, COOL_S)
