@@ -7,7 +7,7 @@ import pytest
 
 from openpilot.starpilot.sidepod.podcal import budget, frames, mount, store
 from openpilot.starpilot.sidepod.podcal.facade import PodCalibrator
-from openpilot.starpilot.sidepod.podcal.lens import Lens
+from openpilot.starpilot.sidepod.podcal.lens import Lens, rising_end
 from openpilot.starpilot.sidepod.podcal.msg import MOUNT_FULL, MOUNT_INVALID, MOUNT_REDUCED, Reason
 
 D = math.pi / 180
@@ -92,6 +92,18 @@ def test_bands_and_hysteresis():
   assert b.update((9.0, 0, 0), frames.LEFT)[0] == MOUNT_REDUCED            # roll: full only to 8 deg
   assert b.update((13.0, 0, 0), frames.LEFT)[0] == MOUNT_INVALID
   assert b.update((float("nan"), 0, 0), frames.LEFT)[0] == MOUNT_INVALID
+
+
+def test_lens_rays_cover_the_whole_picture_of_the_wide_lens():
+  # the GC2093 wide lens: a Newton search started at theta = radius / f fails in the corners
+  lens = Lens(1920, 1080, 737.4, 737.4, 960.0, 540.0, (0.332667621944272, 0.0011779524866091, 0.2553403235047206, -0.1375368302542302), 89.0)
+  u, v = np.meshgrid(np.linspace(0.0, 1920.0, 385), np.linspace(0.0, 1080.0, 217))       # every 5 px, the four corners included
+  uv = np.stack([u.ravel(), v.ravel()], 1)
+  rays, _, ok = lens.rays(uv)
+  assert ok.all() and np.abs(lens.pixels(rays) - uv).max() < 1e-6
+  r_max = 737.4 * lens._theta_d(rising_end(lens.k))                                      # beyond the model: invalid, not a wrong ray
+  _, t, ok = lens.rays([[960.0 + r_max - 0.01, 540.0], [960.0 + r_max + 0.01, 540.0], [960.0, 540.0 + 3 * r_max], [np.nan, 540.0]])
+  assert ok.tolist() == [True, False, False, False] and t[0] < rising_end(lens.k)
 
 
 def test_window_offsets_quantised_and_limited():

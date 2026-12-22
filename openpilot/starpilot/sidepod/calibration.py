@@ -71,6 +71,7 @@ import re
 
 import numpy as np
 
+from openpilot.starpilot.sidepod.podcal.lens import bisect_theta, rising_end
 from openpilot.starpilot.sidepod.preferences import calibration_dir
 from openpilot.starpilot.sidepod.track import CameraCalib, Detection, LaneLine
 
@@ -191,19 +192,22 @@ class CameraModel:
     return 1.0 + t2 * (3 * k[0] + t2 * (5 * k[1] + t2 * (7 * k[2] + t2 * 9 * k[3])))
 
   def theta_from_distorted(self, theta_d):
-    """exact inverse of the polynomial by Newton iteration; NaN when the derivative vanishes or the iteration does not converge
-    (a lens that is not monotonic there), so that callers drop the point instead of raising or inventing an angle."""
+    """exact inverse of the polynomial on its rising branch: Newton iteration, and bisection where that fails or lands beyond the branch;
+    NaN beyond the branch (the lens model has no angle there), so that callers drop the point instead of raising or inventing an angle."""
     theta = theta_d
     step = math.inf
     for _ in range(50):
       slope = self._dtheta_d(theta)
       if not slope > 1e-6:
-        return math.nan
+        break
       step = (self._theta_d(theta) - theta_d) / slope
       theta -= step
       if abs(step) < 1e-14:
         break
-    return theta if abs(step) < 1e-9 and math.isfinite(theta) else math.nan
+    end = rising_end(tuple(self.lens.k))
+    if abs(step) < 1e-9 and 0.0 <= theta <= end:
+      return theta
+    return float(bisect_theta(self._theta_d, theta_d, end))
 
   def pixel_to_ray(self, u, v):
     """sensor pixel -> unit ray (camera frame x right, y down, z forward) and field angle theta (rad)."""
