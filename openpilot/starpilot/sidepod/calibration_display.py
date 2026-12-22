@@ -209,7 +209,7 @@ def _status(pod: _Pod, calibration: Any | None, tracks: Any | None) -> PodSideSt
   if lp is not None and bool(getattr(lp, "protocolMismatch", False)):
     return make(RED, 2, "update needed")
   if state == "fault":
-    return make(RED, 3, "pod fault")
+    return make(RED, 3, "overheating" if bits & OVERTEMP else "pod fault")
   if recovery == "waitingForPod":
     return make(RED, 4, "not responding")
   if bits & CAM0 and bits & CAM1:

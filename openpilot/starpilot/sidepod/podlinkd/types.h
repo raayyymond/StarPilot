@@ -25,6 +25,15 @@ inline int stream_cam(int i) { return i < S_IMU ? i % 2 : i == S_IMU ? -1 : i - 
 // PodLinkState.Pod.RecoveryStep
 enum Recovery : uint8_t { REC_NONE = 0, REC_RESEND = 1, REC_RESTART = 2, REC_USB_RESET = 3, REC_WAITING = 4 };
 
+// Over-temperature recovery (design 4.4): the pod stays in FAULT after it has cooled, until the comma sends CLEAR_FAULTS.
+constexpr int kOvertempReleaseC10 = 1050;                 // 105 C, the pod's FAULT limit (health.cpp throttle_for; the pod has no hysteresis)
+constexpr int kOvertempCoolS = 60;                        // cool = below the limit and the bit clear, for this long
+constexpr int kOvertempRetryS[] = {0, 60, 300, 900};      // the next attempt at the earliest this long after the n-th failed (last repeats)
+constexpr unsigned kOvertempFailedAttempts = 3;           // then the pod is reported as overheating
+constexpr int kOvertempVerdictS = 10;                     // an attempt that has not ended the FAULT by then has failed
+constexpr int kOvertempResetS = 600;                      // this long ACTIVE: attempts count from none again
+constexpr int kHealthFreshS = 12;                         // an older HEALTH (0.2 Hz outside ACTIVE) says nothing about now
+
 struct Options {
     std::string transport = "usb";   // "usb" or "unix:/prefix[,unix:/prefix2]"
     std::string record_dir;          // bench: write the pod files here instead of following loggerd
@@ -35,6 +44,7 @@ struct Options {
     int test_write_delay_ms = 0;     // fault injection: the writer sleeps this long before every disk write
     bool realtime = true;            // ask for SCHED_FIFO for the libusb event thread
     int usb_counters_ms = 2000;      // period of the USB counters line of the pod recording (usbev.h); 0 = off is not offered: events stay
+    int test_overtemp_second_ms = 1000;   // test hook: the length of a "second" in the over-temperature times (not of kHealthFreshS)
 };
 
 // ---- preferences -> settings --------------------------------------------------------------------------------

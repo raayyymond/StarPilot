@@ -7,10 +7,12 @@
 //           [--down-delay-us N] [--beat-us A --beat-ms T] [--seconds S] [--truth-file F] [--step-at-ms T --step-ns N]
 //           [--corrupt-ppm N] [--features HEX] [--det-count N] [--lane-lines N] [--lane-pts N] [--once]
 //           [--factory none|empty|valid|design|corrupt|other|badcrc|badver] [--host-silence-ms N]
+//           [--health-ms N]
 //
 // By default the pod behaves like a real one: when the host goes away it listens again (a new ENABLE) until
 // killed; --once exits instead. --host-silence-ms N: like the real pod (design 2.4), an ACTIVE pod that receives nothing on RT_OUT for
-// N ms goes to STANDBY, reports it and prints "host-silent" (default: off). Runtime faults are read from stdin, one command per line:
+// N ms goes to STANDBY, reports it and prints "host-silent" (default: off).
+// --health-ms N: the HEALTH period outside ACTIVE (default 5000, like podd). Runtime faults are read from stdin, one command per line:
 //   delay US [JITTER_US]     extra delay on every pod -> host write          down US     extra delay on the host -> pod path
 //   corrupt PPM              flip a byte of one write in a million           stall MS    block all writes for MS
 //   disconnect               pull the cable (the pod then listens again)     step NS     step the pod clock
@@ -24,7 +26,12 @@
 //   standby [N]              leave ACTIVE as on host silence: STANDBY, CONFIG_STATE (applied_seq kept); the next N CONFIG_SET are
 //                            accepted but the pod stays in STANDBY
 //   active                   the reverse: report ACTIVE (and stream) without being asked
-//   fault                    go to FAULT (over-temperature): CONFIG_SET is accepted and stored, the state stays until CLEAR_FAULTS
+//   fault [BITS]             go to FAULT (default bits: over-temperature): CONFIG_SET is accepted and stored, the state stays until
+//                            CLEAR_FAULTS (printed as "clear-faults")
+//   temp C10                 CPU temperature in tenths of a degree (default 550), reported in HEALTH; like podd: from 1050 the
+//                            over-temperature bit is set and an ACTIVE pod goes to FAULT, below it the bit clears (the state stays
+//                            FAULT); while hot CLEAR_FAULTS keeps the bit and the state
+//   ignore-clear N           the next N CLEAR_FAULTS are lost: acknowledged, nothing changes
 //   pairstats                print "PAIRSTATS written=N skipped=N min_ns=N max_ns=N" (the (RAW, BOOTTIME) pairs of the truth file)
 //   quit
 // stdout: READY (listening), CONNECTED, DISCONNECTED, and one line per command that was understood.
@@ -76,6 +83,7 @@ struct Options {
     bool once = false;
     bool no_key = false;            // --no-key 1: never send a key frame (a pod whose encoder gives none: the recorder cannot open a file)
     int64_t host_silence_ms = 0;    // --host-silence-ms N (0 = off)
+    int64_t health_ms = 5000;       // --health-ms N: the HEALTH period outside ACTIVE
 };
 
 void say(const char* s) { printf("%s\n", s); fflush(stdout); }
@@ -95,6 +103,8 @@ struct Pod {
     std::atomic<int64_t> down_extra_ns{0}, base_delay_ns{0}, base_jitter_ns{0};
     std::atomic<int> reject_left{0}, reject_status{PL_ST_BAD_ARG}, reject_off{12};
     std::atomic<int> drop_type{-1}, drop_left{0}, drop_au_left{0}, skip_det{0}, skip_lane{0}, rt_late_ms{0}, standby_left{0};
+    std::atomic<int> temp_c10{550}, ignore_clear{0};
+    bool hot() const { return temp_c10.load() >= 1050; }   // podd's throttle level 3 (health.cpp)
     std::atomic<uint32_t> corrupt_ppm{0};
     std::atomic<bool> quit{false};
 
@@ -219,6 +229,12 @@ struct Pod {
         s.state = state;
         send_config_state(s, CfgCheck());
     }
+    // s.mu held. podd's set_limits: the bit follows the temperature; only a running pod goes to FAULT.
+    void apply_temp(Session& s) {
+        if (!hot()) { s.fault_bits &= ~static_cast<uint32_t>(PL_FAULT_OVERTEMP); return; }
+        s.fault_bits |= PL_FAULT_OVERTEMP;
+        if (s.state == PL_STATE_ACTIVE) leave_to(s, PL_STATE_FAULT);
+    }
     void send_ack(Session& s, uint16_t type, uint32_t seq, uint16_t status) {
         uint8_t buf[32];
         rt_push(s, PL_MSG_ACK, buf, build_ack(buf, sizeof buf, type, seq, status));
@@ -286,8 +302,12 @@ struct Pod {
                     if (parse_command(f.payload, f.h.payload_len, &c)) {
                         if (c.cmd == PL_CMD_CLEAR_FAULTS) {
                             std::lock_guard<std::mutex> lk(s.mu);
-                            s.fault_bits = 0;
-                            if (s.state == PL_STATE_FAULT) leave_to(s, PL_STATE_STANDBY);
+                            say("clear-faults");
+                            if (ignore_clear.load() > 0) ignore_clear--;
+                            else {
+                                s.fault_bits = hot() ? static_cast<uint32_t>(PL_FAULT_OVERTEMP) : 0u;
+                                if (s.state == PL_STATE_FAULT && !hot()) leave_to(s, PL_STATE_STANDBY);
+                            }
                         }
                         send_ack(s, PL_MSG_COMMAND, f.h.seq, c.cmd >= 1 && c.cmd <= 4 ? PL_ST_OK : PL_ST_BAD_ARG);
                         if (c.cmd == PL_CMD_RESTART_PODD) { say("restart-command"); restart_pod(0); }
@@ -527,11 +547,11 @@ struct Pod {
             }
             // like podd (emit_health): the period of the CURRENT state, from the last HEALTH, so the first ACTIVE HEALTH follows
             // the switch by at most 1 s (a 5 s STANDBY gap must not outlive the comma's 4 s clock map)
-            if (last_health == INT64_MIN || now - last_health >= (active ? 1000000000ll : 5000000000ll)) {
+            if (last_health == INT64_MIN || now - last_health >= (active ? 1000000000ll : opt.health_ms * 1000000ll)) {
                 last_health = now;
                 pl_health h = {};
                 h.struct_version = 1; h.state = st; h.fault_bits = faults; h.usb_speed = 3; h.uptime_s = static_cast<uint32_t>(now / 1000000000ll);
-                h.cpu_temp_c10 = 550; h.mem_available_kb = 600000; h.cam_fps_c10[0] = h.cam_fps_c10[1] = static_cast<uint16_t>(c.cam_fps * 10);
+                h.cpu_temp_c10 = static_cast<int16_t>(temp_c10.load()); h.mem_available_kb = 600000; h.cam_fps_c10[0] = h.cam_fps_c10[1] = static_cast<uint16_t>(c.cam_fps * 10);
                 const RtQueueStats rs = s.rtq.stats();
                 for (int i = 0; i < 5; i++) h.rt_dropped[i] = rs.dropped[i];
                 h.crc_errors = static_cast<uint32_t>(s.tp->stats(Ep::RtOut).bad_frames + s.tp->stats(Ep::BulkOut).bad_frames);
@@ -650,7 +670,12 @@ struct Pod {
             if (s) { std::lock_guard<std::mutex> lk(s->mu); s->cfg.mode = PL_MODE_ACTIVE; s->state = PL_STATE_ACTIVE; s->last_host_ns = base.now_ns(); send_config_state(*s, CfgCheck()); }
         }
         else if (k == "fault") {
-            if (s) { std::lock_guard<std::mutex> lk(s->mu); s->fault_bits |= PL_FAULT_OVERTEMP; leave_to(*s, PL_STATE_FAULT); }
+            if (s) { std::lock_guard<std::mutex> lk(s->mu); s->fault_bits |= n >= 2 ? static_cast<uint32_t>(a) : static_cast<uint32_t>(PL_FAULT_OVERTEMP); leave_to(*s, PL_STATE_FAULT); }
+        }
+        else if (k == "ignore-clear" && n >= 2) ignore_clear = static_cast<int>(a);
+        else if (k == "temp" && n >= 2) {
+            temp_c10 = static_cast<int>(a);
+            if (s) { std::lock_guard<std::mutex> lk(s->mu); apply_temp(*s); }
         }
         else if (k == "pairstats") {
             const int64_t mn = pair_counters.min_width.load();
@@ -677,6 +702,7 @@ bool parse_args(int argc, char** argv, Options* o) {
         if (val("--factory", &o->factory)) continue;
         if (val("--no-key", &v)) { o->no_key = v != "0"; continue; }
         if (val("--host-silence-ms", &v)) { o->host_silence_ms = atoll(v.c_str()); continue; }
+        if (val("--health-ms", &v)) { o->health_ms = atoll(v.c_str()); continue; }
         if (val("--session-id", &v)) { o->session_id = static_cast<uint32_t>(strtoul(v.c_str(), nullptr, 0)); continue; }
         if (val("--proto-version", &v)) { o->proto_version = static_cast<unsigned>(strtoul(v.c_str(), nullptr, 0)); continue; }
         if (val("--features", &v)) { o->features = static_cast<uint32_t>(strtoul(v.c_str(), nullptr, 16)); continue; }
@@ -708,7 +734,7 @@ int main(int argc, char** argv) {
     if (!parse_args(argc, argv, &pod.opt)) {
         fprintf(stderr, "usage: fakepod --socket PREFIX [--serial S] [--session-id N] [--offset-ns N] [--drift-ppm P] [--delay-us N] [--jitter-us N]\n"
                         "               [--down-delay-us N] [--beat-us A --beat-ms T] [--seconds S] [--truth-file F] [--step-at-ms T --step-ns N]\n"
-                        "               [--corrupt-ppm N] [--features HEX] [--det-count N] [--lane-lines N] [--lane-pts N] [--once] [--host-silence-ms N]\n");
+                        "               [--corrupt-ppm N] [--features HEX] [--det-count N] [--lane-lines N] [--lane-pts N] [--once] [--host-silence-ms N] [--health-ms N]\n");
         return 2;
     }
     const int64_t origin = pod.base.now_ns();

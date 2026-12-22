@@ -92,6 +92,11 @@ class PodLink {
     void disconnected_snapshot();
     uint32_t expected_period_ms(int stream) const;
     bool stream_expected(int stream) const;
+    // over-temperature recovery (design 4.4)
+    void overtemp_report(int64_t now, bool from_config_state);
+    void overtemp_service(int64_t now);
+    void overtemp_overheating(const char* why);
+    uint32_t shown_faults() const;
 
     const int slot_;
     const Options opt_;
@@ -123,6 +128,17 @@ class PodLink {
     void refresh_settings();
     uint8_t snap_side() const { return side_.load(); }
     pl::TxSeq rt_seq_;
+    // What the comma knows of one pod's over-temperature FAULT.  Kept across link sessions: the attempts must not start afresh with each.
+    struct Overtemp {
+        std::string serial;
+        bool fault = false;          // the pod is in FAULT ...
+        bool thermal = false;        // ... and its first report gave over-temperature as the cause
+        bool overheating = false;    // kOvertempFailedAttempts have failed
+        unsigned attempts = 0;       // CLEAR_FAULTS sent since the pod last ran for kOvertempResetS
+        int64_t since = 0;           // start of this FAULT, or the last attempt: the back-off counts from here
+        int64_t cool_since = 0;      // the HEALTH reports have been cool since (0: they have not)
+        int64_t run_since = 0;       // ACTIVE since (0: not)
+    } ot_;
     std::atomic<uint8_t> side_{0};
     bool no_mid_ = false;            // process_video: ignore the metadata (units flushed at the end of a session)
     int64_t snap_asym_ = 0;

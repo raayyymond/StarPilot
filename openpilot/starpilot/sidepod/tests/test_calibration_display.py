@@ -187,7 +187,7 @@ def test_calibration_side_beats_link_side():
 def test_priority_red_beats_yellow_beats_green():
   # a fault plus thermal throttle stays red with the fault's line; thermal plus calibrating is yellow with its number
   pair = left_case({"state": "fault", "faultBits": D.OVERTEMP})
-  assert (pair[0].colour, pair[0].text) == (RED, "pod fault")
+  assert (pair[0].colour, pair[0].text) == (RED, "overheating")
   pair = left_case({"faultBits": D.OVERTEMP}, status="calibrating", progress=50)
   assert (pair[0].colour, pair[0].percent, pair[0].text) == (YELLOW, 50, "thermal throttle")
   pair = left_case({"recoveryStep": "usbReset", "faultBits": 1}, cal_extra={"reasons": ["mountChanged"]}, status="recalibrating", progress=7)

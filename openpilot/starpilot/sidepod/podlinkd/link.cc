@@ -515,6 +515,9 @@ void PodLink::new_pod_session(const pl::HelloInfo& h, int64_t now) {
     s.config_retries = 0;
     s.mode_diff_since = 0;
     s.reasserts = 0;
+    if (ot_.serial != h.serial) ot_ = Overtemp();   // another pod in this slot
+    ot_.serial = h.serial;
+    ot_.cool_since = ot_.run_since = 0;            // nothing is known of the gap
     s.applied_seq = 0;
     s.cfg_status = s.cfg_bad_offset = 0;
     s.pod_state = 0;
@@ -788,6 +791,11 @@ void PodLink::on_health(const pl::RxMsg& m) {
     if (h.state <= PL_STATE_UPDATE) s.pod_state = static_cast<uint8_t>(h.state + 1);
     s.fault_bits = h.fault_bits;
     note_pod_clock(m.t_rx_ns);
+    if (h.state <= PL_STATE_UPDATE) overtemp_report(m.t_rx_ns, false);
+    if (h.state == PL_STATE_FAULT && ot_.thermal) {
+        if (h.cpu_temp_c10 >= kOvertempReleaseC10 || (h.fault_bits & PL_FAULT_OVERTEMP)) ot_.cool_since = 0;
+        else if (!ot_.cool_since) ot_.cool_since = m.t_rx_ns;
+    }
 }
 
 // Pod fault bit 9 (the pod's own check: CLOCK_MONOTONIC no longer follows CLOCK_MONOTONIC_RAW, design 5.1) is a model violation
@@ -812,7 +820,10 @@ void PodLink::on_config_state(const pl::RxMsg& m) {
     s.applied_seq = cs.applied_seq;
     s.fault_bits = cs.fault_bits;
     note_pod_clock(m.t_rx_ns);
-    if (cs.state <= PL_STATE_UPDATE) s.pod_state = static_cast<uint8_t>(cs.state + 1);
+    if (cs.state <= PL_STATE_UPDATE) {
+        s.pod_state = static_cast<uint8_t>(cs.state + 1);
+        overtemp_report(m.t_rx_ns, true);
+    }
     if (cs.status != PL_ST_OK) {
         // rejected: keep what the pod runs, do not send the same thing again (until the settings or the link change)
         if (s.have_sent) { s.rejected = s.last_sent; s.rejected_valid = true; }
@@ -993,6 +1004,74 @@ void PodLink::on_message(const pl::RxMsg& m) {
     }
 }
 
+// ---- over-temperature (design 4.4) ----------------------------------------------------------------------------
+// A state the pod reported.  Only CONFIG_STATE ends a FAULT: every state change sends one, while a HEALTH queued before the change can
+// arrive after it (lower priority) and must not make the comma forget the cause.
+void PodLink::overtemp_report(int64_t now, bool from_config_state) {
+    Session& s = *s_;
+    if (s.pod_state != PL_STATE_ACTIVE + 1) ot_.run_since = 0;
+    else if (!ot_.run_since) ot_.run_since = now;
+    if (s.pod_state != PL_STATE_FAULT + 1) {
+        if (!from_config_state || !ot_.fault) return;
+        if (ot_.thermal) LOGW("podlinkd[%d]: pod %s left the over-temperature fault", slot_, s.pod.serial);
+        ot_.fault = ot_.thermal = false;
+        ot_.cool_since = 0;
+        return;
+    }
+    if (ot_.fault) return;
+    ot_.fault = true;
+    // over-temperature bit and something could still run without it (else the FAULT is the cameras' or the ISP's: not ours to clear)
+    const uint32_t cams = PL_FAULT_CAM0 | PL_FAULT_CAM1;
+    ot_.thermal = (s.fault_bits & PL_FAULT_OVERTEMP) && !(s.fault_bits & PL_FAULT_ISP) && (s.fault_bits & cams) != cams;
+    if (!ot_.thermal) return;
+    ot_.since = now;
+    ot_.cool_since = 0;
+    LOGW("podlinkd[%d]: pod %s is off with over-temperature (%u clear attempt(s) so far)", slot_, s.pod.serial, ot_.attempts);
+    if (ot_.attempts >= kOvertempFailedAttempts) overtemp_overheating("faulted again");
+}
+
+void PodLink::overtemp_overheating(const char* why) {
+    if (ot_.overheating) return;
+    ot_.overheating = true;
+    LOGW("podlinkd[%d]: pod %s is overheating: %u attempts to restart it failed (%s)", slot_, s_->pod.serial, ot_.attempts, why);
+    usbev().emit(slot_, "overheating", usbev_fmt(",\"on\":1,\"n\":%u", ot_.attempts));
+}
+
+// Clears the FAULT once the pod has been cool for kOvertempCoolS, with a growing distance between attempts.  Not while the recovery
+// ladder is at work (a silent pod is its business; a restarted podd forgets the FAULT by itself).
+void PodLink::overtemp_service(int64_t now) {
+    Session& s = *s_;
+    const int64_t sec = opt_.test_overtemp_second_ms * kMs;
+    if (ot_.attempts && ot_.run_since && now - ot_.run_since >= kOvertempResetS * sec) {
+        LOGW("podlinkd[%d]: pod %s ran normally for %d s: over-temperature attempts reset", slot_, s.pod.serial, kOvertempResetS);
+        if (ot_.overheating) usbev().emit(slot_, "overheating", ",\"on\":0");
+        ot_.attempts = 0;
+        ot_.overheating = false;
+    }
+    if (!ot_.thermal || s.pod_state != PL_STATE_FAULT + 1) return;
+    if (ot_.attempts >= kOvertempFailedAttempts && now - ot_.since >= kOvertempVerdictS * sec) overtemp_overheating("still off");
+    if (!s.health_valid || now - s.health_rx > kHealthFreshS * kSec) ot_.cool_since = 0;
+    const unsigned step = std::min<unsigned>(ot_.attempts, std::size(kOvertempRetryS) - 1);
+    if (!s.config_ready || s.recovery != REC_NONE || !ot_.cool_since || now - ot_.cool_since < kOvertempCoolS * sec ||
+        now - ot_.since < kOvertempRetryS[step] * sec) return;
+    ot_.attempts++;
+    ot_.since = now;
+    ot_.cool_since = 0;
+    LOGW("podlinkd[%d]: pod %s has cooled (%.1f C): clearing its over-temperature fault (attempt %u)", slot_, s.pod.serial,
+         s.health.cpu_temp_c10 / 10.0, ot_.attempts);
+    usbev().emit(slot_, "clear_faults", usbev_fmt(",\"n\":%u,\"tempC10\":%d", ot_.attempts, s.health.cpu_temp_c10));
+    send_command(PL_CMD_CLEAR_FAULTS);
+    maybe_send_config(now, true);   // the wanted configuration again: the pod is in STANDBY once it took the command
+}
+
+// The pod's fault bits as published.  A pod that is off after repeated overheating keeps the over-temperature bit, although the pod
+// itself drops it as soon as it is cool: that is how consumers see "overheating" (state fault + this bit).
+uint32_t PodLink::shown_faults() const {
+    const Session& s = *s_;
+    const bool hold = ot_.overheating && ot_.thermal && s.pod_state == PL_STATE_FAULT + 1;
+    return s.fault_bits | (hold ? static_cast<uint32_t>(PL_FAULT_OVERTEMP) : 0u);
+}
+
 // ---- timers ---------------------------------------------------------------------------------------------------
 void PodLink::set_recovery(uint8_t step, int64_t now) {
     static const char* const kStep[] = {"none", "resend", "restart", "usbReset", "waiting"};
@@ -1089,6 +1168,7 @@ void PodLink::service(int64_t now) {
         s.sync.service(now, standby, [&](uint32_t token, int64_t* t1) { return send_sync_req(token, now, t1); });
         after_sync_feed(now);
         maybe_send_config(now, false);
+        overtemp_service(now);
         const uint8_t mask = rec_.take_keyframe_mask(slot_);
         if (mask && s.have_effective) send_keyframe_req(mask);
     }
@@ -1097,7 +1177,7 @@ void PodLink::service(int64_t now) {
     // published at once, once per change, in addition to the regular rhythm: the snapshot is rebuilt now and the publisher is told.
     const uint64_t sig = (static_cast<uint64_t>(s.have_pod) << 63) | (static_cast<uint64_t>(tr_ && tr_->connected()) << 62) |
                          (static_cast<uint64_t>(s.pod_state) << 48) | (static_cast<uint64_t>(s.have_effective ? s.effective.mode + 1 : 0) << 44) |
-                         (static_cast<uint64_t>(s.recovery & 0xf) << 40) | (static_cast<uint64_t>(s.cfg_status & 0xff) << 32) | s.fault_bits;
+                         (static_cast<uint64_t>(s.recovery & 0xf) << 40) | (static_cast<uint64_t>(s.cfg_status & 0xff) << 32) | shown_faults();
     // the stale flags (build_snapshot's rule) are part of "what the state message reports": a stream that stops is flagged within its threshold
     // (300 ms or 3 periods), not at the next 0.5 s snapshot
     uint32_t stale_mask = 0;
@@ -1116,7 +1196,7 @@ void PodLink::service(int64_t now) {
             note_change();
             usbev().emit(slot_, "state", usbev_fmt(",\"up\":%d,\"pod\":%u,\"mode\":%d,\"rec\":%u,\"cfg\":%u,\"fault\":%u,\"stale\":%u",
                                                  (tr_ && tr_->connected()) ? 1 : 0, s.pod_state, s.have_effective ? s.effective.mode : -1, s.recovery,
-                                                 s.cfg_status, s.fault_bits, stale_mask));
+                                                 s.cfg_status, shown_faults(), stale_mask));
         }
     }
     usb_events(now, stale_mask);
@@ -1175,7 +1255,7 @@ void PodLink::build_snapshot(int64_t now) {
     p.present = true;
     p.connected = s.have_pod && tr_ && tr_->connected();
     p.state = s.pod_state;
-    p.fault_bits = s.fault_bits;
+    p.fault_bits = shown_faults();
     p.applied_seq = s.applied_seq;
     p.config_status = s.cfg_status;
     p.config_bad_offset = s.cfg_bad_offset;
