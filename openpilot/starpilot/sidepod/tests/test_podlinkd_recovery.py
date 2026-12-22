@@ -250,11 +250,12 @@ OVERTEMP = 1 << 6
 HOT, COOL = 1060, 600
 
 
-def _thermal(make_bench):
+def _thermal(make_bench, guard=1, unit_ms=UNIT_MS, args=()):
+  """guard 0: a pod that drops bit 6 as soon as it is cool (the build on the board before thermal-guard)"""
   b = make_bench()
-  pod = b.add_pod("PA", health_ms=100)
+  pod = b.add_pod("PA", health_ms=100, thermal_guard=guard)
   b.set_prefs(prefs_doc({"PA": "left"}, video="record"))
-  b.daemon_args = ["--record-dir", str(b.dir / "rec"), "--test-overtemp-second-ms", str(UNIT_MS)]
+  b.daemon_args = ["--record-dir", str(b.dir / "rec"), "--test-overtemp-second-ms", str(unit_ms), *args]
   b.start()
   b.wait_active("PA")
   return b, pod
@@ -262,6 +263,10 @@ def _thermal(make_bench):
 
 def _clears(pod):
   return sum(ln == "clear-faults" for ln in pod.out)
+
+
+def _daemon_lines(b, word):
+  return [ln for ln in (b.dir / "daemon.log").read_text(errors="replace").splitlines() if word in ln]
 
 
 def _overheat(b, pod):
@@ -282,9 +287,16 @@ def _cleared_after(b, pod, t0, n, seconds):
   assert _clears(pod) == n + 1
 
 
-def test_overtemp_fault_is_cleared_once_the_pod_has_cooled(make_bench):
-  b, pod = _thermal(make_bench)
+BOTH_PODS = pytest.mark.parametrize("guard", [1, 0], ids=["pod-keeps-bit6", "pod-drops-bit6"])
+
+
+@BOTH_PODS
+def test_overtemp_fault_is_cleared_once_the_pod_has_cooled(make_bench, guard):
+  b, pod = _thermal(make_bench, guard)
   t0, n = _overheat(b, pod)
+  time.sleep(0.6 * COOL_S)
+  p = b.pod_state("PA")
+  assert p.state == "fault" and p.faultBits & OVERTEMP        # one FAULT, one name, also once cool
   _cleared_after(b, pod, t0, n, COOL_S)
   assert "mode=1" in _configs(pod)[-1]
   assert _frames_flow(b)
@@ -292,8 +304,9 @@ def test_overtemp_fault_is_cleared_once_the_pod_has_cooled(make_bench):
   assert _clears(pod) == 1
 
 
-def test_no_clear_faults_while_the_pod_is_hot(make_bench):
-  b, pod = _thermal(make_bench)
+@BOTH_PODS
+def test_no_clear_faults_while_the_pod_is_hot(make_bench, guard):
+  b, pod = _thermal(make_bench, guard)
   pod.cmd(f"temp {HOT}")
   b.wait_for(lambda: b.pod_state("PA").state == "fault", 3, "fault")
   time.sleep(3 * COOL_S)
@@ -307,21 +320,52 @@ def test_no_clear_faults_while_the_pod_is_hot(make_bench):
   _cleared_after(b, pod, time.monotonic(), 0, COOL_S)
 
 
+@pytest.mark.parametrize("temp", [1000, 950, 0], ids=["below-the-fault-limit", "at-the-cool-limit", "unreadable"])
+def test_no_clear_faults_without_evidence_of_cool(make_bench, temp):
+  b, pod = _thermal(make_bench)
+  pod.cmd(f"temp {HOT}")
+  b.wait_for(lambda: b.pod_state("PA").state == "fault", 3, "fault")
+  pod.cmd(f"temp {temp}")
+  time.sleep(3 * COOL_S)
+  assert _clears(pod) == 0 and b.pod_state("PA").state == "fault"
+  pod.cmd("temp 949")
+  _cleared_after(b, pod, time.monotonic(), 0, COOL_S)
+
+
+def test_a_clear_faults_that_could_not_be_sent_is_not_an_attempt(make_bench):
+  b, pod = _thermal(make_bench, args=("--fault-clear-sends", "1"))
+  t0, n = _overheat(b, pod)
+  _cleared_after(b, pod, t0, n, COOL_S)                      # sent on the next pass, not after another cool time
+  assert len(_daemon_lines(b, "(attempt 1)")) == 1 and not _daemon_lines(b, "(attempt 2)")
+
+
+def test_cool_time_needs_health_reports_no_older_than_12_s(make_bench):
+  unit_ms, health = 250, 0x0230                              # cool = 15 s here, longer than the 12 s freshness limit
+  b, pod = _thermal(make_bench, unit_ms=unit_ms)
+  _overheat(b, pod)
+  time.sleep(1.0)
+  pod.cmd(f"drop {health} 1000000")                          # the pod's temperature is no longer heard
+  time.sleep(17.0)
+  assert _clears(pod) == 0 and b.pod_state("PA").state == "fault"
+  pod.cmd(f"drop {health} 0")
+  t0 = time.monotonic()
+  b.wait_for(lambda: _clears(pod) == 1, 20, "clear-faults")
+  assert time.monotonic() - t0 > 60 * unit_ms / 1000 - 0.3   # the whole cool time again
+
+
 def test_repeated_overtemp_backs_off_reports_overheating_and_resets_after_normal_running(make_bench):
   b, pod = _thermal(make_bench)
   for attempt, retry in enumerate(RETRY_S):                  # the 1st to the 4th attempt
     t0, n = _overheat(b, pod)
     time.sleep(0.5)
     p = b.pod_state("PA")
-    # the pod itself has dropped the bit (it is cool): podlinkd keeps it only after the third failed attempt
-    assert p.state == "fault" and bool(p.faultBits & OVERTEMP) == (attempt >= 3), (attempt, p.faultBits)
+    assert p.state == "fault" and p.faultBits & OVERTEMP, (attempt, p.faultBits)
+    assert bool(_daemon_lines(b, "is overheating")) == (attempt >= 3), attempt
     _cleared_after(b, pod, t0, n, max(COOL_S, retry))
     assert not b.pod_state("PA").faultBits & OVERTEMP
   time.sleep(RESET_S + 1.0)
   t0, n = _overheat(b, pod)
-  time.sleep(0.5)
-  assert not b.pod_state("PA").faultBits & OVERTEMP
-  _cleared_after(b, pod, t0, n, COOL_S)
+  _cleared_after(b, pod, t0, n, COOL_S)                      # counted from none again: no 15 min wait
 
 
 def test_lost_clear_faults_is_retried_with_the_back_off_and_ends_in_overheating(make_bench):
@@ -335,7 +379,7 @@ def test_lost_clear_faults_is_retried_with_the_back_off_and_ends_in_overheating(
   assert COOL_S - 0.3 < times[0] < COOL_S + 1.0, times
   for gap, retry in zip((times[1] - times[0], times[2] - times[1]), RETRY_S[1:3], strict=True):
     assert max(COOL_S, retry) - 0.3 < gap < max(COOL_S, retry) + 1.0, times
-  b.wait_for(lambda: b.pod_state("PA").faultBits & OVERTEMP, 3, "overheating")
+  b.wait_for(lambda: _daemon_lines(b, "is overheating"), 3, "overheating")
   assert b.pod_state("PA").state == "fault"
 
 

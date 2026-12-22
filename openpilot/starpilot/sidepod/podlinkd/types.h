@@ -26,8 +26,8 @@ inline int stream_cam(int i) { return i < S_IMU ? i % 2 : i == S_IMU ? -1 : i - 
 enum Recovery : uint8_t { REC_NONE = 0, REC_RESEND = 1, REC_RESTART = 2, REC_USB_RESET = 3, REC_WAITING = 4 };
 
 // Over-temperature recovery (design 4.4): the pod stays in FAULT after it has cooled, until the comma sends CLEAR_FAULTS.
-constexpr int kOvertempReleaseC10 = 1050;                 // 105 C, the pod's FAULT limit (health.cpp throttle_for; the pod has no hysteresis)
-constexpr int kOvertempCoolS = 60;                        // cool = below the limit and the bit clear, for this long
+constexpr int kOvertempCoolC10 = 950;                     // cool = below 95 C: margin to the pod's FAULT at 105 C, where it has no hysteresis
+constexpr int kOvertempCoolS = 60;                        // ... for this long
 constexpr int kOvertempRetryS[] = {0, 60, 300, 900};      // the next attempt at the earliest this long after the n-th failed (last repeats)
 constexpr unsigned kOvertempFailedAttempts = 3;           // then the pod is reported as overheating
 constexpr int kOvertempVerdictS = 10;                     // an attempt that has not ended the FAULT by then has failed
@@ -45,6 +45,7 @@ struct Options {
     bool realtime = true;            // ask for SCHED_FIFO for the libusb event thread
     int usb_counters_ms = 2000;      // period of the USB counters line of the pod recording (usbev.h); 0 = off is not offered: events stay
     int test_overtemp_second_ms = 1000;   // test hook: the length of a "second" in the over-temperature times (not of kHealthFreshS)
+    int fault_clear_sends = 0;       // fault injection: this many CLEAR_FAULTS cannot be sent
 };
 
 // ---- preferences -> settings --------------------------------------------------------------------------------
@@ -140,7 +141,7 @@ struct PodSnapshot {
     uint8_t proto = 0, proto_minor = 0, hw_rev = 0, usb_speed = 0, app_sha[8] = {};
     uint32_t session_id = 0, boot_count = 0, features = 0;
     uint8_t state = 0;               // PodLinkState.Pod.State (0 unknown, then pl_state + 1 ... see state_to_snap)
-    uint32_t fault_bits = 0, applied_seq = 0;   // fault_bits is the pod's report: 0 while `state` is 0 (unknown) means "not reported yet", not "no fault"
+    uint32_t fault_bits = 0, applied_seq = 0;   // fault_bits is the pod's report (plus PodLink::shown_faults): 0 while `state` is 0 (unknown) means "not reported yet", not "no fault"
     uint16_t config_status = 0, config_bad_offset = 0;
     bool have_effective = false;     // CONFIG_STATE carried the pl_config the pod runs
     pl_config effective = {};

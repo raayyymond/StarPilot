@@ -7,7 +7,7 @@
 namespace podlinkd {
 inline bool refused_in_release(const std::string &flag) {
 #ifdef SIDEPOD_RELEASE
-    return flag == "--transport" || flag == "--record-dir" || flag == "--fault-write-delay-ms" || flag == "--fault-hold-bytes" || flag == "--check-prefs" || flag == "--no-realtime" || flag == "--usb-counters-ms" || flag == "--test-overtemp-second-ms";
+    return flag == "--transport" || flag == "--record-dir" || flag == "--fault-write-delay-ms" || flag == "--fault-hold-bytes" || flag == "--check-prefs" || flag == "--no-realtime" || flag == "--usb-counters-ms" || flag == "--test-overtemp-second-ms" || flag == "--fault-clear-sends";
 #else
     (void)flag;
     return false;

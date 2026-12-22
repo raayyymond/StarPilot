@@ -377,9 +377,10 @@ bool PodLink::send_sync_req(uint32_t token, int64_t now, int64_t* t1) {
     return len && tr_->send(pl::Ep::RtOut, txbuf_.get(), len, 20, t1) > 0;
 }
 
-void PodLink::send_command(uint8_t cmd) {
+bool PodLink::send_command(uint8_t cmd) {
+    if (cmd == PL_CMD_CLEAR_FAULTS && failed_clear_sends_ < opt_.fault_clear_sends) { failed_clear_sends_++; return false; }
     const size_t n = pl::build_command(payload_.get(), 2048, cmd, 0);
-    if (n) send_rt(PL_MSG_COMMAND, payload_.get(), n);
+    return n && send_rt(PL_MSG_COMMAND, payload_.get(), n);
 }
 
 void PodLink::send_keyframe_req(uint8_t mask) {
@@ -793,7 +794,8 @@ void PodLink::on_health(const pl::RxMsg& m) {
     note_pod_clock(m.t_rx_ns);
     if (h.state <= PL_STATE_UPDATE) overtemp_report(m.t_rx_ns, false);
     if (h.state == PL_STATE_FAULT && ot_.thermal) {
-        if (h.cpu_temp_c10 >= kOvertempReleaseC10 || (h.fault_bits & PL_FAULT_OVERTEMP)) ot_.cool_since = 0;
+        // the temperature and the throttle level decide, not bit 6: the pod keeps that for as long as the FAULT.  0 = no reading.
+        if (h.cpu_temp_c10 == 0 || h.cpu_temp_c10 >= kOvertempCoolC10 || h.throttle_level >= 3) ot_.cool_since = 0;
         else if (!ot_.cool_since) ot_.cool_since = m.t_rx_ns;
     }
 }
@@ -1054,21 +1056,21 @@ void PodLink::overtemp_service(int64_t now) {
     const unsigned step = std::min<unsigned>(ot_.attempts, std::size(kOvertempRetryS) - 1);
     if (!s.config_ready || s.recovery != REC_NONE || !ot_.cool_since || now - ot_.cool_since < kOvertempCoolS * sec ||
         now - ot_.since < kOvertempRetryS[step] * sec) return;
+    if (!send_command(PL_CMD_CLEAR_FAULTS)) return;   // not sent, so no attempt: again on the next pass
     ot_.attempts++;
     ot_.since = now;
     ot_.cool_since = 0;
     LOGW("podlinkd[%d]: pod %s has cooled (%.1f C): clearing its over-temperature fault (attempt %u)", slot_, s.pod.serial,
          s.health.cpu_temp_c10 / 10.0, ot_.attempts);
     usbev().emit(slot_, "clear_faults", usbev_fmt(",\"n\":%u,\"tempC10\":%d", ot_.attempts, s.health.cpu_temp_c10));
-    send_command(PL_CMD_CLEAR_FAULTS);
     maybe_send_config(now, true);   // the wanted configuration again: the pod is in STANDBY once it took the command
 }
 
-// The pod's fault bits as published.  A pod that is off after repeated overheating keeps the over-temperature bit, although the pod
-// itself drops it as soon as it is cool: that is how consumers see "overheating" (state fault + this bit).
+// The pod's fault bits as published.  In state FAULT, bit 6 means "over-temperature caused this FAULT", from its start to its end:
+// kept here for a pod that drops the bit once it is cool.  In any other state it is the pod's own "at the limit now".
 uint32_t PodLink::shown_faults() const {
     const Session& s = *s_;
-    const bool hold = ot_.overheating && ot_.thermal && s.pod_state == PL_STATE_FAULT + 1;
+    const bool hold = ot_.thermal && s.pod_state == PL_STATE_FAULT + 1;
     return s.fault_bits | (hold ? static_cast<uint32_t>(PL_FAULT_OVERTEMP) : 0u);
 }
 

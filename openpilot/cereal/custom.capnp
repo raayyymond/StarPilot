@@ -1677,8 +1677,8 @@ struct PodLinkState @0x84af66a5a77e60f1 {
     state @16 :State;
     faultBits @17 :UInt32;               # wire fault bits (0 cam0 .. 9 clock adjusted); the pod's own report: valid only when state != unknown
                                          # (state unknown = the pod has not reported since link-up; 0 then means "not yet reported", not "no fault")
-                                         # One addition of the comma's: bit 6 (over-temperature) is kept while a pod is in FAULT after repeated
-                                         # failed restarts, although the cooled pod has dropped it: state fault + bit 6 = overheating.
+                                         # Bit 6 (over-temperature): in state fault, heat caused this fault and the bit stays to its end (podlinkd keeps
+                                         # it for a pod that drops it when cool); in another state, the pod is at its limit now.
     appliedConfigSeq @18 :UInt32;
     configStatus @19 :UInt16;            # last CONFIG_STATE status: 0 ok, 2 bad argument, 3 unsupported, 4 busy
     recoveryStep @20 :RecoveryStep;

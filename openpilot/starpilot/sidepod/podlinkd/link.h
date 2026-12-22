@@ -70,7 +70,7 @@ class PodLink {
     void send_hello();
     bool send_sync_req(uint32_t token, int64_t now, int64_t* t1);   // the request SyncClient asked for; t1 = header stamp
     void after_sync_feed(int64_t now);               // a clock violation discarded the estimate: drop what depended on it
-    void send_command(uint8_t cmd);
+    bool send_command(uint8_t cmd);                 // false: it did not go out
     void send_keyframe_req(uint8_t mask);
     void maybe_send_config(int64_t now, bool force);
     void send_standby_best_effort();
@@ -133,12 +133,13 @@ class PodLink {
         std::string serial;
         bool fault = false;          // the pod is in FAULT ...
         bool thermal = false;        // ... and its first report gave over-temperature as the cause
-        bool overheating = false;    // kOvertempFailedAttempts have failed
+        bool overheating = false;    // kOvertempFailedAttempts have failed (logged and reported once)
         unsigned attempts = 0;       // CLEAR_FAULTS sent since the pod last ran for kOvertempResetS
         int64_t since = 0;           // start of this FAULT, or the last attempt: the back-off counts from here
         int64_t cool_since = 0;      // the HEALTH reports have been cool since (0: they have not)
         int64_t run_since = 0;       // ACTIVE since (0: not)
     } ot_;
+    int failed_clear_sends_ = 0;   // --fault-clear-sends: failures injected so far
     std::atomic<uint8_t> side_{0};
     bool no_mid_ = false;            // process_video: ignore the metadata (units flushed at the end of a session)
     int64_t snap_asym_ = 0;
