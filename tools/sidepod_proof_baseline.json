@@ -143,7 +143,7 @@
    "openpilot/starpilot/sidepod/tests/test_podlinkd_times.py",
    "openpilot/starpilot/sidepod/tests/test_podlinkd_truth.py"
   ],
-  "min_tests": 102
+  "min_tests": 103
  },
  "release": {
   "files": [
