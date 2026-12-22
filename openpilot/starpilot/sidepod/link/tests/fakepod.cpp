@@ -567,6 +567,10 @@ struct Pod {
         s.tp = UnixTransport::listen(opt.socket, *clk, &err);
         if (!s.tp) { fprintf(stderr, "fakepod: %s\n", err.c_str()); return false; }
         apply_faults(s);
+        if (opt.beat_us > 0) {   // the beat's value at phase 0 from the first write: the loop below sets it only at its first 20 ms pass
+            s.tp->faults().delay_ns = base_delay_ns.load() + opt.beat_us * 500;
+            down_extra_ns = opt.down_delay_us * 1000 + opt.beat_us * 500;
+        }
         say("READY");
         bool accepted = false;
         while (!quit && !(accepted = s.tp->accept(200))) {}
