@@ -53,9 +53,9 @@ class DriveSnapshots:
 
   def _spawn(self, when: str, route: str, now: float):
     command = [sys.executable, "-B", "-m", TOOL, when, "--route", route, "--pod-root", self.pod_root, "--stock-root", self.stock_root]
-    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [BASEDIR, os.environ.get("PYTHONPATH", "")]))}
     log_dir = os.path.join(self.pod_root, "log")
     os.makedirs(log_dir, exist_ok=True)
     with open(os.path.join(log_dir, ERROR_LOG), "wb") as err:            # the last run's errors only: the file cannot grow
-      self.child = self.popen(command, cwd=BASEDIR, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err)
+      # cwd = the code tree: `-m` imports from there.  The environment (with the pod marker) is inherited unchanged.
+      self.child = self.popen(command, cwd=BASEDIR, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err)
     self.since = now
