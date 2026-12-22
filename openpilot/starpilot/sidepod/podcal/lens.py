@@ -56,15 +56,16 @@ class Lens:
     rd = np.hypot(xd, yd)
     t = rd.copy()
     older = None
-    for n in range(30):                                     # Newton: exact inverse of the polynomial
-      slope = self._dtheta_d(t)
-      nxt = t - (self._theta_d(t) - rd) / np.where(slope > 1e-6, slope, 1.0)
-      if older is not None and np.array_equal(nxt, older):
-        # converged to the last bit: from here every element repeats with period 1 or 2 (a 1-ulp flip), so the 30-iteration result is known
-        # without running the rest: the same bits as the full loop (nxt = iteration n + 1; iteration n + 2 would give back t)
-        t = nxt if (30 - (n + 1)) % 2 == 0 else t
-        break
-      older, t = t, nxt
+    with np.errstate(over="ignore", invalid="ignore"):       # it can diverge in the corners of a wide lens: bisected below
+      for n in range(30):                                     # Newton: exact inverse of the polynomial
+        slope = self._dtheta_d(t)
+        nxt = t - (self._theta_d(t) - rd) / np.where(slope > 1e-6, slope, 1.0)
+        if older is not None and np.array_equal(nxt, older):
+          # converged to the last bit: from here every element repeats with period 1 or 2 (a 1-ulp flip), so the 30-iteration result is known
+          # without running the rest: the same bits as the full loop (nxt = iteration n + 1; iteration n + 2 would give back t)
+          t = nxt if (30 - (n + 1)) % 2 == 0 else t
+          break
+        older, t = t, nxt
     end = rising_end(tuple(self.k))
     good = (t >= 0) & (t <= end) & (np.abs(self._theta_d(t) - rd) < 1e-7)       # Newton found the root on the rising branch
     if not good.all():
