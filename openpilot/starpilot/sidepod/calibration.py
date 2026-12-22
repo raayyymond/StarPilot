@@ -233,6 +233,10 @@ class CameraModel:
   def to_virtual(self, u, v):
     """sensor pixel -> virtual pinhole pixel, or None when beyond the field limit, behind the virtual image plane, not finite, or
     outside the virtual image (never clamped)."""
+    l = self.lens
+    end = min(math.radians(l.max_field_deg), rising_end(tuple(l.k)))       # theta_d rises up to here: farther out is dropped without inverting
+    if math.hypot((u - l.cx) / l.fx, (v - l.cy) / l.fy) > self._theta_d(end) + 1e-12:
+      return None
     ray, theta = self.pixel_to_ray(u, v)
     if not theta <= math.radians(self.lens.max_field_deg) or not ray[2] > 1e-6:
       return None

@@ -66,8 +66,8 @@ class Lens:
           t = nxt if (30 - (n + 1)) % 2 == 0 else t
           break
         older, t = t, nxt
-    end = rising_end(tuple(self.k))
-    good = (t >= 0) & (t <= end) & (np.abs(self._theta_d(t) - rd) < 1e-7)       # Newton found the root on the rising branch
+      end = rising_end(tuple(self.k))
+      good = (t >= 0) & (t <= end) & (np.abs(self._theta_d(t) - rd) < 1e-7)     # Newton found the root on the rising branch
     if not good.all():
       t = np.where(good, t, bisect_theta(self._theta_d, rd, end))
     ok = (t >= 0) & (t < math.radians(self.max_field_deg))                      # NaN (beyond the model): False
