@@ -93,3 +93,27 @@ def test_pod_gone_is_a_close_event_and_reopen_counts_up(started):
   b.wait_for(lambda: sink.events("open_failed"), 10, "open_failed event")
   assert len(sink.events("open_failed")) == 1          # one event when the wait starts, not one per retry
   assert sink.events("open_failed")[0]["tries"] >= 1
+
+
+def test_state_and_counter_lines_carry_the_over_temperature_attempts(make_bench):
+  b = make_bench()
+  sock_path = str(b.logroot / ".usbev")
+  if len(sock_path) >= 107:
+    pytest.skip("test log root path too long for a Unix socket")
+  os.makedirs(b.logroot, exist_ok=True)
+  sink = Sink(sock_path)
+  try:
+    pod = b.add_pod("PA", health_ms=100)
+    b.set_prefs(prefs_doc({"PA": "left"}))
+    b.daemon_args = ["--usb-counters-ms", "500", "--test-overtemp-second-ms", "20"]
+    b.start()
+    b.wait_active("PA")
+    b.wait_for(lambda: sink.events("ctr"), 5, "counters")
+    assert sink.events("ctr")[-1]["ot"] == 0
+    pod.cmd("temp 1060")
+    b.wait_for(lambda: b.pod_state("PA").state == "fault", 3, "fault")
+    pod.cmd("temp 600")
+    b.wait_active("PA", 10)
+    b.wait_for(lambda: sink.events("ctr")[-1]["ot"] == 1 and sink.events("state")[-1]["ot"] == 1, 5, "the attempt in both lines")
+  finally:
+    sink.stop_ev.set()

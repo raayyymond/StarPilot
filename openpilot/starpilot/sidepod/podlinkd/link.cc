@@ -518,6 +518,9 @@ void PodLink::new_pod_session(const pl::HelloInfo& h, int64_t now) {
     s.reasserts = 0;
     if (ot_.serial != h.serial) ot_ = Overtemp();   // another pod in this slot
     ot_.serial = h.serial;
+    // A new pod process or link can be in a new FAULT with no state seen in between (a hot pod goes STANDBY -> FAULT).  A remembered
+    // FAULT of another cause is forgotten, so that the next report names the cause; a heat FAULT is kept (the cooled pod may not say it).
+    if (!ot_.thermal) ot_.fault = false;
     ot_.cool_since = ot_.run_since = 0;            // nothing is known of the gap
     s.applied_seq = 0;
     s.cfg_status = s.cfg_bad_offset = 0;
@@ -1198,7 +1201,7 @@ void PodLink::service(int64_t now) {
             note_change();
             usbev().emit(slot_, "state", usbev_fmt(",\"up\":%d,\"pod\":%u,\"mode\":%d,\"rec\":%u,\"cfg\":%u,\"fault\":%u,\"stale\":%u",
                                                  (tr_ && tr_->connected()) ? 1 : 0, s.pod_state, s.have_effective ? s.effective.mode : -1, s.recovery,
-                                                 s.cfg_status, shown_faults(), stale_mask));
+                                                 s.cfg_status, shown_faults(), stale_mask) + usbev_fmt(",\"ot\":%u", ot_.attempts));
         }
     }
     usb_events(now, stale_mask);
@@ -1237,10 +1240,10 @@ void PodLink::usb_events(int64_t now, uint32_t stale_mask) {
     std::string h;
     if (s.health_valid && s.usb_ctr_n++ % 5 == 0) h = usbev_fmt(",\"health\":{\"vq\":%u,\"rtq\":%u,\"vdrop\":[%u,%u],\"imuOver\":%u,\"podCrc\":%u}", s.health.video_queue_peak, s.health.rt_queue_peak,
                                     s.health.video_dropped[0], s.health.video_dropped[1], s.health.imu_overruns, s.health.crc_errors);
-    usbev().emit(slot_, "ctr", usbev_fmt(",\"dtMs\":%lld,\"ep\":{%s},\"rec\":[%u,%u,%llu,%llu],\"sync\":[%d,%lld,%u,%u],\"stale\":%u,\"evFail\":%llu,\"evSup\":%llu%s",
+    usbev().emit(slot_, "ctr", usbev_fmt(",\"dtMs\":%lld,\"ep\":{%s},\"rec\":[%u,%u,%llu,%llu],\"sync\":[%d,%lld,%u,%u],\"stale\":%u,\"ot\":%u,\"evFail\":%llu,\"evSup\":%llu%s",
                                        static_cast<long long>(dt * 1000.0 + 0.5), ep.c_str(), r.queue_depth, r.queue_peak, static_cast<unsigned long long>(r.dropped),
                                        static_cast<unsigned long long>(r.disk_errors), static_cast<int>(est.state), static_cast<long long>(est.valid ? est.bound_ns : -1),
-                                       est.violations, est.steps, stale_mask, static_cast<unsigned long long>(usbev().failed()), static_cast<unsigned long long>(usbev().suppressed()),
+                                       est.violations, est.steps, stale_mask, ot_.attempts, static_cast<unsigned long long>(usbev().failed()), static_cast<unsigned long long>(usbev().suppressed()),
                                        h.c_str()));
     for (int e = 0; e < 4; e++) s.usb_prev[e] = st[e];
     s.usb_ctr_prev_t = now;

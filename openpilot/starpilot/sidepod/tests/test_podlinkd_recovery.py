@@ -383,7 +383,18 @@ def test_lost_clear_faults_is_retried_with_the_back_off_and_ends_in_overheating(
   assert b.pod_state("PA").state == "fault"
 
 
-@pytest.mark.parametrize("bits", [1 << 2, 1 | 2 | OVERTEMP], ids=["isp", "both-cameras-and-hot"])
+def test_heat_fault_after_a_restart_is_not_mistaken_for_the_remembered_camera_fault(make_bench):
+  b, pod = _thermal(make_bench)
+  pod.cmd("fault 3")                                         # both cameras
+  b.wait_for(lambda: b.pod_state("PA").state == "fault", 3, "fault")
+  pod.cmd(f"temp {HOT}")
+  pod.cmd("restart")                                         # a new podd, hot: STANDBY, then FAULT when told to start, nothing in between
+  b.wait_for(lambda: b.pod_state("PA").state == "fault" and b.pod_state("PA").faultBits == OVERTEMP, 5, "heat fault")
+  pod.cmd(f"temp {COOL}")
+  _cleared_after(b, pod, time.monotonic(), 0, COOL_S)
+
+
+@pytest.mark.parametrize("bits", [1 << 2, 1 | 2 | OVERTEMP, 1], ids=["isp", "both-cameras-and-hot", "one-camera"])
 def test_no_clear_faults_for_a_fault_with_another_cause(make_bench, bits):
   b, pod = _thermal(make_bench)
   pod.cmd(f"fault {bits}")

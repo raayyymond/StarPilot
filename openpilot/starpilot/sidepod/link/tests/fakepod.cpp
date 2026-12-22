@@ -17,7 +17,7 @@
 //   delay US [JITTER_US]     extra delay on every pod -> host write          down US     extra delay on the host -> pod path
 //   corrupt PPM              flip a byte of one write in a million           stall MS    block all writes for MS
 //   disconnect               pull the cable (the pod then listens again)     step NS     step the pod clock
-//   restart [OFFSET_NS]      pod process restart: new session id, flushed queues, clock origin moved by OFFSET_NS
+//   restart [OFFSET_NS]      pod process restart: new session id, flushed queues, no fault bits, clock origin moved by OFFSET_NS
 //   drop HEXTYPE N           discard the next N RT messages of that type (ffff = any) after their seq is taken
 //   drop-au N                discard the next N VIDEO_AU after their seq is taken
 //   rt-late MS               queue each frame's FRAME_META / DET / LANE for MS ms, the VIDEO_AU of the frame goes at once
@@ -584,7 +584,7 @@ struct Pod {
         else truth_line("S %lld %lld\n", static_cast<long long>(base.now_ns()), 0LL);
         {
             std::lock_guard<std::mutex> lk(s->mu);
-            s->cfg = config_default(); s->state = PL_STATE_STANDBY; s->have_seq = false; s->applied_seq = 0; s->have_host = false; s->heat_fault = false;
+            s->cfg = config_default(); s->state = PL_STATE_STANDBY; s->have_seq = false; s->applied_seq = 0; s->have_host = false; s->heat_fault = false; s->fault_bits = 0;
         }
         s->rtq.reset();
         s->vq.reset();
