@@ -2,6 +2,8 @@
 import signal
 import time
 
+import pytest
+
 UINT64_MAX = 2**64 - 1
 
 from openpilot.starpilot.sidepod.tests.test_podlinkd_util import make_bench, podlinkd_bin, fakepod_bin, prefs_doc  # noqa: F401
@@ -120,3 +122,111 @@ def test_daemon_killed_and_restarted_midstream(make_bench):
   n0 = b.collector.count("podFrame")
   time.sleep(3.0)
   assert b.collector.count("podFrame") - n0 > 90
+
+
+# ---- the pod leaves the commanded mode by itself: the configuration is sent again -----------------------------
+def _configs(pod):
+  return [ln for ln in pod.out if ln.startswith("config ")]
+
+
+def _frames_flow(b):
+  n0 = b.collector.count("podFrame")
+  time.sleep(1.0)
+  return b.collector.count("podFrame") - n0 > 30
+
+
+def _watch_configs(pod, seconds):
+  """arrival times (s from now) of the configurations the pod gets in the next `seconds`"""
+  seen, times, t0 = len(_configs(pod)), [], time.monotonic()
+  while time.monotonic() - t0 < seconds:
+    n = len(_configs(pod))
+    times += [time.monotonic() - t0] * (n - seen)
+    seen = n
+    time.sleep(0.01)
+  return times
+
+
+def test_pod_that_fell_back_to_standby_is_activated_again(make_bench):
+  b, pod = _start(make_bench)
+  up0, n = b.pod_state("PA").linkUpCount, len(_configs(pod))
+  t0 = time.monotonic()
+  pod.cmd("standby")
+  b.wait_for(lambda: len(_configs(pod)) > n, 3, "the configuration sent again")
+  assert time.monotonic() - t0 >= 0.45                       # not at once: a short contradiction is left alone
+  assert "mode=1" in _configs(pod)[-1]
+  b.wait_active("PA", 3)
+  assert time.monotonic() - t0 < 2.0
+  assert _frames_flow(b)
+  time.sleep(2.0)
+  assert len(_configs(pod)) == n + 1                         # exactly one
+  assert b.pod_state("PA").linkUpCount == up0
+
+
+# (2000, 3.0) is the case seen on the device.  There the recovery ladder may or may not fire at the resume (it depends on which thread runs
+# first), which can hide the fault; (500, 0.8) stays under the ladder's 1 s of silence, so only the comparison of modes can recover it.
+@pytest.mark.parametrize("timeout_ms, pause_s", [(2000, 3.0), (500, 0.8)])
+def test_podlinkd_paused_longer_than_the_host_timeout(make_bench, timeout_ms, pause_s):
+  b, pod = _start(make_bench, host_silence_ms=timeout_ms)
+  assert not any("host-silent" in ln for ln in pod.out)
+  b.daemon.proc.send_signal(signal.SIGSTOP)
+  try:
+    time.sleep(pause_s)
+  finally:
+    b.daemon.proc.send_signal(signal.SIGCONT)
+  assert any("host-silent" in ln for ln in pod.out)
+  time.sleep(1.0)
+  b.wait_active("PA", 3)
+  assert _frames_flow(b)
+
+
+def test_reassert_backs_off_while_the_pod_stays_in_standby_and_resets_when_it_runs(make_bench):
+  b, pod = _start(make_bench)
+  pod.cmd("standby 1000")                                    # accepts every configuration and stays in STANDBY
+  times = _watch_configs(pod, 25.0)
+  gaps = [round(y - x, 2) for x, y in zip(times, times[1:])]
+  assert len(times) == 6, times                              # about 0.5, 1.5, 3.5, 7.5, 15.5, 23.5 s
+  for gap, want in zip(gaps, (1, 2, 4, 8, 8), strict=True):
+    assert want - 0.2 < gap < want + 0.6, gaps
+  pod.cmd("standby")                                         # no longer refusing: the next re-send brings it back
+  b.wait_active("PA", 10)
+  time.sleep(1.0)
+  t0 = time.monotonic()
+  pod.cmd("standby")
+  b.wait_for(lambda: b.pod_state("PA").state != "active", 2, "standby published")
+  b.wait_active("PA", 3)
+  assert time.monotonic() - t0 < 2.0                         # the back-off started again from nothing
+
+
+def test_reassert_stops_when_the_configuration_is_rejected(make_bench):
+  b, pod = _start(make_bench)
+  n = len(_configs(pod))
+  pod.cmd("reject 1000 2 12")
+  pod.cmd("standby")
+  b.wait_for(lambda: len(_configs(pod)) == n + 1, 3, "the configuration sent again")
+  time.sleep(5.0)
+  assert len(_configs(pod)) == n + 1
+
+
+def test_pod_active_while_standby_is_wanted_is_told_again(make_bench):
+  b, pod = _start(make_bench)
+  b.set_prefs(prefs_doc({"PA": "left"}, mode="standby", video="record"))
+  b.wait_for(lambda: b.pod_state("PA").state == "standby", 5, "standby")
+  time.sleep(2.0)
+  n = len(_configs(pod))
+  pod.cmd("active")
+  b.wait_for(lambda: len(_configs(pod)) > n, 3, "the configuration sent again")
+  assert "mode=0" in _configs(pod)[-1]
+  b.wait_for(lambda: b.pod_state("PA").state == "standby", 3, "standby again")
+  time.sleep(2.0)
+  assert len(_configs(pod)) == n + 1
+
+
+def test_no_reassert_while_the_pod_is_in_fault(make_bench):
+  b, pod = _start(make_bench)
+  n = len(_configs(pod))
+  pod.cmd("fault")
+  b.wait_for(lambda: b.pod_state("PA").state == "fault", 3, "fault")
+  time.sleep(4.0)
+  assert len(_configs(pod)) == n
+  pod.cmd("standby")                                         # control: out of FAULT the contradiction is acted on
+  b.wait_for(lambda: len(_configs(pod)) == n + 1, 3, "the configuration sent again")

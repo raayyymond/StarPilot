@@ -127,6 +127,8 @@ struct PodLink::Session {
     bool have_effective = false;
     int64_t config_sent_ns = 0;
     unsigned config_retries = 0;
+    int64_t mode_diff_since = 0;    // since when the pod's reported state contradicts the mode last sent (0 = it does not)
+    unsigned reasserts = 0;         // CONFIG_SETs sent for that reason since pod and comma last agreed (back-off)
     uint32_t applied_seq = 0;
     uint16_t cfg_status = 0, cfg_bad_offset = 0;
     uint8_t pod_state = 0;          // pl_state + 1; 0 = unknown
@@ -423,6 +425,22 @@ void PodLink::maybe_send_config(int64_t now, bool force) {
         need = true;   // no CONFIG_STATE within 1 s: send it again (a fresh sequence number)
         s.config_retries++;
     }
+    // The pod can leave the commanded mode by itself (host silent for 2 s: design 2.4).  It keeps applied_seq, so neither `differs` nor
+    // `unacked` sees it: compare its reported state with the mode sent.  Only STANDBY and ACTIVE count; STARTING / STOPPING are on their
+    // way, FAULT / UPDATE / BOOT are the pod's own.  0.5 s of contradiction, also after any send, then again 1, 2, 4, 8, 8 ... s apart.
+    const bool pod_standby = s.pod_state == PL_STATE_STANDBY + 1, pod_active = s.pod_state == PL_STATE_ACTIVE + 1;
+    const bool want_active = s.last_sent.mode == PL_MODE_ACTIVE;
+    if (s.have_sent && pc.cfg.mode != s.last_sent.mode) s.reasserts = 0;   // a new command starts afresh
+    bool reassert = false;
+    if (!s.have_sent || s.rejected_valid || !(want_active ? pod_standby : pod_active)) {
+        s.mode_diff_since = 0;
+        if (s.have_sent && (want_active ? pod_active : pod_standby)) s.reasserts = 0;
+    } else if (!s.mode_diff_since) {
+        s.mode_diff_since = now;
+    } else if (!need && now - std::max(s.mode_diff_since, s.config_sent_ns) >= 500 * kMs &&
+               (!s.reasserts || now - s.config_sent_ns >= (kSec << std::min(s.reasserts - 1, 3u)))) {
+        need = reassert = true;
+    }
     if (!need) return;
     if (force) s.rejected_valid = false;
     const uint32_t boot_ms = static_cast<uint32_t>(now / kMs);
@@ -430,7 +448,14 @@ void PodLink::maybe_send_config(int64_t now, bool force) {
     last_cfg_seq_ = pc.cfg.config_seq;
     const size_t n = pl::build_config_set(payload_.get(), 2048, pc.cfg);
     if (!n || !send_rt(PL_MSG_CONFIG_SET, payload_.get(), n)) return;
-    if (differs || force) s.config_retries = 0;
+    if (differs || force || reassert) s.config_retries = 0;
+    if (reassert) {
+        s.reasserts++;
+        LOGW("podlinkd[%d]: pod %s reports state %u, wanted mode %u: configuration sent again (%u)", slot_, s.pod.serial, s.pod_state - 1u,
+             pc.cfg.mode, s.reasserts);
+        usbev().emit(slot_, "reassert", usbev_fmt(",\"pod\":%u,\"want\":%u,\"n\":%u", s.pod_state, pc.cfg.mode, s.reasserts));
+    }
+    s.mode_diff_since = 0;
     s.last_sent = pc.cfg;
     s.have_sent = true;
     s.config_sent_ns = now;
@@ -488,6 +513,8 @@ void PodLink::new_pod_session(const pl::HelloInfo& h, int64_t now) {
     s.resyncs = s.video_before_key = s.writer_dropped = 0;
     s.config_ready = s.have_sent = s.rejected_valid = s.have_effective = false;
     s.config_retries = 0;
+    s.mode_diff_since = 0;
+    s.reasserts = 0;
     s.applied_seq = 0;
     s.cfg_status = s.cfg_bad_offset = 0;
     s.pod_state = 0;
