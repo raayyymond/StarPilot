@@ -15,7 +15,7 @@ import os
 import sys
 import time
 
-from supclass import is_supervisor              # the script's own folder is sys.path[0], in the world's copy of the helpers too
+from supclass import is_supervisor, names_supervisor   # the script's own folder is sys.path[0], in the world's copy of the helpers too
 
 out, stop = sys.argv[1], sys.argv[2]
 known: dict[int, dict] = {}                     # pid -> record of a recorded descendant (or supervisor instance)
@@ -49,11 +49,6 @@ def same_cmd_as_parent(pid: int, ppid: int) -> bool:
       return bool(a) and a == g.read()
   except OSError:
     return False
-
-
-def names_supervisor(pid: int) -> bool:
-  with open(f"/proc/{pid}/cmdline", "rb") as f:
-    return b"sidepod.supervisor" in f.read()
 
 
 def dump():

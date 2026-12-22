@@ -1,4 +1,5 @@
 """Unit tests of `common/pod_isolation.py` (design P2): every function, including the failure direction of each (design section 3)."""
+import io
 import os
 import subprocess
 import sys
@@ -261,6 +262,21 @@ def test_a_pod_process_whose_cmdline_is_set_but_whose_environment_is_not_yet_is_
   finally:
     pod.kill()
     pod.wait()
+
+
+@pytest.mark.parametrize("arg_start, startcode, env_end, unset", [
+  (4096, 0, 8192, True),       # inside execve: env_end already holds a value, startcode is still 0
+  (4096, 0, 0, True),          # inside execve, before the environment area
+  (4096, 4194304, 0, True),
+  (4096, 4194304, 8192, False),  # settled
+  (0, 0, 0, False),            # hidden fields (another user's process), kernel thread
+])
+def test_env_unset_reads_the_mid_execve_states(monkeypatch, arg_start, startcode, env_end, unset):
+  fields = ["0"] * 50                                                # /proc/<pid>/stat after the ")": field N is at index N - 3
+  fields[0], fields[26 - 3], fields[48 - 3], fields[51 - 3] = "R", str(startcode), str(arg_start), str(env_end)
+  stat = f"77 (sleep) {' '.join(fields)}\n".encode()
+  monkeypatch.setattr(iso, "open", lambda *a, **k: io.BytesIO(stat), raising=False)
+  assert iso._env_unset(77) is unset
 
 
 def test_env_unset_is_false_for_a_settled_process_with_an_empty_environment():

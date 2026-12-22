@@ -97,14 +97,15 @@ def _cmdline_empty(pid: int) -> bool:
 
 
 def _env_unset(pid: int) -> bool:
-  """True when /proc/<pid>/stat shows an argument area but no environment area yet (arg_start != 0, env_end == 0): the process is inside
-  execve between the two steps (argv set, environment not yet). A settled process with an empty environment (`env -i`) has env_end != 0; a process
-  whose stat fields are hidden from us (another user's) shows all zeros, so it is not taken for one inside execve."""
+  """True when /proc/<pid>/stat shows an argument area but no environment area yet (arg_start != 0, and env_end == 0 or startcode == 0): the
+  process is inside execve (argv set, environment not yet; env_end can already hold a first, unfinished value while startcode is still 0). A settled
+  process with an empty environment (`env -i`) has both != 0; a process whose stat fields are hidden from us (another user's) shows arg_start 0,
+  so it is not taken for one inside execve."""
   try:
     with open(f"/proc/{pid}/stat", "rb") as f:
       raw = f.read()
     rest = raw[raw.rindex(b")") + 1:].split()
-    return int(rest[45]) != 0 and int(rest[48]) == 0
+    return int(rest[45]) != 0 and (int(rest[48]) == 0 or int(rest[23]) == 0)
   except Exception:
     return False
 
