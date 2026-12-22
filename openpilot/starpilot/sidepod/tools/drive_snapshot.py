@@ -10,14 +10,21 @@ Safe while driving: low priority, a few seconds, reads only (no params, no msgq 
 NAMES of the stock log root), and it writes ONE file, `<pod root>/drive/<route>/snapshot_<start|end>_<UTC>.json`. What cannot be read is
 null and named with its reason in "missing"; nothing is guessed.
 """
+import os
+import sys
+
+if __name__ == "__main__":                      # before the slow imports: marked as a pod process and at low priority
+  if "SIDEPOD_PROC" not in os.environ:          # the marker is read from the environment given at exec: start again with it
+    os.execve(sys.executable, [sys.executable, "-B", "-m", "openpilot.starpilot.sidepod.tools.drive_snapshot", *sys.argv[1:]],
+              {**os.environ, "SIDEPOD_PROC": "1"})
+  os.nice(10)
+
 import argparse
 import hashlib
 import json
 import math
-import os
 import re
 import subprocess
-import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -150,13 +157,39 @@ def clocks() -> dict:
           "readSpreadNs": mono1 - mono0}
 
 
-def git_head(tree: Path, missing: Missing) -> str | None:
+def git(tree: Path, *args: str) -> tuple[str | None, str]:
+  """-> (output, "") or (None, why). Read-only: no lock is taken, so the index is not rewritten."""
   try:
-    r = subprocess.run(["git", "-C", str(tree), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=10,
+    r = subprocess.run(["git", "-C", str(tree), *args], capture_output=True, text=True, timeout=10,
                        env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
-  except (OSError, subprocess.TimeoutExpired) as e:
-    return missing.why("comma.gitHead", str(e))
-  return r.stdout.strip() if r.returncode == 0 else missing.why("comma.gitHead", r.stderr.strip()[:200])
+  except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired) as e:
+    return None, str(e)[:200]
+  return (r.stdout, "") if r.returncode == 0 else (None, r.stderr.strip()[:200])
+
+
+def git_state(tree: Path, missing: Missing) -> dict:
+  """The commit of the code tree and whether tracked files differ from it (the Python programs run from those files)."""
+  head, why = git(tree, "rev-parse", "HEAD")
+  out = {"gitHead": head.strip() if head else missing.why("comma.gitHead", why), "gitDirty": None, "gitChanged": []}
+  status, why = git(tree, "status", "--porcelain", "--untracked-files=no")
+  if status is None:
+    missing.why("comma.gitDirty", why)
+  else:
+    lines = status.splitlines()
+    out.update(gitDirty=bool(lines), gitChanged=[ln[3:] for ln in lines[:20]])
+  return out
+
+
+def deploy_stamp(path: str, tree: Path, missing: Missing) -> str | None:
+  """The stamp of the side folder, only when the code that runs IS in that folder (an installed tree is named by its git commit)."""
+  folder = Path(path).resolve().parent
+  if not Path(tree).resolve().is_relative_to(folder):
+    return missing.why("comma.deployStamp", f"the running code ({tree}) is not in {folder}: see gitHead")
+  try:
+    with open(path, encoding="utf-8") as f:
+      return f.readline().strip() or missing.why("comma.deployStamp", f"{path} is empty")
+  except (OSError, UnicodeDecodeError) as e:
+    return missing.why("comma.deployStamp", str(e))
 
 
 def running_programs(proc: str, missing: Missing) -> dict:
@@ -227,13 +260,15 @@ def tail_events(path: str, want: set, frames: int = TAIL_FRAMES) -> dict:
 def pod_report(files: list, now: float, missing: Missing) -> dict:
   """What the pod says about itself (podLinkState: build, settings, clock, health) and which models ran (podDetections / podLanes)."""
   want = {"podLinkState", "podDetections", "podLanes"}
-  found, age, source = {}, None, None
+  found, origin, age, source = {}, {}, None, None
   for mtime, _, path in files[:4]:
     got = tail_events(path, want - {k[0] for k in found})
     if ("podLinkState", 0) in got:
       age, source = now - mtime, path
     for k, v in got.items():
-      found.setdefault(k, v)
+      if k not in found:
+        found[k] = v
+        origin[k] = (path, round(now - mtime, 1))
     if want <= {k[0] for k in found}:
       break
   link = found.get(("podLinkState", 0))
@@ -253,7 +288,8 @@ def pod_report(files: list, now: float, missing: Missing) -> dict:
         missing.why("pod.programHash", f"the pod reports version {p.get('swVersion')!r} and no program hash (all zero)")
   for (which, cam), msg in sorted(found.items()):
     if which != "podLinkState":
-      out["models"].append({"service": which, "cam": cam, "modelIdSha256Head": msg.get("modelId", 0).to_bytes(4, "little").hex()})
+      out["models"].append({"service": which, "cam": cam, "modelIdSha256Head": msg.get("modelId", 0).to_bytes(4, "little").hex(),
+                            "source": origin[(which, cam)][0], "ageS": origin[(which, cam)][1]})
   if not out["models"]:
     missing.why("pod.models", "no detections or lane messages in the newest pod logs")
   missing.why("pod.modelSha256", "only the first 4 bytes of each model's sha256 reach the comma")
@@ -338,17 +374,12 @@ def snapshot(a) -> dict:
   moment = clocks()
   now = moment["wallNs"] / 1e9
   files = recordings(a.pod_root)
-  try:
-    with open(a.stamp) as f:
-      stamp = f.readline().strip() or missing.why("comma.deployStamp", f"{a.stamp} is empty")
-  except OSError as e:
-    stamp = missing.why("comma.deployStamp", str(e))
   return {
     "version": 1,
     "when": a.when,
     "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
     "clocks": moment,
-    "comma": {"deployStamp": stamp, "codeTree": str(a.code_tree), "gitHead": git_head(a.code_tree, missing),
+    "comma": {"deployStamp": deploy_stamp(a.stamp, a.code_tree, missing), "codeTree": str(a.code_tree), **git_state(a.code_tree, missing),
               "running": running_programs(a.proc, missing), "temperaturesC": temperatures(a.sys, missing),
               "calibrationFolder": calibration_files(a.calibration_dir)},
     "recording": recording_state(a.pod_root, a.stock_root, files, a.when, now, missing, a.route),
@@ -369,7 +400,15 @@ def write(pod_root: str, snap: dict) -> str:
     path, n = os.path.join(folder, f"{stem}-{n}.json"), n + 1
   with open(path + ".tmp", "w") as f:
     json.dump(snap, f, indent=1, allow_nan=False)
+    f.flush()
+    os.fsync(f.fileno())                        # a power cut soon after must not leave an empty file
   os.replace(path + ".tmp", path)
+  for d in (folder, os.path.dirname(folder), pod_root):        # the new name, and the folders it may have made
+    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+      os.fsync(fd)
+    finally:
+      os.close(fd)
   return path
 
 
@@ -447,8 +486,4 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
-  if "SIDEPOD_PROC" not in os.environ:          # the pod marker is read from the environment given at exec: start again with it
-    os.execve(sys.executable, [sys.executable, "-B", "-m", "openpilot.starpilot.sidepod.tools.drive_snapshot", *sys.argv[1:]],
-              {**os.environ, "SIDEPOD_PROC": "1"})
-  os.nice(10)
   sys.exit(main())

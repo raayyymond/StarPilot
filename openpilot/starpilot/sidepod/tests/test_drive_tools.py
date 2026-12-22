@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import subprocess
 import time
 from types import SimpleNamespace
 
@@ -89,6 +90,7 @@ def test_snapshot_records_the_drive_and_names_what_is_missing(device, capsys):
   assert pod["appSha256Head"] == "00" * 8 and "pod.programHash" in s["missing"]
   assert "factoryRecord" not in pod and "bins" not in pod["sync"]
   assert [(m["cam"], m["modelIdSha256Head"]) for m in s["pod"]["models"]] == [(0, "a1b2c3d4"), (1, "a1b2c3d4")]
+  assert all(m["source"].endswith(f"{ROUTE}--1/podlog.0.zst") and m["ageS"] < 15 for m in s["pod"]["models"])
   c = s["clocks"]
   assert c["bootMinusMonoNs"] == c["bootNs"] - c["monoNs"] and c["wallMinusBootNs"] == c["wallNs"] - c["bootNs"]
   assert s["disk"]["freeBytes"] > 0 and s["disk"]["podLimitBytes"] > 0 and s["disk"]["podUsedBytes"] > 5000
@@ -100,6 +102,32 @@ def test_snapshot_records_the_drive_and_names_what_is_missing(device, capsys):
   out = capsys.readouterr().out
   assert f"recording {ROUTE}--1, video files: 2" in out and "!! sheet" in out
   assert "!! missing or slow: video 0, video 1, detections 0" in out
+
+
+def test_stamp_only_for_the_folder_that_runs_and_a_damaged_one_costs_nothing_else(device):
+  d = device
+  put(d.tmp / "side" / "DEPLOY_STAMP", b"0123456789\n")
+  _, s = snap(d, "start", **{"--stamp": d.tmp / "side" / "DEPLOY_STAMP"})          # the code tree is elsewhere (installed)
+  assert s["comma"]["deployStamp"] is None and "not in" in s["missing"]["comma.deployStamp"]
+  _, s = snap(d, "start", **{"--stamp": d.tmp / "side" / "DEPLOY_STAMP", "--code-tree": d.tmp / "side" / "src"})
+  assert s["comma"]["deployStamp"] == "0123456789"
+  put(d.tmp / "STAMP", b"\xff\xfe\x00")
+  _, s = snap(d, "start")
+  assert s["comma"]["deployStamp"] is None and "comma.deployStamp" in s["missing"] and s["recording"]["route"] == ROUTE
+
+
+def test_snapshot_says_whether_the_code_tree_has_uncommitted_changes(device):
+  d = device
+  tree_ = d.tmp / "code"
+  put(tree_ / "a.py", b"1\n")
+  env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+  for args in (["init", "-q"], ["add", "a.py"], ["commit", "-q", "-m", "t"]):
+    subprocess.run(["git", "-C", str(tree_), *args], check=True, env=env)
+  _, s = snap(d, "start", **{"--code-tree": tree_})
+  assert s["comma"]["gitDirty"] is False and len(s["comma"]["gitHead"]) == 40
+  (tree_ / "a.py").write_text("2\n")
+  _, s = snap(d, "start", **{"--code-tree": tree_})
+  assert s["comma"]["gitDirty"] is True and s["comma"]["gitChanged"] == ["a.py"]
 
 
 def test_snapshot_start_without_a_recording_claims_no_route_and_end_keeps_the_last_one(device):
@@ -306,9 +334,9 @@ def test_copy_resumes_a_half_file_and_skips_finished_ones(drive):
   assert C.main(d.argv) == 0
   assert (d.dest / name).read_bytes() == b"L" * 3000 and (d.dest / f"pod/{ROUTE}--1/pod_lf.hevc").read_bytes() == b"L" * 3000
   log = (d.tmp / "ssh.log").read_text().splitlines()
-  tails = [ln for ln in log if ln.startswith("nice tail")]
-  assert any("-c +1001 " in ln and f"{ROUTE}--0/pod_lf.hevc" in ln for ln in tails)
-  assert not any(f"{ROUTE}--0/pod_lr.hevc" in ln for ln in tails)
+  reads = [ln for ln in log if ln.startswith("nice python3 - read ")]
+  assert any(ln.endswith(f"{ROUTE}--0/pod_lf.hevc 1000 3000") for ln in reads)
+  assert not any(f"{ROUTE}--0/pod_lr.hevc" in ln for ln in reads)
 
 
 def test_copy_refuses_without_space_or_while_recording(drive, monkeypatch, capsys):
@@ -320,6 +348,50 @@ def test_copy_refuses_without_space_or_while_recording(drive, monkeypatch, capsy
   os.utime(d.pod / f"{ROUTE}--1" / "pod_lf.hevc")
   assert C.main(d.argv) == 1
   assert "still being recorded" in capsys.readouterr().err and tree(d.dest) == {}
+
+
+@pytest.mark.parametrize("change", ["deleted", "shortened", "shortened before the transfer"])
+def test_copy_never_calls_a_lost_or_cut_file_verified(drive, monkeypatch, capsys, change):
+  d = drive
+  victim = d.pod / f"{ROUTE}--1" / "pod_lr.hevc"
+
+  def spoil():
+    victim.unlink() if change == "deleted" else victim.write_bytes(b"R" * 500)
+
+  if change == "shortened before the transfer":          # after the hash was taken
+    real = C.Comma.read
+
+    def read(self, path, offset, size, out):
+      if path == str(victim):
+        spoil()
+      real(self, path, offset, size, out)
+
+    monkeypatch.setattr(C.Comma, "read", read)
+  else:                                                  # after the listing
+    real = C.Comma.listing
+
+    def listing(self, *a):
+      out = real(self, *a)
+      spoil()
+      return out
+
+    monkeypatch.setattr(C.Comma, "listing", listing)
+  assert C.main(d.argv) == 1
+  err = capsys.readouterr().err
+  assert "pod_lr.hevc" in err
+  assert not (d.dest / "pod" / f"{ROUTE}--1" / "pod_lr.hevc").exists() and not (d.dest / "manifest.json").exists()
+
+
+def test_copy_refuses_any_live_drive_and_says_what_a_wrong_clock_left_out(drive, capsys):
+  d = drive
+  later = d.pod / "00000013--later00000--0" / "podlog.0.zst"
+  put(later, b"x", 50000)                                # recorded after the drive, dated hours before it
+  assert C.main([*d.argv, "--list"]) == 0
+  out = capsys.readouterr().out
+  assert "WARNING: 00000013--later00000 is left out" in out and "earlier route(s), the newest 00000001--old0000000" in out
+  os.utime(later)
+  assert C.main([*d.argv, "--route", "00000001--old0000000"]) == 1
+  assert "still being recorded (00000013--later00000" in capsys.readouterr().err and tree(d.dest) == {}
 
 
 def test_copy_route_choice(drive, capsys):

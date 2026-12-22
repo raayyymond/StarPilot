@@ -3,7 +3,7 @@
 
   python3 drive_copy.py --dest DIR [--list] [--route ROUTE ...]
 
-Plain Python, no openpilot needed. On the comma it only lists, hashes and reads; nothing there is written or deleted. Never a stock video:
+Plain Python, no openpilot needed. On the comma it only lists and reads; nothing there is written or deleted. Never a stock video:
 of the stock log folders only the names in STOCK_LOGS are looked at. Every file is checked by sha256. Run it again after a broken transfer:
 finished files are skipped and a half file is continued. A file that is still being appended to (the pod's own
 parked log) is copied up to the size it had when the copy started.
@@ -16,6 +16,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 POD_ROOT = "/data/media/0/podlog"
@@ -58,6 +59,29 @@ sheets = [entry(os.path.dirname(sheet), sheet)] if os.path.isfile(sheet) else []
 print(json.dumps({"now": time.time(), "pod": pod, "stock": stock, "sheet": sheets}))
 '''
 
+# runs on the comma: the bytes [offset, size) of one file, or their sha256 of [0, size). One program and no pipe, so that a file that is gone,
+# unreadable or shorter than listed is a failed command and never an empty or cut answer.
+READ_SCRIPT = r'''
+import hashlib, os, sys
+os.nice(10)
+mode, path, offset, size = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+h = hashlib.sha256()
+with open(path, "rb") as f:
+  f.seek(offset)
+  left = size - offset
+  while left > 0:
+    chunk = f.read(min(left, 1 << 20))
+    if not chunk:
+      sys.exit(f"{path} is shorter than the {size} bytes listed")
+    left -= len(chunk)
+    if mode == "read":
+      sys.stdout.buffer.write(chunk)
+    else:
+      h.update(chunk)
+if mode == "sha256":
+  print(h.hexdigest())
+'''
+
 
 class Comma:
   def __init__(self, ssh: str, host: str):
@@ -73,16 +97,24 @@ class Comma:
     args = " ".join(shlex.quote(x) for x in (pod_root, stock_root, ",".join(STOCK_LOGS), sheet))
     return json.loads(self.run(f"nice python3 - {args}", LIST_SCRIPT.encode()))
 
+  def _read_command(self, mode: str, path: str, offset: int, size: int) -> str:
+    return f"nice python3 - {mode} {shlex.quote(path)} {offset} {size}"
+
   def sha256(self, path: str, size: int) -> str:
-    """Of the first  bytes."""
-    return self.run(f"nice head -c {size} -- {shlex.quote(path)} | sha256sum").split()[0].decode()
+    """Of the first `size` bytes."""
+    return self.run(self._read_command("sha256", path, 0, size), READ_SCRIPT.encode()).split()[0].decode()
 
   def read(self, path: str, offset: int, size: int, out) -> None:
-    command = f"nice tail -c +{offset + 1} -- {shlex.quote(path)} | head -c {size - offset}"
-    p = subprocess.Popen([*self.cmd, command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
-    shutil.copyfileobj(p.stdout, out, 1 << 20)
-    if p.wait():
-      raise RuntimeError(f"transfer of {path} broke off (exit {p.returncode}): run the command again")
+    p = subprocess.Popen([*self.cmd, self._read_command("read", path, offset, size)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+      p.stdin.write(READ_SCRIPT.encode())
+      p.stdin.close()
+      shutil.copyfileobj(p.stdout, out, 1 << 20)
+    finally:
+      p.stdout.close()
+      code = p.wait()
+    if code:
+      raise RuntimeError(f"transfer of {path} failed (exit {code}): the file is gone or cut short, or the link broke; run the command again")
 
 
 def top(f: dict) -> str:
@@ -139,6 +171,31 @@ def still_recording(files: list[dict], now: float) -> list[str]:
   return [f["path"] for f in files if route_of(top(f)) and now - f["mtime"] < LIVE_S]
 
 
+def route_number(route: str) -> int | None:
+  """The comma counts its routes: `<number in hex>--<random>`."""
+  head = route.split("--", 1)[0]
+  return int(head, 16) if len(head) == 8 and all(c in "0123456789abcdef" for c in head) else None
+
+
+def left_out(listing: dict, routes: list[str]) -> list[str]:
+  """What to say about the routes the default choice (by file time) did not take. A wrong comma clock can leave a route of the drive out: one
+  that was recorded AFTER a taken one (by its number) is certainly such a case; the newest earlier one is shown with its date to be checked."""
+  newest: dict[str, float] = {}
+  for f in listing["pod"]:
+    if r := route_of(top(f)):
+      newest[r] = max(f["mtime"], newest.get(r, f["mtime"]))
+  taken = [n for r in routes if (n := route_number(r)) is not None]
+  if not taken:
+    return []
+  dated = lambda r: time.strftime("%Y-%m-%d %H:%M", time.localtime(newest[r]))   # noqa: E731
+  others = sorted((n, r) for r in newest if r not in routes and (n := route_number(r)) is not None)
+  out = [f"WARNING: {r} is left out although it was recorded after {min(routes)} (dated {dated(r)}): the comma's clock jumped; add --route {r}"
+         for n, r in others if n > min(taken)]
+  if earlier := [r for n, r in others if n < min(taken)]:
+    out.append(f"not taken: {len(earlier)} earlier route(s), the newest {earlier[-1]} dated {dated(earlier[-1])}; if it belongs to this drive, add --route")
+  return out
+
+
 def local_path(dest: Path, f: dict) -> Path:
   parts = f["path"].split("/")
   if f["path"].startswith("/") or ".." in parts or any(c in f["path"] for c in '\\:*?"<>|'):
@@ -180,6 +237,8 @@ def copy_file(comma: Comma, remote: str, f: dict, dest: Path) -> str:
     with open(part, "ab" if have else "wb") as out:
       if have < f["size"]:
         comma.read(remote, have, f["size"], out)
+    if part.stat().st_size != f["size"]:
+      raise RuntimeError(f"{remote}: received {part.stat().st_size} of {f['size']} bytes: run the command again")
     if file_sha256(part) == want:
       os.replace(part, done)
       return want
@@ -214,6 +273,8 @@ def main(argv=None) -> int:
     files, routes = select(listing, a.route)
     roots = {"pod": a.pod_root, "stock": a.stock_root, "sheet": os.path.dirname(a.sheet)}
     print(f"routes: {', '.join(routes)}")
+    for line in [] if a.route else left_out(listing, routes):
+      print(f"  {line}")
     for side, what in (("pod", "pod recording and snapshots"), ("stock", "stock drive logs")):
       mine = [f for f in files if f["side"] == side]
       print(f"  {what}: {len(mine)} files, {sum(f['size'] for f in mine) / 1e6:.0f} MB")
@@ -226,7 +287,7 @@ def main(argv=None) -> int:
       print(f"  WARNING: no sheet file on the comma ({a.sheet})")
     if a.list:
       return 0
-    live = still_recording(files, listing["now"])
+    live = still_recording(listing["pod"] + listing["stock"], listing["now"])      # any drive, not only the ones asked for
     if live:
       raise RuntimeError(f"still being recorded ({live[0]}): switch the ignition off, wait {LIVE_S} s, run again")
     a.dest.mkdir(parents=True, exist_ok=True)
