@@ -20,6 +20,7 @@ from pathlib import Path
 
 POD_ROOT = "/data/media/0/podlog"
 STOCK_ROOT = "/data/media/0/realdata"
+SHEET = "/data/sidepod-wt/drive_sheet.txt"       # the owner's numbers: copied as they are at copy time (end heights may be written later)
 STOCK_LOGS = ("rlog", "rlog.zst", "rlog.bz2", "qlog", "qlog.zst", "qlog.bz2")
 SPARE_BYTES = 500_000_000            # stays free on the PC
 LIVE_S = 20                          # a drive file written this recently: the drive is still being recorded
@@ -28,7 +29,7 @@ SAME_DRIVE_S = 12 * 3600             # start snapshots this close to the newest 
 # runs on the comma (python3 from stdin, so nothing is stored there): names, sizes and times only
 LIST_SCRIPT = r'''
 import json, os, re, sys, time
-pod_root, stock_root, stock_logs = sys.argv[1], sys.argv[2], sys.argv[3].split(",")
+pod_root, stock_root, stock_logs, sheet = sys.argv[1], sys.argv[2], sys.argv[3].split(","), sys.argv[4]
 seg = re.compile(r"(.+)--(0|[1-9][0-9]{0,5})")
 def entry(root, path):
   st = os.lstat(path)
@@ -53,7 +54,8 @@ for name in sorted(os.listdir(stock_root)) if os.path.isdir(stock_root) else []:
       p = os.path.join(stock_root, name, n)
       if os.path.isfile(p):
         stock.append(entry(stock_root, p))
-print(json.dumps({"now": time.time(), "pod": pod, "stock": stock}))
+sheets = [entry(os.path.dirname(sheet), sheet)] if os.path.isfile(sheet) else []
+print(json.dumps({"now": time.time(), "pod": pod, "stock": stock, "sheet": sheets}))
 '''
 
 
@@ -67,8 +69,8 @@ class Comma:
       raise RuntimeError(f"comma command failed ({r.returncode}): {r.stderr.decode(errors='replace').strip()[-400:]}")
     return r.stdout
 
-  def listing(self, pod_root: str, stock_root: str) -> dict:
-    args = " ".join(shlex.quote(x) for x in (pod_root, stock_root, ",".join(STOCK_LOGS)))
+  def listing(self, pod_root: str, stock_root: str, sheet: str) -> dict:
+    args = " ".join(shlex.quote(x) for x in (pod_root, stock_root, ",".join(STOCK_LOGS), sheet))
     return json.loads(self.run(f"nice python3 - {args}", LIST_SCRIPT.encode()))
 
   def sha256(self, path: str, size: int) -> str:
@@ -129,6 +131,7 @@ def select(listing: dict, routes: list[str]) -> tuple[list[dict], list[str]]:
     if keep:
       picked.append({**f, "side": "pod"})
   picked += [{**f, "side": "stock"} for f in listing["stock"] if route_of(top(f)) in routes]
+  picked += [{**f, "side": "sheet"} for f in listing["sheet"]]
   return picked, routes
 
 
@@ -197,18 +200,19 @@ def main(argv=None) -> int:
   p.add_argument("--ssh", default=default_ssh())
   p.add_argument("--pod-root", default=POD_ROOT)
   p.add_argument("--stock-root", default=STOCK_ROOT)
+  p.add_argument("--sheet", default=SHEET, help="the sheet file on the comma")
   a = p.parse_args(argv)
   if not a.list and a.dest is None:
     p.error("--dest is needed")
   comma = Comma(a.ssh, a.host)
   try:
-    listing = comma.listing(a.pod_root, a.stock_root)
+    listing = comma.listing(a.pod_root, a.stock_root, a.sheet)
     if a.list:
       for route in sorted({r for f in listing["pod"] if (r := route_of(top(f)))}):
         mine = [f for f in listing["pod"] if route_of(top(f)) == route]
         print(f"route {route}: {sum(f['size'] for f in mine) / 1e6:.0f} MB, {len({top(f) for f in mine})} segments")
     files, routes = select(listing, a.route)
-    roots = {"pod": a.pod_root, "stock": a.stock_root}
+    roots = {"pod": a.pod_root, "stock": a.stock_root, "sheet": os.path.dirname(a.sheet)}
     print(f"routes: {', '.join(routes)}")
     for side, what in (("pod", "pod recording and snapshots"), ("stock", "stock drive logs")):
       mine = [f for f in files if f["side"] == side]
@@ -218,6 +222,8 @@ def main(argv=None) -> int:
       logged = {top(f) for f in files if f["side"] == "stock" and f["path"].rsplit("/", 1)[-1].startswith("rlog")}
       if pod - logged:
         print(f"  WARNING: {len(pod - logged)} of {len(pod)} segments of {route} have no full stock log (rlog) on the comma")
+    if not listing["sheet"]:
+      print(f"  WARNING: no sheet file on the comma ({a.sheet})")
     if a.list:
       return 0
     live = still_recording(files, listing["now"])

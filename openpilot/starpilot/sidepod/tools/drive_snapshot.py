@@ -4,6 +4,8 @@
   python3 -B -m openpilot.starpilot.sidepod.tools.drive_snapshot make-sheet     # once: the owner's numbers, to fill in
   python3 -B -m openpilot.starpilot.sidepod.tools.drive_snapshot start | end
 
+podlogd also runs it by itself (podlog/autosnap.py): start, every 10 minutes (`periodic`) and end of every route.
+
 Safe while driving: low priority, a few seconds, reads only (no params, no msgq socket, nothing of the stock system is opened but folder
 NAMES of the stock log root), and it writes ONE file, `<pod root>/drive/<route>/snapshot_<start|end>_<UTC>.json`. What cannot be read is
 null and named with its reason in "missing"; nothing is guessed.
@@ -61,8 +63,8 @@ forward_camera =
 enclosure_version =
 # yes or no: IMU mounted as the README says (parts side to the car, wire edge up)
 imu_as_readme =
-# none or both-flips: are the pictures turned in the sensor
-pictures_turned =
+# none or both-flips: are the pictures turned in the sensor (the cameras are mounted upright on the car: none)
+pictures_turned = none
 # lens calibration result files and their sha256 (PowerShell: Get-FileHash <file>)
 lens_file_forward =
 lens_sha256_forward =
@@ -113,7 +115,7 @@ def read_sheet(path: str, when: str, missing: Missing) -> dict:
   for key in values:
     text = given.get(key, "")
     if not text:
-      if key != "notes" and not (when == "start" and key in SHEET_END_ONLY):
+      if key != "notes" and not (when != "end" and key in SHEET_END_ONLY):
         missing.why(f"sheet.{key}", "not filled in")
       continue
     if key in SHEET_NUMBERS:
@@ -259,12 +261,13 @@ def pod_report(files: list, now: float, missing: Missing) -> dict:
   return out
 
 
-def recording_state(pod_root: str, stock_root: str, files: list, when: str, now: float, missing: Missing) -> dict:
-  """The pod segment (and its stock twin, by NAME only) that is being written; for `end`, else the last one of a drive."""
-  routes = [(mtime, name) for mtime, name, _ in files if not name.startswith("offroad_")]
+def recording_state(pod_root: str, stock_root: str, files: list, when: str, now: float, missing: Missing, wanted: str | None = None) -> dict:
+  """The pod segment (and its stock twin, by NAME only) that is being written; for `end`, else the last one of a drive.
+  `wanted`: the route, when the caller (podlogd) knows it."""
+  routes = [(mtime, name) for mtime, name, _ in files if not name.startswith("offroad_") and (wanted is None or name.rpartition("--")[0] == wanted)]
   out = {"route": None, "segment": None, "segmentDir": None, "active": False, "ageS": None, "videoFiles": {}, "stockSegment": None}
   if not routes:
-    missing.why("recording.route", "the pod root has no drive segment")
+    missing.why("recording.route", f"the pod root has no segment of route {wanted}" if wanted else "the pod root has no drive segment")
     return out
   mtime, name = routes[0]
   seg = os.path.join(pod_root, name)
@@ -274,12 +277,12 @@ def recording_state(pod_root: str, stock_root: str, files: list, when: str, now:
   except OSError:
     videos = {}
   age = now - mtime
-  if age > ACTIVE_S and when == "start":
+  if age > ACTIVE_S and when == "start" and wanted is None:
     missing.why("recording.route", f"no drive is being recorded (newest, {name}, is {age:.0f} s old): ignition on?")
     return out
   m = podlogd.SEGMENT_RE.fullmatch(name)
   route = m.group(1)
-  out.update(route=route, segment=int(m.group(2)), segmentDir=name, active=age <= ACTIVE_S, ageS=round(age, 1), videoFiles=videos)
+  out.update(route=route, segment=int(m.group(2)), segmentDir=name, active=age <= ACTIVE_S and not (wanted and when == "end"), ageS=round(age, 1), videoFiles=videos)
   try:
     segments = [int(s.group(2)) for n in os.listdir(stock_root) if (s := podlogd.SEGMENT_RE.fullmatch(n)) and s.group(1) == route]
   except OSError:
@@ -348,7 +351,7 @@ def snapshot(a) -> dict:
     "comma": {"deployStamp": stamp, "codeTree": str(a.code_tree), "gitHead": git_head(a.code_tree, missing),
               "running": running_programs(a.proc, missing), "temperaturesC": temperatures(a.sys, missing),
               "calibrationFolder": calibration_files(a.calibration_dir)},
-    "recording": recording_state(a.pod_root, a.stock_root, files, a.when, now, missing),
+    "recording": recording_state(a.pod_root, a.stock_root, files, a.when, now, missing, a.route),
     "pod": pod_report(files, now, missing),
     "disk": disk(a.pod_root, missing),
     "sheet": read_sheet(a.sheet, a.when, missing),
@@ -413,7 +416,8 @@ def summary(snap: dict) -> list[str]:
 
 def main(argv=None) -> int:
   p = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
-  p.add_argument("when", choices=("start", "end", "make-sheet"))
+  p.add_argument("when", choices=("start", "periodic", "end", "make-sheet"))
+  p.add_argument("--route", default=None, help="the route recorded (given by podlogd); default: the newest segment")
   p.add_argument("--sheet", default=SHEET_PATH)
   p.add_argument("--pod-root", default=None)
   p.add_argument("--stock-root", default=None)
@@ -424,6 +428,7 @@ def main(argv=None) -> int:
   p.add_argument("--sys", default="/sys")
   a = p.parse_args(argv)
   if a.when == "make-sheet":
+    os.makedirs(os.path.dirname(os.path.abspath(a.sheet)), exist_ok=True)
     try:
       with open(a.sheet, "x") as f:
         f.write(SHEET_TEMPLATE)

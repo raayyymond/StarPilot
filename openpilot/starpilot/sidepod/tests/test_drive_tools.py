@@ -9,6 +9,8 @@ import pytest
 import zstandard as zstd
 
 from openpilot.cereal import messaging
+from openpilot.starpilot.sidepod.podlog import autosnap
+from openpilot.starpilot.sidepod.podlog.podlogd import PodLog
 from openpilot.starpilot.sidepod.tools import drive_copy as C
 from openpilot.starpilot.sidepod.tools import drive_snapshot as S
 
@@ -127,10 +129,124 @@ def test_make_sheet_never_overwrites(tmp_path):
   assert S.main(["make-sheet", "--sheet", str(sheet)]) == 0
   missing = S.Missing()
   values = S.read_sheet(str(sheet), "end", missing)
-  assert values["unknownLines"] == [] and all(v is None for v in values["values"].values())
+  assert values["unknownLines"] == []
+  assert {k: v for k, v in values["values"].items() if v is not None} == {"pictures_turned": "none"}
   assert set(S.SHEET_NUMBERS + S.SHEET_TEXT) == {ln.split("=")[0].strip() for ln in S.SHEET_TEMPLATE.splitlines() if not ln.startswith("#")}
   sheet.write_text("car_side = left\n")
   assert S.main(["make-sheet", "--sheet", str(sheet)]) == 0 and sheet.read_text() == "car_side = left\n"
+
+
+# ---------------------------------------------------------------------------------------------------- snapshots by themselves
+
+class Child:
+  def __init__(self, command, **kw):
+    self.command, self.kw, self.rc, self.killed = command, kw, None, False
+
+  def poll(self):
+    return self.rc
+
+  def kill(self):
+    self.killed, self.rc = True, -9
+
+
+def recorder(d, route, clock):
+  """A real PodLog that follows `route["name"]`, with snapshot children that are only recorded."""
+  children = []
+
+  def popen(command, **kw):
+    children.append(Child(command, **kw))
+    return children[-1]
+
+  log = PodLog(str(d.pod), str(d.stock), [], lambda: route["name"], sockets=[], clock=clock)
+  log.snapshots = autosnap.DriveSnapshots(str(d.pod), str(d.stock), clock=clock, popen=popen)
+  return log, children
+
+
+def test_the_recorder_starts_snapshots_at_the_start_every_ten_minutes_and_at_the_end(tmp_path):
+  d = SimpleNamespace(pod=tmp_path / "podlog", stock=tmp_path / "realdata")
+  put(d.stock / f"{ROUTE}--0" / "rlog.zst")
+  route, now = {"name": ""}, [1000.0]
+  log, children = recorder(d, route, lambda: now[0])
+
+  def run(seconds):
+    for _ in range(int(seconds / 0.5)):
+      now[0] += 0.5
+      log.step()
+      if children and children[-1].rc is None and not children[-1].killed:
+        children[-1].rc = 0
+
+  def told():
+    return [(c.command[4], c.command[6]) for c in children]
+
+  run(60)
+  assert told() == []                                                  # offroad: nothing
+  route["name"] = ROUTE
+  run(19)
+  assert told() == []
+  run(2)
+  assert told() == [("start", ROUTE)]
+  run(600)
+  run(600)
+  assert told() == [("start", ROUTE), ("periodic", ROUTE), ("periodic", ROUTE)]
+  route["name"] = ""
+  run(5)
+  assert told()[-1] == ("end", ROUTE) and len(children) == 4
+  run(1300)
+  assert len(children) == 4
+  c = children[0]
+  assert c.command[1:4] == ["-B", "-m", autosnap.TOOL] and c.command[7:] == ["--pod-root", str(d.pod), "--stock-root", str(d.stock)]
+  assert c.kw["stdout"] == autosnap.subprocess.DEVNULL and c.kw["stderr"].name == str(d.pod / "log" / autosnap.ERROR_LOG)
+
+
+def test_a_hanging_snapshot_neither_blocks_the_recorder_nor_piles_up(tmp_path):
+  d = SimpleNamespace(pod=tmp_path / "podlog", stock=tmp_path / "realdata")
+  route, now = {"name": ROUTE}, [0.0]
+  log, children = recorder(d, route, lambda: now[0])
+  log.step()
+  now[0] = 25.0
+  log.step()                                                           # start: this child never ends
+  route["name"] = ""
+  for t in (26.0, 29.0, 60.0):
+    now[0] = t
+    log.step()
+  assert len(children) == 1 and not children[0].killed
+  now[0] = 25.0 + autosnap.TIMEOUT_S
+  log.step()
+  assert children[0].killed
+  log.step()
+  assert [c.command[4] for c in children] == ["start", "end"]
+
+
+def test_a_snapshot_that_cannot_start_leaves_the_recorder_running(tmp_path):
+  d = SimpleNamespace(pod=tmp_path / "podlog", stock=tmp_path / "realdata")
+  route, now = {"name": ROUTE}, [0.0]
+  log, _ = recorder(d, route, lambda: now[0])
+
+  def fail(*a, **k):
+    raise OSError("no memory")
+
+  log.snapshots.popen = fail
+  log.step()
+  for now[0] in (25.0, 30.0):
+    log.step()
+  assert log.route == ROUTE                                            # no exception left step()
+
+
+def test_nothing_is_started_where_the_tool_is_not_installed(tmp_path, monkeypatch):
+  assert autosnap.DriveSnapshots.if_installed("p", "s") is not None
+  monkeypatch.setattr(autosnap, "TOOL", "openpilot.starpilot.sidepod.tools.not_here")
+  assert autosnap.DriveSnapshots.if_installed("p", "s") is None
+
+
+def test_the_real_child_writes_the_snapshot_of_the_route_it_was_given(device):
+  d = device
+  snaps = autosnap.DriveSnapshots(str(d.pod), str(d.stock))
+  snaps.route = ROUTE
+  snaps.step("")                                                       # the drive ended
+  assert snaps.child.wait(60) == 0, (d.pod / "log" / autosnap.ERROR_LOG).read_text()
+  (path,) = (d.pod / "drive" / ROUTE).glob("snapshot_end_*.json")
+  s = json.loads(path.read_text())
+  assert s["recording"]["route"] == ROUTE and s["recording"]["active"] is False and s["pod"]["pods"][0]["connected"]
 
 
 # ---------------------------------------------------------------------------------------------------------------- copy-off
@@ -148,8 +264,10 @@ def drive(device):
   for p in [*d.pod.rglob("*"), *d.stock.rglob("*")]:
     if p.is_file() and p.parts[-2].startswith(ROUTE + "--"):
       os.utime(p, (time.time() - 60, time.time() - 60))
+  put(d.sheet, b"car_side = left\n", 100)
   d.dest = d.tmp / "pc"
-  d.argv = ["--dest", str(d.dest), "--ssh", str(ssh), "--pod-root", str(d.pod), "--stock-root", str(d.stock)]
+  d.argv = ["--dest", str(d.dest), "--ssh", str(ssh), "--pod-root", str(d.pod), "--stock-root", str(d.stock),
+            "--sheet", str(d.sheet)]
   return d
 
 
@@ -167,11 +285,11 @@ def test_copy_takes_the_drive_with_logs_only_and_leaves_the_comma_alone(drive, c
   copied = (d.dest / "pod" / grown).read_bytes()
   assert copied.startswith(b"start\n") and (d.pod / grown).read_bytes().startswith(copied)
   got = set(tree(d.dest))
-  assert got == {"manifest.json", "pod/log/podlog.txt", f"pod/drive/{ROUTE}/snapshot_start_20260101-000000.json",
+  assert got == {"manifest.json", "pod/log/podlog.txt", "sheet/sheet.txt", f"pod/drive/{ROUTE}/snapshot_start_20260101-000000.json",
                  *(f"pod/{ROUTE}--{n}/{f}" for n in (0, 1) for f in ("podlog.0.zst", "pod_lf.hevc", "pod_lr.hevc")),
                  *(f"stock/{ROUTE}--{n}/{f}" for n in (0, 1) for f in ("rlog.zst", "qlog.zst"))}
   for f in json.loads((d.dest / "manifest.json").read_text())["files"]:
-    source = (d.pod if f["side"] == "pod" else d.stock) / f["path"]
+    source = {"pod": d.pod, "stock": d.stock, "sheet": d.tmp}[f["side"]] / f["path"]
     copy = (d.dest / f["side"] / f["path"]).read_bytes()
     assert copy == source.read_bytes()[:f["size"]] and f["sha256"] == hashlib.sha256(copy).hexdigest()
   assert "MB" in capsys.readouterr().out

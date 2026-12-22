@@ -138,6 +138,7 @@ class PodLog:
     self.clock, self.statvfs, self.wall = clock, statvfs, wall
     self.socks = sockets
     self.usb = usb                                 # a UsbEventLog (podlog/usbevents.py): the pods' USB activity, written into the open segment
+    self.snapshots = None                          # a DriveSnapshots (podlog/autosnap.py): told which route is recorded
     self.route, self.segment, self.dir = "", -1, ""
     self.file = None
     self.cctx = None
@@ -344,6 +345,11 @@ class PodLog:
         self.usb.step(self.dir)
       except Exception:  # noqa: BLE001 - USB bookkeeping must never stop the pod log
         pass
+    if self.snapshots is not None:
+      try:
+        self.snapshots.step(self.route)
+      except Exception:  # noqa: BLE001 - a snapshot that cannot be started must never stop the pod log
+        pass
     if now - self.last_flush >= FLUSH_S:
       self._flush()
     if now - self.last_retention >= RETENTION_S:
@@ -429,6 +435,11 @@ def main():
     podlog.usb = UsbEventLog(pod_log_root(), known_serials=lambda: podlog.serials)
   except Exception:  # noqa: BLE001 - without the USB record the rest of the pod log still works
     podlog.usb = None
+  try:
+    from openpilot.starpilot.sidepod.podlog.autosnap import DriveSnapshots
+    podlog.snapshots = DriveSnapshots.if_installed(pod_log_root(), Paths.log_root())
+  except Exception:  # noqa: BLE001
+    podlog.snapshots = None
   try:
     while True:
       podlog.step()
