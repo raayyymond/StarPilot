@@ -1,7 +1,9 @@
 """podlinkd: loss accounting by cause against injected losses, the recovery ladder, disconnects, daemon restart."""
 import ctypes
+import json
 import os
 import signal
+import socket
 import time
 from pathlib import Path
 
@@ -232,7 +234,7 @@ def test_silent_pod_still_gets_the_ladder_after_podlinkd_was_stopped(make_bench,
   t0 = time.monotonic()
   pod.wait_out("restart-command", 8)
   restart_after = time.monotonic() - t0
-  assert 3.0 - lead - 0.4 < restart_after < 3.0 - lead + 0.8, restart_after      # step 2: 3 s of silence with podlinkd watching
+  assert 3.0 - lead - 0.65 < restart_after < 3.0 - lead + 0.8, restart_after      # step 2: 3 s of silence with podlinkd watching
   b.wait_for(lambda: b.pod_state("PA").linkUpCount > up0, 15, "the USB reset and the link again")
   steps = [step for _, step, _ in _steps_since(b, n0)]
   assert "usbReset" in steps and steps.index("restartCommand") < steps.index("usbReset"), steps
@@ -257,13 +259,80 @@ def _stop_one_thread(pid, name, seconds):
 def test_ladder_ignores_the_backlog_after_only_the_link_thread_was_held_up(make_bench):
   b, pod = _start(make_bench)
   up0, n0 = b.pod_state("PA").linkUpCount, b.collector.count("podLinkState")
-  _stop_one_thread(b.daemon.proc.pid, "podlink0", 5.0)
+  _stop_one_thread(b.daemon.proc.pid, "podlinkd-0", 5.0)
   time.sleep(2.0)
   b.wait_active("PA", 3)
   assert _frames_flow(b)
   assert not any("restart-command" in ln for ln in pod.out)
   assert not {step for _, step, _ in _steps_since(b, n0)} & {"restartCommand", "usbReset"}
   assert b.pod_state("PA").linkUpCount == up0
+
+
+def _usb_events(b):
+  """the daemon's USB events (bound before the daemon starts)"""
+  ev = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+  ev.bind(str(b.logroot / ".usbev"))
+  ev.setblocking(False)
+  got = []
+
+  def drain():
+    while True:
+      try:
+        got.append(json.loads(ev.recv(65536)))
+      except BlockingIOError:
+        return got
+  return drain
+
+
+# podlinkd runs a few ms of every ~306 ms (every pass late): a silent pod still gets the whole ladder, a talking one no step.
+@pytest.mark.parametrize("silent", [True, False])
+def test_ladder_under_a_podlinkd_that_keeps_running_late(make_bench, silent):
+  b = make_bench()
+  pod = b.add_pod("PA")
+  events = _usb_events(b)
+  b.set_prefs(prefs_doc({"PA": "left"}, video="record"))
+  b.start()
+  b.wait_locked("PA")
+  b.wait_active("PA", 30)
+  time.sleep(2.0)
+  n0 = len(events())
+  if silent:
+    pod.cmd("stall 60000", wait=False)
+
+  def steps():
+    return [e["step"] for e in events()[n0:] if e["ev"] == "recovery" and e["step"] != "none"]
+  t0 = time.monotonic()
+  while time.monotonic() - t0 < 25 and not (silent and "usbReset" in steps()):
+    b.daemon.proc.send_signal(signal.SIGSTOP)
+    try:
+      time.sleep(0.3)
+    finally:
+      b.daemon.proc.send_signal(signal.SIGCONT)
+    time.sleep(0.006)
+  if silent:
+    assert steps()[:3] == ["resend", "restart", "usbReset"], steps()
+    assert any("restart-command" in ln for ln in pod.out)
+  else:
+    assert not steps()
+    assert not any("restart-command" in ln for ln in pod.out)
+
+
+# After a stall of ours over 1 s the configuration goes out again, once; never to a pod in FAULT.
+@pytest.mark.parametrize("fault", [False, True])
+def test_configuration_is_sent_once_after_our_own_stall(make_bench, fault):
+  b, pod = _start(make_bench)
+  if fault:
+    pod.cmd("fault 3")
+    b.wait_for(lambda: b.pod_state("PA").state == "fault", 3, "fault")
+    time.sleep(1.5)
+  n = len(_configs(pod))
+  b.daemon.proc.send_signal(signal.SIGSTOP)
+  try:
+    time.sleep(1.5)
+  finally:
+    b.daemon.proc.send_signal(signal.SIGCONT)
+  time.sleep(2.0)
+  assert len(_configs(pod)) == n + (0 if fault else 1), _configs(pod)[n:]
 
 
 def test_reassert_backs_off_while_the_pod_stays_in_standby_and_resets_when_it_runs(make_bench):

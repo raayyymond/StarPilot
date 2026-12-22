@@ -28,7 +28,8 @@ constexpr int64_t kMs = 1000000, kSec = 1000000000;
 constexpr size_t kMaxImuRecs = 2048;
 constexpr int64_t kSnapshotEveryNs = 500 * kMs;
 constexpr int64_t kLadderHoldNs = 700 * kMs;     // a ladder step stays visible for at least one 2 Hz publication
-constexpr int64_t kOwnStallNs = 250 * kMs;       // a longer gap between two ladder passes (normally ms): this thread was not watching
+constexpr int64_t kOwnStallNs = 250 * kMs;       // a longer gap between two ladder passes (normally ms): the rest of it was not watched
+constexpr int64_t kOwnStallResendNs = kSec;      // after a gap this long the configuration goes out again at once (the pod may have stopped)
 constexpr int kBuckets = 12;
 constexpr int64_t kMetaWaitNs = 30 * kMs;        // a video unit waits at most this long for the FRAME_META of its frame (see on_video)
 constexpr size_t kMaxPendingAu = 16;             // per camera; beyond this the oldest is released unresolved
@@ -308,8 +309,8 @@ bool PodLink::run_session(pl::Transport& t) {
     sample_map();   // the map must hold a reading older than the session's first stamp (t_connect), or that stamp is never convertible
     const int64_t now = clk_.now_ns();
     s.t_connect = s.last_rt_in = s.ladder_ns = now;
-    char tname[16];   // named once the transport runs (its receive threads, started before, keep their own name)
-    snprintf(tname, sizeof tname, "podlink%d", slot_);
+    char tname[16];   // this session's receive threads, started before, keep their own name; those of later sessions inherit this one
+    snprintf(tname, sizeof tname, "podlinkd-%d", slot_);
     pthread_setname_np(pthread_self(), tname);
     s.last_rt_in_boot = boot_.now_checked_ns();
     s.settings_ver = ~0ull;
@@ -1097,12 +1098,18 @@ void PodLink::set_recovery(uint8_t step, int64_t now) {
 bool PodLink::ladder(int64_t now) {
     Session& s = *s_;
     // Silence that builds up while this thread does not run (podlinkd stopped or starved) is not the pod's: what it sent may still be on
-    // its way up.  Move the silence clock on by that gap, so that every step needs its time of silence with us watching.
+    // its way up.  Of each gap at most kOwnStallNs counts: the silence clock moves on by the rest.  A thread that keeps running late still
+    // gathers silence (kOwnStallNs per pass), so repeated stalls cannot hide a silent pod for ever.
     const int64_t gap = now - s.ladder_ns;
     s.ladder_ns = now;
     if (gap > kOwnStallNs) {
-        s.last_rt_in = std::min(now, s.last_rt_in + gap);
+        s.last_rt_in = std::min(now, s.last_rt_in + gap - kOwnStallNs);
         usbev().emit(slot_, "own_stall", usbev_fmt(",\"gapMs\":%lld", static_cast<long long>(gap / kMs)));
+        // A pod that heard nothing from us for that long may have gone to STANDBY: tell it again now instead of after the re-assert
+        // rule's 0.5 s of contradiction.  Not while that rule is backing off, after a rejection, or unless it last said STANDBY / ACTIVE.
+        if (gap > kOwnStallResendNs && s.have_sent && !s.rejected_valid && !s.reasserts && now - s.config_sent_ns >= 500 * kMs &&
+            (s.pod_state == PL_STATE_STANDBY + 1 || s.pod_state == PL_STATE_ACTIVE + 1))
+            maybe_send_config(now, true);
     }
     const int64_t silence = now - s.last_rt_in;
     // expected period of RT_IN traffic: the SYNC period (1 s in STANDBY, about 50 ms otherwise)
