@@ -1,6 +1,9 @@
 """podlinkd: loss accounting by cause against injected losses, the recovery ladder, disconnects, daemon restart."""
+import ctypes
+import os
 import signal
 import time
+from pathlib import Path
 
 import pytest
 
@@ -233,6 +236,34 @@ def test_silent_pod_still_gets_the_ladder_after_podlinkd_was_stopped(make_bench,
   b.wait_for(lambda: b.pod_state("PA").linkUpCount > up0, 15, "the USB reset and the link again")
   steps = [step for _, step, _ in _steps_since(b, n0)]
   assert "usbReset" in steps and steps.index("restartCommand") < steps.index("usbReset"), steps
+
+
+def _stop_one_thread(pid, name, seconds):
+  """Stops one thread (the oldest of that name); every other thread of the process keeps running."""
+  libc = ctypes.CDLL(None, use_errno=True)
+  libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
+  tids = sorted(int(t) for t in os.listdir(f"/proc/{pid}/task") if Path(f"/proc/{pid}/task/{t}/comm").read_text().strip() == name)
+  assert tids, name
+  assert libc.ptrace(16, tids[0], None, None) == 0, os.strerror(ctypes.get_errno())   # PTRACE_ATTACH
+  try:
+    os.waitpid(tids[0], 0x40000000)                                                   # __WALL
+    time.sleep(seconds)
+  finally:
+    libc.ptrace(17, tids[0], None, None)                                              # PTRACE_DETACH
+
+
+# Only the link thread is held up: the receive threads go on stamping what arrives, and the backlog is then handled over many passes, its
+# older messages after the first one.  Their arrival times must not take the silence clock back.
+def test_ladder_ignores_the_backlog_after_only_the_link_thread_was_held_up(make_bench):
+  b, pod = _start(make_bench)
+  up0, n0 = b.pod_state("PA").linkUpCount, b.collector.count("podLinkState")
+  _stop_one_thread(b.daemon.proc.pid, "podlink0", 5.0)
+  time.sleep(2.0)
+  b.wait_active("PA", 3)
+  assert _frames_flow(b)
+  assert not any("restart-command" in ln for ln in pod.out)
+  assert not {step for _, step, _ in _steps_since(b, n0)} & {"restartCommand", "usbReset"}
+  assert b.pod_state("PA").linkUpCount == up0
 
 
 def test_reassert_backs_off_while_the_pod_stays_in_standby_and_resets_when_it_runs(make_bench):

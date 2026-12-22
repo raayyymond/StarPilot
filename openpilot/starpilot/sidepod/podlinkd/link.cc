@@ -308,6 +308,9 @@ bool PodLink::run_session(pl::Transport& t) {
     sample_map();   // the map must hold a reading older than the session's first stamp (t_connect), or that stamp is never convertible
     const int64_t now = clk_.now_ns();
     s.t_connect = s.last_rt_in = s.ladder_ns = now;
+    char tname[16];   // named once the transport runs (its receive threads, started before, keep their own name)
+    snprintf(tname, sizeof tname, "podlink%d", slot_);
+    pthread_setname_np(pthread_self(), tname);
     s.last_rt_in_boot = boot_.now_checked_ns();
     s.settings_ver = ~0ull;
     s.sync.set_asymmetry_ns(0);
@@ -979,7 +982,7 @@ void PodLink::on_message(const pl::RxMsg& m) {
     sample_map();   // a reading of the link-clock -> BOOTTIME pair at least once per millisecond, also while draining a burst
     const uint16_t type = m.h.msg_type;
     if (m.ep == pl::Ep::RtIn) {
-        s.last_rt_in = m.t_rx_ns;
+        s.last_rt_in = std::max(s.last_rt_in, m.t_rx_ns);   // a backlog after our own stall is older than the clock the ladder moved on
         s.last_rt_in_boot = m.t_rx_boot_ns;
         if (s.recovery != REC_NONE && m.t_rx_ns - s.recovery_set > kLadderHoldNs) set_recovery(REC_NONE, m.t_rx_ns);
         s.step1 = s.step2 = false;
