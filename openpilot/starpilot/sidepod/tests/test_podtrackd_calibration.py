@@ -1,5 +1,6 @@
 """Calibration file loading and the fisheye -> virtual pinhole adapter."""
 import copy
+import dataclasses
 import json
 import math
 
@@ -7,6 +8,7 @@ import numpy as np
 import pytest
 
 from openpilot.starpilot.sidepod import calibration
+from openpilot.starpilot.sidepod.podcal.lens import rising_end
 from openpilot.starpilot.sidepod.tests.test_podtrackd_util import EXAMPLE, example_document, mirror
 
 
@@ -55,6 +57,53 @@ def test_distortion_polynomial_inverse():
   m = model()
   for theta in np.linspace(0, 1.2, 25):
     assert abs(m.theta_from_distorted(m._theta_d(theta)) - theta) < 1e-12
+
+
+# the GC2093 wide lens: close to f tan(theta), its curve turns back at 77 deg; a Newton search started at theta = radius / f fails in the corners
+GC2093_K = (0.332667621944272, 0.0011779524866091, 0.2553403235047206, -0.1375368302542302)
+
+
+def test_the_whole_picture_of_the_wide_lens_inverts_and_beyond_the_model_is_nan():
+  m = model()
+  m = dataclasses.replace(m, lens=calibration.Lens(737.4, 737.4, 960.0, 540.0, GC2093_K, 50.0))
+  worst = 0.0
+  for u in np.linspace(0.0, 1920.0, 193):
+    for v in np.linspace(0.0, 1080.0, 109):                                    # every 10 px, the four corners included
+      ray, theta = m.pixel_to_ray(float(u), float(v))
+      assert math.isfinite(theta), (u, v)
+      ub, vb = m.ray_to_pixel(ray)
+      worst = max(worst, abs(ub - u), abs(vb - v))
+  assert worst < 1e-6
+  end = rising_end(GC2093_K)
+  r_max = 737.4 * m._theta_d(end)
+  assert math.isfinite(m.pixel_to_ray(960.0 + r_max - 0.01, 540.0)[1])
+  assert math.isnan(m.pixel_to_ray(960.0 + r_max + 0.01, 540.0)[1]) and m.to_virtual(960.0 + r_max + 0.01, 540.0) is None
+
+
+def test_points_beyond_the_field_limit_are_not_inverted_and_the_rest_is_unchanged():
+  m = model()
+  m = dataclasses.replace(m, width=1920, height=1080, lens=calibration.Lens(737.4, 737.4, 960.0, 540.0, GC2093_K, 50.0))
+
+  def full(u, v):                                                              # to_virtual without its early return
+    ray, theta = m.pixel_to_ray(u, v)
+    if not theta <= math.radians(50.0) or not ray[2] > 1e-6:
+      return None
+    x, y = m.virtual_f * ray[0] / ray[2] + 960.0, m.virtual_f * ray[1] / ray[2] + 540.0
+    return (x, y) if 0.0 <= x <= 1919.0 and 0.0 <= y <= 1079.0 else None
+  inside = outside = 0
+  for u in np.linspace(-200.0, 2120.0, 117):
+    for v in np.linspace(-200.0, 1280.0, 75):
+      p = m.to_virtual(float(u), float(v))
+      assert p == full(float(u), float(v)), (u, v)
+      inside, outside = inside + (p is not None), outside + (p is None)
+  assert inside > 1000 and outside > 1000
+  r = 737.4 * m._theta_d(math.radians(50.0))                                    # 850 px: the edge of the field
+
+  def forbidden(theta_d):
+    raise AssertionError("inverted a point beyond the field limit")
+  m.theta_from_distorted = forbidden
+  for u, v in ((960.0 + r + 0.01, 540.0), (0.0, 0.0), (1920.0, 1080.0), (5000.0, 540.0)):
+    assert m.to_virtual(u, v) is None
 
 
 def test_optical_centre_maps_to_virtual_centre():
@@ -153,7 +202,6 @@ def test_malformed_detection_and_line_shapes_are_dropped_and_counted():
 
 
 def test_vanishing_distortion_derivative_drops_the_point_instead_of_raising():
-  import dataclasses
   m = model(k=(0, 0, 0, 0))
   bad = dataclasses.replace(m, lens=dataclasses.replace(m.lens, k=(-1.0 / 3.0, 0.0, 0.0, 0.0)))   # d theta_d / d theta = 0 at theta = 1
   assert bad._dtheta_d(1.0) == 0.0
