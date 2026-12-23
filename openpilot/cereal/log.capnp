@@ -2683,6 +2683,7 @@ struct Event {
     podEncodeIdx @159 :Custom.PodEncodeIdx;
     podTracks @160 :Custom.PodTracks;
     podCalibration @161 :Custom.PodCalibration;
+    accordRadarLog @162 :Custom.AccordRadarLog;  # log only: nothing that drives the car reads it
 
     # *********** legacy + deprecated ***********
     model @9 :Deprecated.ModelData; # TODO: rename modelV2 and mark this as deprecated

@@ -2414,3 +2414,31 @@ struct PodCalibration @0x94fc195041b90f22 {
     sourcesDisagree @25;
   }
 }
+
+# The Accord radar's own track list, read over XCP (starpilot/car/honda/array_b_recorder.py). LOG ONLY: a reference for
+# vehicles in front. Nothing that drives the car subscribes to it. The event is valid while the radar session is up.
+struct AccordRadarLog @0xc3a1f4b09d5e7a12 {
+  vEgo @0 :Float32;              # m/s, the ego speed when the tracks were collected
+  tracks @1 :List(Track);        # nearest first
+
+  struct Track {
+    slot @0 :UInt8;              # 0..39, the radar's own record
+    trackId @1 :UInt32;          # ours, new when the slot takes a new object
+    dRel @2 :Float32;            # m ahead of the radar (class offset already taken out, see rangeAheadM)
+    yRel @3 :Float32;            # m, left positive
+    vRel @4 :Float32;            # m/s relative to the ego, positive pulling away
+    vLat @5 :Float32;            # m/s, lateral, left positive
+    aRel @6 :Float32;            # m/s^2, as the radar reports it
+    stage @7 :Text;              # measured | stale | coasting | birth | other
+    measured @8 :Bool;           # the radar measured it and the range read is at most 200 ms old
+    ghost @9 :Bool;              # flagged by the radar; do not use
+    inPath @10 :Bool;
+    age @11 :UInt16;             # radar cycles the radar has held it
+    flags @12 :UInt16;           # the radar's flag word as sent
+    quality @13 :UInt8;
+    classConfidence @14 :UInt8;
+    rangeAheadM @15 :Float32;    # subtracted from the radar's range for this object's class
+    kinAgeMs @16 :Float32;       # age of dRel / vRel / aRel when published
+    latAgeMs @17 :Float32;       # age of yRel / vLat, -1 never read (yRel is then not valid)
+  }
+}

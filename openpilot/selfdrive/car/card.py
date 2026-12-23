@@ -345,6 +345,11 @@ class Car(VehicleKeepalive):
         raise ValueError('explicit car interface requires a radar interface')
       self.RI = RI
 
+    # Accord: the radar's track list is read over XCP to be LOGGED, nothing else (None with the setting off)
+    from openpilot.starpilot.car.honda import array_b_recorder
+    self.xcp_radar_logger = array_b_recorder.build(self.CP, send_lock=self.vehicle_startup.send_lock, pm=self.pm,
+                                                   params=self.params)
+
     self.volt_cc_selected = gm_cc_transport_required(self.CP)
     self.volt_cc_boot_offset_ns = None
     self.volt_cc_source_floor_ns = 0
@@ -597,6 +602,9 @@ class Car(VehicleKeepalive):
     if interceptor is not None:
       CS.stockAeb |= interceptor.emergency_active(can_received_ns, braking_only=True)
     preap_card.observe_state(self, can_list, CS)
+    # Radar log work: in the production loop it waits with the radar batch, after carState and controls.
+    if not defer_radar and getattr(self, "xcp_radar_logger", None) is not None:
+      self.xcp_radar_logger.observe_can(can_list, time.monotonic_ns(), v_ego=float(CS.vEgo), acc_faulted=bool(CS.accFaulted))
     self.RI.v_ego = CS.vEgo   # the Honda Bosch-A decoder bounds a reversing coast with it
     from openpilot.starpilot.car.gm.aol import f1_conventional_lateral_owner
     cancel_boot_ns = (time.clock_gettime_ns(time.CLOCK_BOOTTIME)
@@ -1569,6 +1577,10 @@ class Car(VehicleKeepalive):
       # The diagnostic sender and the normal controller share one PubSocket.
       with self.ioniq6_keepalive.lock:
         self.pm.send('sendcan', packet)
+    elif getattr(self, 'xcp_radar_logger', None) is not None:
+      # The radar log's reader sends from its own thread on this same PubSocket.
+      with self.vehicle_startup.send_lock:
+        self.pm.send('sendcan', packet)
     else:
       self.pm.send('sendcan', packet)
     self.learning_send_committed_mono_ns=self.learning_send_mono_ns
@@ -1922,6 +1934,8 @@ class Car(VehicleKeepalive):
           can_sends.append(frame)
       if (cluster := getattr(self, "civic_cluster", None)) is not None:
         can_sends.extend(cluster.update(CS, CC, self.can_log_mono_time if REPLAY else time.clock_gettime_ns(time.CLOCK_BOOTTIME)))
+      if getattr(self, "xcp_radar_logger", None) is not None:
+        can_sends.extend(self.xcp_radar_logger.next_can_sends(time.monotonic_ns()))
       self.publish_sendcan(can_sends, valid=CS.canValid)
       if learning_snapshot is not None and self.learning_send_committed_mono_ns:
         try:
@@ -1984,6 +1998,8 @@ class Car(VehicleKeepalive):
     self._deferred_radar_can = None
     if radar_hold is None:
       self.radar_publish(self.radar_update(radar_can))
+    if radar_can is not None and getattr(self, "xcp_radar_logger", None) is not None:
+      self.xcp_radar_logger.observe_can(radar_can, time.monotonic_ns(), v_ego=float(CS.vEgo), acc_faulted=bool(CS.accFaulted))
     self.initialized_prev = initialized
     self.CS_prev = CS
 
@@ -2055,6 +2071,8 @@ def main():
     Car.__init__(car)
     car.card_thread()
   finally:
+    if getattr(car, 'xcp_radar_logger', None) is not None:
+      car.xcp_radar_logger.close()
     if getattr(car, 'vehicle_startup', None) is not None:
       try:
         car.prepare_pe_restoration()

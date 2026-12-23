@@ -1,0 +1,1026 @@
+"""Read-only XCP reader of the Accord radar's (36802-TVA-A170) internal track list, for LOGGING only.
+
+Observes 0x1EC00179 on CAN bus 1 and emits single-in-flight CONNECT / GET_STATUS / GET_SEED / UNLOCK / SHORT_UPLOAD
+requests on 0x1EC00079 (bus 1) from its own I/O thread. No memory write, no DAQ. Every frame passes frame_allowed()
+before it leaves, the same set the panda allows. What it reads is published as a log-only message;
+nothing that drives the car reads it, and nothing here touches CarState, RadarData, CarControl or any controller.
+
+It gives up for the rest of the drive (stop_reason, logged once) when the radar refuses the unlock or the connection,
+and array_b_recorder stops it when it does not answer or keeps dropping the session.
+"""
+from __future__ import annotations
+
+import atexit
+from collections import deque
+import math
+import os
+import threading
+import time
+
+from openpilot.common.swaglog import cloudlog
+from opendbc.car import CanData
+from opendbc.car.honda.values import HondaFlags
+
+XCP_BUS = 1
+XCP_CTO = 0x1EC00079
+XCP_DTO = 0x1EC00179
+
+# 36802-TVA-A170 (the Accord), verified on the car 2026-11-21: an 8-byte header, then 40 records of 136 bytes.
+ARRAY_B_BASE = 0x40034F94
+REC0 = ARRAY_B_BASE + 8
+KIN_OFFSET = 18  # X/Vx/Ax
+LAT_OFFSET = 24  # Y/raw_sentinel/Vy
+STRIDE = 136
+NUM_SLOTS = 40
+MAX_ACTIVE_TARGETS = 40
+LEAD_PRIORITY_COUNT = 2
+
+# The only memory a SHORT_UPLOAD may name (the 40 records), and the only lengths ever asked for.
+READ_FIRST = 0x40034F9C
+READ_LAST = 0x400364DB
+READ_SIZES = (2, 6)
+MIN_REQUEST_INTERVAL_NS = 10_000_000  # never more than 100 requests a second, however fast the radar answers
+MAX_UNLOCK_FAILURES = 2               # GET_SEED / UNLOCK refused or unanswered, per drive
+MAX_CONNECT_REFUSALS = 3              # CONNECT / GET_STATUS answered with an error, per drive
+
+EPOCH_NS = 50_000_000          # 20 Hz output logging cadence
+LEAD_KIN_INTERVAL_NS = 18_000_000  # ~25 Hz (every 40 ms) at 20 ms RTT, ~33 Hz at 10 ms RTT
+LEAD_META_INTERVAL_NS = 250_000_000  # ~4 Hz alternating age / flags (~2 Hz each) for primary lead
+LEAD_LAT_INTERVAL_NS = 180_000_000   # ~5.5 Hz Y / Vy for primary lead
+LEAD_QUAL_INTERVAL_NS = 1_000_000_000
+LEAD2_KIN_INTERVAL_NS = 110_000_000  # ~8 Hz kinematics for secondary priority target
+LEAD2_LAT_INTERVAL_NS = 150_000_000  # ~6.7 Hz Y / Vy for secondary priority target
+LEAD2_META_INTERVAL_NS = 800_000_000
+OTHER_LAT_INTERVAL_NS = 250_000_000  # ~4 Hz Y / Vy target cadence for moving cut-in traffic
+OTHER_META_INTERVAL_NS = 1_000_000_000
+OTHER_QUAL_INTERVAL_NS = 1_000_000_000
+OTHER_MAX_STALE_NS = 350_000_000
+OTHER_META_MAX_STALE_NS = 1_000_000_000
+FAR_OTHER_KIN_INTERVAL_NS = 700_000_000
+FAR_OTHER_LAT_INTERVAL_NS = 700_000_000
+FAR_OTHER_META_INTERVAL_NS = 1_200_000_000
+NEWBORN_AGE_REFRESH_NS = 100_000_000  # re-poll newborn track age < 3 quickly so UI unlocks promptly
+NEAR_MOVING_Y_RAW = 768               # ±6.0 m (1/128 m/lsb) keeps adjacent lanes ahead of wide oncoming cars
+STATIONARY_IN_PATH_Y_RAW = 384        # ±3.0 m fast age < 3 refresh for oncoming standing traffic
+STATIONARY_INIT_YIELD_READS = 8       # yield 1 read per 8 non-lead cycles to init waiting stopped slots without starving adjacent lanes
+STATIONARY_MAX_STALE_NS = 3_000_000_000
+INACTIVE_PROBE_PERIOD_WITH_LEAD = 10
+INACTIVE_PROBE_PERIOD_NO_LEAD = 3
+OP_TRACKS_MAX_AGE_NS = 500_000_000
+MEASURED_MAX_KIN_AGE_NS = 200_000_000  # 200 ms freshness ceiling for stage=='measured'
+OP_MATCH_LOCKED_CLOSING_MAX_DV_MPS = 8.0
+OP_MATCH_LOCKED_CLOSING_MAX_DY_M = 1.5
+OP_MATCH_LOCKED_CLOSING_MAX_ABS_Y_M = 1.5
+OP_MATCH_LOCKED_MIN_VLEAD_MPS = -0.5
+ARRAY_B_TRAILER_OFFSET_M = 434.0 / 128.0  # 3.390625 m A150 Array B -> Array A range offset
+
+F4_TIMEOUT_NS = 150_000_000     # single SHORT_UPLOAD timeout
+HANDSHAKE_RETRY_NS = 2_000_000_000
+STARTUP_DELAY_NS = 500_000_000
+
+def frame_allowed(pkt: bytes) -> bool:
+  """True for exactly the five request frames of this reader (the panda's rule in safety/modes/honda.h)."""
+  if len(pkt) != 8:
+    return False
+  if pkt[0] in (0xFF, 0xFD):
+    return pkt[1:] == bytes(7)
+  if pkt[0] == 0xF8:
+    return pkt == b"\xF8\x00\x04" + bytes(5)
+  if pkt[0] == 0xF7:
+    return pkt[1] == 4 and pkt[6:] == bytes(2)
+  if pkt[0] == 0xF4:
+    address = int.from_bytes(pkt[4:8], "big")
+    return pkt[1] in READ_SIZES and pkt[2:4] == bytes(2) and READ_FIRST <= address and address + pkt[1] - 1 <= READ_LAST
+  return False
+
+
+def key_for_seed(seed_be: bytes) -> bytes:
+  value = int.from_bytes(seed_be, "big")
+  for _ in range(7):
+    carry = value >> 31
+    value = ((value << 1) | carry) & 0xFFFFFFFF
+    if not carry:
+      break
+    value ^= 0xFB312378
+  return value.to_bytes(4, "little")
+
+
+def decode_flags(flags: int, subflags: int, age: int) -> dict:
+  upper = flags & 0xE000
+  if upper == 0xE000:
+    stage = "measured"
+  elif upper == 0xA000:
+    stage = "coasting"
+  elif upper == 0x6000:
+    stage = "birth"
+  else:
+    stage = "other"
+
+  if (flags & 0x0F00) != 0:
+    conf_band = "high"
+  elif (flags & 0x0080) != 0:
+    conf_band = "med"
+  elif (flags & 0x1000) != 0:
+    conf_band = "low"
+  else:
+    conf_band = "none"
+
+  measured = bool(flags & 0x4000)
+  ghost = bool(flags & 0x0020)
+  in_path = bool(subflags & 0x0400)
+  trust_accel = bool(upper == 0xE000 and (flags & 0x1020) == 0 and age >= 5)
+  return {
+    "stage": stage,
+    "measured": measured,
+    "conf_band": conf_band,
+    "ghost": ghost,
+    "in_path": in_path,
+    "trust_accel": trust_accel,
+  }
+
+
+def _empty_slot_record() -> dict:
+  return {
+    "X_raw": 0,
+    "Vx_raw": 0,
+    "Ax_raw": 0,
+    "Y_raw": 0,
+    "Vy_raw": 0,
+    "raw24": 0x8000,
+    "age": 0,
+    "prev_age": None,
+    "marker": 0,
+    "subflags": 0,
+    "flags": 0,
+    "qual": 0,
+    "cls_conf": 0,
+    "radar_track_id": 0,
+    "kin_updated_ns": 0,
+    "lat_updated_ns": 0,
+    "age_updated_ns": 0,
+    "flags_updated_ns": 0,
+    "qual_updated_ns": 0,
+    "updated_ns": 0,
+    "last_rtt_ns": 0,
+  }
+
+
+class XcpRadarLogger:
+  def __init__(
+    self,
+    CP,
+    *,
+    send_lock: threading.Lock | None = None,
+    pm=None,
+    params=None,
+    publish=None,
+  ) -> None:
+    del params  # the setting is read by array_b_recorder.build before this exists
+    self._publish = publish           # (now_ns, v_ego, targets) -> None: the log-only message
+    self.may_send = True              # array_b_recorder holds this False without ignition
+    self.stop_reason: str | None = None
+    self.unlock_failures = 0
+    self.connect_refusals = 0
+    self.last_tx_ns = -MIN_REQUEST_INTERVAL_NS
+    self.enabled = False
+    self.state = "DISABLED"
+    self.in_flight = None  # (cmd_type, slot, offset, size, sent_ns)
+    self._init_queue: deque[tuple[int, int, int]] = deque()
+    self._init_queued: set[tuple[int, int, int]] = set()
+    self.active_slots: dict[int, dict] = {}
+    self.slot_cache: dict[int, dict] = {s: _empty_slot_record() for s in range(NUM_SLOTS)}
+    self.scan_cursor = 0
+    self._rr_cursor = 0
+    self._read_seq = 0
+    self._last_probe_seq = -INACTIVE_PROBE_PERIOD_WITH_LEAD
+    self._stationary_init_skip_count = 0
+    self._next_radar_track_id = 1
+
+    self.last_handshake_tx_ns = -HANDSHAKE_RETRY_NS
+    self.last_log_ns = 0
+    self.start_ns = time.monotonic_ns()
+    self.consecutive_f4_timeouts = 0
+    self.seed_bytes: bytes | None = None
+    self.last_v_ego = 0.0
+
+    self._op_tracks: list[dict] = []
+    self._op_tracks_ns = 0
+    self._op_matched_slots: list[int] = []
+    self._prev_op_slot_by_tid: dict[int, int] = {}
+
+    self._lock = threading.RLock()
+    self._send_lock = send_lock
+    self._pm = pm
+
+    self._tx_armed = False
+    self._tx_armed_ns = 0
+    self._stop_event = threading.Event()
+    self._tx_event = threading.Event()
+    self._io_thread: threading.Thread | None = None
+    self._use_io_thread = False
+    self._closed = False
+
+    try:
+      if (
+        "REPLAY" not in os.environ
+        and getattr(CP, "brand", None) == "honda"
+        and bool(CP.flags & HondaFlags.BOSCH)
+        and not bool(CP.flags & (HondaFlags.BOSCH_RADARLESS | HondaFlags.BOSCH_CANFD))
+        and not bool(CP.passive)
+      ):
+        self.enabled = True
+        self.state = "NEED_CONNECT"
+        atexit.register(self.close)
+        if self._pm is not None:
+          self._use_io_thread = True
+          self._io_thread = threading.Thread(target=self._io_loop, name="xcp_radar_io", daemon=True)
+          self._io_thread.start()
+    except Exception:
+      self.enabled = False
+      self.close()
+
+  def close(self) -> None:
+    if self._closed:
+      return
+    self._closed = True
+    self._stop_event.set()
+    self._tx_event.set()
+    io_thread = self._io_thread
+    if io_thread is not None and io_thread is not threading.current_thread():
+      io_thread.join(timeout=0.5)
+
+  def _alloc_track_id_locked(self) -> int:
+    tid = self._next_radar_track_id
+    self._next_radar_track_id += 1
+    return tid
+
+  def _is_moving_target_locked(self, rec: dict) -> bool:
+    if self.last_v_ego < 3.0:
+      return True
+    return abs(self.last_v_ego + rec["Vx_raw"] / 256.0) >= 1.5
+
+  def _enqueue_init_locked(self, slot: int, *, moving: bool = True) -> None:
+    if moving or self.last_v_ego < 3.0:
+      # Push moving targets to front so Y/Vy + age arrive before flags unlocks emission
+      for task in ((slot, 106, 2), (slot, 2, 6), (slot, LAT_OFFSET, 6)):
+        if task not in self._init_queued:
+          self._init_queued.add(task)
+          self._init_queue.appendleft(task)
+    else:
+      # Queue lateral read first; only near/in-path stationary targets enqueue age+flags to protect moving bandwidth
+      task = (slot, LAT_OFFSET, 6)
+      if task not in self._init_queued:
+        self._init_queued.add(task)
+        self._init_queue.append(task)
+
+  def _clear_session_locked(self, target_state: str = "NEED_CONNECT") -> None:
+    self.state = target_state
+    self.in_flight = None
+    self._init_queue.clear()
+    self._init_queued.clear()
+    self.seed_bytes = None
+    self.consecutive_f4_timeouts = 0
+    self._prev_op_slot_by_tid.clear()
+
+  def _stop_locked(self, reason: str) -> None:
+    """No more requests for the rest of this drive. Logged once."""
+    if self.stop_reason is None:
+      self.stop_reason = reason
+      cloudlog.event("accord_radar_log_stopped", reason=reason, unlock_failures=self.unlock_failures,
+                     connect_refusals=self.connect_refusals)
+    self._clear_session_locked("STOPPED")
+
+  def _handshake_failed_locked(self, cmd_type: str, *, answered: bool) -> None:
+    if cmd_type in ("SEED", "UNLOCK"):
+      self.unlock_failures += 1
+      if self.unlock_failures >= MAX_UNLOCK_FAILURES:
+        self._stop_locked("unlock_refused")
+        return
+    elif answered:
+      self.connect_refusals += 1
+      if self.connect_refusals >= MAX_CONNECT_REFUSALS:
+        self._stop_locked("connect_refused")
+        return
+    self._clear_session_locked("NEED_CONNECT")
+
+  def _reset_slot_locked(self, slot: int) -> None:
+    self.active_slots.pop(slot, None)
+    self.slot_cache[slot] = _empty_slot_record()
+
+  def _handle_f4_reply_locked(self, slot: int, offset: int, size: int, payload: bytes, now_ns: int, sent_ns: int) -> None:
+    if len(payload) < 1 + size or not (0 <= slot < NUM_SLOTS):
+      return
+    data = payload[1 : 1 + size]
+    rec = self.slot_cache[slot]
+    rtt_ns = max(0, now_ns - sent_ns)
+    rec["updated_ns"] = now_ns
+    rec["last_rtt_ns"] = rtt_ns
+
+    if offset == KIN_OFFSET and size == 6:
+      rec["X_raw"] = int.from_bytes(data[0:2], "big", signed=True)
+      rec["Vx_raw"] = int.from_bytes(data[2:4], "big", signed=True)
+      rec["Ax_raw"] = int.from_bytes(data[4:6], "big", signed=True)
+      rec["kin_updated_ns"] = now_ns
+    elif offset == LAT_OFFSET and size == 6:
+      rec["Y_raw"] = int.from_bytes(data[0:2], "big", signed=True)
+      rec["raw24"] = int.from_bytes(data[2:4], "big", signed=False)
+      rec["Vy_raw"] = int.from_bytes(data[4:6], "big", signed=True)
+      rec["lat_updated_ns"] = now_ns
+      if slot in self.active_slots and not self._is_moving_target_locked(rec):
+        if rec["X_raw"] > 0 and (bool(rec["subflags"] & 0x0400) or abs(rec["Y_raw"]) < STATIONARY_IN_PATH_Y_RAW):
+          for follow in ((slot, 2, 6), (slot, 106, 2)):
+            if follow not in self._init_queued and (
+              (follow[1] == 2 and rec["age_updated_ns"] == 0) or (follow[1] == 106 and rec["flags_updated_ns"] == 0)
+            ):
+              self._init_queued.add(follow)
+              self._init_queue.append(follow)
+    elif offset == 2 and size == 6:
+      new_age = int.from_bytes(data[0:2], "big", signed=False)
+      rec["marker"] = int.from_bytes(data[2:4], "big", signed=False)
+      rec["subflags"] = int.from_bytes(data[4:6], "big", signed=False)
+      prev_age = rec["prev_age"]
+      if slot in self.active_slots and prev_age is not None and new_age < prev_age:
+        rec["radar_track_id"] = self._alloc_track_id_locked()
+      rec["age"] = new_age
+      rec["prev_age"] = new_age
+      rec["age_updated_ns"] = now_ns
+    elif offset == 106 and size == 2:
+      rec["flags"] = int.from_bytes(data[0:2], "big", signed=False)
+      rec["flags_updated_ns"] = now_ns
+    elif offset == 127 and size == 2:
+      rec["qual"] = int(data[0])
+      rec["cls_conf"] = int(data[1])
+      rec["qual_updated_ns"] = now_ns
+
+    flags = rec["flags"]
+    flags_read = rec["flags_updated_ns"] > 0
+    is_valid_bit13 = bool(flags & 0x2000)
+    nonzero_kin = (rec["X_raw"] != 0 or rec["Vx_raw"] != 0 or rec["Ax_raw"] != 0)
+    nonzero_any = nonzero_kin or (rec["Y_raw"] != 0 or rec["Vy_raw"] != 0)
+
+    if nonzero_kin or (flags_read and is_valid_bit13):
+      if slot not in self.active_slots and len(self.active_slots) < MAX_ACTIVE_TARGETS:
+        if rec["radar_track_id"] == 0:
+          rec["radar_track_id"] = self._alloc_track_id_locked()
+        self.active_slots[slot] = rec
+        self._enqueue_init_locked(slot, moving=self._is_moving_target_locked(rec))
+      elif slot in self.active_slots:
+        self.active_slots[slot] = rec
+
+    if slot in self.active_slots:
+      if not nonzero_kin and flags_read and not is_valid_bit13:
+        self._reset_slot_locked(slot)
+      elif not nonzero_any and flags_read and not is_valid_bit13:
+        self._reset_slot_locked(slot)
+      elif flags_read and not is_valid_bit13 and rec["flags_updated_ns"] >= rec["kin_updated_ns"]:
+        self._reset_slot_locked(slot)
+      elif offset == KIN_OFFSET and not nonzero_kin and (slot, 106, 2) not in self._init_queued:
+        task = (slot, 106, 2)
+        self._init_queued.add(task)
+        self._init_queue.append(task)
+
+  def _process_dto_locked(self, data: bytes, now_ns: int) -> None:
+    if not data or self.in_flight is None:
+      return
+    pid = data[0]
+    if pid not in (0xFF, 0xFE):
+      return
+    cmd_type, slot, offset, size, sent_ns = self.in_flight
+    self.in_flight = None
+    if pid == 0xFE:
+      if cmd_type == "F4":
+        self._clear_session_locked("NEED_CONNECT")
+      else:
+        self._handshake_failed_locked(cmd_type, answered=True)
+      return
+    self.consecutive_f4_timeouts = 0
+    if cmd_type == "CONNECT":
+      self.state = "NEED_STATUS"
+    elif cmd_type == "STATUS":
+      if len(data) >= 6 and (data[2] & 0x04) == 0:
+        self.state = "READY"
+      else:
+        self.state = "NEED_SEED"
+    elif cmd_type == "SEED":
+      if len(data) >= 6:
+        self.seed_bytes = bytes(data[2:6])
+        self.state = "NEED_UNLOCK"
+      else:
+        self._handshake_failed_locked(cmd_type, answered=True)
+    elif cmd_type == "UNLOCK":
+      self.state = "READY"
+    elif cmd_type == "F4":
+      self._handle_f4_reply_locked(slot, offset, size, data, now_ns, sent_ns)
+
+  def _current_op_lead_tid_locked(self, now_ns: int) -> int | None:
+    if now_ns - self._op_tracks_ns > OP_TRACKS_MAX_AGE_NS or not self._op_tracks:
+      return None
+    in_path = [o for o in self._op_tracks if o["dRel"] > 0.0 and abs(o["yRel"]) < 2.0]
+    if not in_path:
+      return None
+    return int(min(in_path, key=lambda o: o["dRel"])["tid"])
+
+  def _primary_lead_urgent_locked(self, now_ns: int) -> bool:
+    prio_slots = self._select_priority_slots_locked()
+    if not prio_slots:
+      return False
+    rec = self.slot_cache[prio_slots[0]]
+    return bool(
+      now_ns - rec["kin_updated_ns"] >= LEAD_KIN_INTERVAL_NS
+      or rec["age_updated_ns"] == 0
+      or (rec["age"] < 3 and now_ns - rec["age_updated_ns"] >= NEWBORN_AGE_REFRESH_NS)
+      or rec["flags_updated_ns"] == 0
+    )
+
+  def _next_inactive_probe_locked(self) -> tuple[int, int, int] | None:
+    for _ in range(NUM_SLOTS):
+      s = self.scan_cursor
+      self.scan_cursor = (self.scan_cursor + 1) % NUM_SLOTS
+      if s not in self.active_slots:
+        return (s, KIN_OFFSET, 6)
+    return None
+
+  def _select_priority_slots_locked(self) -> list[int]:
+    prio: list[int] = []
+    for s in self._op_matched_slots:
+      if s in self.active_slots and s not in prio:
+        prio.append(s)
+        if len(prio) >= LEAD_PRIORITY_COUNT:
+          return prio
+
+    def _prio_key(item: tuple[int, dict]) -> tuple[int, int, int]:
+      s, rec = item
+      x_raw = rec["X_raw"]
+      y_raw = rec["Y_raw"]
+      is_moving = self._is_moving_target_locked(rec)
+      in_path = bool(rec["subflags"] & 0x0400) or (rec["lat_updated_ns"] > 0 and x_raw > 0 and abs(y_raw) < 320)
+      forward = x_raw > 0
+      tier = 0 if (in_path and forward and is_moving) else (1 if (in_path and forward) else (2 if (forward and is_moving) else 3))
+      return (tier, x_raw if forward else abs(x_raw) + 100_000, s)
+
+    for s, _ in sorted(self.active_slots.items(), key=_prio_key):
+      if s not in prio:
+        prio.append(s)
+        if len(prio) >= LEAD_PRIORITY_COUNT:
+          break
+    return prio
+
+  def _pop_init_task_locked(self, *, allow_stationary: bool) -> tuple[int, int, int] | None:
+    while self._init_queue:
+      front = self._init_queue[0]
+      if front not in self._init_queued or front[0] not in self.active_slots:
+        self._init_queue.popleft()
+        self._init_queued.discard(front)
+        continue
+      if not allow_stationary and not self._is_moving_target_locked(self.slot_cache[front[0]]):
+        return None
+      self._init_queue.popleft()
+      self._init_queued.discard(front)
+      if allow_stationary:
+        self._stationary_init_skip_count = 0
+      return front
+    return None
+
+  def _has_pending_init_locked(self) -> bool:
+    while self._init_queue:
+      front = self._init_queue[0]
+      if front in self._init_queued and front[0] in self.active_slots:
+        return True
+      self._init_queue.popleft()
+      self._init_queued.discard(front)
+    return False
+
+  def _stale_group_task_locked(
+    self,
+    group: list[int],
+    now_ns: int,
+    max_stale_ns: int,
+    meta_stale_ns: int,
+    lat_stale_ns: int | None = None,
+    *,
+    fast_newborn_age: bool = False,
+  ) -> tuple[int, int, int] | None:
+    if not group:
+      return None
+    best_ratio = 0.0
+    best_task: tuple[int, int, int] | None = None
+
+    def _consider(ratio: float, task: tuple[int, int, int]) -> None:
+      nonlocal best_ratio, best_task
+      if ratio > best_ratio:
+        best_ratio = ratio
+        best_task = task
+
+    stale_kin_slot = min(group, key=lambda s: (self.slot_cache[s]["kin_updated_ns"], s))
+    kin_age = now_ns - self.slot_cache[stale_kin_slot]["kin_updated_ns"]
+    if kin_age >= max_stale_ns:
+      _consider(kin_age / max_stale_ns, (stale_kin_slot, KIN_OFFSET, 6))
+
+    if lat_stale_ns is not None:
+      stale_lat_slot = min(group, key=lambda s: (self.slot_cache[s]["lat_updated_ns"], s))
+      lat_ts = self.slot_cache[stale_lat_slot]["lat_updated_ns"]
+      if lat_ts == 0:
+        _consider(2_000_000.0, (stale_lat_slot, LAT_OFFSET, 6))
+      else:
+        lat_age = now_ns - lat_ts
+        if lat_age >= lat_stale_ns:
+          _consider(lat_age / lat_stale_ns, (stale_lat_slot, LAT_OFFSET, 6))
+
+    if fast_newborn_age:
+      newborn = [
+        s for s in group
+        if self.slot_cache[s]["age"] < 3 and (
+          self._is_moving_target_locked(self.slot_cache[s])
+          or (self.slot_cache[s]["lat_updated_ns"] > 0 and abs(self.slot_cache[s]["Y_raw"]) < STATIONARY_IN_PATH_Y_RAW)
+        )
+      ]
+      if newborn:
+        stale_newborn = min(newborn, key=lambda s: (self.slot_cache[s]["age_updated_ns"], s))
+        age_ts = self.slot_cache[stale_newborn]["age_updated_ns"]
+        if age_ts == 0:
+          _consider(1_000_000.0, (stale_newborn, 2, 6))
+        else:
+          nb_age = now_ns - age_ts
+          if nb_age >= NEWBORN_AGE_REFRESH_NS:
+            _consider(nb_age / NEWBORN_AGE_REFRESH_NS, (stale_newborn, 2, 6))
+
+    if best_task is not None:
+      return best_task
+
+    stale_meta_slot = min(
+      group,
+      key=lambda s: (min(self.slot_cache[s]["age_updated_ns"], self.slot_cache[s]["flags_updated_ns"]), s),
+    )
+    rec = self.slot_cache[stale_meta_slot]
+    meta_age = now_ns - min(rec["age_updated_ns"], rec["flags_updated_ns"])
+    if meta_age >= meta_stale_ns:
+      return (stale_meta_slot, 2, 6) if rec["age_updated_ns"] <= rec["flags_updated_ns"] else (stale_meta_slot, 106, 2)
+
+    return None
+
+  def _round_robin_task_locked(self, others: list[int], now_ns: int) -> tuple[int, int, int] | None:
+    if not others:
+      return None
+    oldest_kin_slot = min(others, key=lambda s: (self.slot_cache[s]["kin_updated_ns"], s))
+    rec = self.slot_cache[oldest_kin_slot]
+    kin_ts = rec["kin_updated_ns"]
+    if rec["flags_updated_ns"] == 0:
+      return (oldest_kin_slot, 106, 2)
+    if rec["age_updated_ns"] == 0 or (rec["age"] < 3 and now_ns - rec["age_updated_ns"] >= NEWBORN_AGE_REFRESH_NS):
+      return (oldest_kin_slot, 2, 6)
+    for field_key, interval_ns, task in (
+      ("lat_updated_ns", OTHER_LAT_INTERVAL_NS, (oldest_kin_slot, LAT_OFFSET, 6)),
+      ("flags_updated_ns", OTHER_META_INTERVAL_NS, (oldest_kin_slot, 106, 2)),
+      ("age_updated_ns", OTHER_META_INTERVAL_NS, (oldest_kin_slot, 2, 6)),
+      ("qual_updated_ns", OTHER_QUAL_INTERVAL_NS, (oldest_kin_slot, 127, 2)),
+    ):
+      ts = rec[field_key]
+      if ts == 0 or (now_ns - ts >= interval_ns and ts < kin_ts):
+        return task
+    return (oldest_kin_slot, KIN_OFFSET, 6)
+
+  def _next_read_task_locked(self, now_ns: int) -> tuple[int, int, int] | None:
+    self._read_seq += 1
+
+    prio_slots = self._select_priority_slots_locked()
+    prio_set = set(prio_slots)
+
+    # Primary lead (prio_slots[0]) sits strictly above init queue and inactive probing
+    if prio_slots:
+      s = prio_slots[0]
+      rec = self.slot_cache[s]
+      if now_ns - rec["kin_updated_ns"] >= LEAD_KIN_INTERVAL_NS:
+        return (s, KIN_OFFSET, 6)
+      if rec["age_updated_ns"] == 0 or (rec["age"] < 3 and now_ns - rec["age_updated_ns"] >= NEWBORN_AGE_REFRESH_NS):
+        return (s, 2, 6)
+      if rec["flags_updated_ns"] == 0:
+        return (s, 106, 2)
+      if now_ns - max(rec["age_updated_ns"], rec["flags_updated_ns"]) >= LEAD_META_INTERVAL_NS:
+        return (s, 2, 6) if rec["age_updated_ns"] <= rec["flags_updated_ns"] else (s, 106, 2)
+      if now_ns - rec["lat_updated_ns"] >= LEAD_LAT_INTERVAL_NS:
+        return (s, LAT_OFFSET, 6)
+      if now_ns - rec["qual_updated_ns"] >= LEAD_QUAL_INTERVAL_NS:
+        return (s, 127, 2)
+
+    # Adaptive inactive slot discovery (1/10 when tracking a matched lead, 1/3 if no lead or op_tracks lead is unmatched)
+    has_unmatched_op_in_path = (
+      not self._op_matched_slots
+      and (now_ns - self._op_tracks_ns <= OP_TRACKS_MAX_AGE_NS)
+      and any(o["dRel"] > 0.0 and abs(o["yRel"]) < 2.0 for o in self._op_tracks)
+    )
+    probe_period = (
+      INACTIVE_PROBE_PERIOD_NO_LEAD
+      if (not prio_slots or has_unmatched_op_in_path)
+      else INACTIVE_PROBE_PERIOD_WITH_LEAD
+    )
+    if (self._read_seq - self._last_probe_seq) >= probe_period and len(self.active_slots) < NUM_SLOTS:
+      probe = self._next_inactive_probe_locked()
+      if probe is not None:
+        self._last_probe_seq = self._read_seq
+        return probe
+
+    # Newly promoted moving slots run immediately ahead of other traffic
+    if task := self._pop_init_task_locked(allow_stationary=False):
+      return task
+
+    lead1 = prio_slots[0] if prio_slots else -1
+    others_all = [s for s in sorted(self.active_slots) if s != lead1]
+    moving_others = [s for s in others_all if self._is_moving_target_locked(self.slot_cache[s])]
+    stationary_others = [s for s in others_all if s not in moving_others]
+    near_moving_others = [
+      s for s in moving_others
+      if self.slot_cache[s]["lat_updated_ns"] == 0 or abs(self.slot_cache[s]["Y_raw"]) <= NEAR_MOVING_Y_RAW
+    ]
+    far_moving_others = [s for s in moving_others if s not in near_moving_others]
+
+    # Periodic anti-starvation yield so standing traffic ahead still initializes Y/age/flags in busy moving traffic
+    if self._has_pending_init_locked():
+      if self._stationary_init_skip_count >= STATIONARY_INIT_YIELD_READS or not near_moving_others:
+        if task := self._pop_init_task_locked(allow_stationary=True):
+          return task
+      self._stationary_init_skip_count += 1
+    else:
+      self._stationary_init_skip_count = 0
+
+    # Near-path / adjacent moving lanes stay fresh on both kinematics and Y/Vy (wide oncoming traffic separated below)
+    if task := self._stale_group_task_locked(
+      near_moving_others, now_ns, OTHER_MAX_STALE_NS, OTHER_META_MAX_STALE_NS,
+      lat_stale_ns=OTHER_LAT_INTERVAL_NS, fast_newborn_age=True,
+    ):
+      return task
+
+    # Secondary priority lead (prio_slots[1]): ~10 Hz kinematics, ~6.7 Hz Y/Vy, slower age/flags/qual
+    if len(prio_slots) > 1:
+      s = prio_slots[1]
+      rec = self.slot_cache[s]
+      if now_ns - rec["kin_updated_ns"] >= LEAD2_KIN_INTERVAL_NS:
+        return (s, KIN_OFFSET, 6)
+      if rec["age_updated_ns"] == 0 or (rec["age"] < 3 and now_ns - rec["age_updated_ns"] >= NEWBORN_AGE_REFRESH_NS):
+        return (s, 2, 6)
+      if rec["flags_updated_ns"] == 0:
+        return (s, 106, 2)
+      if rec["lat_updated_ns"] == 0 or now_ns - rec["lat_updated_ns"] >= LEAD2_LAT_INTERVAL_NS:
+        return (s, LAT_OFFSET, 6)
+      if now_ns - max(rec["age_updated_ns"], rec["flags_updated_ns"]) >= LEAD2_META_INTERVAL_NS:
+        return (s, 2, 6) if rec["age_updated_ns"] <= rec["flags_updated_ns"] else (s, 106, 2)
+      if rec["qual_updated_ns"] == 0 or now_ns - rec["qual_updated_ns"] >= OTHER_QUAL_INTERVAL_NS:
+        return (s, 127, 2)
+
+    if task := self._stale_group_task_locked(
+      far_moving_others, now_ns, FAR_OTHER_KIN_INTERVAL_NS, FAR_OTHER_META_INTERVAL_NS,
+      lat_stale_ns=FAR_OTHER_LAT_INTERVAL_NS,
+    ):
+      return task
+
+    # Near-path stationary newborn slots refresh age >= 3 promptly; bulk roadside clutter stays at low cadence
+    if task := self._stale_group_task_locked(
+      stationary_others, now_ns, STATIONARY_MAX_STALE_NS, 2 * STATIONARY_MAX_STALE_NS, fast_newborn_age=True,
+    ):
+      return task
+
+    if task := self._round_robin_task_locked([s for s in near_moving_others if s not in prio_set], now_ns):
+      return task
+    if task := self._round_robin_task_locked([s for s in far_moving_others if s not in prio_set], now_ns):
+      return task
+
+    if task := self._pop_init_task_locked(allow_stationary=True):
+      return task
+
+    # If no active slots need updating right now, sweep inactive slots faster
+    if len(self.active_slots) < NUM_SLOTS:
+      probe = self._next_inactive_probe_locked()
+      if probe is not None:
+        self._last_probe_seq = self._read_seq
+        return probe
+
+    if prio_slots:
+      return (prio_slots[0], KIN_OFFSET, 6)
+    return None
+
+  def _build_next_cto_locked(self, now_ns: int) -> bytes | None:
+    pkt = self._next_cto_locked(now_ns)
+    if pkt is None:
+      return None
+    if not frame_allowed(pkt):
+      cloudlog.error(f"accord radar log: refused to send {pkt.hex()}")
+      self._stop_locked("frame_not_allowed")
+      return None
+    self.last_tx_ns = now_ns
+    return pkt
+
+  def _next_cto_locked(self, now_ns: int) -> bytes | None:
+    if not self._tx_armed or self.stop_reason is not None:
+      return None
+    if not self.may_send:
+      self.in_flight = None  # nothing is waited for while the ignition is off
+      return None
+    if now_ns - self._tx_armed_ns < STARTUP_DELAY_NS:
+      return None
+
+    if self.in_flight is not None:
+      cmd_type, _, _, _, sent_ns = self.in_flight
+      timeout = F4_TIMEOUT_NS if cmd_type == "F4" else HANDSHAKE_RETRY_NS
+      if now_ns - sent_ns < timeout:
+        return None
+      self.in_flight = None
+      if cmd_type == "F4":
+        self.consecutive_f4_timeouts += 1
+        if self.consecutive_f4_timeouts >= 5:
+          self._clear_session_locked("NEED_CONNECT")
+          return None
+      else:
+        self._handshake_failed_locked(cmd_type, answered=False)
+        return None
+
+    if now_ns - self.last_tx_ns < MIN_REQUEST_INTERVAL_NS:
+      return None
+
+    if self.state == "NEED_CONNECT":
+      if now_ns - self.last_handshake_tx_ns < HANDSHAKE_RETRY_NS:
+        return None
+      self.last_handshake_tx_ns = now_ns
+      self.in_flight = ("CONNECT", -1, 0, 0, now_ns)
+      return b"\xFF\x00" + bytes(6)
+
+    if self.state == "NEED_STATUS":
+      self.in_flight = ("STATUS", -1, 0, 0, now_ns)
+      return b"\xFD" + bytes(7)
+
+    if self.state == "NEED_SEED":
+      self.in_flight = ("SEED", -1, 0, 0, now_ns)
+      return b"\xF8\x00\x04" + bytes(5)
+
+    if self.state == "NEED_UNLOCK":
+      if self.seed_bytes is None or len(self.seed_bytes) != 4:
+        self.state = "NEED_SEED"
+        return None
+      key = key_for_seed(self.seed_bytes)
+      self.seed_bytes = None
+      self.in_flight = ("UNLOCK", -1, 0, 0, now_ns)
+      return b"\xF7\x04" + key + bytes(2)
+
+    if self.state == "READY":
+      task = self._next_read_task_locked(now_ns)
+      if task is None:
+        return None
+      slot, offset, size = task
+      addr = REC0 + STRIDE * slot + offset
+      pkt = bytes([0xF4, size, 0x00, 0x00]) + addr.to_bytes(4, "big")
+      self.in_flight = ("F4", slot, offset, size, now_ns)
+      return pkt
+
+    return None
+
+  def _send_cto(self, pkt: bytes) -> None:
+    if self._pm is None:
+      return
+    from openpilot.selfdrive.pandad import can_list_to_can_capnp
+
+    frame = can_list_to_can_capnp([(XCP_CTO, pkt, XCP_BUS)], msgtype="sendcan", valid=True)
+    if self._send_lock is not None:
+      with self._send_lock:
+        self._pm.send("sendcan", frame)
+    else:
+      self._pm.send("sendcan", frame)
+
+  def _io_loop(self) -> None:
+    import openpilot.cereal.messaging as messaging
+    from openpilot.selfdrive.pandad import can_capnp_to_list
+
+    can_sock = None
+    try:
+      while not self._stop_event.is_set() and not self._tx_armed:
+        self._tx_event.wait(timeout=0.05)
+        self._tx_event.clear()
+
+      if self._stop_event.is_set():
+        return
+
+      can_sock = messaging.sub_sock("can", timeout=5)
+      while not self._stop_event.is_set():
+        can_strs = messaging.drain_sock_raw(can_sock, wait_for_one=True)
+        now_ns = time.monotonic_ns()
+        if can_strs:
+          can_list = can_capnp_to_list(can_strs)
+          with self._lock:
+            for _, packet in can_list:
+              for addr, dat, src in packet:
+                if src == XCP_BUS and addr == XCP_DTO:
+                  self._process_dto_locked(bytes(dat), now_ns)
+            pkt = self._build_next_cto_locked(now_ns)
+        else:
+          with self._lock:
+            pkt = self._build_next_cto_locked(now_ns)
+        if pkt is not None:
+          self._send_cto(pkt)
+    except Exception:
+      cloudlog.exception("accord radar log: the send thread failed")
+      with self._lock:
+        self._stop_locked("send_thread_failed")
+    finally:
+      if can_sock is not None:
+        try:
+          del can_sock
+        except Exception:
+          pass
+
+  def _match_openpilot_tracks(self, targets: list[dict], op_tracks: list[dict], v_ego: float = 0.0) -> tuple[list[int], int | None]:
+    with self._lock:
+      if not targets or not op_tracks:
+        self._prev_op_slot_by_tid = {}
+        return [], None
+      prev_slot_by_tid = self._prev_op_slot_by_tid
+      candidates: list[tuple[float, int, int, float]] = []
+      for ti, t in enumerate(targets):
+        if int(t.get("lat_updated_ns", 1)) <= 0:
+          continue
+        is_stationary = v_ego >= 3.0 and abs(v_ego + t["vRel_mps"]) < 0.7
+        for oi, o in enumerate(op_tracks):
+          dd = abs(t["dRel_m"] - o["dRel"])
+          dy = abs(t["yRel_m"] - o["yRel"])
+          dv = abs(t["vRel_mps"] - o["vRel"])
+          if is_stationary:
+            dd_eff = dd
+            max_dd = 4.5
+          else:
+            allow_trailer = t["dRel_m"] >= o["dRel"] and o["dRel"] >= 25.0 and dy < 1.0
+            dd_eff = min(dd, abs((t["dRel_m"] - ARRAY_B_TRAILER_OFFSET_M) - o["dRel"])) if allow_trailer else dd
+            r = max(t["dRel_m"], o["dRel"], 0.0)
+            max_dd = max(5.5, (0.20 if r > 70.0 else 0.14) * r)
+          prev_matched_same = prev_slot_by_tid.get(o["tid"]) == t["slot"]
+          closing_lag = o["vRel"] - t["vRel_mps"]
+          rail_ok = o["vRel"] <= -11.5 and t["vRel_mps"] <= o["vRel"] + 1.0 and dv <= 25.0
+          locked_closing_ok = (
+            prev_matched_same
+            and not is_stationary
+            and (v_ego < 3.0 or (v_ego + t["vRel_mps"]) >= OP_MATCH_LOCKED_MIN_VLEAD_MPS)
+            and t["yRel_m"] != 0.0
+            and abs(o["yRel"]) <= OP_MATCH_LOCKED_CLOSING_MAX_ABS_Y_M
+            and dy < OP_MATCH_LOCKED_CLOSING_MAX_DY_M
+            and 0.0 < closing_lag <= OP_MATCH_LOCKED_CLOSING_MAX_DV_MPS
+          )
+          if dd_eff < max_dd and dy < 2.2 and (dv < 3.5 or rail_ok or locked_closing_ok):
+            cost = dd_eff * dd_eff + (2.0 * dy) * (2.0 * dy) + (0.8 * dv) * (0.8 * dv)
+            dist_m = math.hypot(dd, dy)
+            candidates.append((cost, ti, oi, dist_m))
+      candidates.sort(key=lambda item: item[0])
+
+      used_targets: set[int] = set()
+      used_op: set[int] = set()
+      op_in_path = [o for o in op_tracks if o["dRel"] > 0.0 and abs(o["yRel"]) < 2.0]
+      op_lead_tid = min(op_in_path, key=lambda o: o["dRel"])["tid"] if op_in_path else None
+      lead_matched_slots: list[int] = []
+      matched_slots: list[int] = []
+      op_lead_slot: int | None = None
+      new_op_slot_by_tid: dict[int, int] = {}
+
+      for _, ti, oi, dist_m in candidates:
+        if ti in used_targets or oi in used_op:
+          continue
+        used_targets.add(ti)
+        used_op.add(oi)
+        tid = op_tracks[oi]["tid"]
+        targets[ti]["op_track_id"] = tid
+        targets[ti]["op_dRel"] = op_tracks[oi]["dRel"]
+        targets[ti]["op_match_dist_m"] = round(dist_m, 3)
+        slot = targets[ti]["slot"]
+        new_op_slot_by_tid[tid] = slot
+        if tid == op_lead_tid:
+          lead_matched_slots.insert(0, slot)
+          op_lead_slot = slot
+        else:
+          matched_slots.append(slot)
+      self._prev_op_slot_by_tid = new_op_slot_by_tid
+      return lead_matched_slots + matched_slots, op_lead_slot
+
+  def _collect_targets_locked(self, now_ns: int) -> tuple[float, list[dict], list[dict], int | None]:
+    v_ego = self.last_v_ego
+    op_tracks = list(self._op_tracks) if (now_ns - self._op_tracks_ns <= OP_TRACKS_MAX_AGE_NS) else []
+
+    targets: list[dict] = []
+    for slot, rec in self.active_slots.items():
+      if rec["flags_updated_ns"] <= 0:
+        continue
+      flags = rec["flags"]
+      if (flags & 0x2000) == 0:
+        continue
+      X = rec["X_raw"]
+      Y = rec["Y_raw"]
+      Vx = rec["Vx_raw"]
+      Vy = rec["Vy_raw"]
+      Ax = rec["Ax_raw"]
+      if X == 0 and Y == 0 and Vx == 0 and Vy == 0:
+        continue
+      subflags = rec["subflags"]
+      age = rec["age"]
+      dec = decode_flags(flags, subflags, age)
+      kin_age_ns = max(0, now_ns - rec["kin_updated_ns"])
+      kin_age_ms = round(kin_age_ns / 1_000_000.0, 2)
+      is_fresh_kin = rec["kin_updated_ns"] > 0 and kin_age_ns <= MEASURED_MAX_KIN_AGE_NS
+      if dec["stage"] == "measured" and not is_fresh_kin:
+        stage = "stale"
+        measured = False
+        trust_accel = False
+      else:
+        stage = dec["stage"]
+        measured = dec["measured"]
+        trust_accel = dec["trust_accel"]
+      targets.append({
+        "slot": slot,
+        "radar_track_id": rec["radar_track_id"],
+        "dRel_m": round(X / 128.0, 4),
+        "vRel_mps": round(Vx / 256.0, 4),
+        "yRel_m": round(Y / 128.0, 4),
+        "vyRel_mps": round(Vy / 256.0, 4),
+        "ax_mps2": round(Ax / 2048.0, 4),
+        "flags": flags,
+        "subflags": subflags,
+        "age": age,
+        "qual": rec["qual"],
+        "cls_conf": rec["cls_conf"],
+        "stage": stage,
+        "fw_stage": dec["stage"],
+        "measured": measured,
+        "conf_band": dec["conf_band"],
+        "ghost": dec["ghost"],
+        "in_path": dec["in_path"],
+        "trust_accel": trust_accel,
+        "kin_age_ms": kin_age_ms,
+        "op_track_id": None,
+        "op_dRel": None,
+        "op_match_dist_m": None,
+        "kin_updated_ns": rec["kin_updated_ns"],
+        "lat_updated_ns": rec["lat_updated_ns"],
+        "age_updated_ns": rec["age_updated_ns"],
+        "flags_updated_ns": rec["flags_updated_ns"],
+        "updated_ns": rec["updated_ns"],
+        "last_rtt_ms": round(rec["last_rtt_ns"] / 1_000_000.0, 2),
+      })
+
+    matched_slots, op_lead_slot = self._match_openpilot_tracks(targets, op_tracks, v_ego)
+    self._op_matched_slots = matched_slots
+    return v_ego, op_tracks, targets, op_lead_slot
+
+  def _maybe_log_20hz(self, now_ns: int) -> None:
+    with self._lock:
+      if self.state != "READY":
+        return
+      if now_ns - self.last_log_ns < EPOCH_NS:
+        return
+      self.last_log_ns = now_ns
+      v_ego, _, targets, _ = self._collect_targets_locked(now_ns)
+
+    targets.sort(key=lambda t: (abs(t["dRel_m"]), t["slot"]))
+    if self._publish is not None:
+      self._publish(now_ns, v_ego, targets)
+
+  def observe_radar_tracks(self, RD, now_ns: int) -> None:
+    if not self.enabled or RD is None:
+      return
+    try:
+      tracks = [
+        {
+          "tid": int(pt.trackId),
+          "dRel": round(float(pt.dRel), 3),
+          "yRel": round(float(pt.yRel), 3),
+          "vRel": round(float(pt.vRel), 3),
+        }
+        for pt in RD.points
+      ]
+      with self._lock:
+        self._op_tracks = tracks
+        self._op_tracks_ns = int(now_ns)
+    except Exception:
+      pass
+
+  def observe_can(self, can_list, now_ns: int, v_ego: float = 0.0) -> None:
+    if not self.enabled:
+      return
+    try:
+      with self._lock:
+        self.last_v_ego = float(v_ego)
+        if not self._use_io_thread:
+          for _, packet in can_list:
+            for addr, dat, src in packet:
+              if src == XCP_BUS and addr == XCP_DTO:
+                self._process_dto_locked(bytes(dat), now_ns)
+      self._maybe_log_20hz(now_ns)
+    except Exception:
+      cloudlog.exception("accord radar log: observe failed")
+
+  def next_can_sends(self, now_ns: int) -> list[CanData]:
+    if not self.enabled:
+      return []
+    try:
+      with self._lock:
+        if not self._tx_armed:
+          self._tx_armed = True
+          self._tx_armed_ns = int(now_ns)
+          self._tx_event.set()
+        if self._use_io_thread:
+          return []
+        pkt = self._build_next_cto_locked(now_ns)
+        return [CanData(XCP_CTO, pkt, XCP_BUS)] if pkt is not None else []
+    except Exception:
+      pass
+    return []

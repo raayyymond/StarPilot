@@ -409,6 +409,27 @@ static bool honda_tx_hook(const CANPacket_t *msg) {
     }
   }
 
+  // Accord radar log: the five XCP requests of starpilot/car/honda/xcp_radar_logger.py and nothing else on this id.
+  // CONNECT, GET_STATUS, GET_SEED (resource 0x04), UNLOCK (4 key bytes), SHORT_UPLOAD of 2 or 6 bytes inside the
+  // radar's 40-record track list 0x40034F9C-0x400364DB. No memory write, no DAQ, no DISCONNECT.
+  if (msg->addr == 0x1EC00079U) {
+    const uint64_t payload = GET_BYTES_64_LE(msg, 0, 8);  // data[0] in the low byte
+    bool allowed = (payload == 0xFFULL) || (payload == 0xFDULL) || (payload == 0x000400F8ULL);
+    if ((msg->data[0] == 0xF7U) && (msg->data[1] == 4U)) {
+      allowed = (msg->data[6] == 0U) && (msg->data[7] == 0U);
+    }
+    if (msg->data[0] == 0xF4U) {
+      const uint32_t size = msg->data[1];
+      const uint32_t address = ((uint32_t)msg->data[4] << 24) | ((uint32_t)msg->data[5] << 16) |
+                               ((uint32_t)msg->data[6] << 8) | (uint32_t)msg->data[7];
+      allowed = ((size == 2U) || (size == 6U)) && (msg->data[2] == 0U) && (msg->data[3] == 0U) &&
+                (address >= 0x40034F9CU) && (address <= (0x400364DCU - size));
+    }
+    if (!allowed) {
+      tx = false;
+    }
+  }
+
   if (msg->addr == 0x200U) {
     tx = tx && honda_interceptor_tx(msg);
   }
@@ -516,6 +537,7 @@ static safety_config honda_bosch_init(uint16_t requested_param) {
     {0x33D, 0, 8, .check_relay = true},
     {0x33DA, 0, 5, .check_relay = true},
     {0x33DB, 0, 8, .check_relay = true},
+    {0x1EC00079, 1, 8, .check_relay = false},
   };
 
   // Bosch w/ gas and brakes
@@ -531,6 +553,7 @@ static safety_config honda_bosch_init(uint16_t requested_param) {
     {0x33DB, 1, 8, .check_relay = true},
     {0x39F, 1, 8, .check_relay = false},
     {0x18DAB0F1, 1, 8, .check_relay = false},
+    {0x1EC00079, 1, 8, .check_relay = false},
   };
 
   static const CanMsg HONDA_MVL_STOCK_TX_MSGS[] = {

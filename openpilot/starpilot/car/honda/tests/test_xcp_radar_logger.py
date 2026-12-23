@@ -1,0 +1,526 @@
+"""Tests for the read-only Honda Bosch-A XCP Array B 20 Hz diagnostic logger."""
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+from opendbc.car.honda.values import CAR, HondaFlags
+import openpilot.starpilot.car.honda.xcp_radar_logger as xcp_mod
+from openpilot.starpilot.car.honda.xcp_radar_logger import (
+  KIN_OFFSET,
+  LAT_OFFSET,
+  NUM_SLOTS,
+  REC0,
+  STRIDE,
+  XCP_BUS,
+  XCP_DTO,
+  XcpRadarLogger,
+  decode_flags,
+  key_for_seed,
+)
+
+
+def _write_slot(ram: bytearray, slot: int, cfg: dict) -> None:
+  base = slot * STRIDE
+  ram[base + 2 : base + 4] = int(cfg["age"]).to_bytes(2, "big")
+  ram[base + 4 : base + 6] = (0x2000).to_bytes(2, "big")
+  ram[base + 6 : base + 8] = int(cfg["sub"]).to_bytes(2, "big")
+  ram[base + 8] = slot
+  ram[base + KIN_OFFSET : base + KIN_OFFSET + 2] = int(round(cfg["x"] * 128)).to_bytes(2, "big", signed=True)
+  ram[base + KIN_OFFSET + 2 : base + KIN_OFFSET + 4] = int(round(cfg["vx"] * 256)).to_bytes(2, "big", signed=True)
+  ram[base + KIN_OFFSET + 4 : base + KIN_OFFSET + 6] = int(round(cfg["ax"] * 2048)).to_bytes(2, "big", signed=True)
+  ram[base + LAT_OFFSET : base + LAT_OFFSET + 2] = int(round(cfg["y"] * 128)).to_bytes(2, "big", signed=True)
+  ram[base + LAT_OFFSET + 2 : base + LAT_OFFSET + 4] = (0x0010).to_bytes(2, "big")
+  ram[base + LAT_OFFSET + 4 : base + LAT_OFFSET + 6] = int(round(cfg["vy"] * 256)).to_bytes(2, "big", signed=True)
+  ram[base + 106 : base + 108] = int(cfg["flags"]).to_bytes(2, "big")
+  ram[base + 127] = cfg["qual"]
+  ram[base + 128] = cfg["cls"]
+
+
+def _recording_logger(rows: list) -> XcpRadarLogger:
+  cp = SimpleNamespace(brand="honda", flags=int(HondaFlags.BOSCH), passive=False)
+  return XcpRadarLogger(cp, publish=lambda now_ns, v_ego, targets: rows.append(dict(v_ego=v_ego, targets=targets)))
+
+
+def test_decode_flags_and_seed_key():
+  assert key_for_seed(b"\x12\x34\x56\x78") != bytes(4)
+  assert decode_flags(0xF040, 0x0400, 20) == {
+    "stage": "measured",
+    "measured": True,
+    "conf_band": "low",
+    "ghost": False,
+    "in_path": True,
+    "trust_accel": False,
+  }
+  assert decode_flags(0xE0C0, 0x0400, 20) == {
+    "stage": "measured",
+    "measured": True,
+    "conf_band": "med",
+    "ghost": False,
+    "in_path": True,
+    "trust_accel": True,
+  }
+  assert decode_flags(0xE840, 0x0400, 10)["conf_band"] == "high"
+  assert decode_flags(0xA0C0, 0x0400, 20)["stage"] == "coasting"
+  assert decode_flags(0xA0C0, 0x0400, 20)["trust_accel"] is False
+  assert decode_flags(0x6080, 0x0000, 0)["stage"] == "birth"
+  assert decode_flags(0xE0E0, 0x0400, 20)["ghost"] is True
+  assert decode_flags(0xE0C0, 0x0400, 4)["trust_accel"] is False
+
+
+def test_non_honda_bosch_disabled():
+  cp = SimpleNamespace(brand="honda", flags=int(HondaFlags.BOSCH | HondaFlags.BOSCH_RADARLESS), passive=False)
+  logger = XcpRadarLogger(cp)
+  assert not logger.enabled
+  assert logger.next_can_sends(1_000_000_000) == []
+
+
+def test_20hz_scheduler_all_slots_matching_and_track_id(monkeypatch):
+  rows: list = []
+  ram = bytearray(NUM_SLOTS * STRIDE)
+  active_defs = {
+    2: {"x": 18.0, "vx": -0.5, "ax": -1.2, "y": 0.1, "vy": 0.0, "flags": 0xE0C0, "sub": 0x0400, "age": 40, "qual": 25, "cls": 82},
+    7: {"x": 42.0, "vx": 1.0, "ax": 0.1, "y": 0.3, "vy": 0.0, "flags": 0xE840, "sub": 0x0400, "age": 80, "qual": 30, "cls": 88},
+    13: {"x": 25.0, "vx": -0.2, "ax": 0.0, "y": -3.6, "vy": 0.0, "flags": 0xE0C0, "sub": 0x0000, "age": 15, "qual": 22, "cls": 55},
+    19: {"x": 60.0, "vx": 2.0, "ax": 0.0, "y": 3.5, "vy": 0.0, "flags": 0xF040, "sub": 0x0000, "age": 12, "qual": 10, "cls": 25},
+    22: {"x": 31.0, "vx": -1.5, "ax": -0.5, "y": 3.7, "vy": 0.1, "flags": 0xE0C0, "sub": 0x0000, "age": 60, "qual": 28, "cls": 75},
+    31: {"x": 11.0, "vx": -3.0, "ax": -2.0, "y": -4.0, "vy": 0.2, "flags": 0xE0C0, "sub": 0x0000, "age": 50, "qual": 24, "cls": 79},
+    34: {"x": 75.0, "vx": 0.5, "ax": 0.0, "y": -7.0, "vy": 0.0, "flags": 0xE0C0, "sub": 0x0000, "age": 10, "qual": 18, "cls": 60},
+    38: {"x": 52.0, "vx": -0.8, "ax": -0.3, "y": 7.2, "vy": -0.1, "flags": 0xA0C0, "sub": 0x0000, "age": 35, "qual": 26, "cls": 77},
+  }
+  for s, cfg in active_defs.items():
+    _write_slot(ram, s, cfg)
+
+  logger = _recording_logger(rows)
+  assert logger.enabled
+
+  t = 1_000_000_000
+  assert logger.next_can_sends(t) == []
+  t = logger._tx_armed_ns + 600_000_000
+
+  for _ in range(4):
+    sends = logger.next_can_sends(t)
+    if sends:
+      pkt = bytes(sends[0].dat)
+      pid = pkt[0]
+      if pid == 0xFF:
+        rep = b"\xFF\x05\x01\x08\x00\x08\x01\x01"
+      elif pid == 0xFD:
+        rep = b"\xFF\x00\x05\x00\x00\x00"
+      elif pid == 0xF8:
+        rep = b"\xFF\x00\x12\x34\x56\x78"
+      elif pid == 0xF7:
+        assert pkt[2:6] == key_for_seed(b"\x12\x34\x56\x78")
+        rep = b"\xFF\x01"
+      else:
+        raise AssertionError(f"Unexpected pid {pid:#x}")
+      logger.observe_can([(t, [(XCP_DTO, rep, XCP_BUS)])], t + 9_000_000, v_ego=15.0)
+    t += 10_000_000
+
+  assert logger.state == "READY"
+  rd = SimpleNamespace(points=[
+    SimpleNamespace(trackId=17, dRel=15.3, yRel=0.1, vRel=-0.5),
+    SimpleNamespace(trackId=29, dRel=22.4, yRel=-3.5, vRel=-0.2),
+  ])
+  logger.observe_radar_tracks(rd, t)
+
+  probed_slots: set[int] = set()
+  lead_kin_reads = 0
+  for i in range(400):
+    if i == 250:
+      active_defs[31]["age"] = 1
+      active_defs[31]["x"] = 14.0
+      _write_slot(ram, 31, active_defs[31])
+    if i % 2 == 0:
+      logger.observe_radar_tracks(rd, t)
+    sends = logger.next_can_sends(t)
+    if sends:
+      pkt = bytes(sends[0].dat)
+      sz = pkt[1]
+      addr = int.from_bytes(pkt[4:8], "big")
+      off = addr - REC0
+      s = off // STRIDE
+      probed_slots.add(s)
+      if s == 2 and (off % STRIDE) == KIN_OFFSET:
+        lead_kin_reads += 1
+      rep = b"\xFF" + bytes(ram[off : off + sz])
+      logger.observe_can([(t, [(XCP_DTO, rep, XCP_BUS)])], t + 9_000_000, v_ego=15.0)
+    t += 10_000_000
+
+  logger.close()
+
+  assert probed_slots == set(range(NUM_SLOTS))
+  assert lead_kin_reads >= 65
+  assert 75 <= len(rows) <= 85
+  by_slot = {tgt["slot"]: tgt for tgt in rows[-1]["targets"]}
+  assert set(by_slot.keys()) == set(active_defs.keys())
+  assert by_slot[2]["op_track_id"] == 17
+  assert by_slot[13]["op_track_id"] == 29
+  assert len({tgt["radar_track_id"] for r in rows for tgt in r["targets"] if tgt["slot"] == 31}) >= 2
+
+
+def _unlock_logger(logger: XcpRadarLogger, t_start: int, v_ego: float = 15.0) -> int:
+  t = t_start
+  logger.next_can_sends(t)
+  t = logger._tx_armed_ns + 600_000_000
+  for _ in range(4):
+    sends = logger.next_can_sends(t)
+    if sends:
+      pkt = bytes(sends[0].dat)
+      pid = pkt[0]
+      if pid == 0xFF:
+        rep = b"\xFF\x05\x01\x08\x00\x08\x01\x01"
+      elif pid == 0xFD:
+        rep = b"\xFF\x00\x05\x00\x00\x00"
+      elif pid == 0xF8:
+        rep = b"\xFF\x00\x12\x34\x56\x78"
+      elif pid == 0xF7:
+        rep = b"\xFF\x01"
+      else:
+        raise AssertionError(f"Unexpected pid {pid:#x}")
+      logger.observe_can([(t, [(XCP_DTO, rep, XCP_BUS)])], t + 19_000_000, v_ego=v_ego)
+    t += 20_000_000
+  assert logger.state == "READY"
+  return t
+
+
+def test_stationary_clutter_does_not_starve_primary_lead_at_20ms_rtt(monkeypatch):
+  rows: list = []
+  ram = bytearray(NUM_SLOTS * STRIDE)
+  # Slot 5 is the real moving lead; slot 3 is closer stationary in-path clutter; slots 10..29 are roadside stationary clutter
+  _write_slot(ram, 5, {"x": 28.0, "vx": -1.0, "ax": -1.5, "y": 0.2, "vy": 0.0, "flags": 0xE0C0, "sub": 0x0400, "age": 40, "qual": 25, "cls": 82})
+  _write_slot(ram, 3, {"x": 12.0, "vx": -15.0, "ax": 0.0, "y": 0.1, "vy": 0.0, "flags": 0xE0C0, "sub": 0x0400, "age": 12, "qual": 20, "cls": 60})
+  for s in range(10, 30):
+    _write_slot(ram, s, {"x": 15.0 + s, "vx": -15.0, "ax": 0.0, "y": -4.0, "vy": 0.0, "flags": 0xE0C0, "sub": 0x0000, "age": 10, "qual": 15, "cls": 50})
+
+  logger = _recording_logger(rows)
+  t = _unlock_logger(logger, 1_000_000_000, v_ego=15.0)
+
+  # 5 seconds at 20 ms RTT (50 reads/sec)
+  lead_kin_times: list[int] = []
+  for i in range(250):
+    if i >= 25:
+      # Once slot 5 is discovered, publish openpilot track shifted by -2.9 m
+      logger.observe_radar_tracks(SimpleNamespace(points=[SimpleNamespace(trackId=91, dRel=25.1, yRel=0.2, vRel=-1.0)]), t)
+    sends = logger.next_can_sends(t)
+    if sends:
+      pkt = bytes(sends[0].dat)
+      sz = pkt[1]
+      off = int.from_bytes(pkt[4:8], "big") - REC0
+      s = off // STRIDE
+      if s == 5 and (off % STRIDE) == KIN_OFFSET:
+        lead_kin_times.append(t + 19_000_000)
+      rep = b"\xFF" + bytes(ram[off : off + sz])
+      logger.observe_can([(t, [(XCP_DTO, rep, XCP_BUS)])], t + 19_000_000, v_ego=15.0)
+    t += 20_000_000
+
+  logger.close()
+  assert len(lead_kin_times) >= 60
+  # Check post-warmup gaps between primary lead kinematics reads stay bounded (< 90 ms) despite 21 clutter slots
+  post_warmup_gaps_ms = [(b - a) / 1e6 for a, b in zip(lead_kin_times[5:-1], lead_kin_times[6:], strict=True)]
+  assert max(post_warmup_gaps_ms) <= 90.0
+
+  matched_rows = [r for r in rows if any(t["slot"] == 5 for t in r["targets"])]
+  assert len(matched_rows) >= 50
+  assert all(t["op_track_id"] == 91 for r in matched_rows[-20:] for t in r["targets"] if t["slot"] == 5)
+
+
+def test_offset_matching_and_moving_lead(monkeypatch):
+  rows: list = []
+  ram = bytearray(NUM_SLOTS * STRIDE)
+  # Closer stationary in-path clutter (slot 1) vs distant highway moving lead (slot 4 at x=106.0, op dRel=100.0)
+  _write_slot(ram, 1, {"x": 8.0, "vx": -15.0, "ax": 0.0, "y": 0.0, "vy": 0.0, "flags": 0xE0C0, "sub": 0x0400, "age": 20, "qual": 20, "cls": 60})
+  _write_slot(ram, 4, {"x": 106.0, "vx": -1.0, "ax": -0.5, "y": -0.3, "vy": 0.0, "flags": 0xE0C0, "sub": 0x0400, "age": 30, "qual": 25, "cls": 85})
+
+  logger = _recording_logger(rows)
+  t = _unlock_logger(logger, 1_000_000_000, v_ego=15.0)
+
+  # First 2.0s without op_tracks (verifies moving-lead fallback skips closer stationary clutter in slot 1)
+  for i in range(150):
+    if i >= 100:
+      logger.observe_radar_tracks(SimpleNamespace(points=[SimpleNamespace(trackId=55, dRel=100.0, yRel=-0.3, vRel=-1.0)]), t)
+    sends = logger.next_can_sends(t)
+    if sends:
+      pkt = bytes(sends[0].dat)
+      sz = pkt[1]
+      off = int.from_bytes(pkt[4:8], "big") - REC0
+      rep = b"\xFF" + bytes(ram[off : off + sz])
+      logger.observe_can([(t, [(XCP_DTO, rep, XCP_BUS)])], t + 19_000_000, v_ego=15.0)
+    t += 20_000_000
+
+  logger.close()
+  # Once both slot 1 and slot 4 have flags, slot 4 answers to the op track (range-proportional tolerance)
+  rows_both = [r for r in rows if {tgt["slot"] for tgt in r["targets"]} >= {1, 4}]
+  assert rows_both
+  far = next(t for t in rows_both[-1]["targets"] if t["slot"] == 4)
+  assert far["op_track_id"] == 55 and far["op_dRel"] == 100.0 and far["op_match_dist_m"] <= 6.1
+
+
+def test_tolerance_stationary_flat_and_moving_far_range():
+  cp = SimpleNamespace(brand="honda", flags=int(HondaFlags.BOSCH), passive=False)
+  logger = XcpRadarLogger(cp)
+  targets = [
+    {"slot": 1, "dRel_m": 60.0, "yRel_m": 3.0, "vRel_mps": -15.0, "op_track_id": None, "op_dRel": None},
+    {"slot": 2, "dRel_m": 58.0, "yRel_m": -3.0, "vRel_mps": -14.8, "op_track_id": None, "op_dRel": None},
+    {"slot": 3, "dRel_m": 92.0, "yRel_m": 0.1, "vRel_mps": -1.0, "op_track_id": None, "op_dRel": None},
+  ]
+  op_tracks = [
+    {"tid": 10, "dRel": 54.0, "yRel": 3.0, "vRel": -15.0},
+    {"tid": 11, "dRel": 54.0, "yRel": -3.0, "vRel": -14.8},
+    {"tid": 12, "dRel": 78.0, "yRel": 0.1, "vRel": -1.0},
+  ]
+  matched_slots, op_lead_slot = logger._match_openpilot_tracks(targets, op_tracks, v_ego=15.0)
+  assert targets[0]["op_track_id"] is None
+  assert targets[1]["op_track_id"] == 11
+  assert targets[1]["op_dRel"] == 54.0
+  assert targets[2]["op_track_id"] == 12
+  assert targets[2]["op_dRel"] == 78.0
+  assert op_lead_slot == 3
+  assert matched_slots == [3, 2]
+
+
+def test_cutin_lateral_y_vy_prioritized_over_qual_on_adjacent_cars(monkeypatch):
+  ram = bytearray(NUM_SLOTS * STRIDE)
+  # Lead (slot 2), secondary adjacent car (slot 6), and third moving adjacent car (slot 9), plus 10 stationary clutter slots
+  _write_slot(ram, 2, {"x": 25.0, "vx": -0.5, "ax": 0.0, "y": 0.1, "vy": 0.0, "flags": 0xE0C0, "sub": 0x0400, "age": 40, "qual": 25, "cls": 82})
+  _write_slot(ram, 6, {"x": 20.0, "vx": 1.0, "ax": 0.0, "y": -3.1, "vy": 0.4, "flags": 0xE0C0, "sub": 0x0000, "age": 20, "qual": 22, "cls": 75})
+  _write_slot(ram, 9, {"x": 38.0, "vx": 0.8, "ax": 0.0, "y": 3.2, "vy": -0.3, "flags": 0xE0C0, "sub": 0x0000, "age": 18, "qual": 21, "cls": 74})
+  for s in range(15, 25):
+    _write_slot(ram, s, {"x": 15.0 + s, "vx": -15.0, "ax": 0.0, "y": -5.0, "vy": 0.0, "flags": 0xE0C0, "sub": 0x0000, "age": 10, "qual": 15, "cls": 50})
+
+  cp = SimpleNamespace(brand="honda", flags=int(HondaFlags.BOSCH), passive=False)
+  logger = XcpRadarLogger(cp)
+  t = _unlock_logger(logger, 1_000_000_000, v_ego=15.0)
+  counts = {s: {KIN_OFFSET: 0, LAT_OFFSET: 0, 127: 0} for s in (2, 6, 9)}
+  rd = SimpleNamespace(points=[
+    SimpleNamespace(trackId=1, dRel=25.0, yRel=0.1, vRel=-0.5),
+    SimpleNamespace(trackId=2, dRel=20.0, yRel=-3.1, vRel=1.0),
+  ])
+  # 5 seconds at 20 ms RTT (50 reads/sec)
+  for i in range(250):
+    if i >= 20:
+      logger.observe_radar_tracks(rd, t)
+    sends = logger.next_can_sends(t)
+    if sends:
+      pkt = bytes(sends[0].dat)
+      sz = pkt[1]
+      off = int.from_bytes(pkt[4:8], "big") - REC0
+      s = off // STRIDE
+      fld = off % STRIDE
+      if i >= 50 and s in counts and fld in counts[s]:
+        counts[s][fld] += 1
+      rep = b"\xFF" + bytes(ram[off : off + sz])
+      logger.observe_can([(t, [(XCP_DTO, rep, XCP_BUS)])], t + 19_000_000, v_ego=15.0)
+    t += 20_000_000
+  logger.close()
+
+  # Over 4s post-warmup: lead keeps ~25 Hz kin (16) and ~5 Hz lat (22); both adjacent moving cars get >=2.5 Hz (22) and more (22) than (127)
+  assert counts[2][KIN_OFFSET] >= 80
+  assert counts[2][LAT_OFFSET] >= 16
+  assert counts[6][LAT_OFFSET] > counts[6][127] and counts[6][LAT_OFFSET] >= 10
+  assert counts[9][LAT_OFFSET] > counts[9][127] and counts[9][LAT_OFFSET] >= 10 and counts[9][KIN_OFFSET] >= 8
+
+
+def test_standing_traffic_and_adjacent_lat_not_starved_by_wide_traffic(monkeypatch):
+  rows: list = []
+  ram = bytearray(NUM_SLOTS * STRIDE)
+  # Lead (slot 2), adjacent moving lanes (slots 5, 8, 11), standing car (slot 12, born age=1), wide oncoming traffic |y|>6m (slots 14..21)
+  _write_slot(ram, 2, {"x": 45.0, "vx": -1.0, "ax": 0.0, "y": 0.2, "vy": 0.0, "flags": 0xE0C0, "sub": 0x0400, "age": 40, "qual": 25, "cls": 82})
+  for idx, s in enumerate((5, 8, 11)):
+    _write_slot(ram, s, {"x": 30.0 + idx * 8.0, "vx": 0.5, "ax": 0.0, "y": -3.2 if idx % 2 == 0 else 3.4, "vy": 0.0,
+                         "flags": 0xE0C0, "sub": 0x0000, "age": 25, "qual": 22, "cls": 75})
+  _write_slot(ram, 12, {"x": 65.0, "vx": -15.0, "ax": 0.0, "y": 0.3, "vy": 0.0, "flags": 0xE0C0, "sub": 0x0400, "age": 1, "qual": 24, "cls": 80})
+  for idx, s in enumerate(range(14, 22)):
+    _write_slot(ram, s, {"x": 55.0 + idx * 6.0, "vx": -30.0, "ax": 0.0, "y": 8.0 if idx % 2 == 0 else -8.5, "vy": 0.0,
+                         "flags": 0xE0C0, "sub": 0x0000, "age": 20, "qual": 20, "cls": 70})
+
+  logger = _recording_logger(rows)
+  t = _unlock_logger(logger, 1_000_000_000, v_ego=15.0)
+  rd = SimpleNamespace(points=[SimpleNamespace(trackId=1, dRel=45.0, yRel=0.2, vRel=-1.0)])
+
+  max_adj_lat_age_s = 0.0
+  standing_visible_at = None
+  for i in range(400):  # 8.0 s at 20 ms RTT
+    if i == 15:
+      _write_slot(ram, 12, {"x": 62.0, "vx": -15.0, "ax": 0.0, "y": 0.3, "vy": 0.0, "flags": 0xE0C0, "sub": 0x0400, "age": 5, "qual": 24, "cls": 80})
+    if i >= 10:
+      logger.observe_radar_tracks(rd, t)
+    sends = logger.next_can_sends(t)
+    if sends:
+      pkt = bytes(sends[0].dat)
+      sz = pkt[1]
+      off = int.from_bytes(pkt[4:8], "big") - REC0
+      rep = b"\xFF" + bytes(ram[off : off + sz])
+      logger.observe_can([(t, [(XCP_DTO, rep, XCP_BUS)])], t + 19_000_000, v_ego=15.0)
+    if i >= 260:  # post-discovery steady state across 11 active moving + 1 standing slots
+      for adj in (5, 8, 11):
+        lat_ts = logger.slot_cache[adj]["lat_updated_ns"]
+        assert lat_ts > 0
+        max_adj_lat_age_s = max(max_adj_lat_age_s, (t - lat_ts) / 1e9)
+    if standing_visible_at is None and rows:
+      if any(55.0 <= x["dRel_m"] <= 63.0 and abs(x["yRel_m"] - 0.3) < 0.5 and x["lat_updated_ns"] > 0 and x["age"] >= 3
+             for x in rows[-1]["targets"]):
+        standing_visible_at = i * 0.02
+    t += 20_000_000
+
+  logger.close()
+  assert max_adj_lat_age_s <= 0.9
+  assert standing_visible_at is not None and standing_visible_at <= 7.5
+
+
+def test_stale_measured_downgraded_and_trailer_offset_lead_match(monkeypatch):
+  rows: list = []
+  logger = _recording_logger(rows)
+  logger.state = "READY"
+  logger.last_v_ego = 9.8
+  t0 = 10_000_000_000
+
+  # Slot 33: s4 tid 22 style lead (dd = 5.93 m > 4.5 m, trailer-compensated dd_eff = 2.54 m)
+  logger.slot_cache[33].update({
+    "X_raw": int(round(34.16 * 128)),
+    "Vx_raw": int(round(-2.45 * 256)),
+    "Ax_raw": int(round(-0.8 * 2048)),
+    "Y_raw": int(round(0.44 * 128)),
+    "Vy_raw": 0,
+    "age": 120,
+    "flags": 0xE0C0,
+    "subflags": 0x0400,
+    "qual": 25,
+    "cls_conf": 80,
+    "radar_track_id": 403,
+    "kin_updated_ns": t0 - 25_000_000,
+    "lat_updated_ns": t0 - 25_000_000,
+    "age_updated_ns": t0 - 25_000_000,
+    "flags_updated_ns": t0 - 25_000_000,
+    "updated_ns": t0 - 25_000_000,
+    "last_rtt_ns": 10_000_000,
+  })
+  logger.active_slots[33] = logger.slot_cache[33]
+
+  # Slot 10: background measured slot with stale kinematics (> 200 ms old)
+  logger.slot_cache[10].update({
+    "X_raw": int(round(20.84 * 128)),
+    "Vx_raw": int(round(-2.14 * 256)),
+    "Ax_raw": 0,
+    "Y_raw": int(round(3.43 * 128)),
+    "Vy_raw": 0,
+    "age": 90,
+    "flags": 0xE0C0,
+    "subflags": 0x0000,
+    "qual": 20,
+    "cls_conf": 70,
+    "radar_track_id": 407,
+    "kin_updated_ns": t0 - 350_000_000,
+    "lat_updated_ns": t0 - 25_000_000,
+    "age_updated_ns": t0 - 25_000_000,
+    "flags_updated_ns": t0 - 25_000_000,
+    "updated_ns": t0 - 25_000_000,
+    "last_rtt_ns": 10_000_000,
+  })
+  logger.active_slots[10] = logger.slot_cache[10]
+
+  logger.observe_radar_tracks(
+    SimpleNamespace(points=[SimpleNamespace(trackId=22, dRel=28.23, yRel=0.18, vRel=-1.04)]),
+    t0,
+  )
+  logger._maybe_log_20hz(t0)
+  assert len(rows) == 1
+  by_slot = {tgt["slot"]: tgt for tgt in rows[0]["targets"]}
+  assert by_slot[33]["stage"] == "measured"
+  assert by_slot[33]["fw_stage"] == "measured"
+  assert by_slot[33]["measured"] is True
+  assert by_slot[33]["trust_accel"] is True
+  assert by_slot[33]["kin_age_ms"] == 25.0
+  assert by_slot[33]["op_track_id"] == 22
+
+  assert by_slot[10]["stage"] == "stale"
+  assert by_slot[10]["fw_stage"] == "measured"
+  assert by_slot[10]["measured"] is False
+  assert by_slot[10]["trust_accel"] is False
+  assert by_slot[10]["kin_age_ms"] == 350.0
+
+  assert logger._next_read_task_locked(t0 + 100_000_000) is not None
+  logger.close()
+
+
+def test_fast_inactive_probe_when_op_lead_unmatched():
+  cp = SimpleNamespace(brand="honda", flags=int(HondaFlags.BOSCH), passive=False)
+  logger = XcpRadarLogger(cp)
+  logger.state = "READY"
+  logger.last_v_ego = 16.0
+  t0 = 10_000_000_000
+  # Seed a non-matching active target so prio_slots is non-empty, plus an unmatched in-path op_track
+  logger.slot_cache[2].update({
+    "X_raw": int(round(30.0 * 128)),
+    "Vx_raw": int(round(-1.0 * 256)),
+    "Y_raw": int(round(-3.5 * 128)),
+    "age": 20,
+    "flags": 0xE0C0,
+    "flags_updated_ns": t0,
+    "age_updated_ns": t0,
+    "lat_updated_ns": t0,
+    "kin_updated_ns": t0,
+    "qual_updated_ns": t0,
+  })
+  logger.active_slots[2] = logger.slot_cache[2]
+  logger._op_matched_slots = []
+  logger.observe_radar_tracks(SimpleNamespace(points=[SimpleNamespace(trackId=41, dRel=83.0, yRel=-0.2, vRel=-12.0)]), t0)
+
+  # After 3 reads (INACTIVE_PROBE_PERIOD_NO_LEAD), should probe an inactive slot (offset 16, size 6 on slot != 2)
+  logger._read_seq = 2
+  logger._last_probe_seq = 0
+  task = logger._next_read_task_locked(t0 + 5_000_000)
+  assert task is not None and task[0] != 2 and task[1:] == (KIN_OFFSET, 6)
+  logger.close()
+
+
+def test_match_openpilot_tracks_keeps_locked_closing_lead_and_railed_u11():
+  cp = SimpleNamespace(brand="honda", flags=int(HondaFlags.BOSCH), passive=False)
+  logger = XcpRadarLogger(cp)
+  op_tracks = [{"tid": 34, "dRel": 45.0, "yRel": -0.1, "vRel": 2.5}]
+
+  # Initial acquisition with dv = 4.5 m/s (> 3.5) must still reject when not previously locked.
+  t_wide = [{"slot": 11, "dRel_m": 44.5, "yRel_m": -0.2, "vRel_mps": -2.0, "lat_updated_ns": 1}]
+  matched, op_lead_slot = logger._match_openpilot_tracks(t_wide, op_tracks, v_ego=11.0)
+  assert matched == [] and op_lead_slot is None and t_wide[0].get("op_track_id") is None
+
+  # Railed U11 (o["vRel"] <= -11.5) matches on initial acquisition up to dv <= 25.0.
+  t_rail = [{"slot": 12, "dRel_m": 45.0, "yRel_m": 0.0, "vRel_mps": -17.5, "lat_updated_ns": 1}]
+  matched_rail, op_lead_rail = logger._match_openpilot_tracks(
+    t_rail, [{"tid": 40, "dRel": 44.5, "yRel": 0.0, "vRel": -12.0}], v_ego=22.0
+  )
+  assert matched_rail == [12] and op_lead_rail == 12
+
+  # Acquire moving lead within dv < 3.5, then keep locked across closing_lag = 6.0 m/s (dv = 6.0 > 3.5).
+  t_acq = [{"slot": 11, "dRel_m": 44.5, "yRel_m": -0.2, "vRel_mps": 0.5, "lat_updated_ns": 1}]
+  matched1, lead1 = logger._match_openpilot_tracks(t_acq, op_tracks, v_ego=11.0)
+  assert matched1 == [11] and lead1 == 11
+
+  t_brake = [{"slot": 11, "dRel_m": 44.0, "yRel_m": -0.2, "vRel_mps": -3.5, "lat_updated_ns": 1}]
+  matched2, lead2 = logger._match_openpilot_tracks(t_brake, op_tracks, v_ego=11.0)
+  assert matched2 == [11] and lead2 == 11 and t_brake[0].get("op_track_id") == 34
+
+  # Stationary target, wide lateral dy >= 1.5, zero yRel_m, or out-of-lane |yRel| > 1.5 must NOT use
+  # the locked continuation window.
+  t_stat = [{"slot": 11, "dRel_m": 44.0, "yRel_m": -0.2, "vRel_mps": -11.0, "lat_updated_ns": 1}]
+  matched3, _ = logger._match_openpilot_tracks(t_stat, op_tracks, v_ego=11.0)
+  assert matched3 == []
+
+  logger._match_openpilot_tracks(t_acq, op_tracks, v_ego=11.0)
+  t_adj = [{"slot": 11, "dRel_m": 44.0, "yRel_m": 1.6, "vRel_mps": -3.5, "lat_updated_ns": 1}]
+  matched4, _ = logger._match_openpilot_tracks(t_adj, op_tracks, v_ego=11.0)
+  assert matched4 == []
+
+  op_y0 = [{"tid": 34, "dRel": 44.5, "yRel": 0.0, "vRel": 2.5}]
+  t_y0_acq = [{"slot": 11, "dRel_m": 44.5, "yRel_m": 0.1, "vRel_mps": 0.5, "lat_updated_ns": 1}]
+  logger._match_openpilot_tracks(t_y0_acq, op_y0, v_ego=11.0)
+  t_y0_brake = [{"slot": 11, "dRel_m": 44.0, "yRel_m": 0.0, "vRel_mps": -3.5, "lat_updated_ns": 1}]
+  matched5, _ = logger._match_openpilot_tracks(t_y0_brake, op_y0, v_ego=11.0)
+  assert matched5 == []
+
+  op_out = [{"tid": 35, "dRel": 44.5, "yRel": 1.6, "vRel": 2.5}]
+  t_out_acq = [{"slot": 12, "dRel_m": 44.5, "yRel_m": 1.6, "vRel_mps": 0.5, "lat_updated_ns": 1}]
+  logger._match_openpilot_tracks(t_out_acq, op_out, v_ego=11.0)
+  t_out_brake = [{"slot": 12, "dRel_m": 44.0, "yRel_m": 1.6, "vRel_mps": -3.5, "lat_updated_ns": 1}]
+  matched6, _ = logger._match_openpilot_tracks(t_out_brake, op_out, v_ego=11.0)
+  assert matched6 == []
+  logger.close()

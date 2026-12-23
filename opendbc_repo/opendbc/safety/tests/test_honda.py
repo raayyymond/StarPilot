@@ -433,16 +433,62 @@ class TestHondaBoschAltBrakeSafetyBase(TestHondaBoschSafetyBase):
     self.assertTrue(self.safety.get_controls_allowed())
 
 
+XCP_ID = 0x1EC00079
+XCP_ALLOWED = (
+  b"\xFF" + bytes(7), b"\xFD" + bytes(7), b"\xF8\x00\x04" + bytes(5),
+  b"\xF7\x04\x00\x00\x00\x00\x00\x00", b"\xF7\x04\xFF\xFF\xFF\xFF\x00\x00",
+  b"\xF4\x06\x00\x00\x40\x03\x4F\x9C", b"\xF4\x02\x00\x00\x40\x03\x4F\x9C",    # first byte of the track list
+  b"\xF4\x06\x00\x00\x40\x03\x64\xD6", b"\xF4\x02\x00\x00\x40\x03\x64\xDA",    # up to its last byte
+)
+
+
+def _xcp(case, payload: bytes, bus: int = 1) -> bool:
+  return case._tx(libsafety_py.make_CANPacket(XCP_ID, bus, payload))
+
+
+def _assert_xcp_radar_reads_only(case) -> None:
+  """The Accord radar log: five read-only requests on bus 1, inside one address range, and nothing else on the id."""
+  allowed_commands = {0xFF, 0xFD, 0xF8, 0xF7, 0xF4}
+  for controls_allowed in (False, True):
+    case.safety.set_controls_allowed(controls_allowed)
+    for payload in XCP_ALLOWED:
+      case.assertTrue(_xcp(case, payload), payload.hex())
+      for bus in (0, 2):
+        case.assertFalse(_xcp(case, payload, bus), f"bus {bus} {payload.hex()}")
+      case.assertFalse(_xcp(case, payload[:7]), f"short {payload.hex()}")
+    # every other command byte: DISCONNECT, SET_MTA, DOWNLOAD (and _NEXT / _MAX), MODIFY_BITS, PROGRAM*, DAQ set up and start
+    for command in set(range(256)) - allowed_commands:
+      for rest in (bytes(7), b"\x06\x00\x00\x40\x03\x4F\x9C", b"\x00\x00\x00\x40\x03\x4F\x9C"):
+        case.assertFalse(_xcp(case, bytes([command]) + rest), f"command {command:#x}")
+    for payload in (b"\xFF\x00\x01" + bytes(5), b"\xFD\x00\x00\x00\x01" + bytes(3), b"\xF8\x00\x01" + bytes(5),
+                    b"\xF8\x01\x04" + bytes(5), b"\xF8\x00\x04\x00\x00\x00\x00\x01", b"\xF7\x05" + bytes(6),
+                    b"\xF7\x04\x01\x02\x03\x04\x05\x00", b"\xF7\x04\x01\x02\x03\x04\x00\x05"):
+      case.assertFalse(_xcp(case, payload), payload.hex())
+    for size in set(range(256)) - {2, 6}:
+      case.assertFalse(_xcp(case, bytes([0xF4, size, 0, 0]) + (0x40034F9C).to_bytes(4, "big")), f"size {size}")
+    for extension in ((1, 0), (0, 1)):
+      case.assertFalse(_xcp(case, bytes([0xF4, 6, *extension]) + (0x40034F9C).to_bytes(4, "big")), f"ext {extension}")
+    for address, size in ((0x40034F9B, 2), (0x40034F96, 6), (0x400364DB, 2), (0x400364D7, 6), (0x400364DC, 2), (0x00000000, 6),
+                          (0x40000000, 6), (0x40038800, 6), (0x400371A4, 6), (0xFFFFFFFF, 6), (0x9C4F0340, 6)):
+      case.assertFalse(_xcp(case, bytes([0xF4, size, 0, 0]) + address.to_bytes(4, "big")), f"address {address:#x} {size}")
+
+
 class TestHondaBoschSafety(HondaPcmEnableBase, TestHondaBoschSafetyBase):
   """
     Covers the Honda Bosch safety mode with stock longitudinal
   """
+
+  def test_xcp_radar_log_requests(self):
+    _assert_xcp_radar_reads_only(self)
 
 
 class TestHondaBoschAltBrakeSafety(HondaPcmEnableBase, TestHondaBoschAltBrakeSafetyBase):
   """
     Covers the Honda Bosch safety mode with stock longitudinal and an alternate brake message
   """
+
+  def test_xcp_radar_log_requests(self):
+    _assert_xcp_radar_reads_only(self)
 
 
 class TestHondaBoschLongSafety(HondaButtonEnableBase, TestHondaBoschSafetyBase):
@@ -461,6 +507,9 @@ class TestHondaBoschLongSafety(HondaButtonEnableBase, TestHondaBoschSafetyBase):
   FWD_BLACKLISTED_ADDRS = {}
   # 0x1DF is to test that radar is disabled
   RELAY_MALFUNCTION_ADDRS = {1: (0xE4, 0x1DF, 0x33D, 0x33DA, 0x33DB)}  # STEERING_CONTROL, ACC_CONTROL
+
+  def test_xcp_radar_log_requests(self):
+    _assert_xcp_radar_reads_only(self)
 
   def _send_gas_brake_msg(self, gas, accel):
     values = {
