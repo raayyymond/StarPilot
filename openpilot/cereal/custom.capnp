@@ -2285,6 +2285,7 @@ struct PodTracks @0xc679046b2570d6f8 {
     enum ZoneSource { unknown @0; live @1; persisted @2; genericPadded @3; }
     zoneSource @48 :ZoneSource;
     persistedCarUnreadable @49 :UInt32;  # start-up reads of the stored car that failed (not counting "nothing stored")
+    ownCarIgnoredByCamera @50 :List(UInt32);  # 4 entries, index side*2+cam: boxes ignored as lying on our own car, since start
   }
 }
 

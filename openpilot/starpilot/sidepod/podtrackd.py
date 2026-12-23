@@ -68,6 +68,7 @@ import numpy as np
 from openpilot.common.transformations.orientation import rot_from_euler
 from openpilot.starpilot.sidepod import calibration as calibration_module
 from openpilot.starpilot.sidepod import calsnap
+from openpilot.starpilot.sidepod import ownmask
 from openpilot.starpilot.sidepod import preferences as preferences_module
 from openpilot.starpilot.sidepod.podcal import car as car_mod
 from openpilot.starpilot.sidepod.podcal.frames import device_from_sensord
@@ -82,6 +83,7 @@ CYCLE_S = 0.100            # PROVISIONAL: one tracker step per window of this le
 # SUPERSEDED (owner, 2026-12-13): the target is 100 ms photon-to-action in total; this fixed wait after each window (measurements 120-220 ms old when
 # published) is replaced by a per-frame, event-driven design that is being written.  Kept as the single named parameter until then.
 COMP_ENV = "PODTRACKD_COMP"                            # delay compensation of the output (2.8): on unless this is "0" (main() only; the constructor default is off)
+OWNCAR_ENV = "PODTRACKD_OWNCAR"                          # boxes on our own car are ignored (ownmask.py) unless this is "0" (development trees only)
 T_PROC_NS = int(round(comp_module.T_PROC_S * 1e9))     # processing allowance added to the receive stamp to form the reference time
 PHOTON_BUDGET_MS = 100.0                               # owner: photon to the USB packet at the comma
 PHOTON_RING = 200                                      # frames per camera behind photonToRxMs
@@ -282,13 +284,16 @@ class Counters:
   calib_jump_unannounced: int = 0
   calib_mode: int = 0          # the last change: 0 none, 1 add, 2 refine, 3 reseat, 4 remove
   refused_calibration: int = 0 # per-frame path: frames older than the last calibration change (the replay log does not cross it)
+  own_car_ignored: list = field(default_factory=lambda: [0] * 4)     # boxes on our own car, not given to the core, index side * 2 + cam
 
 
 class PodTrackDaemon:
   def __init__(self, prefs=None, load_calibration=None, core=None, core_factory=None, config=None, clock=boot_ns, directory=None,
-               mono_clock=time.monotonic_ns, latency_budget_ms=None, per_frame=False, compensate=False):
+               mono_clock=time.monotonic_ns, latency_budget_ms=None, per_frame=False, compensate=False, own_car_mask=True):
     self.prefs = prefs or preferences_module.Preferences()
     self.compensate = bool(compensate)   # delay compensation of the output (docs/POD_TRACKER_LATENCY_ONE_STATE.md 2.8): off = the output is at the measurement time, as before
+    self.own_car_mask = bool(own_car_mask)
+    self.own_cars = {}    # camera name -> (CamSpec, ZoneConfig, ownmask.OwnCar or None): rebuilt when the calibration or the car changes
     # per-frame path (docs/POD_TRACKER_LATENCY_ONE_STATE.md): every detection part is processed on arrival through core.frame, the slow path
     # (core.tick) runs when the queue is empty; a side's verdict change sets `publish_now` (the main loop publishes at once), the 20 Hz grid stays
     # the heartbeat.  Needs a core with frame / tick / snapshot.  With `compensate` the published snapshot is predicted to the newest frame's
@@ -992,13 +997,20 @@ class PodTrackDaemon:
     except Exception:
       return "python"
 
+  def _own_car(self, spec, zone):
+    entry = self.own_cars.get(spec.name)
+    if entry is None or entry[0] is not spec or entry[1] is not zone:
+      entry = self.own_cars[spec.name] = (spec, zone, ownmask.for_camera(spec, zone))
+    return entry[2]
+
   def _measurements(self, cyc, snap=None):
     """-> (Measurements, [Pending that went in]).  A frame is skipped (and counted) when its camera has no calibration, its
     detection part never arrived (no evidence about occupancy: it must not look like 'saw nothing'), or it cannot be converted.
     The lane part, when missing, is passed as None = 'no lane information from this camera' (the core reads [] as 'saw no lines')."""
     frames, used = [], []
     c = self.counters
-    cams = (snap or self.snap).cams
+    snap = snap or self.snap
+    cams = snap.cams
     for pf in cyc.frames:
       _, cal = self._pod_of(pf.side)
       model = None if cal is None else cal.cameras.get(pf.cam)
@@ -1012,15 +1024,21 @@ class PodTrackDaemon:
       bad0 = model.stats.malformed
       try:
         dets, lines = [], (None if pf.lane is None else [])
+        own, ignored = self._own_car(spec, snap.zone) if self.own_car_mask else None, 0
         if len(pf.det.detections) > calibration_module.MAX_DETECTIONS or (pf.lane is not None and len(pf.lane.lines) > calibration_module.MAX_LINES):
           raise ValueError("more items than the protocol allows")
         for d in pf.det.detections:
           cls = CLASSES.get(enum_name(d.cls))
           if cls is None:                      # a class this daemon does not know is not a car
             raise ValueError("unknown class")
-          det = model.convert_detection(cls, d.score, list(d.kpX), list(d.kpY), list(d.kpVisibility))
-          if det is not None:
-            dets.append(det)
+          kx, ky = list(d.kpX), list(d.kpY)
+          det = model.convert_detection(cls, d.score, kx, ky, list(d.kpVisibility))
+          if det is None:
+            continue
+          if own is not None and own.ignores(cls, kx, ky):
+            ignored += 1       # on our own car: it feeds no track
+            continue
+          dets.append(det)
         if model.stats.malformed > bad0:      # a detection that cannot be read is not 'nothing seen': the whole frame is no evidence
           c.malformed += model.stats.malformed - bad0
           continue
@@ -1037,6 +1055,8 @@ class PodTrackDaemon:
         c.malformed += 1
         continue
       c.malformed += model.stats.malformed - bad0
+      if ignored:
+        c.own_car_ignored[SIDES.index(pf.side) * 2 + pf.cam] += ignored
       self.gravity_cams[f"{pf.side[0]}{pf.cam}"] = g is not None
       frames.append(CameraFrame(f"{pf.side[0]}{pf.cam}", pf.mid_ns * 1e-9, dets, lines, gravity_cam=g))
       used.append(pf)
@@ -1461,6 +1481,7 @@ class PodTrackDaemon:
       h.coverageFailMask = sum(1 << i for i, s in enumerate(SIDES) if s in self.snap.cov_fail)
       h.zoneSource = self.zone_source
       h.persistedCarUnreadable = int(self.persisted_car_unreadable)
+      h.ownCarIgnoredByCamera = [int(v) for v in c.own_car_ignored]
       h.cycleMs = float(self.proc_ms[-1]) if self.proc_ms else 0.0
       h.processMsP50, h.processMsP99 = hp[4], hp[5]
       h.podsUsed = sum(1 << i for i, s in enumerate(SIDES) if reasons[s] is None)
@@ -1684,7 +1705,8 @@ def main():  # pragma: no cover - needs sockets
   except Exception:
     prefs = preferences_module.Preferences()
   per_frame = per_frame_enabled(dev_environ())
-  daemon = PodTrackDaemon(prefs, per_frame=per_frame, compensate=dev_env(COMP_ENV, "1") != "0")
+  daemon = PodTrackDaemon(prefs, per_frame=per_frame, compensate=dev_env(COMP_ENV, "1") != "0",
+                          own_car_mask=dev_env(OWNCAR_ENV, "1") != "0")
   daemon.load_persisted_car(params)
   if per_frame:        # no cyclic garbage collection in the frame path: everything built so far is frozen, the idle part collects the young generation
     gc.collect()
