@@ -128,7 +128,8 @@ def decode(raw: bytes) -> Preferences | None:
   if type(raw) is not bytes or len(raw) > MAX_BYTES:
     return None
   try:
-    data = json.loads(raw, object_pairs_hook=_unique, parse_constant=_nonfinite)
+    # UTF-8 only, no byte-order mark, as podlinkd reads it (json.loads of bytes would also guess UTF-16 and UTF-32)
+    data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique, parse_constant=_nonfinite)
     if type(data) is not dict or not _KEYS <= set(data) <= _KEYS | _OPTIONAL_KEYS or type(data["version"]) is not int \
        or data["version"] != VERSION:
       return None

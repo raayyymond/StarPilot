@@ -148,7 +148,7 @@ _CORPUS = json.loads((Path(__file__).parent / "prefs_corpus.json").read_text())
 @pytest.mark.parametrize("case", _CORPUS, ids=[c["name"] for c in _CORPUS])
 def test_shared_corpus(case):
   """The same documents are judged by podlinkd's C++ parser in test_podlinkd_review_fixes.py: the two must agree."""
-  assert (decode(case["doc"].encode()) is not None) == case["valid"], case["name"]
+  assert (decode(case["doc"].encode(case.get("encoding", "utf-8"))) is not None) == case["valid"], case["name"]
 
 
 @pytest.fixture

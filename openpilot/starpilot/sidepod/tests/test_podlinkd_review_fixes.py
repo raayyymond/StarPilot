@@ -24,7 +24,7 @@ HOUR_NS = 3600 * 10**9
 @pytest.mark.parametrize("case", CORPUS, ids=[c["name"] for c in CORPUS])
 def test_daemon_parser_agrees_with_the_corpus(case, podlinkd_bin, tmp_path):
   f = tmp_path / "doc.json"
-  f.write_bytes(case["doc"].encode())
+  f.write_bytes(case["doc"].encode(case.get("encoding", "utf-8")))
   r = subprocess.run([podlinkd_bin, "--check-prefs", str(f)], capture_output=True, text=True, timeout=20,
                      env=dict(os.environ, **POD_MARKER))
   assert r.stdout.strip() == ("valid" if case["valid"] else "invalid"), (case["name"], r.stdout, r.stderr)

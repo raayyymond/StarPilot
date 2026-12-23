@@ -303,5 +303,29 @@
   "name": "invalid_extra_unknown_key",
   "doc": "{\"version\":1,\"enabled\":true,\"mode\":\"active\",\"video\":\"max\",\"codec\":\"h264\",\"ml\":false,\"imu\":true,\"linkBudgetKbps\":80000,\"blockLaneChange\":true,\"asymmetryNs\":-40000,\"pods\":{\"0123abcd\":{\"side\":\"left\",\"calibration\":\"0123abcd.json\"},\"9f9f\":{\"side\":\"right\",\"calibration\":null}},\"asymmetryCalibrate\":true}",
   "valid": false
+ },
+ {
+  "name": "utf8_byte_order_mark",
+  "doc": "{\"version\":1,\"enabled\":true,\"mode\":\"active\",\"video\":\"max\",\"codec\":\"h264\",\"ml\":false,\"imu\":true,\"linkBudgetKbps\":80000,\"blockLaneChange\":true,\"asymmetryNs\":-40000,\"pods\":{}}",
+  "encoding": "utf-8-sig",
+  "valid": false
+ },
+ {
+  "name": "utf16_byte_order_mark",
+  "doc": "{\"version\":1,\"enabled\":true,\"mode\":\"active\",\"video\":\"max\",\"codec\":\"h264\",\"ml\":false,\"imu\":true,\"linkBudgetKbps\":80000,\"blockLaneChange\":true,\"asymmetryNs\":-40000,\"pods\":{}}",
+  "encoding": "utf-16",
+  "valid": false
+ },
+ {
+  "name": "utf16le",
+  "doc": "{\"version\":1,\"enabled\":true,\"mode\":\"active\",\"video\":\"max\",\"codec\":\"h264\",\"ml\":false,\"imu\":true,\"linkBudgetKbps\":80000,\"blockLaneChange\":true,\"asymmetryNs\":-40000,\"pods\":{}}",
+  "encoding": "utf-16-le",
+  "valid": false
+ },
+ {
+  "name": "utf32_byte_order_mark",
+  "doc": "{\"version\":1,\"enabled\":true,\"mode\":\"active\",\"video\":\"max\",\"codec\":\"h264\",\"ml\":false,\"imu\":true,\"linkBudgetKbps\":80000,\"blockLaneChange\":true,\"asymmetryNs\":-40000,\"pods\":{}}",
+  "encoding": "utf-32",
+  "valid": false
  }
 ]
