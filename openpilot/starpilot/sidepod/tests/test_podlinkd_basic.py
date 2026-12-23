@@ -205,7 +205,14 @@ def test_six_services_at_design_rates_with_every_field_populated(make_bench, tmp
   # the 5.1 map counters are published. No receive time of a healthy session is refused (design 5.1, "Refused conversions"):
   # podlinkd takes a map reading before it opens the transport, and the fake pod's HEALTH follows the pod's state like podd's
   assert p.sync.mapUnconverted == 0 and p.sync.mapAmbiguous == 0 and p.sync.mapConflicts == 0
-  assert p.sync.rxStampMissing == 0 and p.sync.mapConvertRefused == 0   # the receive time is read at arrival; a healthy run refuses no map conversion
+  assert p.sync.rxStampMissing == 0                      # the receive time is read at arrival
+  # a map refusal is either made good from the arrival pair, or it is an IMU batch whose stamp lies in the comma's future (first IMU clock fit
+  # tilted by a late batch; the next fit, 20 batches later, corrects it): published unconverted. Nothing else may be refused.
+  late = [i for i, (_, m) in enumerate(b.collector.events("podImu")) if not m.podImu.timesConverted]
+  assert 0 <= p.sync.mapConvertRefused - p.sync.mapArrivalConversions <= len(late) <= 40, (p.sync.mapConvertRefused, p.sync.mapArrivalConversions, late)
+  assert not late or late[-1] < b.collector.count("podImu") - 100, late   # over well before the end
+  for s in ("podFrame", "podDetections", "podLanes", "podEncodeIdx"):
+    assert all(getattr(m, s).timesConverted for _, m in b.collector.events(s, c0[s])), s
   assert p.health.valid and p.health.uptimeS >= 0 and len(p.health.camFps) == 2 and p.health.memAvailableKb > 0
   assert p.sync.state == "locked" and p.sync.exchanges >= 20 and p.sync.acceptedBins > 0 and p.sync.boundNs < 5_000_000
   assert p.sync.lastAcceptedNs > 0

@@ -30,7 +30,13 @@ def test_two_pods_with_hours_of_offset_and_drift_stay_inside_the_published_bound
     assert not bad, (pod.serial, len(bad), len(errs), bad[:3])
     size = sorted(abs(e) for _, e, _ in errs)
     assert size[len(size) // 2] < 150_000, size[len(size) // 2]     # typically tens of us
-    assert size[-1] < 1_000_000, size[-1]                           # the design bound; 0.4 ms seen when the machine held one direction up for 2 s
+    assert size[-1] < 1_000_000, size[-1]                           # a sanity ceiling, not a design figure (the design promises a bound per stamp)
+    # where the bound is not wider than usual for this run the tighter limit holds; 0.4 ms was seen with a matching wider bound when the machine
+    # held one direction up for 2 s
+    med_bd = sorted(bd for _, _, bd in errs)[len(errs) // 2]
+    tight = [(f, e, bd) for f, e, bd in errs if bd <= 1.25 * med_bd]
+    worst = max(tight, key=lambda x: abs(x[1]))
+    assert abs(worst[1]) < 300_000, (pod.serial, worst, med_bd, len(tight), len(errs))
     # the pod clock's drift, from the raw bins (the displayed figure is not accurate over a few seconds: see check_drift)
     inj = 50_000 if slot == 0 else -50_000
     measured, shown = check_drift(b, pod.serial, inj, 8_000)
