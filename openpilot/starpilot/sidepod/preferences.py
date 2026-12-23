@@ -1,10 +1,12 @@
 """Strict default-off saved side-pod settings; unknown or malformed documents never activate and are never rewritten."""
 
+import contextlib
 from dataclasses import dataclass
 import hashlib
 import json
 import os
 import re
+import stat
 from typing import Any
 
 from openpilot.common import pod_isolation
@@ -185,10 +187,21 @@ def _last_good_path() -> str:
   return os.path.join(pod_isolation.pod_root(), LAST_GOOD_NAME)
 
 
+def _read_copy(path: str) -> bytes:
+  """The bytes of the copy (at most MAX_BYTES + 1).  Never blocks: a named pipe, a link, a directory or a device at that path is an OSError."""
+  fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+  try:
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+      raise OSError(f"{path} is not a regular file")
+    with os.fdopen(fd, "rb", closefd=False) as f:
+      return f.read(MAX_BYTES + 1)
+  finally:
+    os.close(fd)
+
+
 def _stored_last_good() -> Preferences | None:
   try:
-    with open(_last_good_path(), "rb") as f:
-      return decode(f.read(MAX_BYTES + 1))
+    return decode(_read_copy(_last_good_path()))
   except OSError:
     return None
 
@@ -216,17 +229,20 @@ def remember(preferences: Preferences) -> None:
   try:
     path = _last_good_path()
     try:
-      with open(path, "rb") as f:
-        old = f.read(MAX_BYTES + 1)
+      old = _read_copy(path)
     except FileNotFoundError:
       old = None
+    except OSError:
+      old = b""          # something that is not a readable copy is there: replace or remove it
     if old == raw:
       return
     if raw is None:
       os.unlink(path)
       return
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path + ".tmp", "wb") as f:
+    with contextlib.suppress(FileNotFoundError):
+      os.unlink(path + ".tmp")         # O_EXCL below: never opens what somebody left there (a pipe would block, a link would be written through)
+    with os.fdopen(os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666), "wb") as f:
       f.write(raw)
     os.replace(path + ".tmp", path)
   except OSError as e:

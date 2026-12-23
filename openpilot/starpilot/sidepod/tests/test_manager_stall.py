@@ -3,13 +3,17 @@
 import json
 import os
 import signal
+import stat
 import subprocess
 import sys
+import threading
 import time
+from pathlib import Path
 
 import pytest
 
-from openpilot.starpilot.sidepod import stock_api
+from openpilot.common import pod_isolation
+from openpilot.starpilot.sidepod import preferences, stock_api
 
 PREFS = {"version": 1, "enabled": True, "mode": "active", "video": "record", "codec": "h265", "ml": True, "imu": True, "linkBudgetKbps": 120000,
          "blockLaneChange": False, "asymmetryNs": 0, "pods": {}}
@@ -140,3 +144,37 @@ def test_a_bad_document_never_stops_the_supervisor(rig, fault):
   assert rig.children[0].poll() is None and len(rig.children) == 1 and stock_api._state["stop_at"] is None
   assert stock_api.prefs_enabled(rig.params), "StarPort / Jetlink must not take the port either"
   assert max(rig.ticks) < TICK_BOUND_S
+
+
+@pytest.mark.parametrize("document", ["valid", "invalid"])
+@pytest.mark.parametrize("what", ["pipe", "link to a pipe", "pipe as the temporary file"])
+def test_a_pipe_or_link_at_the_last_good_copy_never_blocks_the_tick(rig, monkeypatch, what, document):
+  """A valid document makes the tick compare and write the copy, an invalid one (nothing held in memory) makes it read the copy."""
+  if document == "invalid" and what == "pipe as the temporary file":
+    pytest.skip("nothing is written for a bad document without a copy")
+  monkeypatch.setattr(preferences, "_held", {})
+  copy = Path(pod_isolation.pod_root()) / preferences.LAST_GOOD_NAME
+  copy.parent.mkdir(parents=True)
+  pipe = copy.parent / "elsewhere" if what == "link to a pipe" else Path(f"{copy}.tmp") if what.endswith("temporary file") else copy
+  os.mkfifo(pipe)
+  if what == "link to a pipe":
+    copy.symlink_to(pipe)
+  if document == "valid":
+    rig.put(True)
+  else:
+    rig.params.path.write_bytes(b"{")
+  t = threading.Thread(target=rig.tick, daemon=True)
+  t.start()
+  t.join(3)
+  blocked = t.is_alive()
+  if blocked:                                      # let the stuck tick go, so that the test ends
+    fd = os.open(pipe, os.O_RDWR | os.O_NONBLOCK)
+    time.sleep(0.2)
+    os.close(fd)
+    t.join(10)
+  assert not blocked, "the manager tick blocked on the copy"
+  assert rig.ticks[-1] < TICK_BOUND_S
+  if document == "valid":
+    assert stat.S_ISREG(os.lstat(copy).st_mode) and preferences.decode(copy.read_bytes()).enabled, "the pipe / link is replaced by the copy"
+  else:
+    assert not rig.children, "nothing that is not a regular file is believed"
