@@ -239,3 +239,29 @@ def test_python_and_native_agree_with_the_new_rules_on():
       assert abs(a.x - b.x) <= 1e-3 and abs(a.y - b.y) <= 1e-3 and abs(a.speed - b.speed) <= 1e-3, (ci, a.id)
     stood = max(stood, po.health.stats.get('stand_enter', 0))
   assert stood > 0, 'the fixture must exercise the standing state'
+
+
+@needs
+def test_merged_tracks_keep_the_newer_last_seen_time_in_both_cores():
+  """the fixture merges tracks both ways (the merge test and the new-duplicate test): the "last seen" time the zone uses is the same in both cores,
+  and newer than the surviving track's own detection where the other one was seen later."""
+  import ctypes as C
+  F = TP.load_fixture()
+  cams = TP.make_calibs(F)
+  L = N.lib()
+  L.pt_test_track_seen.argtypes, L.pt_test_track_seen.restype = [C.c_void_p, C.c_int], C.c_double
+  py, nat, cur, fed, taken = None, None, None, -np.inf, 0
+  for ci in range(len(F['c_t'])):
+    si = int(F['c_seq'][ci])
+    if si != cur:
+      py, nat, cur, fed = PodTracker(TrackerConfig(), cams), N.NativePodTracker(TrackerConfig(), cams), si, -np.inf
+    t = float(F['c_t'][ci])
+    ego = TP.ego_samples(F, si, fed, t + 0.15)
+    fed = max([fed] + [s.t for s in ego])
+    py.step(t, TP.cycle_measurements(F, ci), ego)
+    nat.step(t, TP.cycle_measurements(F, ci), ego)
+    for tr in py.tracker.tracks:
+      seen = max(tr.t_update, tr.t_merged)
+      assert L.pt_test_track_seen(nat._h, tr.id) == pytest.approx(seen, abs=1e-6), (ci, tr.id)
+      taken += seen > tr.t_update
+  assert taken > 20, 'the fixture must exercise the takeover'

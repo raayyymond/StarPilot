@@ -255,6 +255,16 @@ PT_API int pt_test_zone_hold(pt_tracker* tr, int stored, int side, double* out) 
   out[3] = z.t_hold;
   return 1;
 }
+
+// test hook (not part of the device build): the "last seen" time the zone uses for track `id` (its own newest detection or one taken over by a
+// merge), -1 when there is no such track.
+PT_API double pt_test_track_seen(pt_tracker* tr, int id) {
+  if (!tr) return -1.0;
+  const pt::RectTracker& rt = tr->core.tracker;
+  for (int i = 0; i < rt.nt; i++)
+    if (rt.tracks[i].id == id) return std::max(rt.tracks[i].t_update, rt.tracks[i].t_merged);
+  return -1.0;
+}
 #endif
 
 }  // extern "C"
