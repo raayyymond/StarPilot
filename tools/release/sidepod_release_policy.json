@@ -45,6 +45,10 @@
       "class": "development-only",
       "why": "podtrackd: delay compensation on/off"
     },
+    "PODTRACKD_OWNCAR": {
+      "class": "development-only",
+      "why": "podtrackd: ignore detections on our own car on/off (ownmask.py)"
+    },
     "PODTRACKD_LATENCY_BUDGET_MS": {
       "class": "development-only",
       "why": "limits: latency budget override (4K boards)"

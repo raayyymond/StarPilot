@@ -289,7 +289,7 @@ class Counters:
 
 class PodTrackDaemon:
   def __init__(self, prefs=None, load_calibration=None, core=None, core_factory=None, config=None, clock=boot_ns, directory=None,
-               mono_clock=time.monotonic_ns, latency_budget_ms=None, per_frame=False, compensate=False, own_car_mask=True):
+               mono_clock=time.monotonic_ns, latency_budget_ms=None, own_car_mask=True, per_frame=False, compensate=False):
     self.prefs = prefs or preferences_module.Preferences()
     self.compensate = bool(compensate)   # delay compensation of the output (docs/POD_TRACKER_LATENCY_ONE_STATE.md 2.8): off = the output is at the measurement time, as before
     self.own_car_mask = bool(own_car_mask)
@@ -1705,8 +1705,8 @@ def main():  # pragma: no cover - needs sockets
   except Exception:
     prefs = preferences_module.Preferences()
   per_frame = per_frame_enabled(dev_environ())
-  daemon = PodTrackDaemon(prefs, per_frame=per_frame, compensate=dev_env(COMP_ENV, "1") != "0",
-                          own_car_mask=dev_env(OWNCAR_ENV, "1") != "0")
+  daemon = PodTrackDaemon(prefs, per_frame=per_frame, compensate=dev_env(COMP_ENV, "1") != "0")
+  daemon.own_car_mask = dev_env(OWNCAR_ENV, "1") != "0"
   daemon.load_persisted_car(params)
   if per_frame:        # no cyclic garbage collection in the frame path: everything built so far is frozen, the idle part collects the young generation
     gc.collect()
