@@ -157,6 +157,7 @@ def last_good(tmp_path, monkeypatch):
   monkeypatch.setenv("POD_LOG_ROOT", str(tmp_path / "podroot"))
   monkeypatch.setattr(P, "_held", {})
   monkeypatch.setattr(P, "_fault", pod_isolation.Throttle(0.0))
+  monkeypatch.setattr(P, "_write_fault", pod_isolation.Throttle(0.0), raising=False)
   faults = []
   monkeypatch.setattr(pod_isolation, "report", faults.append)
   return tmp_path / "podroot" / P.LAST_GOOD_NAME, faults
@@ -224,3 +225,17 @@ def test_a_copy_that_cannot_be_written_does_not_raise(tmp_path, last_good, monke
   monkeypatch.setenv("POD_LOG_ROOT", str(tmp_path / "file" / "podroot"))
   P.remember(Preferences(enabled=True))
   assert faults and "not written" in faults[-1]
+
+
+def test_the_document_fault_does_not_hide_a_copy_that_cannot_be_written(tmp_path, last_good, monkeypatch):
+  _, faults = last_good
+  monkeypatch.setattr(P, "_fault", pod_isolation.Throttle(60.0))
+  monkeypatch.setattr(P, "_write_fault", pod_isolation.Throttle(60.0), raising=False)
+  (tmp_path / "file").write_bytes(b"")
+  monkeypatch.setenv("POD_LOG_ROOT", str(tmp_path / "file" / "podroot"))
+  path = tmp_path / "SidePodPreferences"
+  path.write_bytes(b"{")
+  for _ in range(3):                              # as the manager's ticks do
+    effective(FakeParams(path))
+    P.remember(Preferences(enabled=True))
+  assert len(faults) == 2 and "invalid" in faults[0] and "not written" in faults[1], faults

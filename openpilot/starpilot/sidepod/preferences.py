@@ -181,7 +181,8 @@ def read_preferences(params: Any) -> SavedPreferences:
 # daemon, a reboot) the manager keeps a copy in the pod root (`remember`), which podlinkd reads too.
 LAST_GOOD_NAME = "prefs_last_good.json"
 _held: dict[str, Preferences] = {}
-_fault = pod_isolation.Throttle(60.0)
+_fault = pod_isolation.Throttle(60.0)            # the document
+_write_fault = pod_isolation.Throttle(60.0)      # the copy: its own, so that the document fault cannot hide it
 
 
 def _last_good_path() -> str:
@@ -247,7 +248,7 @@ def remember(preferences: Preferences) -> None:
       f.write(raw)
     os.replace(path + ".tmp", path)
   except OSError as e:
-    _fault.report(f"side-pod preferences: the last good copy was not written: {e}")
+    _write_fault.report(f"side-pod preferences: the last good copy was not written: {e}")
 
 
 def enabled(params: Any) -> bool:
