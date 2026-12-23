@@ -126,6 +126,10 @@ CAR_YAW_ZERO_NS = 2_000_000_000                         # carState.yawRate exact
 CAR_YAW_MIN_SPEED = 2.0                                 # m/s
 IMU_STALE_NS = 200_000_000                              # podImu gravity older than this at the frame time -> no IMU prior
 IMU_TAU_S = 0.05                                        # accel low-pass (the core itself subtracts a window mean, see pod_tracker)
+# The road plane of the pod cameras (TrackerConfig.plane_mode).  "calib" = the mounting calibration plane, constant.  Not the research
+# default "imu+scene": the pod accelerometer also reads braking and turning (1 m/s2 = 5.8 deg of false tilt: road points metres off at
+# 10-15 m), and the cars-of-standard-size correction made the front and rear camera disagree more on the first drive ("scene").
+POD_PLANE_MODE = "calib"
 YAW_NONE, YAW_GYRO, YAW_CAR = 0, 1, 2
 # Ego input bounds (anything outside is refused at arrival and counted in egoRefused; the side then reads unknown / ego once stale)
 EGO_MAX_SPEED = 100.0                                   # m/s |carState.vEgo|
@@ -307,7 +311,8 @@ class PodTrackDaemon:
       latency_budget_ns({LATENCY_BUDGET_ENV: str(latency_budget_ms)})
     self.valid_age_max_ns = valid_age_max_ns(self.budget_ns)
     self.publish_phase_ns = (self.budget_ns + int(round(PROC_BUDGET_S * 1e9))) % PUBLISH_PERIOD_NS
-    self.config = config or TrackerConfig(frame_dt=None)      # elapsed time from the cycle ends, not a fixed 0.1 s per step (POD_TRACKER_NOISE.md)
+    # frame_dt None: elapsed time from the cycle ends, not a fixed 0.1 s per step (POD_TRACKER_NOISE.md)
+    self.config = config or TrackerConfig(frame_dt=None, plane_mode=POD_PLANE_MODE)
     # the ego car's zone (design 8.3): the generic car until the first carParams; `zone_base` keeps what is not a car dimension (hold times, margins)
     self.car_table = car_mod.load()
     self.car_key = None

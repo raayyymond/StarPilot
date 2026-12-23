@@ -25,7 +25,8 @@ KIND_LANE, KIND_EDGE = 0, 1
 #   rect            rect_track.RECT_CFG (E9: rectangle filter; fixed_size False, no_dh True, sig_scale 3.0, size_anchor 0.3)
 #   rect (tracker)  joint_run.TRK_CFG = tracker "lv": v0 'abs' (E22), assoc 'rect' (E23), line2 (E26), longveh (E28), slave False,
 #                   kp_fallback False; cache / detections: int8 detector, cache i8_y_d1_privshort (E35)
-#   plane_mode      'imu+scene' (E37 / E39: IMU prior + cars as scene observations); kconf 0.3, min_score 0.1 = pandaset_io.Seq.batches
+#   plane_mode      'imu+scene' (E37 / E39: IMU prior + cars as scene observations); kconf 0.3, min_score 0.1 = pandaset_io.Seq.batches.
+#                   Research data only (its IMU input was emulated, without accelerations): podtrackd runs 'calib' (POD_PLANE_MODE)
 #   lane            lane_sys.REAL + MapR(confirm 3, q_miss 0.01, spacing 1 m, carry 'info') + comma + coupling 1 = run `i_b640_comma` (E44-E46)
 #   zone            zone_prob.py rule `h3p1>=0.3` (E34), unknown first 0.5 s (E29 / D6); geometry = zone.ZoneConfig (placeholder)
 #   frame_dt        lane_sys_run: end_frame(0.1, ...): the research cycle is one PandaSet frame = 10 Hz
@@ -49,7 +50,8 @@ class TrackerConfig:
   lane: LaneConfig = field(default_factory=LaneConfig)        # lane_sys REAL + run settings
   zone: ZoneConfig = field(default_factory=ZoneConfig)        # zone_prob rule `h3p1>=0.3`, 0.5 s unknown
   # sys_test2 / joint_run: Seq.batches(plane_mode='imu+scene', kconf=0.3, use_rect_img=True, min_score=0.1)
-  plane_mode: str | None = 'imu+scene'   # None: fixed calibration plane; 'imu', 'scene', 'imu+scene' (online road plane)
+  plane_mode: str | None = 'imu+scene'   # None: fixed calibration plane; 'imu', 'scene', 'imu+scene' (online road plane);
+  # 'calib' (no 'imu' / 'scene'): the plane filter without inputs = the calibration plane, but a calibration refinement still keeps the tracks
   kconf: float = 0.3
   use_rect_img: bool = True
   min_score: float = 0.1
