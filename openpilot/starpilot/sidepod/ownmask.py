@@ -6,8 +6,9 @@ calibration in force: no car dimensions, no learning; a right pod is the mirror 
 or "pod moved": status recalibrating) has no outline and nothing is ignored.
 
 Rule: a vehicle box (car, largeVehicle) is ignored when its centre or at least 2 of its 4 corners are on our car; a person, rider or
-two-wheeler only when the centre is.  Forward camera only: the plane also covers the road ahead seen over the bonnet, so a box whose
-centre lies on the road ahead of our front bumper is never ignored.
+two-wheeler only when the centre is.  The plane also covers our own lane ahead of and behind us, and a vehicle partly in that lane can
+reach into the zone (which extends behind our rear edge): a box whose centre lies on the road ahead of our front bumper (forward camera)
+or behind our rear edge (rear camera) is never ignored.
 
 Pixels are SENSOR pixels, as the pod sends them.  The mask has 1 / SCALE of the sensor size; a point outside the picture is not on our car.
 """
@@ -51,13 +52,13 @@ def lens_rays(width, height, fx, fy, cx, cy, k):
 class OwnCar:
   """our own car as one camera sees it: built once per calibration of that camera."""
 
-  def __init__(self, model, T_cam_to_vehicle, side, front_bumper_x=None):
+  def __init__(self, model, T_cam_to_vehicle, side, front_bumper_x=None, rear_bumper_x=None):
     """model: the lens (`calibration.CameraModel`); T_cam_to_vehicle: the 3 x 4 mounting in force; side: "left" / "right";
-    front_bumper_x: m in the vehicle frame, given for a forward camera only."""
+    front_bumper_x (forward camera) / rear_bumper_x (rear camera): our front and rear edge, m in the vehicle frame (`build`)."""
     T = np.asarray(T_cam_to_vehicle, float)
     self.model, self.R, self.p = model, T[:, :3], T[:, 3]
     self.sign = 1.0 if side == "left" else -1.0
-    self.front_bumper_x = front_bumper_x
+    self.front_bumper_x, self.rear_bumper_x = front_bumper_x, rear_bumper_x
     self.width, self.height = model.width, model.height
     lens = model.lens
     rays = lens_rays(model.width, model.height, lens.fx, lens.fy, lens.cx, lens.cy, tuple(lens.k))
@@ -70,12 +71,18 @@ class OwnCar:
     i, j = int(v) // SCALE, int(u) // SCALE
     return i < self.mask.shape[0] and j < self.mask.shape[1] and bool(self.mask[i, j])
 
-  def _ahead_of_bumper(self, u, v):
+  def _beyond_our_ends(self, u, v):
+    """True when the road point of the pixel lies ahead of our front edge (forward camera) or behind our rear edge (rear camera)."""
+    front = self.front_bumper_x is not None
+    edge = self.front_bumper_x if front else self.rear_bumper_x
+    if edge is None:
+      return False
     ray, _ = self.model.pixel_to_ray(float(u), float(v))
     d = self.R @ ray
+    way = 1.0 if front else -1.0
     if not d[2] < -1e-6:                                     # at or above the horizon: infinitely far that way
-      return bool(d[0] > 0.0)
-    return bool(self.p[0] + d[0] * self.p[2] / -d[2] > self.front_bumper_x)
+      return bool(way * d[0] > 0.0)
+    return bool(way * (self.p[0] + d[0] * self.p[2] / -d[2] - edge) > 0.0)
 
   def ignores(self, cls, kx, ky):
     """True when this detection (class number, 5 keypoint x and y in sensor pixels) is to be ignored.  Malformed arrays: False."""
@@ -84,7 +91,7 @@ class OwnCar:
     hit = self.on_car(kx[CENTRE], ky[CENTRE])
     if not hit and cls in VEHICLES:
       hit = sum(self.on_car(kx[i], ky[i]) for i in range(CENTRE)) >= CORNERS_ON_CAR
-    if hit and self.front_bumper_x is not None and self._ahead_of_bumper(kx[CENTRE], ky[CENTRE]):
+    if hit and self._beyond_our_ends(kx[CENTRE], ky[CENTRE]):
       return False
     return hit
 
@@ -109,16 +116,23 @@ class OwnCar:
     return self._picture_lines(np.array((math.cos(a), 0.0, math.sin(a))) for a in np.radians(np.arange(-180.0, 180.5, 0.5)))
 
   def bumper_line(self):
-    """the road line level with the front bumper, on the car side of the plane (forward camera only, else [])."""
-    if self.front_bumper_x is None:
+    """the road line level with our front (forward camera) or rear (rear camera) edge, on the car side of the plane; [] without one."""
+    edge = self.front_bumper_x if self.front_bumper_x is not None else self.rear_bumper_x
+    if edge is None:
       return []
-    ahead = self.front_bumper_x - self.p[0]
-    out = [np.array((ahead, -self.sign * y, -self.p[2])) for y in np.arange(0.0, 8.0, 0.1)]
+    out = [np.array((edge - self.p[0], -self.sign * y, -self.p[2])) for y in np.arange(0.0, 8.0, 0.1)]
     return self._picture_lines(d / np.linalg.norm(d) for d in out)
+
+
+def build(model, T_cam_to_vehicle, side, front_x, rear_x):
+  """the ONE constructor with both ends of our car (service and review tool): a forward camera gets the front edge, a rear one the rear."""
+  forward = bool(np.asarray(T_cam_to_vehicle, float)[0, 2] > 0.0)
+  return OwnCar(model, T_cam_to_vehicle, side, front_x if forward else None, None if forward else rear_x)
 
 
 def for_camera(spec, zone):
   """-> `OwnCar` of a `calsnap.CamSpec` (zone: the ego car `ZoneConfig` of the snapshot), or None: no valid calibration, nothing ignored."""
   if spec is None or not spec.usable:
     return None
-  return OwnCar(spec.model, spec.calib.T_cam_to_vehicle, spec.side, zone.ego_front if spec.forward and zone is not None else None)
+  return build(spec.model, spec.calib.T_cam_to_vehicle, spec.side,
+               None if zone is None else zone.ego_front, None if zone is None else zone.ego_rear)
