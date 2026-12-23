@@ -1,0 +1,142 @@
+"""`manager_tick` runs inside the stock manager's loop: whatever it has to do, it never waits. openpilot raises `commIssue` (and disengages) after
+5 s without `managerState`, so a supervisor that is slow or unwilling to stop must be handled across ticks."""
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+import pytest
+
+from openpilot.starpilot.sidepod import stock_api
+
+PREFS = {"version": 1, "enabled": True, "mode": "active", "video": "record", "codec": "h265", "ml": True, "imu": True, "linkBudgetKbps": 120000,
+         "blockLaneChange": False, "asymmetryNs": 0, "pods": {}}
+TICK_BOUND_S = 0.5                                  # far above a fork + exec, far below the 5 s of the manager's alive limit
+# a supervisor that will not die by SIGINT (it says when its handler is in place)
+STUBBORN = "import pathlib, signal, sys, time; signal.signal(signal.SIGINT, signal.SIG_IGN); pathlib.Path(sys.argv[1]).touch(); time.sleep(120)"
+
+
+class FakeParams:
+  def __init__(self, path):
+    self.path = path
+
+  def get_param_path(self, key):
+    return str(self.path)
+
+
+class Rig:
+  def __init__(self, tmp_path, monkeypatch):
+    self.tmp = tmp_path
+    self.params = FakeParams(tmp_path / "SidePodPreferences")
+    self.children: list[subprocess.Popen] = []
+    self.ticks: list[float] = []
+    real = subprocess.Popen
+
+    def popen(argv, **kwargs):
+      assert not [c for c in self.children if c.poll() is None], "a new supervisor while the old one lives"
+      ready = tmp_path / f"ready{len(self.children)}"
+      self.children.append(real([sys.executable, "-c", STUBBORN, str(ready)], start_new_session=True))
+      return self.children[-1]
+
+    monkeypatch.setenv("POD_LOG_ROOT", str(tmp_path / "podlog"))
+    monkeypatch.setattr(stock_api.subprocess, "Popen", popen)
+    monkeypatch.setattr(stock_api, "_state", {"proc": None, "died_at": -1e9, "stop_at": None, "blindspot": None})
+
+  def put(self, enabled=True):
+    self.params.path.write_text(json.dumps({**PREFS, "enabled": enabled}))
+
+  def tick(self):
+    t0 = time.monotonic()
+    stock_api.manager_tick(False, self.params)
+    self.ticks.append(time.monotonic() - t0)
+
+  def wait_ready(self):
+    ready = self.tmp / f"ready{len(self.children) - 1}"
+    end = time.monotonic() + 20
+    while not ready.exists():
+      assert time.monotonic() < end, "the stand-in supervisor did not come up"
+      time.sleep(0.01)
+
+  def close(self):
+    for c in self.children:
+      if c.poll() is None:
+        c.kill()
+      c.wait()
+
+
+@pytest.fixture
+def rig(tmp_path, monkeypatch):
+  r = Rig(tmp_path, monkeypatch)
+  yield r
+  r.close()
+
+
+def test_a_stop_by_setting_never_blocks_the_tick_and_still_ends_in_sigkill(rig, monkeypatch):
+  monkeypatch.setattr(stock_api, "STOP_TIMEOUT_S", 2.0)
+  rig.put(True)
+  rig.tick()
+  rig.wait_ready()
+  child = rig.children[0]
+  rig.put(False)
+  t0 = time.monotonic()
+  while child.poll() is None:
+    rig.tick()
+    assert rig.ticks[-1] < TICK_BOUND_S, f"the manager loop was held for {rig.ticks[-1]:.2f} s"
+    assert time.monotonic() - t0 < 10, "the supervisor was never killed"
+    time.sleep(0.05)
+  assert child.returncode == -signal.SIGKILL
+  assert time.monotonic() - t0 >= 2.0, "killed before the supervisor's time to stop its children was over"
+  rig.tick()                                       # still off: nothing is started
+  assert len(rig.children) == 1 and max(rig.ticks) < TICK_BOUND_S
+
+
+def test_toggling_every_tick_never_blocks_and_never_runs_two_supervisors(rig, monkeypatch):
+  monkeypatch.setattr(stock_api, "STOP_TIMEOUT_S", 0.5)
+  t0, on = time.monotonic(), True
+  while time.monotonic() - t0 < 6:
+    rig.put(on)
+    rig.tick()                                     # the Popen stand-in asserts "one at a time"
+    on = not on
+    time.sleep(0.1)
+  assert max(rig.ticks) < TICK_BOUND_S, f"longest tick {max(rig.ticks):.2f} s"
+  assert len(rig.children) > 1, "it was stopped and started again"
+  rig.put(True)
+  end = time.monotonic() + 5
+  n = len(rig.children)
+  while rig.children[-1].poll() is not None or (stock_api._state["stop_at"] is not None):
+    rig.tick()
+    assert time.monotonic() < end, f"not running again after the toggling ({len(rig.children) - n} starts)"
+    time.sleep(0.05)
+
+
+def test_manager_shutdown_still_waits_for_the_supervisor(rig, monkeypatch):
+  """`manager_stop` (the manager is leaving: nothing to hold up) keeps the blocking stop, also when a tick had already asked."""
+  monkeypatch.setattr(stock_api, "STOP_TIMEOUT_S", 1.0)
+  rig.put(True)
+  rig.tick()
+  rig.wait_ready()
+  rig.put(False)
+  rig.tick()
+  stock_api.manager_stop()
+  assert rig.children[0].poll() == -signal.SIGKILL
+
+
+@pytest.mark.parametrize("fault", ["unreadable", "invalid", "oversize", "empty"])
+def test_a_bad_document_never_stops_the_supervisor(rig, fault):
+  rig.put(True)
+  rig.tick()
+  rig.wait_ready()
+  path = rig.params.path
+  if fault == "unreadable":
+    path.unlink()
+    os.mkdir(path)                                 # not a regular file: cannot be read
+  else:
+    path.write_bytes({"invalid": b'{"version": 1, "enabled": false}', "oversize": b"x" * 9000, "empty": b""}[fault])
+  for _ in range(10):
+    rig.tick()
+    time.sleep(0.02)
+  assert rig.children[0].poll() is None and len(rig.children) == 1 and stock_api._state["stop_at"] is None
+  assert stock_api.prefs_enabled(rig.params), "StarPort / Jetlink must not take the port either"
+  assert max(rig.ticks) < TICK_BOUND_S

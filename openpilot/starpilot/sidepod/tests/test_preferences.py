@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+from openpilot.common import pod_isolation
+from openpilot.starpilot.sidepod import preferences as P
 from openpilot.starpilot.sidepod.preferences import PodEntry, Preferences, block_lane_change, decode, effective, \
   enabled, encode, read_preferences
 
@@ -147,3 +149,78 @@ _CORPUS = json.loads((Path(__file__).parent / "prefs_corpus.json").read_text())
 def test_shared_corpus(case):
   """The same documents are judged by podlinkd's C++ parser in test_podlinkd_review_fixes.py: the two must agree."""
   assert (decode(case["doc"].encode()) is not None) == case["valid"], case["name"]
+
+
+@pytest.fixture
+def last_good(tmp_path, monkeypatch):
+  """A private pod root, no memory of earlier documents, and the fault reports."""
+  monkeypatch.setenv("POD_LOG_ROOT", str(tmp_path / "podroot"))
+  monkeypatch.setattr(P, "_held", {})
+  monkeypatch.setattr(P, "_fault", pod_isolation.Throttle(0.0))
+  faults = []
+  monkeypatch.setattr(pod_isolation, "report", faults.append)
+  return tmp_path / "podroot" / P.LAST_GOOD_NAME, faults
+
+
+def _break(path, fault):
+  if path.is_dir():
+    path.rmdir()
+  path.unlink(missing_ok=True)
+  if fault == "unreadable":
+    path.mkdir()
+  elif fault != "absent":
+    path.write_bytes({"invalid": b'{"version": 1, "enabled": false}', "oversize": b"x" * 9000, "empty": b"", "truncated": b'{"version"'}[fault])
+
+
+@pytest.mark.parametrize("fault", ["invalid", "oversize", "empty", "truncated", "unreadable"])
+def test_a_bad_document_keeps_the_last_good_one_and_reports(tmp_path, last_good, fault):
+  _, faults = last_good
+  path = tmp_path / "SidePodPreferences"
+  params = FakeParams(path)
+  good = decode(json.dumps(_valid_document()).encode())
+  path.write_bytes(encode(good))
+  assert effective(params) == good and not faults
+  _break(path, fault)
+  assert effective(params) == good and enabled(params) and block_lane_change(params)
+  assert faults and ("unreadable" if fault in ("oversize", "unreadable") else "invalid") in faults[-1]
+
+
+def test_only_a_valid_off_or_no_document_switches_off(tmp_path, last_good):
+  path = tmp_path / "SidePodPreferences"
+  params = FakeParams(path)
+  for off in ("absent", "disabled"):
+    path.write_bytes(encode(Preferences(enabled=True)))
+    assert enabled(params)
+    if off == "absent":
+      _break(path, "absent")
+    else:
+      path.write_bytes(encode(Preferences(enabled=False)))
+    assert not enabled(params)
+    _break(path, "invalid")
+    assert not enabled(params), "the last good one says off"
+    path.unlink()
+
+
+def test_the_managers_copy_serves_a_process_that_starts_with_a_bad_document(tmp_path, last_good):
+  copy, _ = last_good
+  path = tmp_path / "SidePodPreferences"
+  params = FakeParams(path)
+  P.remember(Preferences())
+  assert not copy.parent.exists(), "nothing is written while the pods were never on"
+  good = decode(json.dumps(_valid_document()).encode())
+  P.remember(good)
+  assert decode(copy.read_bytes()) == good
+  _break(path, "invalid")
+  assert effective(params) == good                        # nothing in memory: the copy
+  P.remember(Preferences(enabled=False))
+  assert not copy.exists() and effective(params) == Preferences()
+  copy.write_bytes(b"{")
+  assert effective(params) == Preferences()               # a bad copy is no copy
+
+
+def test_a_copy_that_cannot_be_written_does_not_raise(tmp_path, last_good, monkeypatch):
+  _, faults = last_good
+  (tmp_path / "file").write_bytes(b"")
+  monkeypatch.setenv("POD_LOG_ROOT", str(tmp_path / "file" / "podroot"))
+  P.remember(Preferences(enabled=True))
+  assert faults and "not written" in faults[-1]

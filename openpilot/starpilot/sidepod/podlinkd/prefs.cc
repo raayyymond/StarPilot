@@ -1,6 +1,10 @@
 #include "prefs.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <math.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <set>
@@ -109,6 +113,26 @@ bool in(const std::string& v, std::initializer_list<const char*> opts) {
 }
 
 }  // namespace
+
+PrefsFile read_prefs_file(const std::string& path, std::string* raw) {
+    raw->clear();
+    const int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return errno == ENOENT ? PrefsFile::kAbsent : PrefsFile::kUnreadable;
+    struct stat st = {};
+    bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
+    char buf[kMaxBytes + 1];
+    size_t n = 0;
+    while (ok && n < sizeof buf) {
+        const ssize_t k = read(fd, buf + n, sizeof buf - n);
+        if (k == 0) break;
+        if (k < 0) ok = errno == EINTR;
+        else n += static_cast<size_t>(k);
+    }
+    close(fd);
+    if (!ok || n > kMaxBytes) return PrefsFile::kUnreadable;
+    raw->assign(buf, n);
+    return PrefsFile::kRead;
+}
 
 bool parse_prefs(const std::string& raw, Prefs* out) {
     *out = Prefs();

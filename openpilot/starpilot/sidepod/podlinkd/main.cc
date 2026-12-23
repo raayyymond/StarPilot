@@ -140,13 +140,19 @@ int main(int argc, char** argv) {
     // onroad state and route are polled every 500 ms as before. One poll of the preference = one plain file read of our own
     // key through Params::get (no lock, no write, no wake-up of other processes); the code base has no change notification
     // for params (only recorder.cc uses inotify, for its own folders), so polling is the mechanism.
+    // A document that cannot be read or is invalid is a fault, never "off": the last good one stays (preferences.effective). Before the first good
+    // one, the manager's copy in the pod root (preferences.remember; --log-root is that folder) stands in; with neither, everything is off.
     std::string last_raw = "\x01";
+    PrefsFile last_file = PrefsFile::kAbsent;
+    Prefs good;
+    bool have_good = false;
     bool last_onroad = false, first = true;
     int64_t next_onroad = 0;
     std::string route;
     bool onroad_now = false;
     auto poll_settings = [&]() {
-        const std::string raw = params.get("SidePodPreferences");
+        std::string raw;
+        const PrefsFile file = read_prefs_file(params.getParamPath("SidePodPreferences"), &raw);
         const int64_t t_now = static_cast<int64_t>(nanos_since_boot());
         if (first || t_now >= next_onroad) {
             onroad_now = params.get("IsOffroad") == "0";
@@ -155,12 +161,28 @@ int main(int argc, char** argv) {
         }
         const bool onroad = onroad_now;
         const std::string& r = route;
-        if (first || raw != last_raw || onroad != last_onroad) {
+        if (first || raw != last_raw || file != last_file || onroad != last_onroad) {
             Settings s;
-            if (!parse_prefs(raw, &s.prefs) && !raw.empty()) LOGW("podlinkd: SidePodPreferences invalid: everything stays off");
+            if (file == PrefsFile::kAbsent || (file == PrefsFile::kRead && parse_prefs(raw, &s.prefs))) {
+                good = s.prefs;
+                have_good = true;
+            } else {
+                std::string copy;
+                Prefs stored;
+                if (!have_good && read_prefs_file(opt.log_root + "/prefs_last_good.json", &copy) == PrefsFile::kRead && parse_prefs(copy, &stored)) {
+                    good = stored;
+                    have_good = true;
+                }
+                s.prefs = good;
+                if (first || raw != last_raw || file != last_file) {
+                    LOGW("podlinkd: SidePodPreferences %s: keeping the last good ones (enabled=%d)",
+                         file == PrefsFile::kRead ? "invalid" : "unreadable", static_cast<int>(good.enabled));
+                }
+            }
             s.onroad = onroad;
             hub.set(s);
             last_raw = raw;
+            last_file = file;
             last_onroad = onroad;
             first = false;
         }

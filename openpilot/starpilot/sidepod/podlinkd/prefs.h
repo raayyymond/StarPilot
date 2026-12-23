@@ -12,8 +12,13 @@ namespace podlinkd {
 // one pod per side. On any failure *out is the disabled default (valid = false) and false is returned.
 bool parse_prefs(const std::string& raw, Prefs* out);
 
+// The preference file as preferences.read_preferences sees it. kAbsent: no key (off). kUnreadable: it cannot be read, is not a regular file or is
+// too long; *raw is then empty.
+enum class PrefsFile { kRead, kAbsent, kUnreadable };
+PrefsFile read_prefs_file(const std::string& path, std::string* raw);
+
 // What the pod should be told. `pref` is the entry for the pod's serial (nullptr: connected but unassigned).
-// Unassigned pods, disabled or invalid preferences and offroad "auto" mode give STANDBY with no streams.
+// Unassigned pods, disabled preferences (also: none was ever valid, see main.cc) and offroad "auto" mode give STANDBY with no streams.
 // Never exceeds what the pod advertised (caps); the codec falls back to the other one if only that is advertised.
 struct PodConfig {
     pl_config cfg;

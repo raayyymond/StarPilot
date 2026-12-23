@@ -2,6 +2,7 @@
 # ruff: noqa: C408
 import re
 import time
+from pathlib import Path
 
 import pytest
 
@@ -79,6 +80,49 @@ def test_invalid_preferences_keep_everything_off(make_bench):
   b.wait_for(lambda: last_ok(pod) is not None, 15, "first config")
   time.sleep(1.5)
   assert last_ok(pod)["mode"] == 0 and last_ok(pod)["streams"] == 0
+
+
+def test_bad_preferences_keep_the_last_good_ones_and_only_a_valid_off_switches_off(make_bench):
+  b = make_bench()
+  pod = b.add_pod("PA")
+  b.set_prefs(prefs_doc({"PA": "left"}))
+  b.start()
+  b.wait_for(lambda: (last_ok(pod) or {}).get("mode") == 1, 15, "ACTIVE")
+  path = Path(b.params.get_param_path("SidePodPreferences"))
+  for bad in ('{"version": 1, "enabled": false}', "", "x" * 9000, None):
+    if bad is None:
+      path.unlink()
+      path.mkdir()                                       # cannot be read
+    else:
+      b.set_prefs_raw(bad)
+    time.sleep(1.0)
+    assert last_ok(pod)["mode"] == 1 and all(c["mode"] == 1 for c in configs(pod)[-3:]), bad
+  path.rmdir()
+  b.set_prefs(prefs_doc({"PA": "left"}, enabled=False))
+  b.wait_for(lambda: last_ok(pod)["mode"] == 0, 10, "a valid off")
+  b.set_prefs_raw("{")
+  time.sleep(1.0)
+  assert last_ok(pod)["mode"] == 0                       # the last good one says off
+
+
+def test_a_bad_document_at_start_uses_the_managers_last_good_copy(make_bench):
+  b = make_bench()
+  pod = b.add_pod("PA")
+  b.set_prefs(prefs_doc({"PA": "left"}))
+  (b.logroot / "prefs_last_good.json").write_bytes(Path(b.params.get_param_path("SidePodPreferences")).read_bytes())
+  b.set_prefs_raw("{")
+  b.start()
+  b.wait_for(lambda: (last_ok(pod) or {}).get("mode") == 1, 15, "ACTIVE from the copy")
+
+
+def test_a_removed_preference_is_off(make_bench):
+  b = make_bench()
+  pod = b.add_pod("PA")
+  b.set_prefs(prefs_doc({"PA": "left"}))
+  b.start()
+  b.wait_for(lambda: (last_ok(pod) or {}).get("mode") == 1, 15, "ACTIVE")
+  Path(b.params.get_param_path("SidePodPreferences")).unlink()
+  b.wait_for(lambda: last_ok(pod)["mode"] == 0, 10, "no key: off")
 
 
 def test_unassigned_serial_is_connected_but_never_active(make_bench):

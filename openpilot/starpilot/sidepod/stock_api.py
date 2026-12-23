@@ -11,7 +11,7 @@ from openpilot.common import pod_isolation
 
 RESTART_AFTER_S = 5.0
 STOP_TIMEOUT_S = 10.0
-_state: dict = {"proc": None, "died_at": -1e9, "blindspot": None}
+_state: dict = {"proc": None, "died_at": -1e9, "stop_at": None, "blindspot": None}    # stop_at: when SIGINT was sent
 
 
 def prefs_enabled(params) -> bool:
@@ -25,16 +25,36 @@ def _log_file():
   return open(os.path.join(d, "stdout.log"), "ab")
 
 
+def _signal_group(proc, sig) -> None:
+  try:
+    os.killpg(proc.pid, sig)
+  except OSError:
+    pass
+
+
 def manager_tick(started, params) -> None:
-  """Once per manager loop: keep the supervisor alive while the pod preference is on (restart after 5 s), stop it when it goes off."""
-  if not prefs_enabled(params):
-    manager_stop()
-    return
+  """Once per manager loop: keep the supervisor alive while the pod preference is on (restart after 5 s), stop it when it goes off.
+
+  NEVER WAITS (no join, wait or sleep): the manager publishes nothing while this runs, and openpilot disengages after 5 s without it. A stop is
+  SIGINT now; later ticks poll, and SIGKILL the group after STOP_TIMEOUT_S. No new supervisor is started while the old one lives."""
+  from openpilot.starpilot.sidepod import preferences
+  wanted = preferences.effective(params)           # a bad document keeps the last good one: a fault never stops the pods
+  preferences.remember(wanted)
   proc = _state["proc"]
   if proc is not None and proc.poll() is not None:
-    _state.update(proc=None, died_at=time.monotonic())
+    if _state["stop_at"] is None:
+      _state["died_at"] = time.monotonic()         # it left on its own: restart after the delay
+    _state.update(proc=None, stop_at=None)
     proc = None
-  if proc is None and time.monotonic() - _state["died_at"] >= RESTART_AFTER_S:
+  if proc is not None:
+    if _state["stop_at"] is None:
+      if not wanted.enabled:
+        _signal_group(proc, signal.SIGINT)
+        _state["stop_at"] = time.monotonic()
+    elif time.monotonic() - _state["stop_at"] >= STOP_TIMEOUT_S:
+      _signal_group(proc, signal.SIGKILL)          # reaped by a later tick
+    return
+  if wanted.enabled and time.monotonic() - _state["died_at"] >= RESTART_AFTER_S:
     from openpilot.common.basedir import BASEDIR
     out = _log_file()
     # the marker is in the env of the exec: /proc/<pid>/environ shows the environment at exec, a later os.environ[...] = would not appear there
@@ -44,18 +64,19 @@ def manager_tick(started, params) -> None:
 
 
 def manager_stop() -> None:
-  """SIGINT to the supervisor's process group, 10 s, then SIGKILL."""
+  """The manager is leaving (manager_cleanup): SIGINT to the supervisor's process group, what is left of 10 s, then SIGKILL. This one blocks."""
   proc, _state["proc"] = _state["proc"], None
+  stop_at, _state["stop_at"] = _state["stop_at"], None
   if proc is None or proc.poll() is not None:
     return
+  if stop_at is None:
+    _signal_group(proc, signal.SIGINT)
+    stop_at = time.monotonic()
   try:
-    os.killpg(proc.pid, signal.SIGINT)
-    proc.wait(STOP_TIMEOUT_S)
+    proc.wait(max(0.0, STOP_TIMEOUT_S - (time.monotonic() - stop_at)))
   except subprocess.TimeoutExpired:
-    os.killpg(proc.pid, signal.SIGKILL)
+    _signal_group(proc, signal.SIGKILL)
     proc.wait()
-  except OSError:
-    pass
 
 
 def blindspot_init():

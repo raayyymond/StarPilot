@@ -3,9 +3,11 @@
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 import re
 from typing import Any
 
+from openpilot.common import pod_isolation
 from openpilot.starpilot.saved_source import read_saved
 from openpilot.starpilot.sidepod.release import dev_env
 
@@ -171,10 +173,64 @@ def read_preferences(params: Any) -> SavedPreferences:
   return SavedPreferences(raw, True, preferences is not None, preferences or Preferences())
 
 
+# A document that cannot be read or fails validation is a fault, never "off": the last good one stays in force. Off is only a valid document that says
+# so, or no document. This process remembers the last good one; for a process that starts while the document is bad (a restarted supervisor or
+# daemon, a reboot) the manager keeps a copy in the pod root (`remember`), which podlinkd reads too.
+LAST_GOOD_NAME = "prefs_last_good.json"
+_held: dict[str, Preferences] = {}
+_fault = pod_isolation.Throttle(60.0)
+
+
+def _last_good_path() -> str:
+  return os.path.join(pod_isolation.pod_root(), LAST_GOOD_NAME)
+
+
+def _stored_last_good() -> Preferences | None:
+  try:
+    with open(_last_good_path(), "rb") as f:
+      return decode(f.read(MAX_BYTES + 1))
+  except OSError:
+    return None
+
+
 def effective(params: Any) -> Preferences:
-  """What may run: the saved document if valid, otherwise the disabled defaults."""
+  """What may run: the saved document if valid; if it cannot be read or is invalid, the last good one (none known: the disabled defaults)."""
   saved = read_preferences(params)
-  return saved.preferences if saved.readable and saved.valid else Preferences()
+  path = params.get_param_path(KEY)
+  if saved.readable and saved.valid:
+    _held[path] = saved.preferences
+    return saved.preferences
+  last = _held.get(path)
+  if last is None:
+    last = _stored_last_good()
+  if last is None:
+    last = Preferences()
+  _fault.report(f"side-pod preferences {'invalid' if saved.readable else 'unreadable'}: keeping the last good ones (enabled={last.enabled})")
+  return last
+
+
+def remember(preferences: Preferences) -> None:
+  """The manager's copy of the preferences in force (it is the only writer): kept while the pods are on, removed when they are off, so nothing is
+  written where the pods were never switched on. Best effort: a full or broken disk must not stop the tick."""
+  raw = encode(preferences) if preferences.enabled else None
+  try:
+    path = _last_good_path()
+    try:
+      with open(path, "rb") as f:
+        old = f.read(MAX_BYTES + 1)
+    except FileNotFoundError:
+      old = None
+    if old == raw:
+      return
+    if raw is None:
+      os.unlink(path)
+      return
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "wb") as f:
+      f.write(raw)
+    os.replace(path + ".tmp", path)
+  except OSError as e:
+    _fault.report(f"side-pod preferences: the last good copy was not written: {e}")
 
 
 def enabled(params: Any) -> bool:
