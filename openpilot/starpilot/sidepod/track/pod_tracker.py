@@ -798,7 +798,7 @@ class PodTracker:
       rec = dict(id=o['id'], cls=o['cls'], x=o['x'], yaw=o['yaw'], state=o['state'], age=o['age'], p_exist=o['p_exist'],
                  rect=r.x.copy() if pub else None, rect_P=r.P[:3, :3].copy() if pub else None, rect_withheld=withheld, gate=gate,
                  P2=np.asarray(o['P'])[:2, :2].copy(), long=bool(getattr(t_, 'long', False)),
-                 t_seen=float(t_.t_update), hidden=bool(o['occluded'] or not o['in_view']))
+                 t_seen=float(max(t_.t_update, t_.t_merged)), hidden=bool(o['occluded'] or not o['in_view']))
       outs.append(rec)
       items.append((rec, o, t_, r, withheld))
     return outs, items

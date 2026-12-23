@@ -433,6 +433,7 @@ class RectTracker(Tracker):
           best = (kd, tr)
       if best is not None:
         best[1].rect.update(m['kpts'], m['cls'], self._camd, m['box'])
+        best[1].t_merged = self.t
         drop.append(nt)
         self.stats['dup_new_merged'] += 1
     if drop:

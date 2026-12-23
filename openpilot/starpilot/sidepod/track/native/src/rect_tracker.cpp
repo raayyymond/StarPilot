@@ -316,6 +316,7 @@ void RectTracker::init_track(Track& trk, int tid, const Meas& m) {
   trk.is_long = false;
   trk.long_ext_n = 0;
   trk.st_n = 0;
+  trk.t_merged = -INF;
   trk.standing = trk.st_has_locked = false;
   trk.st_passes = 0;
   trk.st_ratio = trk.st_locked = 0.0;
@@ -553,6 +554,7 @@ void RectTracker::merge_tracks(int cam) {
           Track& gone = a_ge_b ? b : a;
           keep.hit_frames.unite(gone.hit_frames);
           keep.p = std::max(keep.p, gone.p);
+          keep.t_merged = std::max(keep.t_merged, std::max(gone.t_merged, gone.t_update));
           drop[a_ge_b ? j : i] = true;
           any = true;
         }
@@ -757,6 +759,7 @@ void RectTracker::dedup_new(Meas* meas, int nm, int cam) {
     }
     if (best >= 0) {
       tracks[best].rect.update(m->kpts, m->cls, geom, m->box, rc, C->line2 != 0);
+      tracks[best].t_merged = t;
       drop[ni] = true;
       any = true;
       stat_add(S_dup_new_merged);

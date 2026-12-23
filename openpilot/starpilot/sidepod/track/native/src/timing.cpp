@@ -266,7 +266,7 @@ void Core::records(bool count) {
     rec.state = trk.state;
     rec.age = trk.age;
     rec.p_exist = round3(trk.p);
-    rec.t_seen = trk.t_update;
+    rec.t_seen = std::max(trk.t_update, trk.t_merged);
     rec.hidden = trk.occluded || !trk.in_view;
     bool withheld = false;
     if (trk.has_rect) {

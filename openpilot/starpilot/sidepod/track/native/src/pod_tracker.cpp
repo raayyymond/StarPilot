@@ -518,7 +518,7 @@ void Core::build_output(double t, double t_start_local, const char* unk_left, co
     rec.has_yaw = trk.has_yaw;
     rec.yaw = trk.yaw;
     rec.state = trk.state;
-    rec.t_seen = trk.t_update;
+    rec.t_seen = std::max(trk.t_update, trk.t_merged);
     rec.hidden = trk.occluded || !trk.in_view;
     rec.age = trk.age;
     rec.p_exist = round3(trk.p);

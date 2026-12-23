@@ -280,6 +280,7 @@ struct Track {
   int state;
   int hits, miss, age;
   double t_update, t_first, p, score, max_score;
+  double t_merged;  // newest sighting taken over from a track merged into this one (the zone's "last seen")
   bool has_yaw;
   double yaw;
   MergeT merge_t;
