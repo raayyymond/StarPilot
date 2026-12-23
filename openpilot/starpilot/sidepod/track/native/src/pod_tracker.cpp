@@ -518,6 +518,8 @@ void Core::build_output(double t, double t_start_local, const char* unk_left, co
     rec.has_yaw = trk.has_yaw;
     rec.yaw = trk.yaw;
     rec.state = trk.state;
+    rec.t_seen = trk.t_update;
+    rec.hidden = trk.occluded || !trk.in_view;
     rec.age = trk.age;
     rec.p_exist = round3(trk.p);
     // publish-time gate P (PodTracker._output): a rectangle farther than max(4 m, 0.3 x range) from its own track's point state is withheld
@@ -652,23 +654,8 @@ void Core::build_output(double t, double t_start_local, const char* unk_left, co
   for (int zi = 0; zi < ((mode == 0 || out_only) ? 2 : 0); zi++) {
     int sd = zi == 0 ? 1 : -1;
     const pt_zone_config& zc = C.zone;
-    double x0, x1, y0, y1;
-    zone_bsz(zc, sd, x0, x1, y0, y1);
-    double q = 1.0;
     pt_zone_out& Z = O.zones[zi];
     std::memset(&Z, 0, sizeof Z);
-    for (int i = 0; i < nouts; i++) {
-      double po = p_overlap(outs[static_cast<size_t>(i)], x0, x1, y0, y1, zc.scale);
-      if (po > 0) {
-        {
-        const double pe = outs[static_cast<size_t>(i)].p_exist;  // F.1: a non-finite existence counts as certain
-        q *= 1.0 - (std::isfinite(pe) ? std::min(1.0, pe) : 1.0) * po;
-      }
-        Z.ids[Z.n_ids++] = outs[static_cast<size_t>(i)].id;
-      }
-    }
-    double p = 1.0 - q;
-    bool raw_on = p >= zc.p_on;
     SideZoneState& zs = out_only ? out_zone[zi] : zones[zi];
     double th = t;                       // the hold timer runs in reference time (2.8), monotone per side; without a reference it is `t`
     if (has_ref) {
@@ -677,15 +664,12 @@ void Core::build_output(double t, double t_start_local, const char* unk_left, co
       zs.t_hold = th;
       zs.has_t_hold = true;
     }
-    if (raw_on) { zs.last_on_t = th; zs.has_last_on = true; }
-    bool on = raw_on || (zs.has_last_on && th - zs.last_on_t <= zc.hold_s + zc.hold_tol_s);
+    const bool hidden = zone_rule(zc, sd, outs.data(), nouts, t, th, zs, Z);
     const char* reason = unk[zi];
     bool has_reason = reason != nullptr;
     if (!has_reason && t - t_start < zc.warmup_s) { reason = "warmup"; has_reason = true; }
-    Z.state = has_reason ? 2 : (on ? 0 : 1);
-    Z.p_occupied = p;
-    Z.raw_on = raw_on;
-    Z.on_hold = on;
+    if (!has_reason && hidden && !Z.on_hold) { reason = "hidden"; has_reason = true; }
+    Z.state = has_reason ? 2 : (Z.on_hold ? 0 : 1);
     Z.has_reason = has_reason;
     if (has_reason) {
       std::strncpy(Z.unknown_reason, reason, PT_REASON_LEN - 1);

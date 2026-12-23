@@ -2226,6 +2226,7 @@ struct PodTracks @0xc679046b2570d6f8 {
       fault @5;
       warmup @6;                         # first 0.5 s after (re)start
       ego @7;                            # no usable ego motion source (no yaw rate / speed)
+      hidden @8;                         # a car that was in the zone is no longer detected and its place cannot be seen
     }
   }
 

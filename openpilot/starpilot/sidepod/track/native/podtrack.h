@@ -105,6 +105,7 @@ typedef struct {               /* lanes.LaneConfig */
 typedef struct {               /* zone.ZoneConfig */
   double ego_front, ego_rear, ego_half_width, lat_min, lat_max, bsz_behind;
   double p_on, hold_s, hold_tol_s, warmup_s, scale;
+  double unseen_in_s, unseen_out_s;   /* zone.UNSEEN_IN_S / UNSEEN_OUT_S: how long an undetected track may keep a side occupied */
 } pt_zone_config;
 
 typedef struct {               /* types.TrackerConfig */

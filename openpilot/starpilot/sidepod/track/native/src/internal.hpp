@@ -423,6 +423,8 @@ struct OutRec {  // published-track record ('outs' of the reference) used by the
   double rect_P[9];
   double P2[4];
   bool is_long;
+  double t_seen;   // time of the track's last detection
+  bool hidden;     // its place is in no view of the cameras that delivered, or behind another track
 };
 void zone_bsz(const pt_zone_config& z, int side, double& x0, double& x1, double& y0, double& y1);
 double p_overlap(const OutRec& o, double x0, double x1, double y0, double y1, double scale);
@@ -516,7 +518,16 @@ struct SideZoneState {
   double last_on_t = 0.0;
   bool has_t_hold = false;   // delay compensation: the newest hold time (reference time) given to this side, monotone
   double t_hold = 0.0;
+  struct Seen {
+    int id;
+    double t_seen;
+    bool was_in;     // overlapped the zone at that detection
+  };
+  std::vector<Seen> seen;
 };
+// zone.SideZone.update up to the state: fills ids, p_occupied, raw_on, on_hold of `Z`; t: core time, th: the hold timer's time.  -> the unseen-track rule
+// expired for a car that may still be there but cannot be seen (`hidden`, only meaningful when the side is not on).
+bool zone_rule(const pt_zone_config& zc, int side, const OutRec* outs, int nouts, double t, double th, SideZoneState& zs, pt_zone_out& Z);
 
 // ================================================================================================ compensate.cpp (delay compensation, T7)
 constexpr double T_PROC_S = 0.010, COMP_MAX_S = 0.160, CLAMP_EPS_S = 1e-9;

@@ -53,6 +53,7 @@ PT_API void pt_config_default(pt_config* c) {
   pt_zone_config& z = c->zone;
   z.ego_front = 2.6; z.ego_rear = -2.6; z.ego_half_width = 1.0; z.lat_min = 0.5; z.lat_max = 3.0; z.bsz_behind = 3.0;
   z.p_on = 0.3; z.hold_s = 0.3; z.hold_tol_s = 0.05; z.warmup_s = 0.5; z.scale = 1.0;
+  z.unseen_in_s = 2.0; z.unseen_out_s = 0.3;     // the defaults of zone.py, where they are derived
 
   c->plane_enabled = 1; c->plane_imu = 1; c->plane_scene = 1;
   c->kconf = 0.3; c->use_rect_img = 1; c->min_score = 0.1; c->imu_window_s = 5.0;

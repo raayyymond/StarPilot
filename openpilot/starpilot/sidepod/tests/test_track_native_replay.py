@@ -34,7 +34,7 @@ def native_replay(F, config=None, cycles=None, setup=None):
   for ci in (range(len(F['c_t'])) if cycles is None else cycles):
     si = int(F['c_seq'][ci])
     if si != cur:
-      tracker, cur, fed = N.NativePodTracker(config or TrackerConfig(), cams), si, -np.inf
+      tracker, cur, fed = N.NativePodTracker(config or TP.research_config(), cams), si, -np.inf
       if setup is not None:
         setup(tracker)
     t = float(F['c_t'][ci])

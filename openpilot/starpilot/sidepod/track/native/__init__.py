@@ -82,7 +82,7 @@ class LaneConfig(C.Structure):
 
 class ZoneConfig(C.Structure):
   _fields_ = [('ego_front', D), ('ego_rear', D), ('ego_half_width', D), ('lat_min', D), ('lat_max', D), ('bsz_behind', D), ('p_on', D),
-              ('hold_s', D), ('hold_tol_s', D), ('warmup_s', D), ('scale', D)]
+              ('hold_s', D), ('hold_tol_s', D), ('warmup_s', D), ('scale', D), ('unseen_in_s', D), ('unseen_out_s', D)]
 
 
 class Config(C.Structure):

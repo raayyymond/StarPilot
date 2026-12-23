@@ -42,6 +42,14 @@ def load_fixture(path=FIXTURE):
   return F
 
 
+def research_config():
+  """the tracker the research code recorded the fixtures with: the rules added since on purpose are off (they have their own tests:
+  test_zone_hold.py)."""
+  c = TrackerConfig()
+  c.zone.unseen_in_s = -1.0       # no limit on what an unseen track may add to the zone (the existence decay alone)
+  return c
+
+
 def make_calibs(F):
   cams = []
   for i, name in enumerate(F['cam_names']):
@@ -102,7 +110,7 @@ def replay(F, config=None, cycles=None, per_cycle=None):
   for ci in idx:
     si = int(F['c_seq'][ci])
     if si != cur:
-      tracker, cur, fed = PodTracker(config or TrackerConfig(), cams), si, -np.inf
+      tracker, cur, fed = PodTracker(config or research_config(), cams), si, -np.inf
     t = float(F['c_t'][ci])
     ego = ego_samples(F, si, fed, t + 0.15)
     fed = max([fed] + [s.t for s in ego])

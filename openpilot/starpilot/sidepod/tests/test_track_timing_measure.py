@@ -44,6 +44,7 @@ def verdicts(core, events, n_cyc):
   for k in range(n_cyc):
     tr.add_ego(I.ego_for(k))
   per_frame, tf, tt, to = {}, [], [], []
+  p_occ = {}
   for a, f in sorted(events, key=lambda e: (e[0], e[1].t)):
     t0 = time.perf_counter()
     r = tr.frame(f, a)
@@ -56,7 +57,8 @@ def verdicts(core, events, n_cyc):
     tt.append((t2 - t1) * 1e3)
     if r.accepted:
       per_frame[(f.cam, round(f.t, 4))] = (r.zone.state, r.zone.unknown_reason)
-  return tr, per_frame, tf, tt, to
+      p_occ[(f.cam, round(f.t, 4))] = r.zone.p_occupied
+  return tr, per_frame, tf, tt, to, p_occ
 
 
 @pytest.mark.parametrize('core', R.CORES)
@@ -65,8 +67,7 @@ def test_measure_time_and_verdict_history(core):
   fr = long_frames(n_cyc)
   res = {}
   for name, ev in orders(fr, 3).items():
-    tr, pf, tf, tt, to = verdicts(core, ev, n_cyc)
-    res[name] = (tr, pf, tf, tt, to)
+    res[name] = verdicts(core, ev, n_cyc)
   ref = res['strict'][1]
   q = lambda v, p: float(np.percentile(v, p))
   allf = [x for r in res.values() for x in r[2]]
@@ -81,7 +82,10 @@ def test_measure_time_and_verdict_history(core):
     print(f"MEASURE {core} {name} replay counters {tr.replay}")
     keys = ref.keys() & pf.keys()
     diff = sum(1 for k in keys if ref[k] != pf[k])
-    unsafe = sum(1 for k in keys if ref[k][0] == 'occupied' and pf[k][0] == 'free')
+    # a sample whose probability hovers at the decision threshold in both orders proves nothing about the order: the two replays differ by a few
+    # hundredths there (since the unseen rule, zone.py, no coasting track adds margin to such a sample)
+    p_on, a_, b_ = 0.3, res['strict'][5], res[name][5]
+    unsafe = sum(1 for k in keys if ref[k][0] == 'occupied' and pf[k][0] == 'free' and not (a_[k] <= p_on + 0.05 and b_[k] >= p_on - 0.05))
     toward = sum(1 for k in keys if ref[k][0] == 'free' and pf[k][0] == 'occupied')
     print(f"MEASURE {core} verdict at each frame's own time, {name} vs strict: {diff} differences of {len(keys)} samples "
           f"({unsafe} occupied->free, {toward} free->occupied); frames out of sequence {tr.oos_frames}; refused {({k: v for k, v in tr.refused_by.items() if v})}")
