@@ -60,6 +60,7 @@ from bisect import bisect_right
 import gc
 import math
 import os
+import signal
 import threading
 import time
 
@@ -1708,6 +1709,9 @@ def main():  # pragma: no cover - needs sockets
   daemon = PodTrackDaemon(prefs, per_frame=per_frame, compensate=dev_env(COMP_ENV, "1") != "0")
   daemon.own_car_mask = dev_env(OWNCAR_ENV, "1") != "0"
   daemon.load_persisted_car(params)
+  stopped = []      # the signal only sets this: an exception raised inside a failing capnp read crashes pycapnp 2.1.0
+  for sig in (signal.SIGINT, signal.SIGTERM):
+    signal.signal(sig, lambda signum, frame: stopped.append(signum))
   if per_frame:        # no cyclic garbage collection in the frame path: everything built so far is frozen, the idle part collects the young generation
     gc.collect()
     gc.freeze()
@@ -1719,7 +1723,7 @@ def main():  # pragma: no cover - needs sockets
   daemon.worker.start()
   next_pub = next_publish_ns(daemon.clock(), daemon.publish_phase_ns)     # phase-locked to the window grid (TIMING A.4)
   next_pref = time.monotonic()
-  while True:
+  while not stopped:
     daemon.refresh_clock_offset()
     now = daemon.clock()
     for n, s in socks.items():
@@ -1738,6 +1742,10 @@ def main():  # pragma: no cover - needs sockets
       next_pref = time.monotonic() + PREFERENCES_PERIOD_S
       daemon.poll_preferences(lambda: preferences_module.effective(params))
     time.sleep(0.001 if per_frame else 0.003)
+  stop.set()
+  daemon.worker.join(1.0)
+  from openpilot.starpilot.sidepod.podlog.log import podlog
+  podlog.info(f"podtrackd stopped by signal {stopped[0]}")
 
 
 if __name__ == "__main__":
