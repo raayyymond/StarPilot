@@ -88,6 +88,8 @@ bool zone_rule(const pt_zone_config& zc, int side, const OutRec* outs, int nouts
       part = pe * po;
     } else {
       hidden = hidden || (still_in && o.hidden);
+      // last seen outside, predicted inside by now: too old to raise `occupied` (TH-2), too recent to call the side empty
+      hidden = hidden || (!rec.was_in && po >= zc.p_on && age <= zc.unseen_in_s + 1e-6);
     }
     if (part > 0) {
       q *= 1.0 - part;

@@ -74,7 +74,7 @@ def test_clause_2_a_track_last_seen_outside_raises_for_at_most_03_s(dt):
   assert any(s == 'occupied' for a, s, _ in out if a <= UNSEEN_OUT_S)          # it may
   assert last_occupied(out) <= UNSEEN_OUT_S + 0.05 + 1e-9                      # and no longer (0.05: the frame-time tolerance)
   late = states(lambda age: [rec(y=OUT if age < 0.4 else IN)])
-  assert all(s == 'free' for _, s, _ in late)
+  assert all(s != 'occupied' for _, s, _ in late)                             # predicted inside: `unknown` (its own test below)
 
 
 def test_clause_3_free_only_when_the_place_can_be_seen():
@@ -141,3 +141,28 @@ def test_stopped_cameras_never_release_early_and_never_end_in_free_when_all_stop
 @pytest.mark.parametrize('gap,rel_v', [(0.86, 0.0), (100.0, 0.0), (100.0, -3.0)])
 def test_both_cores_give_the_same_states(gap, rel_v):
   assert drive(CORES['python'], gap, rel_v) == drive(CORES['native'], gap, rel_v)
+
+
+# ---------------------------------------------------------------- predicted inside after being seen outside (review of 6d2469b165, finding 2)
+def test_a_car_predicted_inside_is_never_free_until_the_hold_is_over():
+  for hidden in (False, True):
+    out = states(lambda age, h=hidden: [rec(y=OUT if age < 0.01 else IN, hidden=h and age > 0)])
+    assert all(s != 'free' for a, s, _ in out if UNSEEN_OUT_S + 0.4 <= a <= UNSEEN_IN_S), out
+    assert out[-1][1] == 'free'
+
+
+@pytest.mark.parametrize('core', list(CORES))
+@pytest.mark.parametrize('side', [1, -1])
+@pytest.mark.parametrize('rel_v', [3.0, 5.0])
+@pytest.mark.parametrize('gap', [0.45, 0.69, 0.86])
+def test_an_overtaking_car_lost_as_it_enters_never_reads_free_inside(core, side, rel_v, gap):
+  calibs = {name: S.make_calib(name) for name in S.CAM_NAMES}
+  x0, length = -15.0, 4.6
+  # the zone reaches 5.6 m behind the origin: the car's front is 0.3 m inside it at
+  t_in = (-5.6 + 0.3 - length / 2 - x0) / rel_v
+  car = Gappy(round(t_in - 0.4, 2), gap, 0.0, side * 3.0, rel_v, x0, length)
+  outs = S.Drive(core and CORES[core], calibs, cars=[car]).run(int((t_in + 2.0) / S.DT))
+  name = 'left' if side > 0 else 'right'
+  free = [round((k + 1) * S.DT, 1) for k, o in enumerate(outs)
+          if (k + 1) * S.DT >= t_in and car.rel_x((k + 1) * S.DT) <= 2.0 and o.zones[name].state == 'free']
+  assert not free, free

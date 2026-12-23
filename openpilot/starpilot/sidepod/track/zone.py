@@ -82,7 +82,7 @@ Z_MAX_NORM = float(np.max(np.linalg.norm(Z_TABLE, axis=1)))   # the farthest any
 # (capture) time since the last detection.  The only place these two numbers are set (the native core receives them in pt_zone_config).
 UNSEEN_IN_S = 2.0      # TH-1: last seen overlapping the zone, held while the predicted footprint still overlaps it (then the zone hold hold_s on top)
 UNSEEN_OUT_S = 0.3     # TH-2: last seen outside the zone, may raise or keep `occupied` this long and no longer
-HIDDEN = 'hidden'      # TH-4: the hold expired but the place is out of the views or behind another car: `unknown`, not `free`
+HIDDEN = 'hidden'      # `unknown`, not `free`: a car may be there unseen (TH-4: held track now out of the views / behind a car; or one predicted in)
 
 
 # The open rear padding of the zone: how far behind the ego car's rear edge it reaches (Line B).  3.0 m is the value in force; the owner has
@@ -226,6 +226,8 @@ class SideZone:
       else:
         part = 0.0
         hidden = hidden or (still_in and bool(o.get('hidden')))
+        # last seen outside, predicted inside by now: too old to raise `occupied` (TH-2), too recent to call the side empty
+        hidden = hidden or (not rec[1] and po >= c.p_on and age <= c.unseen_in_s + 1e-6)
       if part > 0:
         q *= 1.0 - part
         ids.append(o['id'])
