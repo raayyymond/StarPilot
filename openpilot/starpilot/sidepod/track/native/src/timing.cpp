@@ -293,11 +293,11 @@ void Core::zone_eval(int zi, double tz, pt_zone_out& Z, bool& changed) {
   const int sd = zi == 0 ? 1 : -1;
   const pt_zone_config& zc = cfg.zone;
   std::memset(&Z, 0, sizeof Z);
-  const bool hidden = zone_rule(zc, sd, outs.data(), static_cast<int>(outs.size()), tz, tz, zones[zi], Z);
+  const int unseen = zone_rule(zc, sd, outs.data(), static_cast<int>(outs.size()), tz, tz, zones[zi], Z);
   const char* reason = unk_has[zi] ? unk_reason[zi] : nullptr;
   bool has_reason = reason != nullptr;
   if (!has_reason && tz - t_start < zc.warmup_s) { reason = "warmup"; has_reason = true; }
-  if (!has_reason && hidden && !Z.on_hold) { reason = "hidden"; has_reason = true; }
+  if (!has_reason && unseen && !Z.on_hold) { reason = unseen == 1 ? "hidden" : "occluded"; has_reason = true; }
   Z.state = has_reason ? 2 : (Z.on_hold ? 0 : 1);
   Z.has_reason = has_reason;
   if (has_reason) {

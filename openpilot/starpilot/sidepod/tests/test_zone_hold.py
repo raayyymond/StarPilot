@@ -6,13 +6,15 @@ Lost data publishes `unknown`, which the lane-change block treats like `occupied
 Before: the existence decay alone decided (an unseen track raised the alarm for about 3.6 s, and could drop one below P = 0.3 earlier)."""
 # ruff: noqa: C408
 import math
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
+from openpilot.starpilot.sidepod import blindspot
 from openpilot.starpilot.sidepod.tests import test_track_scene as S
 from openpilot.starpilot.sidepod.track import PodTracker
-from openpilot.starpilot.sidepod.track.zone import HIDDEN, UNSEEN_IN_S, UNSEEN_OUT_S, SideZone, ZoneConfig
+from openpilot.starpilot.sidepod.track.zone import HIDDEN, OCCLUDED, UNSEEN_IN_S, UNSEEN_OUT_S, SideZone, ZoneConfig
 
 CORES = {'python': PodTracker}
 try:
@@ -81,7 +83,7 @@ def test_clause_3_free_only_when_the_place_can_be_seen():
   assert states(lambda age: [rec()])[-1][1:] == ('free', None)
   out = states(lambda age: [rec(hidden=age > 0)])
   assert all(s == 'occupied' for a, s, _ in out if a <= UNSEEN_IN_S)
-  assert out[-1][1:] == ('unknown', HIDDEN)
+  assert out[-1][1:] == ('unknown', OCCLUDED)
   assert states(lambda age: [rec(y=OUT, hidden=age > 0)])[-1][1] == 'free'     # a hidden track elsewhere says nothing about this zone
 
 
@@ -166,3 +168,41 @@ def test_an_overtaking_car_lost_as_it_enters_never_reads_free_inside(core, side,
   free = [round((k + 1) * S.DT, 1) for k, o in enumerate(outs)
           if (k + 1) * S.DT >= t_in and car.rel_x((k + 1) * S.DT) <= 2.0 and o.zones[name].state == 'free']
   assert not free, free
+
+
+def test_hidden_cannot_stick():
+  """`hidden` stops a steered change, so it must end: at most UNSEEN_IN_S after the last detection, however long the track lives on."""
+  out = states(lambda age: [rec(y=OUT if age < 0.01 else IN, hidden=age > 0)])
+  ages = [a for a, _, r in out if r == HIDDEN]
+  assert ages and max(ages) <= UNSEEN_IN_S + ZoneConfig().hold_s and out[-1][1] == 'free', ages
+
+
+def _may_start(zone_out):
+  """the real hook and DesireHelper on one side's verdict -> (a steered change may start, an automatic one may start)."""
+  from openpilot.starpilot.sidepod.tests import test_podtrackd_hook as H
+  z = SimpleNamespace(state=zone_out.state, reason=zone_out.unknown_reason or 'none', calibrationMeasured=True)
+  sm = H.FakeSM('free', 'free', 20_000_000)
+  sm.data['podTracks'] = SimpleNamespace(left=z, right=z)
+  pod = blindspot.PodBlindspot(None, read=lambda _p: True, boot_clock=lambda: None).sample(sm, H.NOW)
+  return not H.attempt(True, False, pod)[0], not H.attempt_auto(True, False, pod)[0]
+
+
+@pytest.mark.parametrize('core', list(CORES))
+@pytest.mark.parametrize('side', [1, -1])
+@pytest.mark.parametrize('rel_v', [2.0, 3.0, 5.0, 8.0])
+@pytest.mark.parametrize('gap', [0.45, 0.69, 0.86, 1.15])
+def test_no_lane_change_starts_beside_an_overtaking_car_lost_as_it_enters(core, side, rel_v, gap):
+  calibs = {name: S.make_calib(name) for name in S.CAM_NAMES}
+  x0, length = -15.0, 4.6
+  t_in = (-5.6 + 0.3 - length / 2 - x0) / rel_v                        # the car's front is 0.3 m inside the zone (it reaches 5.6 m back)
+  car = Gappy(round(t_in - 0.1, 2), gap, 0.0, side * 3.0, rel_v, x0, length)
+  outs = S.Drive(CORES[core], calibs, cars=[car]).run(int((t_in + 2.0) / S.DT))
+  name = 'left' if side > 0 else 'right'
+  bad = []
+  for k, o in enumerate(outs):
+    t = round((k + 1) * S.DT, 1)
+    if t >= t_in and car.rel_x(t) <= 2.0:
+      steered, auto = _may_start(o.zones[name])
+      if steered or auto:
+        bad.append((t, o.zones[name].state, o.zones[name].unknown_reason, steered, auto))
+  assert not bad, bad

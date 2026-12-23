@@ -664,11 +664,11 @@ void Core::build_output(double t, double t_start_local, const char* unk_left, co
       zs.t_hold = th;
       zs.has_t_hold = true;
     }
-    const bool hidden = zone_rule(zc, sd, outs.data(), nouts, t, th, zs, Z);
+    const int unseen = zone_rule(zc, sd, outs.data(), nouts, t, th, zs, Z);
     const char* reason = unk[zi];
     bool has_reason = reason != nullptr;
     if (!has_reason && t - t_start < zc.warmup_s) { reason = "warmup"; has_reason = true; }
-    if (!has_reason && hidden && !Z.on_hold) { reason = "hidden"; has_reason = true; }
+    if (!has_reason && unseen && !Z.on_hold) { reason = unseen == 1 ? "hidden" : "occluded"; has_reason = true; }
     Z.state = has_reason ? 2 : (Z.on_hold ? 0 : 1);
     Z.has_reason = has_reason;
     if (has_reason) {

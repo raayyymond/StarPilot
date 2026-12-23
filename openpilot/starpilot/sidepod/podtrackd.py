@@ -1428,7 +1428,7 @@ class PodTrackDaemon:
           reason = "warmup"
         zo = out.zones.get(s) if out is not None else None
         if reason is None and (zo is None or zo.state == "unknown"):
-          reason = "hidden" if zo is not None and zo.unknown_reason == "hidden" else "warmup"
+          reason = zo.unknown_reason if zo is not None and zo.unknown_reason in ("hidden", "occluded") else "warmup"
         state = "unknown" if reason is not None else zo.state
         if reason is None and state != "unknown":      # trust of the calibration (range) and of the data after an outage
           reason = self._trust_gate(s, state, zo, out, now_ns)

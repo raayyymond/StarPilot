@@ -63,11 +63,11 @@ void zone_bsz(const pt_zone_config& z, int side, double& x0, double& x1, double&
   if (side > 0) { y0 = a; y1 = b; } else { y0 = -b; y1 = -a; }
 }
 
-bool zone_rule(const pt_zone_config& zc, int side, const OutRec* outs, int nouts, double t, double th, SideZoneState& zs, pt_zone_out& Z) {
+int zone_rule(const pt_zone_config& zc, int side, const OutRec* outs, int nouts, double t, double th, SideZoneState& zs, pt_zone_out& Z) {
   double x0, x1, y0, y1;
   zone_bsz(zc, side, x0, x1, y0, y1);
   double q = 1.0, newest = 0.0;
-  bool held = false, now = false, hidden = false, any = false;
+  bool held = false, now = false, hidden = false, occluded = false, any = false;
   std::vector<SideZoneState::Seen> seen;
   for (int i = 0; i < nouts; i++) {
     const OutRec& o = outs[i];
@@ -87,9 +87,9 @@ bool zone_rule(const pt_zone_config& zc, int side, const OutRec* outs, int nouts
     } else if (age <= zc.unseen_out_s + 1e-6) {
       part = pe * po;
     } else {
-      hidden = hidden || (still_in && o.hidden);
+      occluded = occluded || (still_in && o.hidden);
       // last seen outside, predicted inside by now: too old to raise `occupied` (TH-2), too recent to call the side empty
-      hidden = hidden || (!rec.was_in && po >= zc.p_on && age <= zc.unseen_in_s + 1e-6);
+      hidden = hidden || (!rec.was_in && po >= zc.p_on && age > zc.hold_tol_s && age <= zc.unseen_in_s + 1e-6);
     }
     if (part > 0) {
       q *= 1.0 - part;
@@ -111,7 +111,7 @@ bool zone_rule(const pt_zone_config& zc, int side, const OutRec* outs, int nouts
   Z.p_occupied = p;
   Z.raw_on = raw_on;
   Z.on_hold = raw_on || (zs.has_last_on && th - zs.last_on_t <= zc.hold_s + zc.hold_tol_s);
-  return hidden;
+  return hidden ? 1 : (occluded ? 2 : 0);    // the reason of an `unknown`: "hidden" / "occluded" (zone.py)
 }
 
 // rect_state(): (x, y, heading, L, W) and has_rect (the filter state when present, else the point state; `has` then

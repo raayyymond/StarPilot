@@ -2226,7 +2226,8 @@ struct PodTracks @0xc679046b2570d6f8 {
       fault @5;
       warmup @6;                         # first 0.5 s after (re)start
       ego @7;                            # no usable ego motion source (no yaw rate / speed)
-      hidden @8;                         # a car that was in the zone is no longer detected and its place cannot be seen
+      hidden @8;                         # a car last seen outside is predicted in the zone, not detected (<= 2 s); blocks like occupied
+      occluded @9;   # the hold of a car seen in the zone expired and its place cannot be seen
     }
   }
 

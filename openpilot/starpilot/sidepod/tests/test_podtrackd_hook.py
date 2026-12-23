@@ -308,3 +308,13 @@ def test_the_daemon_passes_the_reason_hidden_on():
   d = U.new_daemon(core_factory=lambda config, calibs, which=None: (Hidden(config, calibs), "python"))
   t = U.feed_stream(d, U.T0, U.T0 + 3000 * U.MS)
   assert U.zone(d.build(t), "left") == ("unknown", "hidden")
+
+
+def test_only_hidden_among_the_unknown_reasons_stops_the_drivers_change():
+  for reason in ("none", "stale", "disconnected", "uncalibrated", "warmup", "fault", "occluded", "hidden"):
+    zone = SimpleNamespace(state="unknown", reason=reason, calibrationMeasured=True)
+    side = blindspot.side_block(zone, None)
+    assert side == (True if reason == "hidden" else blindspot.NO_VIEW), reason
+    assert attempt(True, False, (side, False))[0] == (reason == "hidden"), reason
+  unmeasured = SimpleNamespace(state="unknown", reason="hidden", calibrationMeasured=False)
+  assert blindspot.side_block(unmeasured, None) is False

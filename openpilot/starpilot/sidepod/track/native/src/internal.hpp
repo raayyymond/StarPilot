@@ -539,7 +539,7 @@ struct SideZoneState {
 };
 // zone.SideZone.update up to the state: fills ids, p_occupied, raw_on, on_hold of `Z`; t: core time, th: the hold timer's time.  -> the unseen-track rule
 // expired for a car that may still be there but cannot be seen (`hidden`, only meaningful when the side is not on).
-bool zone_rule(const pt_zone_config& zc, int side, const OutRec* outs, int nouts, double t, double th, SideZoneState& zs, pt_zone_out& Z);
+int zone_rule(const pt_zone_config& zc, int side, const OutRec* outs, int nouts, double t, double th, SideZoneState& zs, pt_zone_out& Z);
 
 // ================================================================================================ compensate.cpp (delay compensation, T7)
 constexpr double T_PROC_S = 0.010, COMP_MAX_S = 0.160, CLAMP_EPS_S = 1e-9;
