@@ -49,6 +49,23 @@ class RectTrackerConfig:
   long_n: int = 1
   dedup_guard: bool = False
   rect: RectKFConfig = field(default_factory=RectKFConfig)
+  # ---- "standing" (rv_review_experiments/drift-debug/REPORT.md D, track-hold/REPORT.md rule 6): a vehicle track whose raw measured places move over
+  # ground no faster than a standing car's do gets ground speed 0.  It changes the motion state only: the track, its existence and the zone test are
+  # untouched.  Raw places of a standing car seem to move forward with us (the detector places cars short: v_apparent = (1 - k) x our speed), so the
+  # limit is relative to our speed; a car it could wrongly hold is one we pass at more than (1 - st_ratio_in) x our speed less st_tol_in.
+  standing: bool = True
+  st_v_ego: float = 4.0         # m/s: entered only while we are at least this fast (below it, the measured velocity needs no help)
+  st_window_s: float = 1.5      # entry: straight-line fit of the raw places of one camera over this long ...
+  st_min_span_s: float = 0.6    # ... spanning at least this ...
+  st_min_n: int = 8             # ... with at least this many places
+  st_se_max: float = 0.7        # m/s: standard error of the fitted velocity above which nothing is concluded
+  st_ratio_in: float = 0.25     # entry: -st_tol_in <= v_forward <= st_ratio_in x our speed + st_tol_in, |v_sideways| <= st_tol_in
+  st_tol_in: float = 1.0        # m/s
+  st_confirm_n: int = 3         # consecutive updates that pass before the track is standing
+  st_exit_window_s: float = 0.8   # exit: the same fit over a shorter window (a car that starts moving is let go sooner)
+  st_exit_min_n: int = 4
+  st_tol_out: float = 1.5       # m/s: exit when v leaves what it was at entry (as a share of our speed) by more than this (hysteresis)
+  st_lockout_s: float = 2.0     # after an exit the track is not standing again for this long
 
 
 def rect_view(r):
@@ -65,6 +82,52 @@ def rect_view(r):
 
 
 TIE_COND_MAX = 1e12
+ST_HIST_MAX = 48        # raw places a track remembers for the standing test (both cameras together; the native core's fixed array)
+
+
+def stand_fit(places, t, window, min_n, min_span):
+  """least-squares velocity of the places [(t, x, y)] of the last `window` seconds -> (vx, vy, se) or None (too few / too short)."""
+  w = [p for p in places if t - p[0] <= window + 1e-6]
+  if len(w) < min_n or w[-1][0] - w[0][0] < min_span - 1e-6:
+    return None
+  n = len(w)
+  tm = sum(p[0] for p in w) / n
+  xm = sum(p[1] for p in w) / n
+  ym = sum(p[2] for p in w) / n
+  stt = sum((p[0] - tm) * (p[0] - tm) for p in w)
+  if not stt > 0:
+    return None
+  vx = sum((p[0] - tm) * (p[1] - xm) for p in w) / stt
+  vy = sum((p[0] - tm) * (p[2] - ym) for p in w) / stt
+  rx = sum((p[1] - xm - vx * (p[0] - tm)) ** 2 for p in w)
+  ry = sum((p[2] - ym - vy * (p[0] - tm)) ** 2 for p in w)
+  return vx, vy, math.sqrt(max(rx, ry) / (n - 2) / stt)
+
+
+def set_standing(tr):
+  """ground speed 0 in both filters of `tr`; positions, heading and size are not touched."""
+  kf = tr.kf
+  kf.x[2:4] = 0.0
+  kf.P[2:4, :] = 0.0
+  kf.P[:, 2:4] = 0.0
+  kf.P[2, 2] = kf.P[3, 3] = 0.25
+  r = getattr(tr, 'rect', None)
+  if r is not None:
+    r.x[6] = 0.0
+    r.P[6, :] = 0.0
+    r.P[:, 6] = 0.0
+    r.P[6, 6] = 0.25
+
+
+def let_go(tr, vx, vy):
+  """a track that stops being "standing" starts from the fitted velocity, not from zero with the small variance of a standing one."""
+  kf = tr.kf
+  kf.x[2], kf.x[3] = vx, vy
+  kf.P[2, 2] = kf.P[3, 3] = 4.0
+  r = getattr(tr, 'rect', None)
+  if r is not None:
+    r.x[6] = vx * math.cos(r.x[2]) + vy * math.sin(r.x[2])
+    r.P[6, 6] = 4.0
 
 
 def _inv_tie(M):
@@ -111,7 +174,13 @@ class RectTracker(Tracker):
 
   def predict(self, t, ego):
     if self.t is not None and ego.dt > 0:
+      c_, s_ = math.cos(ego.dpsi), math.sin(ego.dpsi)
       for tr in self.tracks:
+        if getattr(tr, 'standing', False):
+          set_standing(tr)
+        hist = getattr(tr, 'st_hist', None)
+        if hist:       # the remembered places stay where they are on the road
+          tr.st_hist = [(h[0], h[1], c_ * (h[2] - ego.dx) + s_ * (h[3] - ego.dy), -s_ * (h[2] - ego.dx) + c_ * (h[3] - ego.dy)) for h in hist]
         r = getattr(tr, 'rect', None)
         if r is not None:
           r.predict(ego.dt, np.array([ego.dx, ego.dy]), ego.dpsi)
@@ -155,6 +224,39 @@ class RectTracker(Tracker):
     kf.P[:4, :4] = Pc
     self.stats['rect_tie'] += 1
 
+  def _stand(self, tr, m, cam):
+    """one new raw place of the vehicle track `tr`: enter / leave "standing" (RectTrackerConfig)."""
+    C = self.cfg
+    t = self.t
+    hist = getattr(tr, 'st_hist', [])
+    hist = [h for h in hist if t - h[0] <= C.st_window_s + 1e-6]
+    hist.append((t, cam, float(m['zv'][0]), float(m['zv'][1])))
+    tr.st_hist = hist[-ST_HIST_MAX:]
+    places = [(h[0], h[2], h[3]) for h in tr.st_hist if h[1] == cam]
+    ve = float(self.ego_v[0])
+    if getattr(tr, 'standing', False):
+      f = stand_fit(places, t, C.st_exit_window_s, C.st_exit_min_n, 0.5 * C.st_min_span_s)
+      if f is not None and f[2] <= C.st_se_max + C.st_tol_out:
+        vx, vy, _ = f
+        base = tr.st_ratio * max(ve, 0.0)
+        if vx > base + C.st_tol_out or vx < -C.st_tol_out or abs(vy) > C.st_tol_out:
+          tr.standing = False
+          tr.st_passes = 0
+          tr.st_locked = t + C.st_lockout_s
+          let_go(tr, vx, vy)
+          self.stats['stand_exit'] += 1
+      return
+    f = stand_fit(places, t, C.st_window_s, C.st_min_n, C.st_min_span_s)
+    ok = False
+    if f is not None and ve >= C.st_v_ego and t >= getattr(tr, 'st_locked', -math.inf):
+      vx, vy, se = f
+      ok = se <= C.st_se_max and -C.st_tol_in <= vx <= C.st_ratio_in * ve + C.st_tol_in and abs(vy) <= C.st_tol_in
+    tr.st_passes = getattr(tr, 'st_passes', 0) + 1 if ok else 0
+    if tr.st_passes >= C.st_confirm_n:
+      tr.standing = True
+      tr.st_ratio = min(max(f[0] / ve, 0.0), C.st_ratio_in)
+      self.stats['stand_enter'] += 1
+
   def _merge(self, cam=None):
     n = len(self.tracks)
     super()._merge(cam)
@@ -188,6 +290,8 @@ class RectTracker(Tracker):
       m = next((m for m in meas if list(m['box']) == b[1]), None)
       if m is None or m['cls'] not in ((0, 1, 2, 4) if C.line2 else (0, 1)):
         continue
+      if C.standing and m['cls'] in (0, 1) and tr.cls in (0, 1):
+        self._stand(tr, m, cam)
       r = getattr(tr, 'rect', None)
       if m['cls'] in (2, 4):
         # riders / parked two-wheelers: a LINE SEGMENT (front wheel contact kp0 = kp1, rear kp2 = kp3, centre
@@ -287,6 +391,9 @@ class RectTracker(Tracker):
           if np.all(np.isfinite(P6)) and RF.cov_ok(P6, f['s']):      # else keep the point state, retry next detection
             tr.rect = self._new_rect(f['s'], P6, self._v0(f['s'][2]))
             self.stats['rect_init'] += 1
+    for tr in self.tracks:
+      if getattr(tr, 'standing', False):
+        set_standing(tr)
 
   # ---------------------------------------------------------------- rectangle-space association
   def _dedup_new(self, meas, cam):

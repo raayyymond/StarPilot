@@ -41,6 +41,9 @@ PT_API void pt_config_default(pt_config* c) {
   pt_rect_tracker_config& r = c->rect;
   r.v0_abs = 1; r.assoc_rect = 1; r.kp_gate = 9.0; r.kp_w = 1.0; r.line2 = 1; r.pre_m = 4.0; r.pre_rel = 0.3;
   r.slave = 0; r.kp_fallback = 0; r.longveh = 1; r.long_share = 0.25; r.long_extent = 5.8; r.long_n = 1; r.dedup_guard = 0;
+  r.standing = 1; r.st_min_n = 8; r.st_confirm_n = 3; r.st_exit_min_n = 4;     // the defaults of rect_tracker.RectTrackerConfig
+  r.st_v_ego = 4.0; r.st_window_s = 1.5; r.st_min_span_s = 0.6; r.st_se_max = 0.7; r.st_ratio_in = 0.25; r.st_tol_in = 1.0;
+  r.st_exit_window_s = 0.8; r.st_tol_out = 1.5; r.st_lockout_s = 2.0;
   r.rect.fixed_size = 0; r.rect.no_dh = 1; r.rect.sig_scale = 3.0; r.rect.size_anchor = 0.3;
 
   pt_lane_config& l = c->lane;

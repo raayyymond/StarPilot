@@ -295,6 +295,14 @@ struct Track {
   bool tied;     // K2: the two filters were tied at the first miss of this coast (cleared when the track is not coasting)
   bool is_long;
   int long_ext_n;
+  // "standing": the raw places of the last window (ring kept in time order), the state and its hysteresis
+  static constexpr int ST_HIST_MAX = 48;
+  struct Place { double t; int cam; double x, y; };
+  Place st_hist[ST_HIST_MAX];
+  int st_n;
+  bool standing, st_has_locked;
+  int st_passes;
+  double st_ratio, st_locked;
   int cls() const { return votes.argmax(); }
   BoxRec* box_for(int cam);
   const BoxRec* box_for(int cam) const;
@@ -308,6 +316,7 @@ enum Stat {
   S_rect_update_15_30m, S_rect_update_ge30m, S_slaved, S_rect_init, S_dup_new_merged, S_pregate_reject, S_kp_reject,
   S_kp_fallback, S_acc_reject, S_kp_cost_used, S_merged, S_gap_cycles, S_gap_restarts, S_rect_tie, S_rect_withheld, S_comp_clamped,
   S_xpod_n_0, S_xpod_n_1, S_xpod_n_2, S_xpod_n_3, S_xpod_n_4, S_xpod_r_0, S_xpod_r_1, S_xpod_r_2, S_xpod_r_3, S_xpod_r_4,   // cross-pod residual (S5)
+  S_stand_enter, S_stand_exit,
   S_COUNT
 };
 extern const char* const STAT_NAMES[S_COUNT];
@@ -376,6 +385,8 @@ struct RectTracker {
   void save(RtSnap& s) const;
   void load(const RtSnap& s);
   void stat_add(Stat s, double v = 1.0);
+  void stand(Track& trk, const Meas& m, int cam);      // RectTracker._stand
+  void stand_predict(const EgoMotion& ego);            // standing tracks stay at speed 0; the remembered places stay where they are on the road
   void erase_track(int i);
   void predict(double t_, const EgoMotion& ego);
   void update(Meas* meas, int nm, int cam);

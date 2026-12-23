@@ -91,6 +91,9 @@ typedef struct {               /* rect_tracker.RectTrackerConfig */
   double long_share, long_extent;
   int long_n, dedup_guard;
   pt_rect_kf_config rect;
+  /* "standing" (rect_tracker.RectTrackerConfig, where the fields are described) */
+  int standing, st_min_n, st_confirm_n, st_exit_min_n;
+  double st_v_ego, st_window_s, st_min_span_s, st_se_max, st_ratio_in, st_tol_in, st_exit_window_s, st_tol_out, st_lockout_s;
 } pt_rect_tracker_config;
 
 typedef struct {               /* lanes.LaneConfig */

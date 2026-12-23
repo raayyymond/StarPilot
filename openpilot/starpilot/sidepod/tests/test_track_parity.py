@@ -44,9 +44,10 @@ def load_fixture(path=FIXTURE):
 
 def research_config():
   """the tracker the research code recorded the fixtures with: the rules added since on purpose are off (they have their own tests:
-  test_zone_hold.py)."""
+  test_zone_hold.py, test_track_standing.py)."""
   c = TrackerConfig()
   c.zone.unseen_in_s = -1.0       # no limit on what an unseen track may add to the zone (the existence decay alone)
+  c.rect.standing = False         # no "standing" state (test_track_standing.py)
   return c
 
 

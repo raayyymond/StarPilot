@@ -70,7 +70,9 @@ class RectKFConfig(C.Structure):
 
 class RectTrackerConfig(C.Structure):
   _fields_ = [('v0_abs', I), ('assoc_rect', I), ('kp_gate', D), ('kp_w', D), ('line2', I), ('pre_m', D), ('pre_rel', D), ('slave', I),
-              ('kp_fallback', I), ('longveh', I), ('long_share', D), ('long_extent', D), ('long_n', I), ('dedup_guard', I), ('rect', RectKFConfig)]
+              ('kp_fallback', I), ('longveh', I), ('long_share', D), ('long_extent', D), ('long_n', I), ('dedup_guard', I), ('rect', RectKFConfig),
+              ('standing', I), ('st_min_n', I), ('st_confirm_n', I), ('st_exit_min_n', I), ('st_v_ego', D), ('st_window_s', D), ('st_min_span_s', D),
+              ('st_se_max', D), ('st_ratio_in', D), ('st_tol_in', D), ('st_exit_window_s', D), ('st_tol_out', D), ('st_lockout_s', D)]
 
 
 class LaneConfig(C.Structure):
@@ -271,7 +273,9 @@ def make_config(cfg):
   if r.v0 not in ('abs', 'old') or r.assoc not in ('rect', 'point'):
     raise ValueError(f'unsupported rect config v0={r.v0!r} assoc={r.assoc!r}')
   c.rect.v0_abs, c.rect.assoc_rect = int(r.v0 == 'abs'), int(r.assoc == 'rect')
-  for f in ('kp_gate', 'kp_w', 'line2', 'pre_m', 'pre_rel', 'slave', 'kp_fallback', 'longveh', 'long_share', 'long_extent', 'long_n', 'dedup_guard'):
+  for f in ('kp_gate', 'kp_w', 'line2', 'pre_m', 'pre_rel', 'slave', 'kp_fallback', 'longveh', 'long_share', 'long_extent', 'long_n', 'dedup_guard',
+            'standing', 'st_min_n', 'st_confirm_n', 'st_exit_min_n', 'st_v_ego', 'st_window_s', 'st_min_span_s', 'st_se_max', 'st_ratio_in', 'st_tol_in',
+            'st_exit_window_s', 'st_tol_out', 'st_lockout_s'):
     setattr(c.rect, f, type(getattr(c.rect, f))(getattr(r, f)))
   for f in ('fixed_size', 'no_dh', 'sig_scale', 'size_anchor'):
     setattr(c.rect.rect, f, type(getattr(c.rect.rect, f))(getattr(r.rect, f)))
