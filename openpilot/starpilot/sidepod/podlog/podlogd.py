@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import time
 
 from openpilot.common.hardware.hw import Paths
@@ -440,8 +441,11 @@ def main():
     podlog.snapshots = DriveSnapshots.if_installed(pod_log_root(), Paths.log_root())
   except Exception:  # noqa: BLE001
     podlog.snapshots = None
+  stopped = []      # the signal only sets this: an exception raised inside a failing capnp read crashes pycapnp 2.1.0
+  for sig in (signal.SIGINT, signal.SIGTERM):
+    signal.signal(sig, lambda signum, frame: stopped.append(signum))
   try:
-    while True:
+    while not stopped:
       podlog.step()
       swaglog.drain()
       time.sleep(0.02)

@@ -84,3 +84,12 @@ def test_a_gyroscope_message_of_another_kind_is_refused_not_read():
   m.logMonoTime = m.gyroscope.timestamp = T0
   d.on_gyro(m, T0)
   assert d.counters.ego_refused == 1 and d.gyro_ns is None
+
+
+def test_an_uncalibrated_gyroscope_message_is_not_counted_as_malformed():
+  d = new_daemon()
+  m = messaging.new_message("gyroscope")
+  m.gyroscope.init("gyroUncalibrated").v = [0.1, 0.0, 0.0]
+  m.logMonoTime = m.gyroscope.timestamp = T0
+  d.dispatch("gyroscope", messaging.log_from_bytes(m.to_bytes()), T0)
+  assert d.counters.malformed == 0 and d.gyro_ns == T0

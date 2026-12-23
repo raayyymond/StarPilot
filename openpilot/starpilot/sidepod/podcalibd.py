@@ -32,6 +32,7 @@ import dataclasses
 import math
 import os
 import re
+import signal
 import time
 
 import numpy as np
@@ -1040,8 +1041,11 @@ def main():  # pragma: no cover - needs sockets
   sub = lambda n: messaging.sub_sock(n, conflate=False)
   pub = messaging.PubMaster(["podCalibration"])
   last_stats, last_log = {}, time.monotonic()
+  stopped = []      # the signal only sets this: an exception raised inside a failing capnp read crashes pycapnp 2.1.0
+  for sig in (signal.SIGINT, signal.SIGTERM):
+    signal.signal(sig, lambda signum, frame: stopped.append(signum))
   try:
-    while True:
+    while not stopped:
       daemon.refresh_clock_offset()
       now = daemon.clock_ns()
       sync_shadow_sub(daemon, socks, sub)
@@ -1055,6 +1059,7 @@ def main():  # pragma: no cover - needs sockets
         last_stats, last_log = dict(daemon.stats), time.monotonic()
         podlog.info(f"podcalibd stats {last_stats}")
       time.sleep(0.002)
+    podlog.info(f"podcalibd stopped by signal {stopped[0]}")
   finally:
     daemon.shutdown()
 
