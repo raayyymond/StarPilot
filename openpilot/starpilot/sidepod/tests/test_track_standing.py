@@ -6,6 +6,7 @@ import pytest
 
 from openpilot.starpilot.sidepod.tests import test_track_scene as S
 from openpilot.starpilot.sidepod.tests.test_zone_hold import CORES
+from openpilot.starpilot.sidepod.track import EgoSample
 
 
 class Mover(S.Car):
@@ -68,3 +69,30 @@ def test_both_cores_agree(acc):
   a, b = (drive(CORES[c], Mover(28.0, 0.0, acc=acc, t_go=1.4), 40) for c in ('python', 'native'))
   assert [s for _, s, _ in a] == [s for _, s, _ in b]
   np.testing.assert_allclose(speeds(a), speeds(b), atol=1e-5)
+
+
+# ---------------------------------------------------------------- the two safeguards of the entry condition (review of 6d2469b165, finding 5)
+@pytest.mark.parametrize('core', list(CORES))
+@pytest.mark.parametrize('v_ego,v_side,standing', [(10.0, 0.0, True), (3.0, 0.0, False), (10.0, 1.6, False), (10.0, -1.6, False)])
+def test_the_speed_gate_and_the_sideways_limit(core, v_ego, v_side, standing):
+  from openpilot.starpilot.sidepod.track.rect_tracker import RectTrackerConfig
+  C = RectTrackerConfig()
+  assert (C.st_v_ego, C.st_tol_in) == (4.0, 1.0)
+  calibs = {name: S.make_calib(name) for name in S.CAM_NAMES}
+
+  class Side(S.Car):
+    def __init__(self):
+      super().__init__(0.0, 2.4, -v_ego, 26.0)
+
+    def alive(self, t, x_lo=-16.0, x_hi=30.0):
+      self.y = 2.4 + (v_side * t if v_side > 0 else 2.4 + v_side * t if v_side < 0 else 0.0)
+      return super().alive(t, x_lo, x_hi)
+  d = S.Drive(CORES[core], calibs, cars=[Side()])
+  n = int(36.0 / v_ego / S.DT)
+  saved = S.ego_samples
+  S.ego_samples = lambda k: [EgoSample(e.t, v_ego, 0.0) for e in saved(k)]
+  try:
+    outs = d.run(n)
+  finally:
+    S.ego_samples = saved
+  assert (max(o.health.stats.get('stand_enter', 0) for o in outs) >= 1) == standing

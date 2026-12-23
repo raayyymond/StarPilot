@@ -220,3 +220,22 @@ def test_native_replay_old_fixture():
   if not TP.OLD_FIXTURE.exists():
     pytest.skip("old fixture missing")
   TP.check_old_fixture("native")
+
+
+@needs
+def test_python_and_native_agree_with_the_new_rules_on():
+  """the recorded fixture with the SHIPPED settings (hold rule and standing state on): the two cores give the same zones and tracks."""
+  F = TP.load_fixture()
+  py = dict(TP.replay(F, TrackerConfig()))
+  stood = 0
+  for ci, no in native_replay(F, TrackerConfig()):
+    po = py[ci]
+    for s in ('left', 'right'):
+      a, b = po.zones[s], no.zones[s]
+      assert (a.state, a.unknown_reason, a.raw_on, sorted(a.occupying_ids)) == (b.state, b.unknown_reason, b.raw_on, sorted(b.occupying_ids)), (ci, s)
+      assert abs(a.p_occupied - b.p_occupied) <= 1e-6, (ci, s)
+    assert [t.id for t in po.tracks] == [t.id for t in no.tracks], ci
+    for a, b in zip(po.tracks, no.tracks, strict=True):
+      assert abs(a.x - b.x) <= 1e-3 and abs(a.y - b.y) <= 1e-3 and abs(a.speed - b.speed) <= 1e-3, (ci, a.id)
+    stood = max(stood, po.health.stats.get('stand_enter', 0))
+  assert stood > 0, 'the fixture must exercise the standing state'
