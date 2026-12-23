@@ -6,7 +6,8 @@ KEY = "HondaXcpRadarLog"
 LABEL = "Log Radar Tracks (Accord)"
 REASON = (
   "Asks the factory radar for its track list and records it in the drive log. Nothing uses it for steering, gas or "
-  "brakes. Off sends the radar nothing. Change while parked; applies on the next drive."
+  "brakes. Needs openpilot longitudinal control: with factory cruise the radar is not asked. Off sends the radar "
+  "nothing. Change while parked; applies on the next drive, so switching it off does not stop a drive already running."
 )
 FIRMWARE = b"36802-TVA-A170"   # the one radar firmware whose addresses are known and allowed by the panda
 RADAR_ADDRESS = 0x18DAB0F1
@@ -33,6 +34,8 @@ def capability(cp, params=None) -> tuple | None:
       or cp.notCar
       or cp.passive
       or cp.dashcamOnly
+      # with factory cruise the radar itself does cruise and braking, and no cruise fault would reach us: never poll then
+      or not cp.openpilotLongitudinalControl
       or radar_firmware(cp) != FIRMWARE
     ):
       return None

@@ -29,7 +29,8 @@ DESCRIPTIONS = {
   'IsRhdDetected': 'Sets the initial steering-wheel side used by driver monitoring. Applies next drive; automatic side detection continues.',
   'lane_change:automatic_turn_initiation': 'Allows the model to anticipate a signaled intersection turn.',
   'HondaXcpRadarLog': ("Asks the factory radar for its track list and records it in the drive log. Nothing uses it " +
-                       'for steering, gas or brakes. Off sends the radar nothing.'),
+                       'for steering, gas or brakes. Needs openpilot longitudinal control: with factory cruise the radar ' +
+                       'is not asked. Off sends the radar nothing; switching it off does not stop a drive already running.'),
   'AlphaLongitudinalEnabled': ('Let StarPilot control acceleration and braking instead of factory ACC. ' +
                               'Takes effect next drive. May disable factory Automatic Emergency Braking.'),
   'lane_change:enabled': 'Enables lane-change assistance after you signal. With Automatic Lane Changes off, give the wheel a nudge to begin.',

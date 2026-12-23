@@ -75,6 +75,10 @@ def test_non_honda_bosch_disabled():
 
 
 def test_20hz_scheduler_all_slots_matching_and_track_id(monkeypatch):
+  # This is about what the scheduler reads, given 100 requests a second. The send cap (about 55) is test_accord_radar_log's; at
+  # that rate a secondary track's age is read only once in several seconds.
+  from openpilot.starpilot.car.honda import xcp_radar_logger
+  monkeypatch.setattr(xcp_radar_logger, "MIN_REQUEST_INTERVAL_NS", 10_000_000)
   rows: list = []
   ram = bytearray(NUM_SLOTS * STRIDE)
   active_defs = {

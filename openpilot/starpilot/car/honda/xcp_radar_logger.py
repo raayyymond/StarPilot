@@ -39,7 +39,9 @@ LEAD_PRIORITY_COUNT = 2
 READ_FIRST = 0x40034F9C
 READ_LAST = 0x400364DB
 READ_SIZES = (2, 6)
-MIN_REQUEST_INTERVAL_NS = 10_000_000  # never more than 100 requests a second, however fast the radar answers
+# At most 55 requests a second (the old code on the car: 42-48). Not above LEAD_KIN_INTERVAL_NS: a longer gap makes the lead's
+# range due again at every request of a radar that answers at once, and nothing else about any track is then ever read.
+MIN_REQUEST_INTERVAL_NS = 18_000_000
 MAX_UNLOCK_FAILURES = 2               # GET_SEED / UNLOCK refused or unanswered, per drive
 MAX_CONNECT_REFUSALS = 3              # CONNECT / GET_STATUS answered with an error, per drive
 

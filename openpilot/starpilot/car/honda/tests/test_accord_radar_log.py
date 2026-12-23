@@ -62,7 +62,7 @@ def test_every_frame_of_a_working_session_is_allowed_and_rate_limited():
   assert [pkt[:3] for _, pkt in sent[:4]] == [b"\xFF\x00\x00", b"\xFD\x00\x00", b"\xF8\x00\x04", b"\xF7\x04" + xcp_mod.key_for_seed(SEED[2:6])[:1]]
   assert sent[0][0] >= 500                                            # not before the card loop has run 0.5 s
   assert all(xcp_mod.frame_allowed(pkt) for _, pkt in sent)
-  assert min(b[0] - a[0] for a, b in zip(sent, sent[1:])) >= 10       # never above 100 requests a second
+  assert min(b[0] - a[0] for a, b in zip(sent, sent[1:])) >= 18       # never above 55 requests a second
   reads = [pkt for _, pkt in sent if pkt[0] == 0xF4]
   offsets = {((int.from_bytes(p[4:8], "big") - 0x40034F9C) % 136, p[1]) for p in reads}
   assert offsets == {(18, 6), (24, 6), (2, 6), (106, 2), (127, 2)}
@@ -226,7 +226,7 @@ def test_the_switch_is_off_by_default_and_changes_only_while_parked(tmp_path, pa
   from openpilot.starpilot.ui.honda_xcp_radar_feature import HondaXcpRadarFeature
   params = SimpleNamespace(get_param_path=lambda key: str(tmp_path / key))
   cp = SimpleNamespace(brand="honda", carFingerprint="HONDA_ACCORD", flags=int(HondaFlags.BOSCH), notCar=False, passive=False,
-                       dashcamOnly=False, carFw=[SimpleNamespace(ecu="fwdRadar", address=0x18DAB0F1, fwVersion=b"36802-TVA-A170\x00\x00",
+                       dashcamOnly=False, openpilotLongitudinalControl=True, carFw=[SimpleNamespace(ecu="fwdRadar", address=0x18DAB0F1, fwVersion=b"36802-TVA-A170\x00\x00",
                                                                  logging=False)])
   authority = {"preferences": True, "parked_preferences": parked}
   owner = SimpleNamespace(params=params, vehicle_params=lambda: cp, authority=authority.__getitem__, vehicle_fingerprint=lambda: "fp")
@@ -239,3 +239,41 @@ def test_the_switch_is_off_by_default_and_changes_only_while_parked(tmp_path, pa
   assert (tmp_path / xcp_radar_log.KEY).exists() is available
   assert xcp_radar_log.enabled(params, cp) is available
   assert HondaXcpRadarFeature(owner, galaxy=lambda: False).rows(parked) == ()
+
+
+def test_the_radar_is_never_polled_with_factory_cruise(tmp_path):
+  from openpilot.starpilot.car.honda import xcp_radar_log
+  params = SimpleNamespace(get_param_path=lambda key: str(tmp_path / key))
+  (tmp_path / xcp_radar_log.KEY).write_bytes(b"1")
+  cp = SimpleNamespace(brand="honda", carFingerprint="HONDA_ACCORD", flags=int(HondaFlags.BOSCH), notCar=False, passive=False,
+                       dashcamOnly=False, openpilotLongitudinalControl=True,
+                       carFw=[SimpleNamespace(ecu="fwdRadar", address=0x18DAB0F1, fwVersion=b"36802-TVA-A170", logging=False)])
+  assert xcp_radar_log.enabled(params, cp)
+  cp.openpilotLongitudinalControl = False
+  assert xcp_radar_log.capability(cp, params) is None
+  assert not xcp_radar_log.enabled(params, cp)
+  assert recorder.build(cp, send_lock=None, pm=None, params=params) is None
+
+
+def test_a_radar_going_silent_mid_session_is_left_alone_and_given_up():
+  logger = _logger()
+  rec = recorder.ArrayBRecorder(logger)
+  sent, reply, radar = [], None, _radar()
+  silent_from = 5_000
+  for ms in range(60_000):
+    now = (10_000 + ms) * MS
+    if reply is not None and now >= reply[0]:
+      rec.observe_can([(now, [(xcp_mod.XCP_DTO, reply[1], 1)])], now)
+      reply = None
+    elif ms % 10 == 0:
+      rec.observe_can([], now)
+    for frame in rec.next_can_sends(now):
+      sent.append((ms, bytes(frame.dat)))
+      reply = (now + 20 * MS, radar(bytes(frame.dat))) if ms < silent_from else None
+  after = [(ms, pkt) for ms, pkt in sent if ms >= silent_from]
+  assert len([1 for ms, pkt in sent if pkt[0] == 0xF4 and ms < silent_from]) > 100
+  reads = [ms for ms, pkt in after if pkt[0] == 0xF4]
+  assert len(reads) == 5 and reads[-1] < silent_from + 1_000      # five unanswered reads end the session
+  connects = [ms for ms, pkt in after if pkt[0] == 0xFF]
+  assert all(b - a >= 2000 for a, b in zip(connects, connects[1:]))
+  assert rec.stopped and after[-1][0] < silent_from + 33_000      # then CONNECT every 2 s, and nothing after 30 s
