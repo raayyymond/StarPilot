@@ -32,6 +32,23 @@ def _signal_group(proc, sig) -> None:
     pass
 
 
+def _reap_exited(proc) -> bool:
+  """False while the supervisor lives. Once it has exited: SIGKILL what is left of its process group, then reap it. A supervisor that crashed leaves
+  its children (podlinkd, podlogd) behind, and they keep the pod's USB device.
+
+  The group is signalled only while the supervisor is still an unreaped zombie: until then its pid, which is the group id (start_new_session), cannot
+  be given to any other process or group. Never group 0 or 1, never the manager's own."""
+  if proc.returncode is None:
+    try:
+      if os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+        return False
+      if proc.pid > 1 and proc.pid != os.getpgrp() and os.getpgid(proc.pid) == proc.pid:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+      pass             # reaped elsewhere (the id may be anyone's by now: no signal), or nothing left to signal
+  return proc.poll() is not None
+
+
 def manager_tick(started, params) -> None:
   """Once per manager loop: keep the supervisor alive while the pod preference is on (restart after 5 s), stop it when it goes off.
 
@@ -41,7 +58,7 @@ def manager_tick(started, params) -> None:
   wanted = preferences.effective(params)           # a bad document keeps the last good one: a fault never stops the pods
   preferences.remember(wanted)
   proc = _state["proc"]
-  if proc is not None and proc.poll() is not None:
+  if proc is not None and _reap_exited(proc):
     if _state["stop_at"] is None:
       _state["died_at"] = time.monotonic()         # it left on its own: restart after the delay
     _state.update(proc=None, stop_at=None)

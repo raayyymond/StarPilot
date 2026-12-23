@@ -45,6 +45,7 @@ class Rig:
       return self.children[-1]
 
     monkeypatch.setenv("POD_LOG_ROOT", str(tmp_path / "podlog"))
+    popen.__wrapped__ = real
     monkeypatch.setattr(stock_api.subprocess, "Popen", popen)
     monkeypatch.setattr(stock_api, "_state", {"proc": None, "died_at": -1e9, "stop_at": None, "blindspot": None})
 
@@ -178,3 +179,86 @@ def test_a_pipe_or_link_at_the_last_good_copy_never_blocks_the_tick(rig, monkeyp
     assert stat.S_ISREG(os.lstat(copy).st_mode) and preferences.decode(copy.read_bytes()).enabled, "the pipe / link is replaced by the copy"
   else:
     assert not rig.children, "nothing that is not a regular file is believed"
+
+
+# a supervisor with a child of its own (as podlinkd is), which it leaves behind when it dies
+PARENT = ("import pathlib, subprocess, sys, time; c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)']); "
+          "p = pathlib.Path(sys.argv[1]); p.with_suffix('.tmp').write_text(str(c.pid)); p.with_suffix('.tmp').rename(p); time.sleep(120)")
+
+
+def _alive(pid):
+  try:
+    with open(f"/proc/{pid}/stat") as f:
+      return f.read().rsplit(")", 1)[1].split()[0] not in ("Z", "X")
+  except FileNotFoundError:
+    return False
+
+
+def _with_supervisor(rig, argv, **kwargs):
+  """A real child in the supervisor's place."""
+  proc = subprocess.Popen.__wrapped__(argv, **kwargs)
+  rig.children.append(proc)
+  stock_api._state["proc"] = proc
+  return proc
+
+
+@pytest.fixture
+def signals(rig, monkeypatch):
+  """Every group signal the tick sends (and it is still sent)."""
+  sent, real = [], os.killpg
+
+  def killpg(pgid, sig):
+    sent.append((pgid, sig))
+    real(pgid, sig)
+
+  monkeypatch.setattr(stock_api.os, "killpg", killpg)
+  return sent
+
+
+@pytest.mark.parametrize("preference", [True, False])
+@pytest.mark.parametrize("stopping", [False, True])
+def test_a_supervisor_that_died_leaves_no_orphan(rig, signals, preference, stopping):
+  ready = rig.tmp / "grandchild"
+  proc = _with_supervisor(rig, [sys.executable, "-c", PARENT, str(ready)], start_new_session=True)
+  end = time.monotonic() + 20
+  while not ready.exists():
+    assert time.monotonic() < end, "the stand-in supervisor did not come up"
+    time.sleep(0.01)
+  grandchild = int(ready.read_text())
+  try:
+    proc_group = os.getpgid(grandchild)
+    assert proc_group == proc.pid != os.getpgrp()
+    proc.kill()
+    os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)        # it is dead and not yet reaped: the tick finds it like that
+    assert _alive(grandchild)
+    if stopping:
+      stock_api._state["stop_at"] = time.monotonic()
+    stock_api._state["died_at"] = time.monotonic()                # within the restart delay: nothing new is started here
+    rig.put(preference)
+    rig.tick()
+    end = time.monotonic() + 5
+    while _alive(grandchild):
+      assert time.monotonic() < end, "the orphan still runs"
+      time.sleep(0.01)
+    assert signals == [(proc.pid, signal.SIGKILL)]
+    assert stock_api._state["proc"] is None and proc.returncode == -signal.SIGKILL
+    rig.tick()
+    assert len(signals) == 1, "signalled once, never again after the reap"
+  finally:
+    if _alive(grandchild):
+      os.kill(grandchild, signal.SIGKILL)
+
+
+@pytest.mark.parametrize("case", ["not the leader of a group of its own", "already reaped", "reaped behind Popen's back"])
+def test_the_tick_never_signals_a_group_that_is_not_the_supervisors(rig, signals, case):
+  """Its own child only, while unreaped: else the number may be the manager's group, or by now anybody's."""
+  proc = _with_supervisor(rig, [sys.executable, "-c", "pass"], start_new_session=case != "not the leader of a group of its own")
+  if case == "already reaped":
+    proc.wait()
+  elif case == "reaped behind Popen's back":
+    os.waitpid(proc.pid, 0)
+  else:
+    os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+  rig.put(False)
+  rig.tick()
+  assert signals == [] and stock_api._state["proc"] is None
