@@ -69,9 +69,10 @@ def link_msg(pods, now_ns=None):
 
 
 def gyro_msg(x=0.0, y=0.0, z=0.0, t_ns=None, event_ns=None):
-  """t_ns: the message's logMonoTime (the clock of its publisher); event_ns: the sensor event's own timestamp (default = t_ns)."""
+  """t_ns: the message's logMonoTime (the clock of its publisher); event_ns: the sensor event's own timestamp (default = t_ns).
+  x, y, z are in the openpilot device frame; the message carries them as sensord publishes them (podcal/frames.py: S = [-z, -y, -x])."""
   m = messaging.new_message("gyroscope")
-  m.gyroscope.init("gyro").v = [float(x), float(y), float(z)]
+  m.gyroscope.init("gyroUncalibrated").v = [-float(z), -float(y), -float(x)]
   if t_ns is not None:
     m.logMonoTime = int(t_ns)
     m.gyroscope.timestamp = int(t_ns if event_ns is None else event_ns)

@@ -70,6 +70,7 @@ from openpilot.starpilot.sidepod import calibration as calibration_module
 from openpilot.starpilot.sidepod import calsnap
 from openpilot.starpilot.sidepod import preferences as preferences_module
 from openpilot.starpilot.sidepod.podcal import car as car_mod
+from openpilot.starpilot.sidepod.podcal.frames import device_from_sensord
 from openpilot.starpilot.sidepod.release import dev_env, dev_environ
 from openpilot.starpilot.sidepod.limits import (CYCLE_NS, LATENCY_BUDGET_ENV, LATENCY_BUDGET_MAX_MS, LATENCY_BUDGET_MIN_MS, LATENCY_BUDGET_S, PUBLISH_PERIOD_NS,  # noqa: F401
                                                 latency_budget_ns, valid_age_max_ns)
@@ -601,9 +602,11 @@ class PodTrackDaemon:
     return True
 
   def on_gyro(self, msg, now_ns=None):
-    """raw gyroscope (device frame) -> yaw rate about the vehicle's up axis, left positive; bias learned only at standstill.
+    """raw gyroscope (gyroUncalibrated, sensord frame) -> yaw rate about the vehicle's up axis, left positive; bias learned only at standstill.
+    Any other kind of message is refused (carState's yaw rate is then used).
     Time: the sensor event's own timestamp (CLOCK_MONOTONIC, from the IMU interrupt) when plausible, else logMonoTime."""
-    v = [float(x) for x in msg.gyroscope.gyro.v]
+    ev = msg.gyroscope
+    v = [float(x) for x in ev.gyroUncalibrated.v] if enum_name(ev.which()) == "gyroUncalibrated" else []
     if len(v) != 3 or not _finite(*v) or max(abs(x) for x in v) > GYRO_MAX:
       with self.lock:
         self.counters.ego_refused += 1
@@ -613,7 +616,7 @@ class PodTrackDaemon:
     with self.lock:
       if not self._plausible(t, now_ns):
         return
-      yaw = -float((self.calib_from_device @ np.array(v, np.float64))[2])    # calibrated frame has z down: left-positive = -z
+      yaw = -float((self.calib_from_device @ device_from_sensord(v))[2])    # calibrated frame has z down: left-positive = -z
       self.gyro_ns, self.gyro_yaw = t, yaw
       if self.standstill and self.car_ns is not None and abs(t - self.car_ns) <= STALE_NS and abs(self.car_yaw) <= CAR_YAW_STILL:
         self._bias_sample(yaw, t)
