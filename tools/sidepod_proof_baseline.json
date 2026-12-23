@@ -7,6 +7,7 @@
    "openpilot/starpilot/sidepod/tests/test_calibration_display.py",
    "openpilot/starpilot/sidepod/tests/test_comp_consumers.py",
    "openpilot/starpilot/sidepod/tests/test_device_portability.py",
+   "openpilot/starpilot/sidepod/tests/test_drive_tools.py",
    "openpilot/starpilot/sidepod/tests/test_inspect_engine.py",
    "openpilot/starpilot/sidepod/tests/test_inspect_http.py",
    "openpilot/starpilot/sidepod/tests/test_inspect_podlog.py",
@@ -100,7 +101,7 @@
    "openpilot/starpilot/ui/tests/test_pod_gateway_faults.py",
    "openpilot/starpilot/ui/tests/test_sidepod_settings.py"
   ],
-  "min_tests": 1831
+  "min_tests": 1854
  },
  "gate": {
   "files": [],
