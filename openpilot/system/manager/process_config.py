@@ -100,8 +100,8 @@ def galaxy_local(started: bool, params: Params, CP: car.CarParams) -> bool:
 def starport_enabled(started: bool, params: Params, CP: car.CarParams) -> bool:
   from openpilot.starpilot.system.starport.settings import enabled
 
-  # the comma's one USB-C port is a gadget for starport and a host for the side pods: the pods win
-  return COMMA_HARDWARE and platform.system() == "Linux" and not pod_isolation.call("prefs_enabled", False, params) and enabled(params)
+  # Side pods need the USB-C port, which only wired starport uses: supervisor.wired_blocker refuses wired while they are on
+  return COMMA_HARDWARE and platform.system() == "Linux" and enabled(params)
 
 
 def spotify_enabled(started: bool, params: Params, CP: car.CarParams) -> bool:

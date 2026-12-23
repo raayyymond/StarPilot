@@ -15,7 +15,7 @@
  "system/loggerd/uploader.py": "094e1d250ce786cc9273df59f757dca476d7e7521edef7886630603177d029a3",
  "system/logmessaged.py": "619442c84252d67d4752b69812f6cd47be12dd0f58651d82f048adea8b6bf74a",
  "system/manager/manager.py": "0cad0eaf7b892506f46898686848db376858004db4cff78578bb84ca66bdd575",
- "system/manager/process_config.py": "ba8678a83094c34220e5be7740d4c18c00544c0e33fca9db134e372068f6b0a0",
+ "system/manager/process_config.py": "d61736741441a8eb0a9117429554966e9a176318862338305d4e4ec6e2c6838b",
  "system/proclogd.py": "1c151090003faceb303ea2f7f7ff8e16cfe2fcad825d95f15320326f1362402f",
  "system/sentry.py": "a08f4555c2b7b4c82a6980bbecb9a9a78a40755cbf0804d2251c35ed1a1a4fb4",
  "system/tombstoned.py": "5f45349be59df5b75d1456d791f8adaceb3b8d6d11ccef3131b0ee425f71efd6"
