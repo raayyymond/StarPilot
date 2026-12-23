@@ -1529,6 +1529,48 @@ def test_chestnut_still_stops_choosing_wired(identity, tmp_path, monkeypatch):
     sup.set_connection("wired")
 
 
+def pods_supervisor(identity, tmp_path, monkeypatch, pods):
+  from openpilot.common import pod_isolation
+  from openpilot.starpilot.system.starport import supervisor as supervisor_module
+  sup, _ = make_supervisor(identity, tmp_path, monkeypatch, lambda *a, **k: None)
+  monkeypatch.setattr(supervisor_module, "jetlink_blocker", lambda: "")
+  monkeypatch.setattr(supervisor_module, "chestnut_blocker", lambda: "")
+  monkeypatch.setattr(pod_isolation, "call", lambda name, default, *args: pods["on"] if name == "prefs_enabled" else default)
+  return sup
+
+
+def test_side_pods_keep_wired_from_being_chosen_or_started(identity, tmp_path, monkeypatch):
+  pods = {"on": True}
+  sup = pods_supervisor(identity, tmp_path, monkeypatch, pods)
+  assert "Side pods" in sup.status()["wired_blocked"]
+  with pytest.raises(RuntimeError, match="Side pods"):
+    sup.set_connection("wired")
+  pods["on"] = False
+  sup.set_connection("wired")
+  assert sup.status()["wired_blocked"] == ""
+  pods["on"] = True
+  with pytest.raises(RuntimeError, match="Side pods"):
+    sup.start()
+
+
+def test_side_pods_end_a_wired_session_but_never_a_wireless_one(identity, tmp_path, monkeypatch):
+  pods = {"on": False}
+  sup = pods_supervisor(identity, tmp_path, monkeypatch, pods)
+  stopped = []
+  monkeypatch.setattr(sup, "_session_alive", lambda: True)
+  monkeypatch.setattr(sup, "stop", lambda **kwargs: stopped.append(kwargs))
+  sup.config["connection"] = "wired"
+  sup._yield_port_to_pods()
+  assert stopped == []  # pods off: the wired session goes on
+  pods["on"] = True
+  sup.config["connection"] = "wireless"
+  sup._yield_port_to_pods()
+  assert stopped == []
+  sup.config["connection"] = "wired"
+  sup._yield_port_to_pods()
+  assert len(stopped) == 1 and "Side pods" in sup.status()["error"]
+
+
 def test_discovery_waits_past_the_message_timeout_for_a_slow_adapter():
   from openpilot.starpilot.system.starport.session import Session
   a, b = socket.socketpair()

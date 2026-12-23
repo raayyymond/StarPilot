@@ -160,9 +160,26 @@ def chestnut_blocker() -> str:
   return ""
 
 
+def pod_blocker() -> str:
+  """Why wired USB cannot be chosen at all: the side pods are on, and need the comma's USB-C port as a host."""
+  try:
+    from openpilot.common import pod_isolation  # SIDEPOD
+    from openpilot.common.params import Params
+    if pod_isolation.call("prefs_enabled", False, Params()):
+      return "Side pods are using the USB-C port. Turn them off to use wired Android Auto"
+  except Exception:
+    pass
+  return ""
+
+
+def port_blocker() -> str:
+  """Why wired USB cannot be chosen: something else holds the USB-C port until it is unplugged or turned off."""
+  return pod_blocker() or chestnut_blocker()
+
+
 def wired_blocker() -> str:
   """Why wired USB must not take the comma's USB-C port, or "" when it is free."""
-  return jetlink_blocker() or chestnut_blocker()
+  return jetlink_blocker() or port_blocker()
 
 
 class Cancelled(Exception):
@@ -402,7 +419,7 @@ class Supervisor:
     status["adapter_choice_needed"] = self._adapter_choice_needed()
     status["configured_view"] = self.config["view"]
     status["connection"] = self.config["connection"]
-    status["wired_blocked"] = chestnut_blocker()
+    status["wired_blocked"] = port_blocker()
     status["wired_busy"] = jetlink_blocker()
     status["pairing_ready"] = self._pairing_active()
     status["auto_connect"] = bool(self.config["auto_connect"])
@@ -734,7 +751,7 @@ class Supervisor:
     """Choose wireless (Bluetooth + car Wi-Fi), wired (USB), or HeadunitPad or Open Headunit (on the Galaxy hotspot) projection."""
     if connection not in identity_store.CONNECTIONS:
       raise RuntimeError(f"Unknown connection {connection!r}")
-    if connection == "wired" and (reason := chestnut_blocker()):
+    if connection == "wired" and (reason := port_blocker()):
       raise RuntimeError(reason)
     with self._lock:
       if self._thread is not None and self._thread.is_alive():
@@ -949,7 +966,15 @@ class Supervisor:
         if not self._session_alive():
           self._release_phone()
     self._adopt_only_car(now)
+    self._yield_port_to_pods()
     self._auto_connect(now)
+
+  def _yield_port_to_pods(self) -> None:
+    """Side pods turned on during a wired session: end it, so the USB-C port goes back to them."""
+    if self.config["connection"] == "wired" and self._session_alive() and not self._stop.is_set() and (reason := pod_blocker()):
+      self.log("wired_stopped_for_pods")
+      self.stop(timeout=0.0, graceful=0.0)
+      self._set(error=reason)
 
   def _adopt_only_car(self, now: float) -> None:
     """A car that is paired and offers Android Auto but was never chosen (the pairing window closed first, or it was

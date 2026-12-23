@@ -56,6 +56,10 @@ def test_typed_preference_controls_actual_manager_admission(tmp_path, monkeypatc
   assert not process.should_run(True, params, None)
   params.put_bool('StarPortEnabled', True, block=True)
   assert process.should_run(False, params, None)
+  # Side pods only take the USB-C port from wired starport, so they never keep the service itself off
+  monkeypatch.setattr(process_config.pod_isolation, 'call', lambda name, default, *args: True if name == 'prefs_enabled' else default)
+  assert process.should_run(True, params, None)
+  assert not process_config.managed_processes['jetlinkd'].should_run(True, params, None)
   params.remove('StarPortEnabled')
   assert not process.should_run(False, params, None)
   assert process.proc is None
