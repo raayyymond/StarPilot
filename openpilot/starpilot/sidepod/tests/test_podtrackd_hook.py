@@ -318,3 +318,22 @@ def test_only_hidden_among_the_unknown_reasons_stops_the_drivers_change():
     assert attempt(True, False, (side, False))[0] == (reason == "hidden"), reason
   unmeasured = SimpleNamespace(state="unknown", reason="hidden", calibrationMeasured=False)
   assert blindspot.side_block(unmeasured, None) is False
+
+
+# each of the two gates of the automatic change on its own (desire_helper.py)
+def _auto_drive(h, pod, n):
+  for _ in range(n):
+    h.update(car(leftBlinker=True), True, 1.0, pod_blindspot=pod, engaged=True, auto_evidence=True)
+  return h.lane_change_state
+
+
+def test_the_delay_does_not_run_while_the_side_has_no_view():
+  h = DesireHelper(LaneChangePolicy(auto_lane_change=True, auto_delay_s=1.0))
+  assert _auto_drive(h, (blindspot.NO_VIEW, False), 60) == log.LaneChangeState.preLaneChange
+  assert _auto_drive(h, (False, False), 2) == log.LaneChangeState.preLaneChange          # the view is back: the delay starts now
+  assert _auto_drive(h, (False, False), 40) == log.LaneChangeState.laneChangeStarting
+
+
+def test_a_zero_delay_does_not_start_into_a_side_with_no_view():
+  h = DesireHelper(LaneChangePolicy(auto_lane_change=True, auto_delay_s=0.0))
+  assert _auto_drive(h, (blindspot.NO_VIEW, False), 20) == log.LaneChangeState.preLaneChange
