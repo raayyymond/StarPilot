@@ -756,7 +756,7 @@ class TestProjectionHudWidgetsAndPresets(unittest.TestCase):
     for viewport in self.VIEWPORTS:
       with self.subTest(viewport=viewport):
         metadata = layout_metadata_for_viewport(viewport)
-        self.assertLessEqual(len(metadata['widgets']), 32, 'the editor accepts at most 32 widgets')
+        self.assertLessEqual(len(metadata['widgets']), 33, 'the editor accepts at most 33 widgets')
         order = metadata['widgetOrder']
         self.assertEqual(order[:2 + len(HUD_WIDGETS)][2:], list(HUD_WIDGETS))
         self.assertEqual(order[0], BIRDS_EYE)

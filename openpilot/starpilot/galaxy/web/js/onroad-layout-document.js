@@ -292,7 +292,7 @@ export function validSnapshot(data) {
       !bounds || !Number.isFinite(bounds.x) || !Number.isFinite(bounds.y) || bounds.x < 0 || bounds.y < 0 ||
       !positive(bounds.width) || !positive(bounds.height) || bounds.x + bounds.width > profile.width ||
       bounds.y + bounds.height > profile.height || !profile.widgets || Array.isArray(profile.widgets) ||
-      Object.keys(profile.widgets).length > 32 || !Array.isArray(profile.reservedZones) || profile.reservedZones.length > 32) return false
+      Object.keys(profile.widgets).length > 33 || !Array.isArray(profile.reservedZones) || profile.reservedZones.length > 32) return false
     for (const zone of profile.reservedZones) {
       if (typeof zone.label !== "string" || !Number.isFinite(zone.x) || !Number.isFinite(zone.y) ||
         !positive(zone.width) || !positive(zone.height) || zone.x < bounds.x || zone.y < bounds.y ||
