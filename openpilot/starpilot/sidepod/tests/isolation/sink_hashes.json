@@ -1,5 +1,5 @@
 {
- "cereal/services.py": "866c1dba8c0f58b49675b44acd6cb8ba5bb99fa8573b3f65ce3ee6616c7deaa6",
+ "cereal/services.py": "49e5bd863a752f15ce1bd9012a28c7a90231f692d5e98825e3876063952e35cb",
  "common/hardware/hw.h": "8c320e493b4cd15a7d9fddc5948dd7672143376f4069259a189b2d11365ecfef",
  "common/hardware/hw.py": "c64ceaef2387e88a635e40cfb0f8da2df562be96686bfa31a72b440c3649d6c5",
  "common/hardware/usb.py": "395e21d4c15a3f3f4501a227b9744fec9a379cf3d1691dc6c932ff7207486240",
