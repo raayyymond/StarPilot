@@ -67,15 +67,18 @@ def test_truth_table_pod_never_less_restrictive_and_off_is_identical():
     else:
       side_zone = zl if direction_left else zr
       fresh = "stale" not in (zl, zr)                       # one stale flag makes the whole message stale
-      expected = car_flag or (fresh and side_zone == "occupied")
+      message = not (zl == "absent" and zr == "absent")
+      expected = car_flag or (fresh and message and side_zone in ("occupied", "unknown", "absent"))   # a measured side blocks unless it reads free
       assert with_blocked == expected, case
       assert pod is not None
 
 
-def test_stale_absent_unknown_and_free_never_add_a_block_and_never_clear_one():
+def test_free_adds_no_block_unknown_blocks_without_claiming_a_car():
   pb = blindspot.PodBlindspot(None, read=lambda _p: True)
-  for z in ("free", "unknown", "stale", "absent"):
+  for z in ("stale", "absent"):                                   # nothing usable has ever arrived: no block
     assert pb.sample(sm_for(z, z), NOW) == (False, False)
+  assert pb.sample(sm_for("free", "free"), NOW) == (False, False)
+  assert pb.sample(sm_for("unknown", "free"), NOW) == (blindspot.NO_VIEW, False)
   assert pb.sample(sm_for("occupied", "free"), NOW) == (True, False)
   assert pb.sample(sm_for("free", "occupied"), NOW) == (False, True)
   # the pod says free while the car says blocked: still blocked
@@ -85,9 +88,10 @@ def test_stale_absent_unknown_and_free_never_add_a_block_and_never_clear_one():
 def test_freshness_boundary_is_300ms():
   pb = blindspot.PodBlindspot(None, read=lambda _p: True)
   assert pb.sample(FakeSM("occupied", "free", 299_000_000), NOW) == (True, False)
-  assert pb.sample(FakeSM("occupied", "free", 301_000_000), NOW) == (False, False)
-  assert pb.sample(FakeSM("occupied", "free", None), NOW) == (False, False)
-  assert pb.sample(FakeSM("occupied", "free", -400_000_000), NOW) == (False, False)      # a timestamp from the future is not fresh
+  nv = blindspot.NO_VIEW                                  # not usable: every side that was measured stays blocked
+  assert pb.sample(FakeSM("occupied", "free", 301_000_000), NOW) == (nv, nv)
+  assert pb.sample(FakeSM("occupied", "free", None), NOW) == (nv, nv)
+  assert pb.sample(FakeSM("occupied", "free", -400_000_000), NOW) == (nv, nv)      # a timestamp from the future is not fresh
 
 
 def test_preference_is_cached_and_failures_mean_off():
@@ -156,7 +160,7 @@ def test_age_is_compared_on_the_clock_the_message_was_stamped_with():
   pb = blindspot.PodBlindspot(None, read=lambda _p: True)
   sm = FakeSM("occupied", "free", 20_000_000, now=mono_now)          # a message stamped 20 ms ago on the monotonic clock
   assert pb.sample(sm, mono_now) == (True, False)
-  assert pb.sample(sm, boot_now) == (False, False)                    # with the boot clock the pod would silently never block
+  assert blindspot.pod_zone_blocks(sm["podTracks"], sm.logMonoTime["podTracks"], boot_now) == (False, False)   # the boot clock would age every message
 
 
 def _modeld_tree():
@@ -189,3 +193,22 @@ def test_modeld_submaster_keeps_podtracks_out_of_alive_valid_and_frequency_check
   kw = {k.arg: names(k.value) for k in call.keywords}
   for check in ("ignore_alive", "ignore_avg_freq", "ignore_valid"):
     assert "podTracks" in kw[check], check
+
+
+def test_losing_the_pod_never_releases_a_block():
+  """the hazard of 2026-12-24: a camera stopping beside a car turned `occupied` into `unknown`, and `unknown` released the block."""
+  pb = blindspot.PodBlindspot(None, read=lambda _p: True)
+  assert pb.sample(sm_for("occupied", "free"), NOW) == (True, False)
+  for sm in (sm_for("unknown", "free"), sm_for("stale", "stale"), sm_for("absent", "absent")):   # frames stop; the daemon goes silent
+    pod = pb.sample(sm, NOW)
+    assert pod[0] and attempt(True, False, pod)[0]
+  boom = SimpleNamespace(logMonoTime={})                                   # a reader that raises
+  assert pb.sample(boom, NOW)[0]
+  assert pb.sample(sm_for("free", "free"), NOW) == (False, False)          # only a fresh `free` releases
+
+
+def test_a_block_without_a_view_is_not_worded_as_a_car():
+  for pod, status in (((True, False), "blindspotBlocked"), ((blindspot.NO_VIEW, False), "laneUnavailable")):
+    blocked, state = attempt(True, False, pod)
+    assert blocked and state[3] == status
+  assert attempt(True, True, (blindspot.NO_VIEW, False))[1][3] == "blindspotBlocked"      # the car's own flag sees a car

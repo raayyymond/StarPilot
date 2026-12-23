@@ -82,9 +82,12 @@ class DesireHelper:
 
         blindspot_detected = ((carstate.leftBlindspot and self.lane_change_direction == LaneChangeDirection.left) or
                               (carstate.rightBlindspot and self.lane_change_direction == LaneChangeDirection.right))
+        car_seen = blindspot_detected
         if pod_blindspot is not None:  # side pods can only add a block (sidepod/blindspot.py)
-          blindspot_detected = blindspot_detected or ((pod_blindspot[0] and self.lane_change_direction == LaneChangeDirection.left) or
-                                                       (pod_blindspot[1] and self.lane_change_direction == LaneChangeDirection.right))
+          side = ((self.lane_change_direction == LaneChangeDirection.left and pod_blindspot[0]) or
+                  (self.lane_change_direction == LaneChangeDirection.right and pod_blindspot[1]))
+          blindspot_detected = blindspot_detected or bool(side)
+          car_seen = car_seen or side is True  # any other truthy value: blocked because the side cannot be checked
         if not (self.policy.auto_lane_change and engaged and auto_evidence and not blindspot_detected and
                 not self.auto_signal_blocked):
           self.pre_lane_change_timer = 0.0
@@ -93,7 +96,7 @@ class DesireHelper:
         auto_ready = (self.policy.auto_lane_change and engaged and auto_evidence and not self.auto_signal_blocked and
                       self.pre_lane_change_timer >= self.policy.auto_delay_s)
         if blindspot_detected:
-          self.auto_status = "blindspotBlocked"
+          self.auto_status = "blindspotBlocked" if car_seen else "laneUnavailable"
         elif self.policy.auto_lane_change and engaged:
           self.auto_status = "waitingForDelay" if auto_evidence and not self.auto_signal_blocked else "laneUnavailable"
 
