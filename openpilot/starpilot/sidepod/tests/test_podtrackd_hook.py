@@ -4,11 +4,15 @@ import itertools
 import random
 from types import SimpleNamespace
 
+import numpy as np
+import pytest
+
 from openpilot.cereal import log
 from openpilot.common.constants import CV
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
 from openpilot.starpilot.lateral.lane_change_preferences import LaneChangePolicy
-from openpilot.starpilot.sidepod import blindspot
+from openpilot.starpilot.sidepod import blindspot, calsnap, podtrackd
+from openpilot.starpilot.sidepod.tests import test_podtrackd_util as U
 
 NOW = 5_000_000_000_000
 ZONES = ("free", "occupied", "unknown", "stale", "absent")
@@ -53,6 +57,21 @@ def attempt(direction_left, car_flag, pod):
   return h.lane_change_state != log.LaneChangeState.laneChangeStarting, (h.lane_change_state, h.lane_change_direction, h.desire, h.auto_status)
 
 
+AUTO = LaneChangePolicy(auto_lane_change=True, auto_delay_s=0.1)
+
+
+def attempt_auto(direction_left, car_flag, pod):
+  """one AUTOMATIC lane change: blinker on, never any steering torque; -> (blocked, helper state tuple)."""
+  h = DesireHelper(AUTO)
+  flags = {"leftBlinker": direction_left, "rightBlinker": not direction_left,
+           ("leftBlindspot" if direction_left else "rightBlindspot"): car_flag}
+  for _ in range(10):
+    h.update(car(**flags), True, 1.0, pod_blindspot=pod, engaged=True, auto_evidence=True)
+    if h.lane_change_state == log.LaneChangeState.laneChangeStarting:
+      break
+  return h.lane_change_state != log.LaneChangeState.laneChangeStarting, (h.lane_change_state, h.lane_change_direction, h.desire, h.auto_status)
+
+
 def test_truth_table_pod_never_less_restrictive_and_off_is_identical():
   for direction_left, car_flag, zl, zr, pref in itertools.product((True, False), (False, True), ZONES, ZONES, (False, True)):
     pb = blindspot.PodBlindspot(None, read=lambda _p, pref=pref: pref)
@@ -68,8 +87,10 @@ def test_truth_table_pod_never_less_restrictive_and_off_is_identical():
       side_zone = zl if direction_left else zr
       fresh = "stale" not in (zl, zr)                       # one stale flag makes the whole message stale
       message = not (zl == "absent" and zr == "absent")
-      expected = car_flag or (fresh and message and side_zone in ("occupied", "unknown", "absent"))   # a measured side blocks unless it reads free
-      assert with_blocked == expected, case
+      seen = fresh and message and side_zone == "occupied"
+      assert with_blocked == (car_flag or seen), case                       # the driver's own steering: only a seen car blocks
+      expected = car_flag or (fresh and message and side_zone in ("occupied", "unknown", "absent"))   # automatic: only `free` allows
+      assert attempt_auto(direction_left, car_flag, pod)[0] == expected, case
       assert pod is not None
 
 
@@ -201,7 +222,7 @@ def test_losing_the_pod_never_releases_a_block():
   assert pb.sample(sm_for("occupied", "free"), NOW) == (True, False)
   for sm in (sm_for("unknown", "free"), sm_for("stale", "stale"), sm_for("absent", "absent")):   # frames stop; the daemon goes silent
     pod = pb.sample(sm, NOW)
-    assert pod[0] and attempt(True, False, pod)[0]
+    assert pod[0] and attempt_auto(True, False, pod)[0]
   boom = SimpleNamespace(logMonoTime={})                                   # a reader that raises
   assert pb.sample(boom, NOW)[0]
   assert pb.sample(sm_for("free", "free"), NOW) == (False, False)          # only a fresh `free` releases
@@ -209,6 +230,81 @@ def test_losing_the_pod_never_releases_a_block():
 
 def test_a_block_without_a_view_is_not_worded_as_a_car():
   for pod, status in (((True, False), "blindspotBlocked"), ((blindspot.NO_VIEW, False), "laneUnavailable")):
-    blocked, state = attempt(True, False, pod)
+    blocked, state = attempt_auto(True, False, pod)
     assert blocked and state[3] == status
+  assert attempt(True, False, (True, False))[0]                                           # a seen car stops the driver's change too
+  blocked, state = attempt(True, False, (blindspot.NO_VIEW, False))                      # "Steer to confirm when safe" is true
+  assert not blocked and state[3] == "manualRequired"
   assert attempt(True, True, (blindspot.NO_VIEW, False))[1][3] == "blindspotBlocked"      # the car's own flag sees a car
+
+
+# ---------------------------------------------------------------- the real daemon + the real hook: pods that cannot see (review of 6d2469b165)
+def _measured_daemon():
+  return podtrackd.PodTrackDaemon(U.prefs(), lambda name, serial: U.example_calibration(serial, provenance="measured"), core_factory=U.fake_factory())
+
+
+def _check_no_view(msg, t):
+  sm = type("SM", (dict,), {})(podTracks=msg.podTracks)
+  sm.logMonoTime = {"podTracks": t}
+  pod = blindspot.PodBlindspot(None, read=lambda _p: True, boot_clock=lambda: None).sample(sm, t)
+  assert str(msg.podTracks.left.state) == "unknown" and msg.podTracks.left.calibrationMeasured and pod[0] == blindspot.NO_VIEW
+  assert attempt_auto(True, False, pod)[0]                  # no automatic change into a side nobody can see
+  assert not attempt(True, False, pod)[0]                   # the driver's own steering still starts one, as without pods
+
+
+def test_a_configured_pod_that_is_unplugged_leaves_the_drivers_change():
+  d = _measured_daemon()
+  for k in range(0, 60_000, 500):
+    t = U.T0 + k * U.MS
+    d.on_link_state(U.link_msg([]), t)
+    d.on_car_state(U.car_msg(t), t)
+    d.tick(t)
+  _check_no_view(d.build(t), t)
+
+
+@pytest.mark.parametrize("trusted_m", [0.0, 3.0, 5.0, 6.0])      # warm-up of the range; a suspect height (5 m) and a reduced mount (6 m) cap it
+def test_a_range_below_the_zone_leaves_the_drivers_change(trusted_m):
+  d = _measured_daemon()
+
+  def records(now):
+    out = {}
+    for side, (serial, c) in d.file_cals.items():
+      cams = {k: (tuple(np.asarray(m.rotation()).ravel()), trusted_m, 0) for k, m in c.cameras.items()}
+      out[serial] = calsnap.PodRec(serial, "calibrated", side, True, 1, tuple(next(iter(c.cameras.values())).position), cams, now)
+    return out
+
+  def keep_alive(t):
+    with d.lock:
+      for r in d.pcal.values():
+        object.__setattr__(r, "rx_ns", t)
+  d.pcal = records(U.T0)
+  d._rekey(U.T0)
+  t = U.feed_stream(d, U.T0, U.T0 + 3000 * U.MS, on_tick=keep_alive)
+  msg = d.build(t)
+  assert str(msg.podTracks.left.reason) == "uncalibrated"
+  _check_no_view(msg, t)
+
+
+def test_a_publishing_fault_keeps_the_measured_flag_and_the_block():
+  d = _measured_daemon()
+  t = U.feed_stream(d, U.T0, U.T0 + 3000 * U.MS)
+  assert d.build(t).podTracks.left.calibrationMeasured
+
+  def boom(*_a):
+    raise RuntimeError("x")
+  d.build = boom
+  msg = d.build_safe(t)
+  assert str(msg.podTracks.left.reason) == "fault"
+  _check_no_view(msg, t)
+
+
+def test_the_daemon_passes_the_reason_hidden_on():
+  class Hidden(U.FakeCore):
+    def step(self, t, meas, ego):
+      out = super().step(t, meas, ego)
+      z = out.zones["left"]
+      out.zones["left"] = type(z)("left", "unknown", 0.0, False, (), "hidden", "lane", False)
+      return out
+  d = U.new_daemon(core_factory=lambda config, calibs, which=None: (Hidden(config, calibs), "python"))
+  t = U.feed_stream(d, U.T0, U.T0 + 3000 * U.MS)
+  assert U.zone(d.build(t), "left") == ("unknown", "hidden")

@@ -2,9 +2,10 @@
 `(left, right)` booleans that `DesireHelper.update(..., pod_blindspot=...)` ORs into its own blind-spot test.
 
 Rules: the pod can only ADD a block.  `None` (preference off) means "no input" and leaves `DesireHelper` bit-identical to the
-unmodified function.  Each side is False (no block), True (`occupied`: a car is there) or NO_VIEW (block, but no car claimed):
-a measured side blocks unless a fresh message says `free` with a current verdict, so lost frames, a silent or dead daemon and
-`unknown` never release a block (track-hold/REPORT.md, TH-5).  A side whose calibration is not flagged `calibrationMeasured`
+unmodified function.  Each side is False (no block), True (`occupied`: a car is there, no lane change starts) or NO_VIEW (the side
+cannot be checked: no AUTOMATIC change; one the driver starts by steering goes ahead as without pods).  A measured side is NO_VIEW
+unless a fresh message says `free` with a current verdict, so lost frames, a silent or dead daemon and `unknown` never release the
+automatic change (track-hold/REPORT.md, TH-5).  A side whose calibration is not flagged `calibrationMeasured`
 (nominal / example, or no pod) never blocks.  When the message itself is stale, missing or malformed, the sides that were
 measured in the last usable message read NO_VIEW; before any usable message nothing blocks.  The preference is `blockLaneChange`
 of the side-pod preferences (default false) and is re-read at most once per PREFERENCE_PERIOD_NS.
@@ -28,7 +29,7 @@ VERDICT_MAX_NS = verdict_max_ns(latency_budget_ns())     # the daemon's own limi
 PREFERENCE_PERIOD_NS = 1_000_000_000
 OCCUPIED = "occupied"
 FREE = "free"
-NO_VIEW = "unknown"      # truthy: DesireHelper blocks on it, and words it as "unavailable", not as a car in the blind spot
+NO_VIEW = "unknown"      # DesireHelper holds back the AUTOMATIC change on it (worded "unavailable"); a change the driver steers goes ahead
 
 
 def verdict_fresh(zone, boot_now_ns):

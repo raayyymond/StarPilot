@@ -342,6 +342,7 @@ class PodTrackDaemon:
     self.snap = calsnap.CalSnap(0, {}, {}, frozenset(), 0)   # the calibration the core should hold (immutable; replaced on a real change)
     self.applied = {}                 # camera name -> CamSpec in the core
     self.cal_floor_ns = 0             # per-frame path: frames at or before this time are refused (the replay log does not cross a calibration change)
+    self.last_measured = dict.fromkeys(SIDES, False)   # side -> calibrationMeasured of the last message built (build_safe keeps it)
     self.hold_since = dict.fromkeys(SIDES)   # side -> when it became unknown by an outage of the data (None: it did not)
     self.free_from = dict.fromkeys(SIDES, 0) # side -> `free` is withheld before this time (resume after an outage)
     self.cal_reject = {}              # side -> why a loaded calibration was refused
@@ -1447,6 +1448,7 @@ class PodTrackDaemon:
         zone.verdictTimeNs = int(p.validTimeNs) if state != "unknown" else 0     # the time this verdict refers to
         cal = self._pod_of(s)[1]
         zone.calibrationMeasured = bool(cal is not None and cal.measured and self.snap.side.get(s) is None)     # unmeasured, or not : for inspection only
+        self.last_measured[s] = bool(zone.calibrationMeasured)
       for s in SIDES:
         (p.left if s == "left" else p.right).rangeCoversZone = bool(self.snap.side.get(s) is None and self._range_covers(s))
       fill = out if fresh else None            # filled after the lock is released (they read `out` only: immutable, the worker stores a new one)
@@ -1665,8 +1667,9 @@ class PodTrackDaemon:
       msg = messaging.new_message("podTracks")
       msg.valid = False
       msg.podTracks.version = 1
-      for z in (msg.podTracks.left, msg.podTracks.right):
+      for side, z in (("left", msg.podTracks.left), ("right", msg.podTracks.right)):
         z.state, z.reason = "unknown", "fault"
+        z.calibrationMeasured = self.last_measured[side]       # a fault must not read as "this side never had a pod": the block stays
       return msg
 
 
