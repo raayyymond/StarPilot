@@ -89,15 +89,15 @@ def test_measure_time_and_verdict_history(core):
   assert q(allf, 99) < 500.0
 
 
-def car_inside(sc, side, t, margin=0.5):
-  """ground truth: a car of the scene reaches at least `margin` m into the zone of `side` at time t (the car F, placed ON the zone edge to sit at the
+def car_inside(sc, side, t, margin=0.0):
+  """ground truth: a car of the scene reaches into the zone (more than `margin` m) of `side` at time t (the car F, placed ON the zone edge to sit at the
   decision threshold, does not count; all others drive well inside the zone's width)."""
   cfg = ZoneConfig()
   x0, x1, _ = cfg.bsz(1 if side == 'left' else -1)
   for c in (sc.lc[:4] if side == 'left' else sc.rc):
     if isinstance(c, I.Active) and not c.t0 <= t < c.t1:
       continue
-    if t >= c.ts and min(c.rel_x(t) + c.length / 2, x1) - max(c.rel_x(t) - c.length / 2, x0) >= margin:
+    if t >= c.ts and min(c.rel_x(t) + c.length / 2, x1) - max(c.rel_x(t) - c.length / 2, x0) > margin:
       return True
   return False
 
