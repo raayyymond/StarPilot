@@ -1,7 +1,8 @@
 """podlinkd time conversion against the simulator's truth: offset and drift, asymmetry, clock step, pod restart, sync.bins."""
+import statistics
 import time
 
-from openpilot.starpilot.sidepod.tests.test_podlinkd_util import make_bench, podlinkd_bin, fakepod_bin, prefs_doc, conversion_errors, host_boot_minus_raw_ppb, host_boot_minus_raw_ns, step_timeline, held_messages, HostRate, TF_CLOCK_MODEL_VIOLATED  # noqa: F401
+from openpilot.starpilot.sidepod.tests.test_podlinkd_util import make_bench, podlinkd_bin, fakepod_bin, prefs_doc, conversion_errors, check_drift, host_boot_minus_raw_ppb, host_boot_minus_raw_ns, step_timeline, held_messages, HostRate, TF_CLOCK_MODEL_VIOLATED  # noqa: F401
 
 HOUR_NS = 3600 * 10**9
 
@@ -27,13 +28,13 @@ def test_two_pods_with_hours_of_offset_and_drift_stay_inside_the_published_bound
     assert len(errs) > 150, len(errs)
     bad = [(f, e, bd) for f, e, bd in errs if abs(e) > bd]
     assert not bad, (pod.serial, len(bad), len(errs), bad[:3])
-    worst = max(abs(e) for _, e, _ in errs)
-    assert worst < 300_000, worst                      # far below the 1 ms design bound on a quiet loopback
-    # the estimator found the injected drift
-    p = b.pod_state(pod.serial)
+    size = sorted(abs(e) for _, e, _ in errs)
+    assert size[len(size) // 2] < 150_000, size[len(size) // 2]     # typically tens of us
+    assert size[-1] < 1_000_000, size[-1]                           # the design bound; 0.4 ms seen when the machine held one direction up for 2 s
+    # the pod clock's drift, from the raw bins (the displayed figure is not accurate over a few seconds: see check_drift)
     inj = 50_000 if slot == 0 else -50_000
-    print(f"drift {p.serial}: displayed {p.sync.driftPpb:.0f} ppb, injected {inj}")
-    assert inj - 8_000 < p.sync.driftPpb < inj + 8_000, (p.sync.driftPpb, inj)   # the fake pod's clock is built on RAW: the injected drift only
+    measured, shown = check_drift(b, pod.serial, inj, 8_000)
+    print(f"drift {pod.serial}: from the bins {measured:.0f} ppb, displayed {shown:.0f} ppb, injected {inj}")
 
 
 def test_detections_and_lanes_use_the_same_conversion(make_bench):
@@ -69,6 +70,10 @@ def test_forward_clock_step_is_detected_and_never_published_converted_wrongly(ma
   assert errs                                                                 # converted before the step and again after the resume
   assert all(abs(e) <= bd for _, e, bd in errs), [x for x in errs if abs(x[1]) > x[2]][:3]
   assert evs[-1][1].timesConverted and not evs[-1][1].timeFlags & TF_CLOCK_MODEL_VIOLATED
+  # the displayed drift after a window of about 60 s (the fake pod's default is +30 ppm): the median of the last 10 s, because each figure includes
+  # the bin that is still open
+  shown = [p.sync.driftPpb for _, e in b.collector.events("podLinkState")[-20:] for p in e.podLinkState.pods if p.serial == "PA"]
+  assert abs(statistics.median(shown) - 30_000) < 5_000, shown
   print(f"forward 40 ms step: detected {t_detect * 1000:.0f} ms after the command, converted again after {t_resume:.1f} s")
 
 

@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -45,9 +46,9 @@ def _build_lock():
 
 
 class HostRate(threading.Thread):
-  """Samples CLOCK_BOOTTIME against CLOCK_MONOTONIC_RAW every 0.25 s from creation on. The simulated pod's clock is a skewed
-  BOOTTIME and the daemon's link clock is RAW, so the drift the daemon shows is the injected drift plus this rate, which wanders on
-  a WSL host (0..40 ppm seen, steps of 15 ppm within seconds). range() = the lowest and highest rate over any 2 s span so far, ppb."""
+  """Samples CLOCK_BOOTTIME against CLOCK_MONOTONIC_RAW every 0.25 s from creation on. The rate wanders on a WSL host (0..40 ppm seen, steps
+  of 15 ppm within seconds). It is NOT part of the drift the daemon shows: the simulated pod's clock and the daemon's link clock are both built
+  on RAW. It matters only where a RAW time is mapped to BOOTTIME. range() = the lowest and highest rate over any 2 s span so far, ppb."""
 
   def __init__(self):
     super().__init__(daemon=True)
@@ -70,8 +71,8 @@ class HostRate(threading.Thread):
 
 
 def host_boot_minus_raw_ppb(seconds=1.5):
-  """Rate of CLOCK_BOOTTIME against CLOCK_MONOTONIC_RAW on this host, ppb. The simulated pod's clock is a skewed BOOTTIME, while
-  podlinkd's link clock is CLOCK_MONOTONIC_RAW (design 5.1), so the drift the daemon displays is the injected drift plus this."""
+  """Rate of CLOCK_BOOTTIME against CLOCK_MONOTONIC_RAW on this host, ppb. Not part of the drift the daemon displays: the simulated pod's clock
+  and podlinkd's link clock (design 5.1) are both CLOCK_MONOTONIC_RAW."""
   import time as _t
   b0, r0 = _t.clock_gettime_ns(_t.CLOCK_BOOTTIME), _t.clock_gettime_ns(_t.CLOCK_MONOTONIC_RAW)
   _t.sleep(seconds)
@@ -80,7 +81,7 @@ def host_boot_minus_raw_ppb(seconds=1.5):
 
 
 def host_boot_minus_raw_ns():
-  """CLOCK_BOOTTIME - CLOCK_MONOTONIC_RAW now, ns: the constant (plus drift) between the simulated pod's base clock and podlinkd's link clock."""
+  """CLOCK_BOOTTIME - CLOCK_MONOTONIC_RAW now, ns: from podlinkd's link clock (and the simulated pod's base clock) to the published time axis."""
   import time as _t
   r0 = _t.clock_gettime_ns(_t.CLOCK_MONOTONIC_RAW)
   b = _t.clock_gettime_ns(_t.CLOCK_BOOTTIME)
@@ -620,6 +621,27 @@ def conversion_errors(bench, truth, serial_slot, service="podFrame", fields=("so
       conv = getattr(m, f"{f}Ns")
       res.append((f, conv - truth.pod_to_comma(raw), m.syncBoundNs + truth.tol_pod_to_comma(raw)))
   return res
+
+
+def check_drift(bench, serial, injected_ppb, tol_ppb):
+  """The pod clock's drift from the raw bins podlinkd publishes for a refit, against the injected one. Returns (measured_ppb, displayed_ppb).
+
+  measured = the median slope over all pairs of two-sided bins at least 1 s apart, taken through the middle of the down and the up winner: a delay
+  common to both directions cancels, and a few bins held up by a busy machine do not move a median.
+  sync.driftPpb itself is a DISPLAY figure without an accuracy claim (link/sync.hpp), so over a window of a few seconds it is not compared with the
+  injected drift: it is a plain least-squares fit through the winner of every 0.5 s bin, and one bin at either end of the window that holds only a few,
+  held-up samples (the link came up late in it, or it is still open) tilts it: 1.7 ms late in the first bin of 9 s = 27 ppm. No conversion uses it.
+  podlinkd/tests/test_drift_display.cpp pins that down on virtual clocks; the forward-step test compares the figure after a full 60 s window."""
+  mid, shown = [], None
+  for _, e in bench.collector.events("podLinkState"):
+    for p in e.podLinkState.pods:
+      if p.serial == serial:
+        shown = p.sync.driftPpb
+        mid += [((b.downT1Ns + b.upRxNs) / 2, (b.downMinNs + b.upMaxNs) / 2) for b in p.sync.bins if b.hasDown and b.hasUp]
+  assert len(mid) >= 10 and mid[-1][0] - mid[0][0] >= 5 * SEC, (serial, len(mid))
+  measured = statistics.median((y1 - y0) / (t1 - t0) for (t0, y0), (t1, y1) in itertools.combinations(mid, 2) if t1 - t0 >= SEC) * 1e9
+  assert abs(measured - injected_ppb) < tol_ppb, (serial, measured, injected_ppb)
+  return measured, shown
 
 
 TF_CLOCK_MODEL_VIOLATED = 1 << 8
