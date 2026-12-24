@@ -16,6 +16,7 @@
 #include "publisher.h"
 #include "recorder.h"
 #include "imuhold.h"
+#include "podevent.h"
 #include "types.h"
 
 namespace podlinkd {
@@ -60,6 +61,7 @@ class PodLink {
     void report_imu_flush(const ImuHold::Flush& f);
     void on_health(const pl::RxMsg& m);
     void on_config_state(const pl::RxMsg& m);
+    void on_event(const pl::RxMsg& m);              // logs and counts a pod EVENT (podevent.h); nothing depends on it
     void on_video(const pl::RxMsg& m);              // holds the unit briefly if its FRAME_META is still in flight
     void process_video(const pl::RxMsg& m);
     void release_pending(int cam, int64_t now);
@@ -139,6 +141,7 @@ class PodLink {
         int64_t cool_since = 0;      // the HEALTH reports have been cool since (0: they have not)
         int64_t run_since = 0;       // ACTIVE since (0: not)
     } ot_;
+    PodEventLog pod_events_;   // kept across link sessions: a reconnect does not refill the log budget or restart the counts
     int failed_clear_sends_ = 0;   // --fault-clear-sends: failures injected so far
     std::atomic<uint8_t> side_{0};
     bool no_mid_ = false;            // process_video: ignore the metadata (units flushed at the end of a session)
