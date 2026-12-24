@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "outlines": [
+    {"side": "left", "view": "front", "width": 1920, "height": 1080, "car": "made up from round numbers: no real car or picture", "polygons": [[[200, 1080], [400, 1000], [1000, 1000], [1200, 1080]]]},
+    {"side": "left", "view": "rear", "width": 1920, "height": 1080, "car": "made up from round numbers: no real car or picture", "polygons": [[[900, 1080], [1000, 800], [1600, 800], [1700, 1080]], [[1400, 200], [1500, 200], [1500, 300], [1400, 300]]], "handle": {"box": [1420, 220, 1500, 280], "maxWidth": 150, "growPx": 40, "growRadius": 90}}
+  ]
+}

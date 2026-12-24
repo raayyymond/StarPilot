@@ -105,6 +105,7 @@ class Detection:
   score: float
   kp: np.ndarray
   box: tuple | None = None
+  own: int = 0              # ownmask.CLEAR (0) or ownmask.PARTIAL (1: may only feed a confirmed track); boxes of our own car never get here
 
 
 @dataclass
