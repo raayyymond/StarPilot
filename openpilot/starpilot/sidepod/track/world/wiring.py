@@ -1,4 +1,8 @@
-"""podtrackd <-> the reference tracker: the switch SidepodTracker = old (default) / shadow / new (env PODTRACKD_TRACKER, development only).
+"""podtrackd <-> the new tracker: the switch SidepodTracker = old (default) / shadow / new (env PODTRACKD_TRACKER, development only).
+
+The new tracker is the C++ one (track/native/world.py).  When its library is missing, is for another processor or does not match the binding, `shadow`
+and `new` publish the OLD output and log that once; the Python reference is never used instead (too slow for the road).  Tests ask for it with
+pipe="python".  In `shadow` every cycle is recorded in the pod log folder (ShadowRecorder).
 
 old     nothing here runs.
 shadow  the old tracker acts and publishes; the new one gets the same cycle inputs on its OWN thread (at most `queue` cycles wait, the
@@ -10,7 +14,12 @@ Only the cycle path: the per-frame path stays on the old tracker."""
 from collections import deque
 import copy
 from dataclasses import replace
+import gzip
+import json
 import math
+import os
+import re
+import shutil
 import threading
 import time
 
@@ -30,6 +39,10 @@ EGO_KEEP_S = 10.0           # ego history kept for the picture times
 SHADOW_BUDGET_S = 0.050     # C: processing time one shadow cycle may take (half a cycle)
 SHADOW_QUEUE = 2            # C: cycles waiting for the shadow thread
 LOG_EVERY_S = 1.0           # C: at most one comparison line per this long
+RECORD_FILE_BYTES = 20 * 10**6     # C: shadow record: a new file beyond this ...
+RECORD_TOTAL_BYTES = 200 * 10**6   # C: ... and the oldest are deleted beyond this
+RECORD_FLUSH_S = 1.0               # C: a gzip member at least this often (a crash loses at most this much)
+RECORD_MIN_FREE = 2**30            # C: nothing is written below this much free disk
 
 
 class EgoPath:
@@ -90,14 +103,24 @@ class WorldPipe:
       m.stats = AdapterStats()
       models[view], numbers[cam] = m, view
     try:
-      fe = PodFrontEnd(tuple(models), zone, outlines, side, world_cfg=self.cfg)
+      fe = self._build_front(side, tuple(models), zone, outlines)
     except ValueError:                     # no body outline for this side: the new tracker does not run on it
       fe = None
     if have is not None and self.trk is not None:
-      for view in VIEW_NAMES:
-        self.trk.set_camera((side, view), "reseat")
+      self._reseat(side, fe)
     self.front[side] = (key, fe, numbers)
     return fe, numbers
+
+  # ---- the three places where the native pipe (track/native/world.py) differs
+  def _build_front(self, side, models, zone, outlines):
+    return PodFrontEnd(models, zone, outlines, side, world_cfg=self.cfg)
+
+  def _reseat(self, side, fe):
+    for view in VIEW_NAMES:
+      self.trk.set_camera((side, view), "reseat")
+
+  def _new_tracker(self, zone, sides):
+    return WorldTracker(zone, self.cfg, sides)
 
   def cycle(self, frames, specs, zone, outlines, ego, edges, t_ref):
     """frames: [(side, cam, t, [(cls, score, kx, ky, vis)], [(xs, ys)] or None)]; specs: (side, cam) -> usable CamSpec; edges: side ->
@@ -115,7 +138,7 @@ class WorldPipe:
     if not fronts:
       return None
     if self.trk is None or self.trk.sides != tuple(fronts):
-      self.trk, self.zone = WorldTracker(zone, self.cfg, tuple(fronts)), zone
+      self.trk, self.zone = self._new_tracker(zone, tuple(fronts)), zone
     elif zone != self.zone:
       self.trk.set_zone(zone)
       self.zone = zone
@@ -160,12 +183,104 @@ def track_out(v, numbers, age):
                   age, age + 1, 0, age + 1, None)
 
 
+class ShadowRecorder:
+  """shadow mode's record for comparing the two trackers after a drive: `<pod log root>/log/shadow_<k>.jsonl.gz`, one JSON line per cycle.  The pod log
+  folder is outside the stock log root, so none of it is uploaded; tools/drive_copy.py copies it with the rest of `log/`.  Never raises: after a write
+  error it says so once and stays off.
+
+  line: {"t": reference time (boot clock, s; as podTracks.validTimeNs), "old": {"zones": {side: [state, ids, reason]}, "tracks": [[id, cls, x, y,
+  heading, length, width, speed]]}, "new": null (the new tracker could not run) or {"zones": {side: [state, cause, narrow, ids, share,
+  probability]}, "tracks": [[id, cls, x, y, heading, length, width, speed, p_exist, confirmed, cameras seeing it]]}, "over": budget overruns,
+  "drop": cycles the shadow missed, "err": errors so far}; a failed cycle: {"t", "fail": text}."""
+  NAME = re.compile(r"shadow_(\d+)\.jsonl\.gz")
+
+  def __init__(self, folder=None, log=None):
+    self.folder, self.log = folder, log or (lambda text: None)
+    self.path, self.buf, self.flushed, self.dead = None, [], None, False
+
+  def _files(self):
+    found = [(int(m.group(1)), n) for n in os.listdir(self.folder) if (m := self.NAME.fullmatch(n))]
+    return [(k, os.path.join(self.folder, n)) for k, n in sorted(found)]
+
+  def cycle(self, old, got, t_ref, **extra):
+    """the line of one cycle.  Like everything here it never raises: a record that cannot be made is not an error of the shadow tracker."""
+    if self.dead:
+      return
+    try:
+      self.add(dict(record_of(old, got, t_ref), **extra))
+    except Exception as e:
+      self._give_up(e)
+
+  def add(self, record):
+    if self.dead:
+      return
+    try:
+      self.buf.append(json.dumps(record, separators=(",", ":")))
+      now = time.monotonic()
+      if self.flushed is None:
+        self.flushed = now
+      if now - self.flushed >= RECORD_FLUSH_S:
+        self.flush()
+    except Exception as e:
+      self._give_up(e)
+
+  def flush(self):
+    if self.dead or not self.buf:
+      return
+    try:
+      if self.folder is None:
+        from openpilot.starpilot.sidepod.podlog.paths import pod_log_root
+        self.folder = os.path.join(pod_log_root(), "log")
+      os.makedirs(self.folder, exist_ok=True)
+      self.flushed = time.monotonic()
+      data, self.buf = gzip.compress(("\n".join(self.buf) + "\n").encode(), 6), []
+      if shutil.disk_usage(self.folder).free < RECORD_MIN_FREE:
+        return
+      if self.path is None or os.path.getsize(self.path) + len(data) > RECORD_FILE_BYTES:
+        files = self._files()      # a new file per start as well: a damaged tail is never appended to
+        self.path = os.path.join(self.folder, f"shadow_{files[-1][0] + 1 if files else 0}.jsonl.gz")
+        total = sum(os.path.getsize(f) for _, f in files)
+        for _, f in files:
+          if total + RECORD_FILE_BYTES <= RECORD_TOTAL_BYTES:
+            break
+          total -= os.path.getsize(f)
+          os.remove(f)
+      with open(self.path, "ab") as f:
+        f.write(data)
+    except Exception as e:
+      self._give_up(e)
+
+  def _give_up(self, e):
+    self.dead, self.buf = True, []
+    self.log(f"podtrackd shadow record stopped: {type(e).__name__}: {e}")
+
+
+def record_of(old, got, t_ref):
+  """-> the record line of one shadow cycle (ShadowRecorder)."""
+  def r(v):
+    return round(float(v), 3)
+
+  def box(k):
+    return [int(k.id), int(k.cls), r(k.x), r(k.y), r(k.heading), r(k.length), r(k.width), r(k.speed)]
+
+  new = None
+  if got is not None:
+    views, answers, _ = got
+    new = dict(zones={s: [a.state, a.cause, int(a.narrow), [int(i) for i in a.ids], r(a.share), r(a.probability)] for s, a in answers.items()},
+               tracks=[[*box(v), r(v.p_exist), int(v.state == "confirmed"), len(v.seen_by)] for v in views])
+  return dict(t=round(float(t_ref), 4), new=new,
+              old=dict(zones={s: [z.state, [int(i) for i in z.occupying_ids], z.unknown_reason] for s, z in old.zones.items()},
+                       tracks=[box(k) for k in old.tracks]))
+
+
 class Wiring:
-  def __init__(self, mode, cfg=None, log=None, threaded=True):
+  def __init__(self, mode, cfg=None, log=None, threaded=True, pipe=None, record_dir=None):
+    """pipe: None = the C++ tracker (the product), "python" = the reference (tests), or a pipe object."""
     if mode not in ("shadow", "new"):
       raise ValueError(mode)
     self.mode, self.log = mode, log or (lambda text: None)
-    self.pipe = WorldPipe(cfg, SHADOW_BUDGET_S if mode == "shadow" else None)
+    self.pipe = self._make_pipe(pipe, cfg, SHADOW_BUDGET_S if mode == "shadow" else None)      # None: the new tracker cannot be used
+    self.record = ShadowRecorder(record_dir, self.log) if mode == "shadow" else None
     self.born = {}              # track id -> first time published
     self.last = None            # shadow: the newest comparison (tests, tools)
     self.errors, self.dropped, self._logged, self._reset = 0, 0, -math.inf, False
@@ -173,9 +288,21 @@ class Wiring:
     self.idle = threading.Event()
     self.idle.set()
     self.thread = None
-    if mode == "shadow" and threaded:
+    if mode == "shadow" and threaded and self.pipe is not None:
       self.thread = threading.Thread(target=self._run, daemon=True)
       self.thread.start()
+
+  def _make_pipe(self, pipe, cfg, budget_s):
+    if pipe == "python":
+      return WorldPipe(cfg, budget_s)
+    if pipe is not None:
+      return pipe
+    try:
+      from openpilot.starpilot.sidepod.track.native.world import NativeWorldPipe
+      return NativeWorldPipe(cfg, budget_s)
+    except Exception as e:
+      self.log(f"podtrackd tracker '{self.mode}': the C++ tracker cannot be used, the old tracker's output is published: {type(e).__name__}: {e}")
+      return None
 
   def reset(self):
     """the daemon dropped its core: start again (in shadow mode, before the next queued cycle)."""
@@ -187,6 +314,8 @@ class Wiring:
     self.wake.set()
     if self.thread is not None:
       self.thread.join(1.0)
+    if self.record is not None and (self.thread is None or not self.thread.is_alive()):
+      self.record.flush()
 
   def _cycle(self, item):
     if self._reset:
@@ -208,6 +337,8 @@ class Wiring:
 
   def apply(self, old, frames, specs, zone, outlines, ego, t_end):
     """old: the old core's TrackerOutput of this cycle.  -> what is to be published.  'shadow' returns `old` itself, at once."""
+    if self.pipe is None:
+      return old
     edges = {"left" if b.key == "EL" else "right": (np.array(b.x), np.array(b.y), np.array(b.known), np.array(b.var))
              for b in old.edges if b.key in ("EL", "ER")}
     t_ref = old.t_ref if old.t_ref is not None else t_end
@@ -227,16 +358,22 @@ class Wiring:
 
   def drain(self):
     while self.queue:
+      t_ref = None
       try:
         item, old = self.queue.popleft()
+        t_ref = item[-1]
         got = self._cycle(item)
         if got is not None:
-          self._compare(got, old, item[-1])
+          self._compare(got, old, t_ref)
+        if self.record is not None:
+          self.record.cycle(old, got, t_ref, over=self.pipe.overruns, drop=self.dropped, err=self.errors)
       except Exception as e:       # the shadow never touches the product
         self.errors += 1
         self._reset = True
         if self.errors <= 3:
           self.log(f"podtrackd shadow tracker failed: {type(e).__name__}: {e}")
+        if self.record is not None and t_ref is not None:
+          self.record.add(dict(t=round(float(t_ref), 4), fail=f"{type(e).__name__}: {e}"[:200]))
     self.idle.set()
 
   def _run(self):
