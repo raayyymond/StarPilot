@@ -26,7 +26,7 @@ def frame(*msgs) -> bytes:
 def link_msg(cpu=55.0):
   msg = messaging.new_message("podLinkState")
   pod = msg.podLinkState.init("pods", 1)[0]
-  pod.serial, pod.connected, pod.swVersion, pod.appSha256Head = "172d1b7bb0b77399", True, "podd 1.0 (rk)", bytes(8)
+  pod.serial, pod.connected, pod.swVersion, pod.appSha256Head = "0123456789abcdef", True, "podd 1.0 (rk)", bytes(8)
   pod.factoryRecord = b"SECRETRECORD"
   pod.health.cpuTempC = cpu
   pod.sync.offsetNs = 1234

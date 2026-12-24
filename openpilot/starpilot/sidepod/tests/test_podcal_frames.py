@@ -2,7 +2,7 @@
 
 A recorded comma route (rlog.zst) is used when present: PODCAL_ROUTE = a route directory (segments `<route>--N/rlog.zst`), one segment
 directory or one rlog.zst file; default /home/dudei/realdata.  Without it, or without capnp / zstandard / the cereal schema, the
-route tests skip; the literal-number tests below carry the numbers measured on route 000000a3--80c8489766 (segment 4).
+route tests skip; the literal-number tests below carry the numbers measured on a real recorded route.
 """
 import math
 import os
@@ -20,7 +20,7 @@ D = math.pi / 180.0
 
 
 # ---------------------------------------------------------------- comma chain, literal numbers measured on a real route
-# route 000000a3--80c8489766, segment 4, standstill samples: mean `accelerometer.acceleration.v`
+# standstill samples: mean `accelerometer.acceleration.v`
 S_AT_REST = np.array([9.68, 0.65, 0.36])
 
 
