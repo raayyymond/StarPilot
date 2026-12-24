@@ -230,6 +230,16 @@ PT_API int pt_test_switch(pt_tracker* tr, int no_tie, int no_gate) {
   return 1;
 }
 
+// test hook (not part of the device build): set every station of one boundary (which 0 = lane map, 1 = edge map) to lateral position y, as a fault
+// upstream of MapR would.  Returns 1 when the boundary exists.
+PT_API int pt_test_poke_map(pt_tracker* tr, int which, int key, double y) {
+  if (!tr || (which && !tr->core.has_em)) return 0;
+  pt::MapR& m = which ? tr->core.em : tr->core.lm;
+  if (key < 0 || key >= m.nkeys) return 0;
+  for (int i = 0; i < m.ns; i++) m.y[key][i] = y;
+  return 1;
+}
+
 // test hook (not part of the device build): move the rectangle centre of track `id` by (dx, dy) between two steps, i.e. plant a rectangle that
 // runs away from its own track (what the publish-time gate P exists for).  Returns 1 when the track exists and owns a rectangle, else 0.
 PT_API int pt_test_plant_rect(pt_tracker* tr, int id, double dx, double dy) {

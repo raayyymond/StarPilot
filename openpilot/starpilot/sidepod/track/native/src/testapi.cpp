@@ -204,6 +204,37 @@ TAPI int pt_test_tie(const double* in, double* out) {
   return 0;
 }
 
+// lanes.resample: in(1 + 3n + 1 + m): n xn yn vn m xt | out(m): y  (n, m <= PT_MAX_STATIONS)
+TAPI int pt_test_resample(const double* in, double* out) {
+  const int n = static_cast<int>(in[0]);
+  const double* xn = in + 1;
+  const int m = static_cast<int>(in[1 + 3 * n]);
+  resample(xn, xn + n, xn + 2 * n, n, in + 2 + 3 * n, m, out);
+  return 0;
+}
+
+// MapR.predict on one boundary with 1 m stations (as the edge map): in(5 + 3n): nominal dx dy dpsi n, then y var nhit (n = 61 each)
+// out(3n + 1): y var nhit bad_lines
+TAPI int pt_test_map_predict(const double* in, double* out) {
+  MapR m;
+  const double nom[1] = {in[0]};
+  if (!m.init(1, nom, 3, 0.01, false, 1.0, true, 8.0, 2.0) || static_cast<int>(in[4]) != m.ns) return -1;
+  const int n = m.ns;
+  for (int i = 0; i < n; i++) {
+    m.y[0][i] = in[5 + i];
+    m.var[0][i] = in[5 + n + i];
+    m.nhit[0][i] = in[5 + 2 * n + i];
+  }
+  m.predict(in[1], in[2], in[3]);
+  for (int i = 0; i < n; i++) {
+    out[i] = m.y[0][i];
+    out[n + i] = m.var[0][i];
+    out[2 * n + i] = m.nhit[0][i];
+  }
+  out[3 * n] = m.bad_lines;
+  return 0;
+}
+
 // linear algebra call sites.  op 0 eigh(n=2|6): in n, A(n*n) -> out ev(n) V(n*n)   op 1 cholesky3: A9 -> ok L9
 // op 2 inv: n A -> ok X(n*n)    op 3 solve: n A(n*n) b(n) -> ok x(n)
 TAPI int pt_test_linalg(int op, int n, const double* A, const double* b, double* out) {

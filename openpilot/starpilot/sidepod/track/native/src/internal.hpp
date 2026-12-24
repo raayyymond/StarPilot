@@ -462,12 +462,14 @@ struct MapR {
   bool carry_info = true;
   double max_gap = 8, max_extrap = 2;
   double stats[6];  // updates rejects resets shifts expired dropped_tentative
+  int bad_lines = 0;  // boundaries dropped by guard() (in the health record only when not zero)
   std::vector<double> sx, sy, ss;
   std::vector<int> sord;
   bool init(int nkeys_, const double* nominal_, int confirm_, double q_miss_, bool lane_change_, double spacing, bool carry_info_,
             double max_gap_, double max_extrap_);
   void reset();
   void predict(double dx, double dy, double dpsi, double dt = REF_CYCLE_S);
+  void guard();
   void shift(const int* chain, int n);
   int update(int key, const double* xs, const double* ys, const double* sg, int n);
   int scalar(int key, int j, double ym, double R);
@@ -505,6 +507,7 @@ struct LaneZone {
   double strip[4][3];
 };
 
+void resample(const double* xn, const double* yn, const double* vn, int n, const double* xt, int nt_, double* out);
 void project_lines(const pt_camera_frame& f, const CamGeom& g, const double D_[3][3], double ego_row, const pt_lane_config& cfg,
                    DetFrame& DF);
 void lane_meas(const DetFrame& DF, const MapR& lm, const pt_lane_config& cfg, LaneMeasOut& out);
