@@ -1,0 +1,37 @@
+// Package 6 (test build only).  ONE place that fixes the order of the state exchanged with Python as a flat list of doubles.
+// Missing optional = NaN; bool = 0 / 1; a map = count, then id, value, ... ascending.  tests/world_state.py walks the same order.
+#pragma once
+#include "world_tracker.hpp"
+namespace ptw {
+template <class A> void visit(A& a, bool& has, double& v) { a.opt(has, v); }
+template <class A, class V> void visit(A& a, IdMap<V>& m) { a.map(m); }
+template <class A> void visit(A& a, Track& k) {
+  a(k.id); a(k.cls); a(k.t0); a(k.t_seen); a(k.t_clear); a(k.t_body);
+  for (double& x : k.cls_w) a(x);
+  a(k.stand); a(k.conf); a(k.in_view); a(k.occluded); a(k.p_stand); a(k.az_last);
+  for (double& x : k.xS) a(x);
+  for (auto& r : k.PS) for (double& x : r) a(x);
+  for (double& x : k.xM) a(x);
+  for (auto& r : k.PM) for (double& x : r) a(x);
+  a(k.cam); for (double& x : k.last_cam_t) a(x);
+  a(k.l); a(k.rate); a(k.n_opp); a(k.score_mean); a(k.hits);
+  for (double& x : k.hist) a(x);
+  a(k.h); a(k.L); a(k.vL); a(k.W); a(k.vW); a(k.n_shape);
+  visit(a, k.ov); visit(a, k.twin); visit(a, k.distinct);
+}
+template <class A> void visit(A& a, Edge& e) { a(e.valid); a(e.dist); a(e.sigma); a(e.x_from); a(e.x_to); a(e.age); a(e.line_id); a(e.slot); }
+template <class A> void visit(A& a, SideZone& z) {
+  a.views(z.window); visit(a, z.latch); visit(a, z.body);
+  a.opt(z.has_released, z.released_t); a.opt(z.has_t0, z.t0); a.opt(z.has_nl, z.nl_since); a.opt(z.has_nl, z.nl_last);
+}
+template <class A> void visit(A& a, EdgeFilter& f) {
+  a.opt(f.has_since, f.since); a.opt(f.has_last, f.last.t); a(f.last.dist); a(f.last.sigma); a(f.last.x0); a(f.last.x1);
+}
+template <class A> void visit(A& a, World& w) {
+  a.opt(w.has_t, w.t); for (double& x : w.pose) a(x);
+  a(w.speed); a.opt(w.has_still, w.still_since); a.opt(w.has_ahead, w.ahead); a.opt(w.has_back, w.back); a(w.next_id);
+  a.tracks(w.tracks);                                  // count, then each track
+  for (int s = 0; s < 2; s++) { visit(a, w.zones[s]); visit(a, w.edge_filters[s]); visit(a, w.edges[s]); a.opt(w.has_map[s], w.map_t[s]); visit(a, w.map_edge[s]); }
+  a.held(w.held);                                      // count, then id cls pos2 h L W cov4 l car
+}
+}  // namespace ptw
