@@ -290,10 +290,14 @@ class Counters:
 
 class PodTrackDaemon:
   def __init__(self, prefs=None, load_calibration=None, core=None, core_factory=None, config=None, clock=boot_ns, directory=None,
-               mono_clock=time.monotonic_ns, latency_budget_ms=None, own_car_mask=True, per_frame=False, compensate=False):
+               mono_clock=time.monotonic_ns, latency_budget_ms=None, body_outlines=None,
+               own_car_mask=True, per_frame=False, compensate=False):
     self.prefs = prefs or preferences_module.Preferences()
     self.compensate = bool(compensate)   # delay compensation of the output (docs/POD_TRACKER_LATENCY_ONE_STATE.md 2.8): off = the output is at the measurement time, as before
     self.own_car_mask = bool(own_car_mask)
+    self.body_outlines = body_outlines    # ownmask.Outlines (calibration data) or None: the version 1 rule of ownmask.py
+    self.core_takes_partial = False       # True for a core that handles Detection.own (feeds a confirmed track only); else such boxes are dropped
+    self.last_ego = None                  # newest EgoSample (speed, turn rate) for the own-car filter
     self.own_cars = {}    # camera name -> (CamSpec, ZoneConfig, ownmask.OwnCar or None): rebuilt when the calibration or the car changes
     # per-frame path (docs/POD_TRACKER_LATENCY_ONE_STATE.md): every detection part is processed on arrival through core.frame, the slow path
     # (core.tick) runs when the queue is empty; a side's verdict change sets `publish_now` (the main loop publishes at once), the 20 Hz grid stays
@@ -688,6 +692,7 @@ class PodTrackDaemon:
       else:
         self.car_zero_since, self.car_yaw_dead = None, False
       self.ego.append(EgoSample(t * 1e-9, speed=v_ego, yaw_rate=yaw))
+      self.last_ego = self.ego[-1]
       del self.ego[:-2000]
 
   def on_imu(self, msg, now_ns):
@@ -1002,7 +1007,8 @@ class PodTrackDaemon:
   def _own_car(self, spec, zone):
     entry = self.own_cars.get(spec.name)
     if entry is None or entry[0] is not spec or entry[1] is not zone:
-      entry = self.own_cars[spec.name] = (spec, zone, ownmask.for_camera(spec, zone))
+      own = ownmask.filter_for_camera(spec, zone, self.body_outlines, "left" if spec.name.startswith("l") else "right")
+      entry = self.own_cars[spec.name] = (spec, zone, own if own is not None else ownmask.for_camera(spec, zone))
     return entry[2]
 
   def _measurements(self, cyc, snap=None):
@@ -1027,6 +1033,8 @@ class PodTrackDaemon:
       try:
         dets, lines = [], (None if pf.lane is None else [])
         own, ignored = self._own_car(spec, snap.zone) if self.own_car_mask else None, 0
+        body = own if isinstance(own, ownmask.OwnCarFilter) else None     # outline of this camera (else the version 1 rule, or nothing)
+        ego, t_pic = self.last_ego, pf.mid_ns * 1e-9
         if len(pf.det.detections) > calibration_module.MAX_DETECTIONS or (pf.lane is not None and len(pf.lane.lines) > calibration_module.MAX_LINES):
           raise ValueError("more items than the protocol allows")
         for d in pf.det.detections:
@@ -1037,7 +1045,13 @@ class PodTrackDaemon:
           det = model.convert_detection(cls, d.score, kx, ky, list(d.kpVisibility))
           if det is None:
             continue
-          if own is not None and own.ignores(cls, kx, ky):
+          if body is not None:
+            level = body.box(t_pic, cls, kx, ky, 0.0 if ego is None else ego.speed, 0.0 if ego is None else ego.yaw_rate).level
+            if level == ownmask.OWN or (level == ownmask.PARTIAL and not self.core_takes_partial):
+              ignored += 1
+              continue
+            det.own = level
+          elif own is not None and own.ignores(cls, kx, ky):
             ignored += 1       # on our own car: it feeds no track
             continue
           dets.append(det)
@@ -1049,7 +1063,12 @@ class PodTrackDaemon:
             kind = {"lane": 0, "roadEdge": 1}.get(enum_name(ln.kind))
             if kind is None:
               raise ValueError("unknown line kind")
-            lines += model.convert_line(kind, ln.score, list(ln.xs), list(ln.ys))
+            xs, ys = list(ln.xs), list(ln.ys)
+            if body is None or len(xs) != len(ys) or not all(map(math.isfinite, xs + ys)):    # the converter counts a malformed line
+              lines += model.convert_line(kind, ln.score, xs, ys)
+              continue
+            for piece in body.line(xs, ys):      # cut where it enters our body
+              lines += model.convert_line(kind, ln.score, [xs[i] for i in piece], [ys[i] for i in piece])
           if model.stats.malformed > bad0:    # likewise for the lines: no lane information instead of 'no lines'
             lines = None
         g = self._gravity(pf.side, pf.cam, pf.mid_ns, model)
@@ -1711,6 +1730,10 @@ def main():  # pragma: no cover - needs sockets
   per_frame = per_frame_enabled(dev_environ())
   daemon = PodTrackDaemon(prefs, per_frame=per_frame, compensate=dev_env(COMP_ENV, "1") != "0")
   daemon.own_car_mask = dev_env(OWNCAR_ENV, "1") != "0"
+  try:        # optional calibration data: our car's outline per side and view; absent or unreadable = the version 1 rule
+    daemon.body_outlines = ownmask.load_outlines(os.path.join(daemon.directory, ownmask.OUTLINE_FILE))
+  except (OSError, ValueError, TypeError, KeyError):
+    daemon.body_outlines = None
   daemon.load_persisted_car(params)
   stopped = []      # the signal only sets this: an exception raised inside a failing capnp read crashes pycapnp 2.1.0
   for sig in (signal.SIGINT, signal.SIGTERM):
