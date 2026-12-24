@@ -298,16 +298,17 @@ def test_a_publishing_fault_keeps_the_measured_flag_and_the_block():
   _check_no_view(msg, t)
 
 
-def test_the_daemon_passes_the_reason_hidden_on():
+@pytest.mark.parametrize("reason", ["hidden", "occluded"])
+def test_the_daemon_passes_the_zone_reasons_on(reason):
   class Hidden(U.FakeCore):
     def step(self, t, meas, ego):
       out = super().step(t, meas, ego)
       z = out.zones["left"]
-      out.zones["left"] = type(z)("left", "unknown", 0.0, False, (), "hidden", "lane", False)
+      out.zones["left"] = type(z)("left", "unknown", 0.0, False, (), reason, "lane", False)
       return out
   d = U.new_daemon(core_factory=lambda config, calibs, which=None: (Hidden(config, calibs), "python"))
   t = U.feed_stream(d, U.T0, U.T0 + 3000 * U.MS)
-  assert U.zone(d.build(t), "left") == ("unknown", "hidden")
+  assert U.zone(d.build(t), "left") == ("unknown", reason)
 
 
 def test_only_hidden_among_the_unknown_reasons_stops_the_drivers_change():

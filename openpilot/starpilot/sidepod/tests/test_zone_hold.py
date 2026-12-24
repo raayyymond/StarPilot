@@ -206,3 +206,31 @@ def test_no_lane_change_starts_beside_an_overtaking_car_lost_as_it_enters(core, 
       if steered or auto:
         bad.append((t, o.zones[name].state, o.zones[name].unknown_reason, steered, auto))
   assert not bad, bad
+
+
+# the same two reasons through the whole tracker, in BOTH cores (the daemon runs the native one)
+@pytest.mark.parametrize('core', list(CORES))
+@pytest.mark.parametrize('side', [1, -1])
+@pytest.mark.parametrize('rel_v', [2.0, 3.0, 5.0])
+def test_hidden_ends_two_seconds_after_the_last_detection(core, side, rel_v):
+  """a car lost just before it enters and never detected again: `hidden` (which stops a steered change) does not outlast the limit."""
+  calibs = {name: S.make_calib(name) for name in S.CAM_NAMES}
+  x0, length = -15.0, 4.6
+  t_lost = round((-5.6 - length / 2 - x0) / rel_v - 0.2, 2)
+  car = Gappy(t_lost, 100.0, 0.0, side * 3.0, rel_v, x0, length)
+  outs = S.Drive(CORES[core], calibs, cars=[car]).run(int((t_lost + 6.0) / S.DT))
+  zone = 'left' if side > 0 else 'right'
+  hid = [round((k + 1) * S.DT - t_lost, 2) for k, o in enumerate(outs) if o.zones[zone].unknown_reason == HIDDEN]
+  assert hid and max(hid) <= UNSEEN_IN_S + ZoneConfig().hold_s, hid
+
+
+@pytest.mark.parametrize('core', list(CORES))
+def test_an_expired_hold_on_a_place_no_camera_sees_reads_occluded(core):
+  """a car seen inside, then the one camera that covers it goes silent: `occluded` (the driver may still steer), never `hidden`."""
+  calibs = {name: S.make_calib(name) for name in S.CAM_NAMES}
+  d = S.Drive(CORES[core], calibs, cars=[Gappy(3.0, 100.0, 0.0, 3.0, 0.0, -1.5)])
+  d.events[int(round(3.0 / S.DT))] = lambda dr: dr.blocked.update(('L1',))
+  zones = [o.zones['left'] for o in d.run(80)]
+  assert (zones[-1].state, zones[-1].unknown_reason) == ('unknown', OCCLUDED)
+  assert HIDDEN not in [z.unknown_reason for z in zones]
+  assert _may_start(zones[-1]) == (True, False)

@@ -261,7 +261,10 @@ def test_merged_tracks_keep_the_newer_last_seen_time_in_both_cores():
     py.step(t, TP.cycle_measurements(F, ci), ego)
     nat.step(t, TP.cycle_measurements(F, ci), ego)
     for tr in py.tracker.tracks:
+      got = L.pt_test_track_seen(nat._h, tr.id)
+      if got < 0:
+        continue                  # not published in this step: no zone record
       seen = max(tr.t_update, tr.t_merged)
-      assert L.pt_test_track_seen(nat._h, tr.id) == pytest.approx(seen, abs=1e-6), (ci, tr.id)
+      assert got == pytest.approx(seen, abs=1e-6), (ci, tr.id)
       taken += seen > tr.t_update
   assert taken > 20, 'the fixture must exercise the takeover'
