@@ -1,17 +1,251 @@
-// Package 3 (world_zone.hpp).  SKELETON: every function is a placeholder that does nothing / answers "unknown".  Owner: W3.
+// Package 3 (world_zone.hpp): port of track/world/zone.py and edge.py, rule for rule.  The reference is the specification; keep the order and the
+// direction of every comparison (NaN must answer as in Python).  See zone.py for the decision table.
 #include "world_zone.hpp"
 
+#include <algorithm>
+#include <cmath>
+
+#include "internal.hpp"   // pt::p_overlap, pt::zone_bsz (the old core; used, not changed)
+
 namespace ptw {
-void EdgeFilter::init(int, double) {}
-Edge EdgeFilter::update(double, const EdgeIn*, const WorldCfg&) { return Edge{}; }
-double zone_overlap_p(const ZoneTrack&, const pt_zone_config&, int) { return NaN; }
-void SideZone::init(int, const pt_zone_config&, const WorldCfg&) {}
-void SideZone::set_zone(const pt_zone_config&) {}
-void SideZone::add_view(double, const double[2], const Rays&, int) {}
-void SideZone::drop_camera(int) {}
-void SideZone::restart(double) {}
-void SideZone::merged(int64_t, int64_t) {}
-double SideZone::seen_share(double, const Edge*, bool, double) { return 0.0; }
-ZoneAnswer SideZone::step(double, const std::vector<ZoneTrack>&, const Edge&, int) { return ZoneAnswer{}; }
-uint64_t seen_through(const double[NCELL][2], const double[2], const Rays&, const WorldCfg&) { return 0; }
+namespace {
+constexpr int ALONG = NCELL / 3;                                   // cells_along; 3 rows = cell_gaps.  W7 must refuse another cells_along.
+
+inline bool vehicle_class(int cls) { return cls == 0 || cls == 1 || cls == 2 || cls == 4; }   // zone.py VEHICLE_CLASSES (not world_types vehicle())
+inline double py_max(double a, double b) { return b > a ? b : a; }    // Python max(a, b): the first unless the second is greater
+}  // namespace
+
+// ------------------------------------------------------------------------------------------------ edge.py
+void EdgeFilter::init(int sgn_, double half_width_) {
+  *this = EdgeFilter{};
+  sgn = sgn_;
+  half_width = half_width_;
+}
+
+Edge EdgeFilter::update(double t, const EdgeIn* e, const WorldCfg& c) {
+  if (e != nullptr && e->kind == PW_EDGE_SLOT && e->xs != nullptr && e->ys != nullptr && e->known != nullptr) {
+    // check(): the stations beside us describe one plausible edge
+    std::vector<double> var;
+    var.reserve(static_cast<size_t>(e->n > 0 ? e->n : 0));
+    int m = 0;
+    double y_lo = 0, y_hi = 0, x_lo = 0, x_hi = 0;
+    for (int i = 0; i < e->n; i++) {
+      const double x = e->xs[i], y = e->ys[i];
+      if (!(e->known[i] && std::isfinite(y) && std::fabs(y) < c.edge_abs_max && x >= c.edge_x0 - 1e-6 && x <= c.edge_x1 + 1e-6)) continue;
+      const double ys = y * sgn;
+      if (m == 0) { y_lo = y_hi = ys; x_lo = x_hi = x; }
+      y_lo = std::min(y_lo, ys); y_hi = std::max(y_hi, ys);
+      x_lo = std::min(x_lo, x); x_hi = std::max(x_hi, x);
+      if (e->var != nullptr && std::isfinite(e->var[i]) && e->var[i] >= 0) var.push_back(e->var[i]);
+      m++;
+    }
+    const double dist = y_lo - half_width;
+    if (m >= c.edge_min_n && m > 0 && y_hi - y_lo < c.edge_spread && c.edge_gap_min <= dist && dist <= c.edge_gap_max) {
+      double sig = 0.0;
+      if (!var.empty()) {
+        std::sort(var.begin(), var.end());
+        const size_t h = var.size() / 2;
+        sig = std::sqrt(var.size() % 2 ? var[h] : (var[h - 1] + var[h]) / 2.0);
+      }
+      if (!has_last || t - last.t > c.edge_drop_s + 1e-6) { since = t; has_since = true; }
+      last = {t, dist, py_max(sig, c.edge_sigma_floor), x_lo, x_hi};
+      has_last = true;
+    }
+  }
+  if (!has_last) return Edge{};
+  const double age = t - last.t;
+  if (age > c.edge_drop_s + 1e-6 || last.t - since < c.edge_hold_s - 1e-6) return Edge{};
+  Edge out;
+  out.valid = true;
+  out.dist = last.dist; out.sigma = last.sigma; out.x_from = last.x0; out.x_to = last.x1;
+  out.age = py_max(age, 0.0);
+  out.slot = true;
+  return out;
+}
+
+// ------------------------------------------------------------------------------------------------ zone.py
+double zone_overlap_p(const ZoneTrack& tk, const pt_zone_config& z, int sgn) {
+  // the right side is asked as the mirrored left side: p_overlap's sample offsets are not symmetric
+  const double m[3] = {1.0, static_cast<double>(sgn), static_cast<double>(sgn)};
+  pt::OutRec o{};
+  o.cls = tk.cls;
+  o.x[0] = tk.x; o.x[1] = sgn * tk.y;
+  o.has_rect = true;
+  o.rect[0] = tk.x; o.rect[1] = sgn * tk.y; o.rect[2] = sgn * tk.h; o.rect[3] = tk.L; o.rect[4] = tk.W;
+  for (int i = 0; i < 3; i++)
+    for (int j = 0; j < 3; j++) o.rect_P[i * 3 + j] = m[i] * tk.cov[i][j] * m[j];
+  double x0, x1, y0, y1;
+  pt::zone_bsz(z, 1, x0, x1, y0, y1);
+  return pt::p_overlap(o, x0, x1, y0, y1, 1.0);
+}
+
+uint64_t seen_through(const double cells[NCELL][2], const double origin[2], const Rays& r, const WorldCfg& c) {
+  const size_t n = std::min(r.az.size(), r.rng.size());
+  if (n == 0) return 0;
+  double ca[NCELL], cr[NCELL], near = INF;
+  for (int k = 0; k < NCELL; k++) {
+    const double dx = cells[k][0] - origin[0], dy = cells[k][1] - origin[1];
+    ca[k] = std::atan2(dy, dx);
+    cr[k] = std::hypot(dx, dy);
+    if (cr[k] < near) near = cr[k];
+  }
+  // speed rules (same bits as the plain loop): a ray no farther than the nearest cell sees nothing; a seen cell is not asked again; a ray whose bearing is
+  // clearly more than cell_bearing from the cell's (mod 2 pi) is rejected before the modulo
+  const double reach = near + c.cell_behind, lo = c.cell_bearing + 1e-9, hi = TWO_PI - c.cell_bearing - 1e-9;
+  const uint64_t all = (uint64_t{1} << NCELL) - 1;
+  uint64_t got = 0;
+  for (size_t i = 0; i < n && got != all; i++) {
+    const double az = r.az[i], rng = r.rng[i];
+    if (!(rng > reach)) continue;
+    for (int k = 0; k < NCELL; k++) {
+      if (got >> k & 1) continue;
+      if (!(rng > cr[k] + c.cell_behind)) continue;
+      const double raw = az - ca[k], a = std::fabs(raw);
+      if (a > lo && a < hi) continue;
+      if (std::fabs(pt::pymod(raw + PI, TWO_PI) - PI) < c.cell_bearing) got |= uint64_t{1} << k;
+    }
+  }
+  return got;
+}
+
+void SideZone::init(int sgn_, const pt_zone_config& z, const WorldCfg& cfg) {
+  *this = SideZone{};
+  sgn = sgn_;
+  c = &cfg;
+  set_zone(z);
+}
+
+void SideZone::set_zone(const pt_zone_config& z) {
+  zone = z;
+  // cells(): np.linspace along x (last point exactly the end), rows by cell_gaps from our body side
+  const double a = (z.ego_rear - z.bsz_behind) + c->cell_inset_rear, b = z.ego_front - c->cell_inset_front;
+  const double step = (b - a) / (ALONG - 1);
+  const double gaps[3] = {c->cell_gaps_0, c->cell_gaps_1, c->cell_gaps_2};
+  for (int j = 0; j < 3; j++) {
+    const double y = sgn * (z.ego_half_width + gaps[j]);
+    for (int i = 0; i < ALONG; i++) {
+      cells[j * ALONG + i][0] = i == ALONG - 1 ? b : i * step + a;
+      cells[j * ALONG + i][1] = y;
+    }
+  }
+  window.clear();
+}
+
+void SideZone::add_view(double t, const double origin[2], const Rays& r, int cam) { window.push_back({t, cam, seen_through(cells, origin, r, *c)}); }
+
+void SideZone::drop_camera(int cam) {
+  window.erase(std::remove_if(window.begin(), window.end(), [cam](const View& w) { return w.cam == cam; }), window.end());
+}
+
+void SideZone::restart(double t) {
+  window.clear();
+  for (auto& e : latch.v) e.second = t;
+  body.v.clear();
+  has_released = has_t0 = has_nl = false;
+  released_t = t0 = nl_since = nl_last = 0;
+}
+
+void SideZone::merged(int64_t old_id, int64_t new_id) {
+  for (IdMap<double>* d : {&latch, &body}) {
+    const double* found = d->find(old_id);
+    if (found == nullptr) continue;
+    const double held = *found;
+    d->erase(old_id);
+    const double* other = d->find(new_id);
+    d->set(new_id, py_max(held, other ? *other : -INF));
+  }
+}
+
+double SideZone::seen_share(double t, const Edge* e, bool has_after, double after) {
+  while (!window.empty() && t - window.front().t > c->clear_window_s + 1e-6) window.pop_front();
+  uint64_t got = 0;
+  for (const View& w : window)
+    if (!has_after || w.t > after + 1e-6) got |= w.seen;
+  int nd = 0, ng = 0;
+  const bool edge = e != nullptr && e->valid;
+  for (int k = 0; k < NCELL; k++) {
+    if (edge) {   // cells behind a valid edge are not asked for (only for `free`; a release passes no edge)
+      const double x = cells[k][0], out = cells[k][1] * sgn - zone.ego_half_width;
+      const bool along = x >= e->x_from - c->cell_edge_margin && x <= e->x_to + c->cell_edge_margin;
+      if (along && out > e->dist + c->edge_sigma_k * e->sigma) continue;
+    }
+    nd++;
+    ng += static_cast<int>(got >> k & 1);
+  }
+  return nd ? static_cast<double>(ng) / nd : 0.0;
+}
+
+ZoneAnswer SideZone::step(double t, const std::vector<ZoneTrack>& tracks, const Edge& e, int reason) {
+  if (!has_t0) { t0 = t; has_t0 = true; }
+  const bool narrow = e.valid && c->edge_no_lane <= e.dist && e.dist < c->edge_narrow;
+  // no_lane(): switch on, today's edge slot, near enough with its uncertainty, steady
+  bool no_lane = false;
+  if (c->no_lane && e.valid && e.slot && e.dist + c->edge_sigma_k * e.sigma < c->edge_no_lane) {
+    if (!has_nl || t - nl_last > c->edge_drop_s + 1e-6) nl_since = t;
+    nl_last = t;
+    has_nl = true;
+    no_lane = t - nl_since >= c->edge_no_lane_steady_s - 1e-6;
+  }
+  std::vector<int64_t> seen;
+  seen.reserve(tracks.size() + latch.v.size());
+  double q = 1.0;
+  for (const ZoneTrack& tk : tracks) {
+    const double po = zone_overlap_p(tk, zone, sgn);
+    const bool inside = po >= c->p_on;
+    if (vehicle_class(tk.cls) && t - tk.t_body <= c->zone_seen_s + 1e-6 && (inside || latch.find(tk.id))) {
+      const double* l = latch.find(tk.id);
+      latch.set(tk.id, py_max(tk.t_body, l ? *l : -INF));
+      const double* b = body.find(tk.id);
+      body.set(tk.id, py_max(tk.t_body, b ? *b : -INF));
+    }
+    if (po > 0) q *= 1.0 - (tk.p_exist < 1.0 ? tk.p_exist : 1.0) * po;
+    if (tk.age <= c->zone_seen_s + 1e-6) {
+      if (inside) {
+        seen.push_back(tk.id);
+        if (vehicle_class(tk.cls)) {
+          const double* l = latch.find(tk.id);
+          latch.set(tk.id, py_max(t - tk.age, l ? *l : -INF));
+        } else {
+          released_t = t; has_released = true;     // a pedestrian: held rel_s only
+        }
+      } else if (latch.find(tk.id)) {              // tracked elsewhere
+        latch.erase(tk.id);
+        released_t = t; has_released = true;
+      }
+    }
+  }
+  const double share = seen_share(t, &e, false, 0);
+  size_t keep = 0;
+  for (size_t i = 0; i < latch.v.size(); i++) {
+    const int64_t id = latch.v[i].first;
+    const double t_in = latch.v[i].second;
+    const double* bp = body.find(id);
+    const double tb = bp ? *bp : -INF;
+    if (t - t_in > c->latch_s + 1e-6) continue;
+    if (std::find(seen.begin(), seen.end(), id) == seen.end() && t - tb > c->clear_window_s + 1e-6 &&
+        seen_share(t, nullptr, true, py_max(t_in, tb)) >= c->clear_share) continue;    // seen empty (every cell) after that vehicle's last box
+    latch.v[keep++] = latch.v[i];
+  }
+  latch.v.resize(keep);
+  body.v.erase(std::remove_if(body.v.begin(), body.v.end(), [this](const std::pair<int64_t, double>& x) { return !latch.find(x.first); }), body.v.end());
+
+  ZoneAnswer a;
+  a.narrow = narrow;
+  a.share = share;
+  const bool any_seen = !seen.empty();
+  a.ids = std::move(seen);
+  for (const auto& x : latch.v) a.ids.push_back(x.first);
+  std::sort(a.ids.begin(), a.ids.end());
+  a.ids.erase(std::unique(a.ids.begin(), a.ids.end()), a.ids.end());
+
+  if (reason != 0) { a.state = PW_UNKNOWN; a.cause = PW_CAUSE_EXTERNAL; a.reason = reason; }
+  else if (t - t0 < c->warmup_s) { a.state = PW_UNKNOWN; a.cause = PW_CAUSE_WARMUP; }
+  else if (any_seen) { a.state = PW_OCCUPIED; a.cause = PW_CAUSE_VEHICLE; }
+  else if (!latch.v.empty() || (has_released && t - released_t < c->rel_s)) { a.state = PW_OCCUPIED; a.cause = PW_CAUSE_HOLD; }
+  else if (no_lane) { a.state = PW_OCCUPIED; a.cause = PW_CAUSE_NO_LANE; }
+  else if (share >= c->clear_share) { a.state = PW_FREE; a.cause = PW_CAUSE_NONE; }
+  else { a.state = PW_UNKNOWN; a.cause = PW_CAUSE_NO_EVIDENCE; }
+  a.probability = a.state == PW_UNKNOWN ? 0.0 : a.state == PW_OCCUPIED ? py_max(1.0 - q, c->p_on) : 1.0 - q;
+  return a;
+}
 }  // namespace ptw
