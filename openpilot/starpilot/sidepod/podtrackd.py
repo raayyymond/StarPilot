@@ -78,6 +78,7 @@ from openpilot.starpilot.sidepod.limits import (CYCLE_NS, LATENCY_BUDGET_ENV, LA
                                                 latency_budget_ns, valid_age_max_ns)
 from openpilot.starpilot.sidepod.track import CameraFrame, CommaLanes, EgoSample, Measurements, PodTracker, TrackerConfig
 from openpilot.starpilot.sidepod.track import compensate as comp_module
+from openpilot.starpilot.sidepod.track import nearedge
 
 # ---- constants (provisional ones are marked)
 CYCLE_S = 0.100            # PROVISIONAL: one tracker step per window of this length (see module docstring)
@@ -1474,6 +1475,9 @@ class PodTrackDaemon:
         self.last_measured[s] = bool(zone.calibrationMeasured)
       for s in SIDES:
         (p.left if s == "left" else p.right).rangeCoversZone = bool(self.snap.side.get(s) is None and self._range_covers(s))
+      for s in SIDES:
+        self._fill_near(p.nearEdgeLeft if s == "left" else p.nearEdgeRight, out, s, reasons[s], now_ns,
+                        (int(p.validTimeNs) - int(p.measTimeNs)) * 1e-9 if comp_on else 0.0)
       fill = out if fresh else None            # filled after the lock is released (they read `out` only: immutable, the worker stores a new one)
       last_seen = dict(self.last_seen)
       h = p.health
@@ -1637,6 +1641,24 @@ class PodTrackDaemon:
       o.lastMeasurementNs = int(last_seen.get(t.id, 0))
       comp = getattr(t, "comp", None)
       o.comp = [float(v) for v in comp] if comp is not None else []
+
+  def _fill_near(self, o, out, side, reason, now_ns, lead_s):
+    """the near-edge signal of one side (information only, track/nearedge.py).  Not known / noData while the side's data cannot be used (the same
+    health reasons and warm-up as the zone; the zone's vehicle reasons do not apply); a value that cannot be true is withheld."""
+    e = None
+    if reason is None and now_ns - self.ready_since[side] >= WARMUP_S * 1e9 and out is not None:
+      e = (getattr(out, "near", None) or {}).get(side)
+    if e is None:
+      e = nearedge.NearEdgeOut()
+    zone = self.applied_zone or self.zone_wanted
+    e = nearedge.sanitize(e, zone.ego_rear, zone.ego_front)
+    o.valid = bool(e.valid)
+    o.reason = e.reason
+    o.source = e.source
+    o.pictures = int(e.pictures)
+    if e.valid:
+      o.dist, o.sigma, o.xFrom, o.xTo = float(e.dist), float(e.sigma), float(e.x_from), float(e.x_to)
+      o.age, o.id = float(e.age + max(0.0, lead_s)), int(e.id)
 
   def _track_beyond(self, x, y):
     """flag bit 4: the track lies beyond the trusted range of the camera that covers it (published, and not counted by the zone)."""

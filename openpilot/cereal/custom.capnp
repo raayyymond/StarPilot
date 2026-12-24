@@ -2164,6 +2164,43 @@ struct PodTracks @0xc679046b2570d6f8 {
   # hold (the end of the last stepped window); each track's `comp` is what the prediction added. 0 = this writer does not compensate
   # (validTimeNs is then the measurement time, as before): an old or non-compensating message reads exactly as it did.
   measTimeNs @8 :UInt64;
+  # The road edge (kerb, end of the asphalt) beside our car, per side. INFORMATION ONLY: nothing may act on it; no zone state or lane change
+  # depends on it. It is the nearest place of the ONE edge the tracker follows: a nearer edge can go unseen, and a far value never proves that
+  # there is room. A value can be lane paint or a slab joint and not an edge at all, above all under 0.8 m. sigma does not cover either error.
+  # valid false = NOT KNOWN: a reader must never take it as "no edge" or "free" (about half of the near edges are not known). An old or
+  # empty message reads as not known. An edge beside us says nothing outside xFrom .. xTo.
+  nearEdgeLeft @9 :NearEdge;
+  nearEdgeRight @10 :NearEdge;
+
+  struct NearEdge {
+    valid @0 :Bool;                      # false: NOT KNOWN; dist, sigma, xFrom, xTo, age and id are then 0
+    dist @1 :Float32;                    # m from our car's BODY SIDE to the nearest place of the tracked edge, > 0 and < 6
+    sigma @2 :Float32;                   # m, one standard deviation of the distance IF it is that edge
+    xFrom @3 :Float32;                   # stretch along our body the edge is known on (vehicle frame x), inside the body
+    xTo @4 :Float32;
+    age @5 :Float32;                     # s before validTimeNs that a camera last saw the edge there
+    id @6 :UInt32;                       # the same id = the same edge as before; a change = another edge, not a jump of the same one
+    source @7 :Source;
+    reason @8 :Reason;                   # why not known; `none` exactly when valid
+    pictures @9 :UInt16;                 # camera pictures of the last 3 s that support the stretch
+
+    enum Source {
+      none @0;
+      trackedEdge @1;                    # the tracker's road-edge line
+      lineMap @2;                        # reserved
+    }
+
+    enum Reason {
+      noData @0;                         # first value: an unset or old message. The side's cameras deliver nothing usable
+      none @1;                           # valid
+      noStations @2;                     # fewer than 3 points of the tracked edge beside us (nothing tracked there, which is not "no edge")
+      spread @3;                         # the points disagree by 0.8 m or more
+      range @4;                          # nearer than 0.2 m or farther than 6 m
+      hold @5;                           # not yet steady for 0.5 s
+      support @6;                        # the lane model itself showed an edge there in fewer than 8 pictures of the last 3 s
+      badValue @7;                       # a value that cannot be true was withheld
+    }
+  }
 
   struct Track {
     id @0 :UInt32;

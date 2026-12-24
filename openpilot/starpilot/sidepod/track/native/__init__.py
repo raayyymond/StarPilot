@@ -20,6 +20,7 @@ from pathlib import Path
 import numpy as np
 
 from ..ego import EgoSample  # noqa: F401
+from ..nearedge import REASONS as NEAR_REASONS, SOURCES as NEAR_SOURCES, NearEdgeOut
 from ..pod_tracker import CameraSlotsFull, kp_box  # noqa: F401
 from ..types import Measurements as PyMeasurements
 from ..types import (CameraCalib, FrameResult, Health, LaneBoundaryOut, SideZoneOut, TrackerConfig, TrackerOutput, TrackOut)
@@ -174,6 +175,24 @@ def has_comp():
   return hasattr(L, 'pt_comp_abi') and L.pt_comp_abi() == COMP_ABI and L.pt_comp_sizeof() == C.sizeof(CompOutC)
 
 
+class NearEdgeC(C.Structure):
+  """pt_near_edge / pt_near_out of podtrack_near.h (the near-edge signal): additive to podtrack.h, probed through pt_near_abi()."""
+  _fields_ = [('valid', I), ('reason', I), ('source', I), ('id', I), ('pictures', I), ('dist', D), ('sigma', D), ('x_from', D), ('x_to', D), ('age', D)]
+
+
+class NearOutC(C.Structure):
+  _fields_ = [('side', NearEdgeC * 2)]
+
+
+NEAR_ABI = 1
+
+
+def has_near():
+  """the library carries the near-edge signal with this binding's layout (without it the signal reads not known / no data)."""
+  L = lib()
+  return hasattr(L, 'pt_near_abi') and L.pt_near_abi() == NEAR_ABI and L.pt_near_sizeof() == C.sizeof(NearOutC)
+
+
 MAX_TICK = 128
 
 
@@ -234,6 +253,10 @@ def lib():
       L.pt_get_comp.argtypes = [C.c_void_p, C.POINTER(C.POINTER(CompOutC))]
       L.pt_comp_sizeof.restype = I
       L.pt_comp_abi.restype = I
+    if hasattr(L, 'pt_get_near'):                # podtrack_near.h (additive)
+      L.pt_get_near.argtypes = [C.c_void_p, C.POINTER(NearOutC)]
+      L.pt_near_sizeof.restype = I
+      L.pt_near_abi.restype = I
     _lib = L
   return _lib
 
@@ -734,7 +757,14 @@ class NativePodTracker:
         for i, tk in enumerate(tracks):
           if co.contents.has_comp[i]:
             tk.comp = tuple(co.contents.comp[i])
-    return TrackerOutput(t=t, tracks=tracks, lanes=lanes, edges=edges, zones=zones, health=health,
+    near = {name: NearEdgeOut() for name in ('left', 'right')}
+    if has_near():                                   # podtrack_near.h; without it the signal reads not known / no data
+      no = NearOutC()
+      if lib().pt_get_near(self._h, C.byref(no)) == 0:
+        for zi, name in enumerate(('left', 'right')):
+          e = no.side[zi]
+          near[name] = NearEdgeOut(bool(e.valid), NEAR_REASONS[e.reason], NEAR_SOURCES[e.source], e.id, e.pictures, e.dist, e.sigma, e.x_from, e.x_to, e.age)
+    return TrackerOutput(t=t, tracks=tracks, lanes=lanes, edges=edges, zones=zones, health=health, near=near,
                          debug=dict(outs=outs, alive=alive, lane=snap, edge=esnap, lzone=lz, zone=zraw,
                                     native=dict(ref_raise_cases=H.ref_raise_cases, dropped_dets=H.dropped_dets, dropped_tracks=H.dropped_tracks,
                                                 dropped_other=H.dropped_other)), t_ref=t_ref, lead_s=lead)
