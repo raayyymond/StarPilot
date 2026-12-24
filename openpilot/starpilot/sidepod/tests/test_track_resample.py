@@ -7,7 +7,7 @@ import math
 import numpy as np
 import pytest
 
-from openpilot.starpilot.sidepod.tests.native_api import needs_test_api
+from openpilot.starpilot.sidepod.tests.native_api import needs_test_api, require_test_api
 from openpilot.starpilot.sidepod.track import lanes as LN
 
 XS = np.arange(-20.0, 40.1, 1.0)
@@ -180,6 +180,7 @@ def one_step(core):
     tr.em.y['ER'][:] = 100.0
   else:
     from openpilot.starpilot.sidepod.track import native as N
+    require_test_api('pt_test_poke_map')
     tr = N.NativePodTracker(TrackerConfig(), [cam])
     poke = N.lib().pt_test_poke_map
     poke.argtypes, poke.restype = [C.c_void_p, C.c_int, C.c_int, C.c_double], C.c_int
