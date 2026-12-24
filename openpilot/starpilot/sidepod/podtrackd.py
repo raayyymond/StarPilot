@@ -98,6 +98,7 @@ STALE_NS = max(300_000_000, 3 * EXPECTED_PERIOD_NS)     # wall-clock freshness o
 STALE_GAP_NS = 300_000_000                              # pod evidence gap, in MEASUREMENT time: camera's last frame -> validTimeNs
 LATE_RING_WINDOWS = 20                                  # lateCameraMask: the last 2 s, counted per window of measurement time
 LATE_FRACTION = 0.10                                    # ... flag when at least this share of a camera's frames was refused late
+BAD_LINE_LOG_NS = 60_000_000_000           # dropped-boundary guard of the tracker: at most one pod-log line per this
 LINK_STALE_NS = 1_500_000_000                           # podLinkState is 2 Hz
 FUTURE_NS = 50_000_000
 CLOCK_BOUND_NS = 10_000_000                             # per-frame path: a frame stamped later than its arrival + this is refused (clockFault)
@@ -376,6 +377,7 @@ class PodTrackDaemon:
     self.rx_proc_ms = deque(maxlen=100)    # newest frame arrival (or window close, if later) -> output ready, ms; per-frame path: see rx_unsnapped_ns
     self.rx_unsnapped_ns = None       # per-frame path: arrival of the OLDEST accepted frame not yet in a stored snapshot (None: every one is)
     self.clamped_total, self._clamped_prev = 0, 0
+    self._bad_prev, self._bad_unlogged, self._bad_log_ns = 0, 0, None
     self.last_proc_ns = dict.fromkeys(SIDES)
     self.last_sync_refusal_ns = dict.fromkeys(SIDES)
     self.last_ok_ns = dict.fromkeys(SIDES)
@@ -1177,6 +1179,25 @@ class PodTrackDaemon:
       cur = self._clamped_prev
     self.clamped_total += cur - self._clamped_prev if cur >= self._clamped_prev else cur      # the core's counter restarts with a rebuilt core
     self._clamped_prev = cur
+    self._note_bad_lines(out)
+
+  def _note_bad_lines(self, out):
+    """the core dropped an impossible lane / edge boundary (health stats lane_bad_lines / edge_bad_lines): one pod-log line, rate-limited; what
+    happens inside the interval is added to the next line."""
+    try:
+      cur = sum(int(out.health.stats.get(k, 0)) for k in ("lane_bad_lines", "edge_bad_lines"))
+    except Exception:
+      return
+    self._bad_unlogged += cur - self._bad_prev if cur >= self._bad_prev else cur      # as above: restarts with a rebuilt core
+    self._bad_prev = cur
+    if not self._bad_unlogged:
+      return
+    now = self.clock()
+    if self._bad_log_ns is not None and now - self._bad_log_ns < BAD_LINE_LOG_NS:
+      return
+    from openpilot.starpilot.sidepod.podlog.log import podlog
+    podlog.warning(f"tracker dropped {self._bad_unlogged} impossible lane / road-edge line(s)")
+    self._bad_log_ns, self._bad_unlogged = now, 0
 
   # ---------------------------------------------------------------- the per-frame path
   def _drop_overload(self):
@@ -1370,6 +1391,7 @@ class PodTrackDaemon:
       self._clamped_prev = cur
     else:
       self.valid_ref_ns = max(self.valid_ref_ns, self.valid_ns)
+    self._note_bad_lines(out)
     return out
 
   # ---------------------------------------------------------------- per-side state

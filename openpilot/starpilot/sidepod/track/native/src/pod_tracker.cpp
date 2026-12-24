@@ -717,6 +717,14 @@ void Core::build_output(double t, double t_start_local, const char* unk_left, co
     H.stat_value[ns] = lm.stats[k];
     ns++;
   }
+  const int bad[2] = {lm.bad_lines, has_em ? em.bad_lines : 0};
+  static const char* const BAD[2] = {"lane_bad_lines", "edge_bad_lines"};
+  for (int k = 0; k < 2 && ns < PT_MAX_STATS; k++) {
+    if (bad[k] <= 0) continue;
+    std::snprintf(H.stat_name[ns], PT_NAME_LEN, "%s", BAD[k]);
+    H.stat_value[ns] = bad[k];
+    ns++;
+  }
   if (comp_clamped > 0 && ns < PT_MAX_STATS) {
     std::snprintf(H.stat_name[ns], PT_NAME_LEN, "comp_clamped");
     H.stat_value[ns] = static_cast<double>(comp_clamped);

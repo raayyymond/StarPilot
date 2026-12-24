@@ -897,6 +897,9 @@ class PodTracker:
     stats = {k: float(v) for k, v in tr.stats.items()}
     for k, v in self.lm.stats.items():
       stats['lane_' + k] = float(v)
+    for name, m in (('lane_bad_lines', self.lm), ('edge_bad_lines', self.em)):
+      if m is not None and m.bad_lines:
+        stats[name] = float(m.bad_lines)      # absent while zero
     if self.comp_clamped:
       stats['comp_clamped'] = float(self.comp_clamped)
     if self.st.get('frames_refused'):

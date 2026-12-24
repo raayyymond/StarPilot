@@ -11,8 +11,12 @@ const double COARSE_XS_0 = -20.0;
 
 // ================================================================================================ interp helpers
 // resample(): lateral positions at the targets xt from the moved station points (xn sorted).  Local cubic (Lagrange)
-// through the 4 surrounding points where all are known (var < vmax), else 3, else linear.
-static void resample(const double* xn, const double* yn, const double* vn, int n, const double* xt, int nt_, double* out) {
+// through the 4 surrounding points where all are known (var < vmax), else 3, else linear.  A cubic is taken only if its points
+// are at least CUBIC_MIN_GAP_M apart in x and it stays within CUBIC_MAX_BEND_M of the straight value (lanes.py).
+static const double CUBIC_MIN_GAP_M = 0.5;
+static const double CUBIC_MAX_BEND_M = 0.5;
+static const double LINE_MAX_M = 60.0;
+void resample(const double* xn, const double* yn, const double* vn, int n, const double* xt, int nt_, double* out) {
   const double vmax = 1.0;
   for (int t = 0; t < nt_; t++) out[t] = np_interp(xt[t], xn, yn, n);
   for (int t = 0; t < nt_; t++) {
@@ -28,6 +32,9 @@ static void resample(const double* xn, const double* yn, const double* vn, int n
       bool all_good = true;
       for (int q = 0; q < len; q++) all_good = all_good && (vn[idx[q]] < vmax);
       if (!all_good) continue;
+      bool spaced = true;
+      for (int q = 0; q + 1 < len; q++) spaced = spaced && (xn[idx[q + 1]] - xn[idx[q]] >= CUBIC_MIN_GAP_M);
+      if (!spaced) continue;
       double val = 0.0;
       for (int a = 0; a < len; a++) {
         double w = 1.0;
@@ -35,6 +42,7 @@ static void resample(const double* xn, const double* yn, const double* vn, int n
           if (b != a) w *= (x - xn[idx[b]]) / (xn[idx[a]] - xn[idx[b]]);
         val += w * yn[idx[a]];
       }
+      if (!(std::fabs(val - out[t]) <= CUBIC_MAX_BEND_M)) continue;
       out[t] = val;
       break;
     }
@@ -79,12 +87,29 @@ void MapR::reset() {
       upd[k][i] = false;
     }
   for (int i = 0; i < 6; i++) stats[i] = 0.0;
+  bad_lines = 0;
 }
 
 void MapR::get(int key, double x, double& yv, double& vv) const {
   if (!(XS[0] <= x && x <= XS[ns - 1])) { yv = std::nan(""); vv = VAR0; return; }
   yv = np_interp(x, XS, y[key], ns);
   vv = np_interp(x, XS, var[key], ns);
+}
+
+// a boundary with a lateral position that is not a number or beyond LINE_MAX_M is dropped as a whole (MapR._guard)
+void MapR::guard() {
+  for (int k = 0; k < nkeys; k++) {
+    bool ok = true;
+    for (int i = 0; i < ns; i++) ok = ok && (std::fabs(y[k][i]) <= LINE_MAX_M);
+    if (ok) continue;
+    for (int i = 0; i < ns; i++) {
+      y[k][i] = nominal[k];
+      var[k][i] = VAR0;
+      nrej[k][i] = 0;
+      nhit[k][i] = 0.0;
+    }
+    bad_lines += 1;
+  }
 }
 
 void MapR::shift(const int* chain, int n) {
@@ -108,6 +133,7 @@ void MapR::shift(const int* chain, int n) {
 }
 
 void MapR::predict(double dx, double dy, double dpsi, double dt) {
+  guard();  // before the move too: a NaN would poison the sort
   double c = std::cos(dpsi), s = std::sin(dpsi);
   double q = Q0 * (dt / REF_CYCLE_S) + Q_M * std::hypot(dx, dy);
   const int n = ns;
@@ -164,6 +190,7 @@ void MapR::predict(double dx, double dy, double dpsi, double dt) {
       upd[k][i] = false;
     }
   }
+  guard();
   if (lane_change) {  // keys: 0 L2, 1 L1, 2 R1, 3 R2
     double yl, vl, yr, vr;
     get(1, 0.0, yl, vl);
@@ -247,6 +274,7 @@ int MapR::update(int key, const double* xs_in, const double* ys_in, const double
 }
 
 void MapR::end_frame(const CamView* views, int nv, double r_max, double band_top, double dt) {
+  guard();
   if (confirm <= 0 && q_miss <= 0) return;
   for (int k = 0; k < nkeys; k++) {
     bool m[PT_MAX_STATIONS];
