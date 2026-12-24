@@ -17,6 +17,7 @@ from openpilot.starpilot.sidepod.tests.cxx import cxx_command
 from openpilot.starpilot.sidepod.tests.strict import skip_missing_tool
 from openpilot.starpilot.sidepod.track import native as core
 from openpilot.starpilot.sidepod.track.native import world as N
+from openpilot.starpilot.sidepod.track.measure import MeasureConfig
 from openpilot.starpilot.sidepod.track.world.config import WorldConfig
 from openpilot.starpilot.sidepod.track.world.edge import NearEdge
 from openpilot.starpilot.sidepod.track.world.tracker import Picture
@@ -236,6 +237,17 @@ def test_the_configuration_goes_by_name():
   for bad in (dict(gain_values=(1.0,)), dict(cell_gaps=(1.0, 2.0, 3.0, 4.0))):
     with pytest.raises(ValueError):
       N.config_array(lib, WorldConfig(**bad))
+
+
+@pytest.mark.parametrize("cfg", [None, WorldConfig(), WorldConfig(max_range=33.0)])
+def test_the_measurement_constants_are_the_measurement_models(cfg):
+  """both configurations have a `max_range`, with different values: by name alone the measurement one would get the tracker's."""
+  lib = N.load()
+  a = N.config_array(lib, cfg)
+  names = [lib.pw_config_name(i).decode() for i in range(len(a))]
+  first, last = names.index("max_range"), len(names) - 1 - names[::-1].index("max_range")
+  assert first != last
+  assert a[first] == (cfg or WorldConfig()).max_range and a[last] == MeasureConfig().max_range
 
 
 # ---------------------------------------------------------------- refusals

@@ -154,12 +154,15 @@ def check(rc, what):
 
 
 def config_array(L, cfg):
-  """pw_config_count() values: the fields of `cfg` (a WorldConfig) by name; a name it has not (the measurement constants) keeps the library's."""
-  out = (D * L.pw_config_count())()
+  """pw_config_count() values: the fields of `cfg` (a WorldConfig) by name; the measurement constants, which follow them, keep the library's.
+  A name seen a second time is a measurement constant too (`max_range` is in both, with different values)."""
+  out, seen = (D * L.pw_config_count())(), set()
   for i in range(len(out)):
     name = L.pw_config_name(i).decode()
     base, _, index = name.rpartition("_")
-    if hasattr(cfg, name):
+    if name in seen:
+      out[i] = L.pw_config_default(i)
+    elif hasattr(cfg, name):
       out[i] = float(getattr(cfg, name))
     elif index.isdigit() and isinstance(getattr(cfg, base, None), tuple):
       if len(getattr(cfg, base)) <= int(index):
@@ -167,6 +170,7 @@ def config_array(L, cfg):
       out[i] = float(getattr(cfg, base)[int(index)])
     else:
       out[i] = L.pw_config_default(i)
+    seen.add(name)
   if cfg is not None:
     for base in ("gain_scores", "gain_values", "cell_gaps"):
       n = sum(L.pw_config_name(i).decode().startswith(base + "_") for i in range(len(out)))
