@@ -43,6 +43,103 @@ def faulted(stream, seed):
   return head, gaps(S.clock_faults(cycles, faults))
 
 
+def own_body(stream):
+  """boxes on our own body, handle and lamp glow in the pictures, beside the real traffic: the own-car rule must treat them alike."""
+  head, cycles = stream
+
+  def box(u, v, a, b):
+    return [0, 0.9, [u + a, u + a, u - a, u - a, u], [v + b, v - b, v - b, v + b, v], [1.0] * 5]
+
+  # (camera, box): door on the body, the handle and its glow (rear camera), the body in the front camera
+  mine = [(1, box(200, 900, 60, 40)), (1, box(470, 260, 12, 5)), (1, box(480, 280, 110, 35)), (0, box(1600, 900, 80, 50)),
+          (1, box(920, 575, 80, 30)), (0, box(975, 675, 90, 40))]       # the last two: the mirror, whose road points are farther out
+
+  def add(cs):
+    for k, c in enumerate(cs):
+      frames = [[side, cam, t, dets + [d for i, (c_, d) in enumerate(mine) if c_ == cam and (k // 30) % 4 == i], lines]
+                for side, cam, t, dets, lines in c["frames"]]
+      yield dict(c, frames=frames)
+
+  return head, add(cycles)
+
+
+@pytest.mark.parametrize("name", ["pass", "on_body", "turns", "gap_hold", "cap_10s"])
+def test_scene_with_boxes_on_our_body(name):
+  check(lambda: own_body(S.scene(name)), f"{name} with boxes on our body")
+  check(lambda: S.mirror(own_body(S.scene(name))), f"{name} with boxes on our body, mirrored")
+
+
+def outliers(stream, seed):
+  """grossly wrong boxes among the good ones: a keypoint set stretched, shifted or squeezed, as a real detector does now and then."""
+  head, cycles = stream
+  rng = np.random.default_rng([seed, 17])
+
+  def bend(d):
+    cls, score, kx, ky, vis = d
+    kind, mx, my = rng.integers(3), float(np.mean(kx)), float(np.mean(ky))
+    if kind == 0:
+      f = float(rng.choice([0.4, 1.8, 2.5]))       # length / width far off
+      kx = [mx + f * (u - mx) for u in kx]
+    elif kind == 1:
+      ky = [v + float(rng.choice([-60.0, 80.0])) for v in ky]       # range far off
+    else:
+      kx = [kx[i] for i in (3, 2, 1, 0, 4)]        # front and rear swapped
+      ky = [ky[i] for i in (3, 2, 1, 0, 4)]
+    return [cls, score, [round(u, 2) for u in kx], [round(v, 2) for v in ky], vis]
+
+  def add(cs):
+    for c in cs:
+      yield dict(c, frames=[[side, cam, t, [bend(d) if rng.random() < 0.08 else d for d in dets], lines] for side, cam, t, dets, lines in c["frames"]])
+
+  return head, add(cycles)
+
+
+@pytest.mark.parametrize("name", ["pass", "parked_row", "stop_and_go", "side_by_side", "long_vehicle", "turns", "beside_long", "people"])
+def test_scene_with_outlier_boxes(name):
+  check(lambda: outliers(S.scene(name), 5), f"{name} with outlier boxes")
+
+
+@pytest.mark.parametrize("seed", [31, 32])
+def test_long_traffic_with_outlier_boxes(seed):
+  check(lambda: outliers(S.traffic(seed, SECONDS), seed), f"traffic with outlier boxes seed {seed}")
+
+
+def weak_scores(stream, seed):
+  """detector scores as they come on the road: many weak ones (below the score that starts a track on its own)."""
+  head, cycles = stream
+  rng = np.random.default_rng([seed, 23])
+
+  def add(cs):
+    for c in cs:
+      yield dict(c, frames=[[side, cam, t, [[d[0], round(float(rng.uniform(0.15, 0.75)), 3), *d[2:]] for d in dets], lines]
+                            for side, cam, t, dets, lines in c["frames"]])
+
+  return head, add(cycles)
+
+
+@pytest.mark.parametrize("name", ["pass", "parked_row", "side_by_side", "turns", "oncoming", "people"])
+def test_scene_with_weak_scores(name):
+  check(lambda: weak_scores(S.scene(name), 5), f"{name} with weak scores")
+
+
+def marginal_scores(stream, seed):
+  """a track born just above the start score and fed weaker boxes afterwards: the slower confirmation of weak tracks away from the zone."""
+  head, cycles = stream
+  rng = np.random.default_rng([seed, 29])
+
+  def add(cs):
+    for c in cs:
+      yield dict(c, frames=[[side, cam, t, [[d[0], 0.46 if rng.random() < 0.4 else 0.16, *d[2:]] for d in dets], lines]
+                            for side, cam, t, dets, lines in c["frames"]])
+
+  return head, add(cycles)
+
+
+@pytest.mark.parametrize("seed", [41, 42])
+def test_long_traffic_with_marginal_scores(seed):
+  check(lambda: marginal_scores(S.traffic(seed, SECONDS), seed), f"traffic with marginal scores seed {seed}")
+
+
 @pytest.mark.parametrize("name", list(S.SCENES))
 def test_scene(name):
   check(lambda: S.scene(name), name)
