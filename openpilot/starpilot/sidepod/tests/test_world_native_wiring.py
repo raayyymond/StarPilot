@@ -1,1 +1,497 @@
-"""The native pipe behind the SidepodTracker switch.  SKELETON: no tests yet.  Owner: package 7."""
+"""The native pipe behind the SidepodTracker switch: old (default) / shadow / new, what happens when the C++ library cannot be used or fails, the shadow
+record, and the calls the pipe makes on the C interface.  Owner: package 7.
+
+The switch tests drive the whole daemon with a made-up new tracker whose answers differ from the old tracker's in every cycle, so they do not depend on
+the tracker halves.  The whole-run comparisons with the Python reference expect failure while those halves are still skeletons."""
+import ctypes as C
+import gzip
+import json
+from pathlib import Path
+import time
+
+import numpy as np
+import pytest
+
+from openpilot.starpilot.sidepod import calibration, podtrackd
+from openpilot.starpilot.sidepod.tests import test_podtrackd_util as U
+from openpilot.starpilot.sidepod.tests import world_compare as WC
+from openpilot.starpilot.sidepod.tests import world_scenes as S
+from openpilot.starpilot.sidepod.tests.test_owncar_filter import outlines
+from openpilot.starpilot.sidepod.tests.test_ownmask import document
+from openpilot.starpilot.sidepod.tests.test_world_wiring import left_car
+from openpilot.starpilot.sidepod.track import native as core
+from openpilot.starpilot.sidepod.track.native import world as N
+from openpilot.starpilot.sidepod.track.world import wiring
+from openpilot.starpilot.sidepod.track.world.tracker import TrackView
+from openpilot.starpilot.sidepod.track.world.zone import ZoneAnswer
+
+SRC = Path(N.__file__).parent / "src"
+SKELETON = any("SKELETON" in (SRC / f).read_text() for f in ("world_step.cpp", "world_life.cpp"))
+MADE_UP_ID = 4242
+
+
+def fake_cycle(self, frames, specs, zone, outlines, ego, edges, t_ref):
+  """a new tracker that always says: one car, the left side occupied by it."""
+  view = TrackView(MADE_UP_ID, 0, -5.0, 3.0, 0.0, 4.5, 1.8, 2.0, 0.9, "confirmed", (("left", "rear"),), np.eye(3))
+  return [view], {"left": ZoneAnswer("occupied", "vehicle", False, 0.5, (MADE_UP_ID,), 0.9)}, ("left",)
+
+
+def raw(msg, t):
+  """the bytes of the message, without what is read from the wall clock."""
+  msg.logMonoTime = t
+  h = msg.podTracks.health
+  h.cycleMs = h.processMsP50 = h.processMsP99 = 0.0
+  h.calibrationTimeNs = 0
+  return msg.to_bytes()
+
+
+def run(mode, T_ns=1_500 * U.MS, spy=None, **kw):
+  """the daemon on a car seen by the rear camera -> (daemon, [message bytes], [message])."""
+  # today's real tracker as the old one (the stand-in core of the daemon tests never has a track)
+  d = U.new_daemon(prefs=U.prefs(right=None), own_car_mask=True, core_factory=lambda cfg, cal, which=None: podtrackd.make_core(cfg, cal, "native"))
+  d.load_calibration = lambda name, serial: calibration.parse(document(serial))
+  d.reload_calibrations()
+  d.body_outlines = outlines()
+  d.set_tracker_mode(mode, **kw)
+  if spy is not None:
+    spy(d)
+  car, out, msgs = left_car(), [], []
+
+  def tick(t):
+    if t % (50 * U.MS) == 0:
+      m = d.build(t)
+      out.append(raw(m, t))
+      msgs.append(m)
+
+  U.feed_stream(d, U.T0, U.T0 + T_ns, cameras=(("left", 0), ("left", 1)), link_pods=[dict(serial="LSER")], yaw_rate=0.0,
+                dets=lambda c, mid: [car] if c[1] == 1 else [], on_tick=tick)
+  if d.world is not None:
+    if d.world.thread is not None:
+      d.world.idle.wait(5.0)
+    d.world.close()
+  return d, out, msgs
+
+
+def watch(pairs):
+  """spy: keep (what the old core gave, what is to be published) of every cycle."""
+  def install(d):
+    apply = d.world.apply
+
+    def wrapped(old, *a):
+      got = apply(old, *a)
+      pairs.append((old, got))
+      return got
+
+    d.world.apply = wrapped
+  return install
+
+
+def boom(*a, **k):
+  raise RuntimeError("boom")
+
+
+# ---------------------------------------------------------------- old
+def test_old_is_the_default_and_loads_nothing(monkeypatch):
+  monkeypatch.setattr(N, "load", boom)
+  monkeypatch.setattr(wiring.WorldPipe, "__init__", boom)
+  for mode in ("old", "", "OLD", "something"):
+    d = U.new_daemon()
+    d.set_tracker_mode(mode)
+    assert d.world is None
+
+
+# ---------------------------------------------------------------- shadow: the old output, byte for byte
+@pytest.mark.parametrize("threaded", [False, True])
+def test_shadow_publishes_the_old_output_object_every_cycle(monkeypatch, threaded):
+  _, old, _ = run("old")
+  monkeypatch.setattr(wiring.WorldPipe, "cycle", fake_cycle)
+  pairs = []
+  d, shadow, msgs = run("shadow", threaded=threaded, spy=watch(pairs))
+  assert len(pairs) > 8 and all(o is got for o, got in pairs)
+  assert len(shadow) == len(old) > 20 and shadow == old
+  assert d.world.last is not None and d.world.last["n_new"] == 1 and d.world.errors == 0         # the new one did run beside it
+  assert not any(MADE_UP_ID in [t.id for t in m.podTracks.tracks] for m in msgs)
+
+
+def test_two_old_runs_give_the_same_bytes_and_they_carry_a_track():
+  """else the byte comparisons above would prove nothing."""
+  _, a, msgs = run("old")
+  assert a == run("old")[1]
+  assert sum(len(m.podTracks.tracks) > 0 for m in msgs) > 8
+
+
+@pytest.mark.parametrize("fault", [RuntimeError("boom"), N.NativeWorldFailed("frame: the native tracker failed (-3)"), ValueError("set_zone"),
+                                   MemoryError()], ids=lambda e: type(e).__name__)
+def test_a_failing_shadow_never_touches_the_output(monkeypatch, fault):
+  _, old, _ = run("old")
+
+  def cycle(self, *a):
+    raise fault
+
+  monkeypatch.setattr(wiring.WorldPipe, "cycle", cycle)
+  d, shadow, _ = run("shadow")
+  assert shadow == old and d.world.errors > 0 and d.counters.core_errors == 0
+
+
+def test_a_slow_shadow_never_delays_the_output(monkeypatch):
+  def cycle(self, *a):
+    time.sleep(0.4)
+    return fake_cycle(self, *a)
+
+  monkeypatch.setattr(wiring.WorldPipe, "cycle", cycle)
+  took = []
+
+  def spy(d):
+    apply = d.world.apply
+
+    def timed(*a):
+      t = time.perf_counter()
+      got = apply(*a)
+      took.append(time.perf_counter() - t)
+      return got
+
+    d.world.apply = timed
+
+  _, old, _ = run("old")
+  d, shadow, _ = run("shadow", spy=spy)
+  assert shadow == old and len(took) > 8 and max(took) < 0.2 and d.world.dropped > 0
+
+
+def test_a_shadow_over_its_time_budget_stops_after_the_picture_and_the_output_is_old(monkeypatch):
+  _, old, _ = run("old")
+
+  def spy(d):
+    ticks = iter(range(10**6))
+    d.world.pipe.clock = lambda: float(next(ticks))        # every look at the clock is a second later
+
+  d, shadow, _ = run("shadow", threaded=False, pipe="python", spy=spy)
+  assert shadow == old and d.world.pipe.overruns > 0 and d.world.errors == 0
+
+
+# ---------------------------------------------------------------- new
+def test_new_publishes_the_new_tracker(monkeypatch):
+  monkeypatch.setattr(wiring.WorldPipe, "cycle", fake_cycle)
+  d, _, msgs = run("new")
+  p = msgs[-1].podTracks
+  assert str(p.left.state) == "occupied" and list(p.left.occupyingIds) == [MADE_UP_ID] and [t.id for t in p.tracks] == [MADE_UP_ID]
+  assert d.counters.core_errors == 0 and d.world.record is None
+
+
+def test_new_carries_no_evidence_as_the_reason_and_loses_the_cause(monkeypatch):
+  def cycle(self, *a):
+    return [], {"left": ZoneAnswer("unknown", "noEvidence", True, 0.1, (), 0.0)}, ("left",)
+
+  monkeypatch.setattr(wiring.WorldPipe, "cycle", cycle)
+  _, _, msgs = run("new")
+  z = msgs[-1].podTracks.left
+  assert str(z.state) == "unknown" and str(z.reason) == "noEvidence"
+
+
+def test_new_with_a_failed_tracker_reads_unknown_and_restarts_both(monkeypatch):
+  def cycle(self, *a):
+    raise N.NativeWorldFailed("publish: the native tracker failed (-3)")
+
+  monkeypatch.setattr(wiring.WorldPipe, "cycle", cycle)
+  resets = []
+  d, _, msgs = run("new", spy=lambda d: setattr(d.world, "reset", lambda: resets.append(1)))
+  assert d.counters.core_errors > 0 and len(resets) > 0
+  assert all(str(m.podTracks.left.state) == "unknown" and not list(m.podTracks.tracks) for m in msgs[-5:])
+
+
+def test_new_has_no_time_budget():
+  d = U.new_daemon()
+  d.set_tracker_mode("new", pipe=None)
+  assert d.world.pipe.budget_s is None
+  d.set_tracker_mode("shadow")
+  assert d.world.pipe.budget_s == wiring.SHADOW_BUDGET_S
+  d.world.close()
+
+
+# ---------------------------------------------------------------- no usable C++ library
+def missing(monkeypatch, tmp_path):
+  def find():
+    raise core.NativeTrackerUnavailable("libpodtrack.so not found")
+  monkeypatch.setattr(core, "_lib", None)
+  monkeypatch.setattr(core, "_find_lib", find)
+
+
+def wrong_processor(monkeypatch, tmp_path):
+  other = 0xB7 if N.platform.machine() == "x86_64" else 0x3E
+  p = tmp_path / "libpodtrack.so"
+  p.write_bytes(b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x03\x00" + other.to_bytes(2, "little") + bytes(64))
+  monkeypatch.setattr(core, "_lib", None)
+  monkeypatch.setattr(core, "_find_lib", lambda: p)
+
+
+def stale(monkeypatch, tmp_path):
+  monkeypatch.setattr(core, "_lib", object())
+  monkeypatch.setattr(core, "lib", lambda: object())                 # no pw_abi
+
+
+def bad_config(monkeypatch, tmp_path):
+  from openpilot.starpilot.sidepod.track.world.config import WorldConfig
+  monkeypatch.setattr(wiring, "WorldConfig", lambda: WorldConfig(cells_along=12))
+
+
+@pytest.mark.parametrize("mode", ["new", "shadow"])
+@pytest.mark.parametrize("why", [missing, wrong_processor, stale, bad_config])
+def test_without_a_usable_library_the_old_output_is_published_and_logged_once(monkeypatch, tmp_path, mode, why):
+  why(monkeypatch, tmp_path)
+  _, old, _ = run("old")          # with the same library trouble: today's tracker may be on its own Python fallback then
+  for name in ("cycle", "_build_front", "_new_tracker"):
+    monkeypatch.setattr(wiring.WorldPipe, name, boom)                # the Python reference never stands in
+  monkeypatch.setattr(wiring, "WorldTracker", boom)
+  log, pairs = [], []
+
+  def spy(d):
+    assert d.world.pipe is None and d.world.thread is None
+    d.world.log = log.append
+    watch(pairs)(d)
+
+  from openpilot.starpilot.sidepod.podlog.log import podlog
+  monkeypatch.setattr(podlog, "info", log.append)                    # the line of the constructor
+  d, out, _ = run(mode, spy=spy, record_dir=str(tmp_path / "rec"))
+  assert out == old and len(pairs) > 8 and all(o is got for o, got in pairs) and d.counters.core_errors == 0
+  said = [line for line in log if "tracker" in line]
+  assert len(said) == 1 and "old tracker's output is published" in said[0], log
+  assert not (tmp_path / "rec").exists()
+
+
+def test_the_wrong_processor_message_says_which(monkeypatch, tmp_path):
+  wrong_processor(monkeypatch, tmp_path)
+  with pytest.raises(N.NativeWorldUnavailable, match="built for (aarch64|x86_64), this machine is"):
+    N.load()
+
+
+# ---------------------------------------------------------------- the shadow record
+def read_record(folder):
+  out = []
+  for p in sorted(Path(folder).glob("shadow_*.jsonl.gz")):
+    with gzip.open(p, "rt") as f:
+      out += [json.loads(line) for line in f]
+  return out
+
+
+def test_shadow_records_both_answers_and_positions(monkeypatch, tmp_path):
+  monkeypatch.setattr(wiring.WorldPipe, "cycle", fake_cycle)
+  pairs = []
+  d, _, _ = run("shadow", threaded=False, spy=watch(pairs), record_dir=str(tmp_path))
+  got = read_record(tmp_path)
+  assert len(got) == len(pairs) > 8
+  r, old = got[-1], pairs[-1][0]
+  assert r["t"] == round(old.t_ref if old.t_ref is not None else r["t"], 4)
+  assert r["new"]["zones"]["left"] == ["occupied", "vehicle", 0, [MADE_UP_ID], 0.5, 0.9]
+  assert r["new"]["tracks"] == [[MADE_UP_ID, 0, -5.0, 3.0, 0.0, 4.5, 1.8, 2.0, 0.9, 1, 1]]
+  assert r["old"]["zones"]["left"][0] == old.zones["left"].state
+  assert [[k[0] for k in line["old"]["tracks"]] for line in got] == [[k.id for k in o.tracks] for o, _ in pairs]
+  assert any(line["old"]["tracks"] for line in got)                    # else the positions of the old tracker are not proven recorded
+  assert r["old"]["tracks"][0][2] == round(old.tracks[0].x, 3)
+  assert r["err"] == 0 and r["over"] == 0 and "drop" in r
+
+
+def test_shadow_records_a_failure(monkeypatch, tmp_path):
+  monkeypatch.setattr(wiring.WorldPipe, "cycle", boom)
+  run("shadow", threaded=False, record_dir=str(tmp_path))
+  assert read_record(tmp_path)[-1]["fail"] == "RuntimeError: boom"
+
+
+def test_a_record_that_cannot_be_made_is_not_a_tracker_error(monkeypatch, tmp_path):
+  monkeypatch.setattr(wiring.WorldPipe, "cycle", fake_cycle)
+  monkeypatch.setattr(wiring, "record_of", boom)
+  resets = []
+  d, _, _ = run("shadow", threaded=False, record_dir=str(tmp_path),
+                spy=lambda d: monkeypatch.setattr(d.world.pipe, "reset", lambda: resets.append(1)))
+  assert d.world.errors == 0 and not resets and d.world.record.dead and d.world.last is not None
+
+
+def test_shadow_record_goes_to_the_pod_log_folder(monkeypatch, tmp_path):
+  monkeypatch.setenv("POD_LOG_ROOT", str(tmp_path))
+  monkeypatch.setattr(wiring.WorldPipe, "cycle", fake_cycle)
+  run("shadow", threaded=False)
+  assert read_record(tmp_path / "log")
+
+
+def test_shadow_record_keeps_to_its_size(monkeypatch, tmp_path):
+  monkeypatch.setattr(wiring, "RECORD_FILE_BYTES", 2000)
+  monkeypatch.setattr(wiring, "RECORD_TOTAL_BYTES", 5000)
+  rec = wiring.ShadowRecorder(str(tmp_path))
+  rng = np.random.default_rng(1)
+  for i in range(200):
+    rec.add(dict(t=i, x=rng.random(20).tolist()))
+    rec.flush()
+  files = list(tmp_path.glob("shadow_*.jsonl.gz"))
+  assert 2 <= len(files) and sum(p.stat().st_size for p in files) <= 5000 and max(p.stat().st_size for p in files) <= 2000
+  assert [r["t"] for r in read_record(tmp_path) if r["t"] == 199]        # the newest is kept
+  second = wiring.ShadowRecorder(str(tmp_path))                           # a new start never appends to an old file
+  before = {p: p.stat().st_size for p in tmp_path.glob("shadow_*.jsonl.gz")}
+  second.add(dict(t=1000))
+  second.flush()
+  assert second.path not in map(str, before)
+
+
+def test_shadow_record_stops_after_a_write_error_and_says_so_once(tmp_path):
+  (tmp_path / "f").write_text("a file, not a folder")
+  log = []
+  rec = wiring.ShadowRecorder(str(tmp_path / "f"), log.append)
+  for i in range(3):
+    rec.add(dict(t=i))
+    rec.flush()
+  assert rec.dead and len(log) == 1
+
+
+def test_shadow_record_is_not_written_to_a_full_disk(monkeypatch, tmp_path):
+  monkeypatch.setattr(wiring, "RECORD_MIN_FREE", 1 << 62)
+  rec = wiring.ShadowRecorder(str(tmp_path))
+  rec.add(dict(t=1))
+  rec.flush()
+  assert not list(tmp_path.iterdir()) and not rec.dead
+
+
+# ---------------------------------------------------------------- the calls of the native pipe on the C interface
+class Spy:
+  """the library, with every pw_* call noted; `answer` replaces the return value of a function."""
+
+  def __init__(self, lib):
+    self.lib, self.calls, self.answer = lib, [], {}
+
+  def __getattr__(self, name):
+    f = getattr(self.lib, name)
+    if not name.startswith("pw_") or name.startswith("pw_config"):
+      return f
+
+    def call(*a):
+      got = f(*a)
+      note = [name]
+      if name == "pw_set_camera":
+        c = a[1]._obj
+        note += [c.side, c.view, a[2]]
+      elif name == "pw_remove_camera":
+        note += [a[1], a[2]]
+      elif name == "pw_create":
+        note += [a[1]]
+      elif name == "pw_frame":
+        p = a[1]._obj
+        note += [p.side, p.view, p.n_dets, p.n_lines, p.edge[0].kind, p.edge[1].kind]
+      self.calls.append(tuple(note))
+      return self.answer.get(name, got)
+
+    return call
+
+  def taken(self):
+    got, self.calls = self.calls, []
+    return got
+
+
+def cycles_of(name="edge"):
+  """the arguments of cycle() for every step of a scene, as world_compare makes them."""
+  seen = []
+
+  class Keep:
+    def cycle(self, *a):
+      seen.append(a)
+
+    def reset(self):
+      pass
+
+  list(WC.run(S.scene(name), Keep()))
+  return seen
+
+
+def spied():
+  pipe = N.NativeWorldPipe()
+  pipe.lib = spy = Spy(pipe.lib)
+  return pipe, spy
+
+
+def frames_of(calls):
+  return [c for c in calls if c[0] == "pw_frame"]
+
+
+def test_the_pipe_makes_one_handle_loads_its_cameras_and_gives_every_picture():
+  pipe, spy = spied()
+  steps = cycles_of("edge")
+  for args in steps[:30]:
+    pipe.cycle(*args)
+  calls = spy.taken()
+  assert calls[:3] == [("pw_create", 1), ("pw_set_camera", 0, 0, N.REFINE), ("pw_set_camera", 0, 1, N.REFINE)]
+  assert not [c for c in calls[3:] if c[0] in ("pw_create", "pw_set_camera", "pw_set_zone")]
+  want = sum(len(a[0]) for a in steps[:30])
+  assert len(frames_of(calls)) == want
+  assert {c[2] for c in frames_of(calls)} == {0, 1} and any(c[3] for c in frames_of(calls)) and any(c[4] for c in frames_of(calls))
+  assert any(c[5] == N.EDGE_SLOT for c in frames_of(calls)) and all(c[6] == N.EDGE_NONE for c in frames_of(calls))
+
+
+def test_pipe_rebuilds_as_the_reference_does():
+  pipe, spy = spied()
+  frames, specs, zone, outl, ego, edges, t_ref = cycles_of("pass")[0]
+
+  def cycle(specs=specs, zone=zone, outl=outl):
+    pipe.cycle(frames, specs, zone, outl, ego, edges, t_ref)
+    return [c for c in spy.taken() if c[0] not in ("pw_frame", "pw_publish")]
+
+  assert [c[0] for c in cycle()] == ["pw_create", "pw_set_camera", "pw_set_camera"]
+  assert cycle() == []
+  moved = dict(specs)
+  moved[("left", 0)] = WC._spec("left", 0, specs[("left", 0)].model, 1)
+  assert cycle(specs=moved) == [("pw_set_camera", 0, 0, N.RESEAT), ("pw_set_camera", 0, 1, N.RESEAT)]
+  rear_only = {k: v for k, v in moved.items() if k[1] == 1}
+  assert cycle(specs=rear_only) == [("pw_set_camera", 0, 0, N.RESEAT), ("pw_remove_camera", 0, 0), ("pw_set_camera", 0, 1, N.RESEAT)]
+  wider = S.zone_of(S.header(zone=dict(S.ZONE, ego_half_width=1.0)))
+  assert cycle(specs=rear_only, zone=wider) == [("pw_set_camera", 0, 1, N.RESEAT), ("pw_set_zone",)]
+  pipe.reset()
+  assert spy.taken() == [("pw_destroy",)]
+  assert [c[0] for c in cycle()] == ["pw_create", "pw_set_camera", "pw_set_camera"]
+
+
+def test_pipe_makes_a_new_handle_when_the_set_of_pods_changes():
+  pipe, spy = spied()
+  frames, specs, zone, outl, ego, edges, t_ref = cycles_of("both_pods")[0]
+  pipe.cycle(frames, {k: v for k, v in specs.items() if k[0] == "left"}, zone, outl, ego, edges, t_ref)
+  assert spy.taken()[0] == ("pw_create", 1)
+  pipe.cycle(frames, specs, zone, outl, ego, edges, t_ref)
+  calls = [c for c in spy.taken() if c[0] not in ("pw_frame", "pw_publish")]
+  assert calls == [("pw_create", 3), *[("pw_set_camera", s, v, N.REFINE) for s in (0, 1) for v in (0, 1)], ("pw_destroy",)]
+
+
+def test_pipe_without_an_outline_does_not_run():
+  pipe, spy = spied()
+  frames, specs, zone, outl, ego, edges, t_ref = cycles_of("pass")[0]
+  none = type(outl)()
+  assert pipe.cycle(frames, specs, zone, none, ego, edges, t_ref) is None
+  assert pipe.cycle(frames, specs, zone, None, ego, edges, t_ref) is None and spy.taken() == []
+
+
+@pytest.mark.parametrize("rc,error", [(N.ERR_INTERNAL, N.NativeWorldFailed), (N.ERR_ARG, ValueError), (N.ERR_RANGE, ValueError)])
+def test_an_error_code_of_the_library_is_an_exception(rc, error):
+  pipe, spy = spied()
+  spy.answer["pw_frame"] = rc
+  with pytest.raises(error):
+    pipe.cycle(*cycles_of("pass")[0])
+
+
+def test_a_failed_native_tracker_in_shadow_leaves_the_output_alone():
+  _, old, _ = run("old")
+
+  def spy(d):
+    d.world.pipe.lib = s = Spy(d.world.pipe.lib)
+    s.answer["pw_frame"] = N.ERR_INTERNAL
+
+  d, shadow, _ = run("shadow", spy=spy)
+  assert shadow == old and d.world.errors > 0 and d.counters.core_errors == 0
+
+
+def test_a_counter_reset_is_the_references():
+  """reset() forgets the counters, as the Python reference's does."""
+  pipe, _ = spied()
+  pipe.cycle(*cycles_of("pass")[0])
+  pipe.reset()
+  pipe.cycle(*cycles_of("pass")[0])
+  assert set(pipe.trk.stats().values()) == {0}
+
+
+# ---------------------------------------------------------------- whole runs against the reference (need the tracker halves)
+@pytest.mark.xfail(SKELETON, reason="world_step.cpp / world_life.cpp are skeletons (packages 4 and 5)", strict=True)
+@pytest.mark.parametrize("scene", ["pass", "edge", "camera_removed", "recalibrate", "set_zone", "reset", "clock", "on_body", "right_pod", "both_pods"])
+def test_the_native_pipe_gives_the_references_answers(scene):
+  rep = WC.compare_stream(lambda: S.scene(scene), wiring.WorldPipe(), N.NativeWorldPipe(), mode="exact")
+  assert rep.ok, str(rep)
