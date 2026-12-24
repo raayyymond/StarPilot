@@ -1,6 +1,7 @@
 """Our own car from the outline of each (side, view): verdicts, the handle, real cars beside us, left / right mirror, cut lines (ownmask.py v2)."""
 import ast
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -8,8 +9,9 @@ import sys
 import numpy as np
 import pytest
 
-from openpilot.starpilot.sidepod import calibration, ownmask as OM
-from openpilot.starpilot.sidepod.tests.test_ownmask import CAR, H, PERSON, W, box, document, mirrored
+from openpilot.starpilot.sidepod import calibration, ownmask as OM, podtrackd
+from openpilot.starpilot.sidepod.tests import test_podtrackd_util as U
+from openpilot.starpilot.sidepod.tests.test_ownmask import CAR, H, PERSON, W, box, document, mirrored, side_daemon
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "body_outlines_synthetic.json"
 FOOT = OM.Footprint(-1.13, 3.77, 0.93)
@@ -197,6 +199,158 @@ def test_outline_file_is_strict():
     with pytest.raises(ValueError):
       OM.parse_outlines(bad)
   assert outlines().view("right", "rear") is None
+
+
+def one_view(polygons=None, handle=None, **kw):
+  """the example's left rear view alone, with parts replaced."""
+  o = json.loads(EXAMPLE.read_text())["outlines"][1]
+  o.update(kw)
+  if polygons is not None:
+    o["polygons"] = polygons
+  if handle is not None:
+    o["handle"] = {**o["handle"], **handle}
+  return {"version": 1, "outlines": [o]}
+
+
+WHOLE = [[[0, 0], [W, 0], [W, H], [0, H]]]
+HOSTILE = {
+  "huge integer": json.dumps(one_view(polygons=[[[0, 0], [1, 7], [2, 2]]])).replace("7]", "1" + "0" * 400 + "]"),
+  "integer too long to parse": '{"version": ' + "1" * 5000 + "}",
+  "deep nesting": "[" * 60000,
+  "deep nesting, closed": "[" * 30000 + "]" * 30000,
+  "deep objects": '{"a":' * 12000,
+  "truncated": EXAMPLE.read_text()[:100],
+  "empty": "",
+  "not utf-8": b"\xff\xfe\x00garbage",
+  "too large": " " * (OM.MAX_OUTLINE_BYTES + 1),
+  "a number": "3",
+  "outlines of numbers": '{"version": 1, "outlines": [5]}',
+  "polygons not a list": json.dumps(one_view(polygons=5)),
+  "handle not an object": json.dumps(one_view(width=1920) | {"outlines": [{**one_view()["outlines"][0], "handle": 5}]}),
+  "too many corners": json.dumps(one_view(polygons=[[[i % 50, i % 7] for i in range(200)]] * 3)),
+  "whole picture": json.dumps(one_view(polygons=WHOLE)),
+  "small outline grown over the picture": json.dumps(one_view(handle={"growPx": 1e5, "growRadius": 1e5, "box": [959, 539, 961, 541]})),
+  "handle region over the picture": json.dumps(one_view(handle={"box": [0, 0, W, H], "maxWidth": W, "growRadius": 0})),
+}
+
+
+class Lines:
+  def __init__(self):
+    self.got = []
+
+  def info(self, msg, *a):
+    self.got.append(("info", msg % a if a else msg))
+
+  def warning(self, msg, *a):
+    self.got.append(("warning", msg % a if a else msg))
+
+
+@pytest.fixture
+def log(monkeypatch):
+  from openpilot.starpilot.sidepod.podlog import log as podlog_module
+  lines = Lines()
+  monkeypatch.setattr(podlog_module, "podlog", lines)
+  return lines
+
+
+@pytest.mark.parametrize("name", sorted(HOSTILE))
+def test_a_hostile_outline_file_is_refused_and_the_daemon_goes_on(tmp_path, log, name):
+  raw = HOSTILE[name]
+  path = tmp_path / OM.OUTLINE_FILE
+  path.write_bytes(raw if isinstance(raw, bytes) else raw.encode())
+  with pytest.raises(ValueError):
+    OM.load_outlines(path)
+  assert podtrackd.load_body_outlines(str(tmp_path)) is None
+  assert len(log.got) == 1 and log.got[0][0] == "warning" and "none (file refused" in log.got[0][1] and len(log.got[0][1]) < 250
+
+
+def test_an_outline_path_that_is_no_file_is_refused(tmp_path, log):
+  (tmp_path / OM.OUTLINE_FILE).mkdir()
+  assert podtrackd.load_body_outlines(str(tmp_path)) is None
+  (tmp_path / OM.OUTLINE_FILE).rmdir()
+  os.mkfifo(tmp_path / OM.OUTLINE_FILE)                  # opening it would block for ever
+  try:
+    assert podtrackd.load_body_outlines(str(tmp_path)) is None
+  finally:
+    (tmp_path / OM.OUTLINE_FILE).unlink()                # pytest keeps its temp folders: a pipe left there would hang whoever reads them
+  assert [k for k, _ in log.got] == ["warning", "warning"]
+
+
+def test_the_start_log_says_which_outline_is_active(tmp_path, log):
+  assert podtrackd.load_body_outlines(str(tmp_path)) is None
+  (tmp_path / OM.OUTLINE_FILE).write_text(EXAMPLE.read_text())
+  assert set(podtrackd.load_body_outlines(str(tmp_path)).views) == {("left", "front"), ("left", "rear")}
+  (tmp_path / OM.OUTLINE_FILE).write_text('{"version": 1, "outlines": []}')
+  podtrackd.load_body_outlines(str(tmp_path))
+  assert [m.split("outline: ")[1] for _, m in log.got] == ["none (no file)", "active for left front, left rear", "none (file lists no view)"]
+
+
+def test_the_share_limits():
+  """half the picture for the outline as grown for lines, 5 % for the handle region."""
+  OM.parse_outlines(one_view(polygons=[[[0, 0], [W * 0.45, 0], [W * 0.45, H], [0, H]]]))
+  with pytest.raises(ValueError, match="covers 5"):
+    OM.parse_outlines(one_view(polygons=[[[0, 0], [W * 0.55, 0], [W * 0.55, H], [0, H]]]))
+  OM.parse_outlines(one_view(handle={"box": [1000, 200, 1280, 390]}))         # 360 x 270 px with growPx: 4.7 % of the picture
+  with pytest.raises(ValueError, match="handle region"):
+    OM.parse_outlines(one_view(handle={"box": [1000, 200, 1320, 410]}))
+
+
+# ---------------------------------------------------------------- through the daemon: side, partly hidden boxes, cut lines
+def both_sides():
+  return OM.parse_outlines({"version": 1, "outlines": json.loads(EXAMPLE.read_text())["outlines"] + mirrored_outline_doc()["outlines"]})
+
+
+def rear_frame(side, boxes=(), lines=None, partial=False):
+  """one rear-camera frame through `_measurements` -> (the frame given to the core, the daemon)."""
+  d, _ = side_daemon(side, body_outlines=both_sides())
+  d.on_link_state(U.link_msg([{"serial": "LSER"}] if side == "left" else [{"serial": "ZZZ"}, {"serial": "LSER"}]), U.T0)
+  d.applied = dict(d.snap.cams)
+  d.core_takes_partial = partial
+  det = U.det_msg(side, 1, 1, U.T0, [("car", 0.9, kx, ky, [1.0] * 5) for kx, ky in boxes])
+  pf = podtrackd.Pending((int(side == "right"), 1, 1), side, 1, U.T0, U.T0, det=det.podDetections)
+  if lines is not None:
+    pf.lane = U.lane_msg(side, 1, 1, U.T0, lines).podLanes
+  meas, used = d._measurements(podtrackd.Cycle(0, 0, [pf]))
+  assert len(used) == 1 and d.own_cars[f"{side[0]}1"][2].outline.side == side
+  return meas.frames[0], d
+
+
+def mirrored_kp(boxes, side):
+  return boxes if side == "left" else [([W - 1 - u for u in kx], ky) for kx, ky in boxes]
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_daemon_uses_the_outline_of_this_side(side):
+  on_door, behind = kp((1300, 950)), kp((700, 450))         # on the left door / a car behind us; mirrored for the right pod
+  frame, d = rear_frame(side, mirrored_kp([on_door, behind], side))
+  assert len(frame.detections) == 1 and sum(d.counters.own_car_ignored) == 1
+  kept = d.snap.cams[f"{side[0]}1"].model.convert_detection(CAR, 0.9, *mirrored_kp([behind], side)[0], [1.0] * 5)
+  assert np.allclose(frame.detections[0].kp, kept.kp)
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_daemon_holds_partly_hidden_boxes_back_from_todays_tracker(side):
+  corners = [(700, 900), (700, 600), (500, 600), (500, 900)]
+  boxes = mirrored_kp([kp((1300, 950), corners=corners)], side)
+  frame, d = rear_frame(side, boxes)
+  assert not frame.detections and sum(d.counters.own_car_ignored) == 1
+  frame, d = rear_frame(side, boxes, partial=True)                     # control: it is PARTIAL, not OWN
+  assert [x.own for x in frame.detections] == [OM.PARTIAL] and sum(d.counters.own_car_ignored) == 0
+  assert podtrackd.PodTrackDaemon().core_takes_partial is False
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_daemon_cuts_lines_at_our_body(side):
+  us = [600, 700, 800, 850, 1200, 1300, 1400, 850, 800, 700]
+  if side == "right":
+    us = [W - 1 - u for u in us]
+  vs = [950.0] * len(us)
+  frame, d = rear_frame(side, lines=[("lane", 0.9, [float(u) for u in us], vs)])
+  convert = d.snap.cams[f"{side[0]}1"].model.convert_line
+  want = [p for i in (slice(0, 4), slice(7, 10)) for p in convert(0, 0.9, [float(u) for u in us[i]], vs[i])]
+  assert len(want) == 2 and len(frame.lanes) == 2
+  for a, b in zip(frame.lanes, want, strict=True):
+    assert np.allclose(a.pts, b.pts)
 
 
 def test_wrong_picture_size_is_refused():
