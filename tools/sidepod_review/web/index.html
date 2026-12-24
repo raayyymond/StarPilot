@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Recording review</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <label>Recording <select id="recSel"></select></label>
+  <button id="addFolderBtn" title="Add a folder that holds recordings">Add folder</button>
+  <span id="folderBox" hidden><input id="folderPath" type="text" placeholder="C:\Users\...\recording folder" size="34"><button id="folderOk">Add</button></span>
+  <label>Tracker run <select id="runSel"></select></label>
+  <button id="computeBtn">Compute...</button>
+  <button id="setupBtn" title="Which side, which camera looks where, car and lens figures, lens files">Set up...</button>
+  <span id="job" hidden><progress id="jobBar" max="1000" value="0"></progress> <span id="jobText"></span> <button id="jobCancel">Cancel</button></span>
+  <span id="status"></span>
+  <span class="spacer"></span>
+  <button id="sideBtn">Layers</button>
+  <button id="exportBtn">Export video...</button>
+</header>
+<div id="setupBar" hidden><span id="setupText"></span> <button id="setupBarBtn" class="primary">Set up this recording</button></div>
+<div id="notes" hidden></div>
+<div id="calWarn" hidden></div>
+<div id="outWarn" hidden></div>
+<main id="main">
+  <div class="pane" id="paneTop"><canvas></canvas><div class="title">TOP VIEW, forward = up</div>
+    <div id="zoomBox" title="How far the top view looks (also: mouse wheel over the top view, or - and +)"><button id="zoomOut">-</button> <span id="zoomText">1x</span> <button id="zoomIn">+</button></div></div>
+  <div id="cams">
+    <div class="pane" id="paneFront"><canvas></canvas><div class="title">FRONT camera</div></div>
+    <div class="pane" id="paneRear"><canvas></canvas><div class="title">REAR camera</div></div>
+  </div>
+  <aside id="side">
+    <h3>Layers</h3>
+    <div id="layers"></div>
+    <label title="Show tracker steps and comma data as they were written, without moving them to the picture's time"><input type="checkbox" id="rawCb">raw steps (no time shift)</label>
+    <div id="honesty" hidden>Comma lanes were an input to this tracker run: agreement proves nothing.</div>
+    <h3>At the cursor</h3>
+    <table id="cursor"></table>
+    <h3 id="selTitle" hidden>Selected</h3>
+    <table id="selected"></table>
+    <details id="leadBox" hidden><summary>Lead comparison, whole recording</summary><table id="leadSum"></table><p id="leadNote" class="dim"></p></details>
+    <details><summary>Keys</summary>
+      <table class="keys">
+        <tr><td>Space</td><td>play / pause</td></tr>
+        <tr><td>Left / Right</td><td>one picture</td></tr>
+        <tr><td>Shift + Left / Right</td><td>1 second</td></tr>
+        <tr><td>Up / Down</td><td>playback speed</td></tr>
+        <tr><td>Home / End</td><td>start / end</td></tr>
+        <tr><td>[ and ]</td><td>start / end of the chosen range</td></tr>
+        <tr><td>n / p</td><td>next / previous event</td></tr>
+        <tr><td>1 .. 9</td><td>switch a layer</td></tr>
+        <tr><td>f</td><td>large view of the pane under the mouse</td></tr>
+        <tr><td>- and +, wheel over the top view</td><td>zoom the top view out / in</td></tr>
+        <tr><td>Esc</td><td>clear selection</td></tr>
+      </table>
+    </details>
+  </aside>
+</main>
+<div id="transport">
+  <button id="bStart" title="Start (Home)">|&lt;</button>
+  <button id="bBack" title="One picture back (Left)">&lt;</button>
+  <button id="bPlay" title="Play / pause (Space)">Play</button>
+  <button id="bFwd" title="One picture forward (Right)">&gt;</button>
+  <button id="bEnd" title="End (End)">&gt;|</button>
+  <select id="speedSel" title="Playback speed (Up / Down)"></select>
+  <span id="clock">0:00.00</span>
+  <span class="spacer"></span>
+  <span id="kinds"></span>
+  <details id="moreStrips"><summary>Strips</summary><div id="stripList"></div></details>
+  <button id="bIn" title="Range starts here ( [ )">Range start</button>
+  <button id="bOut" title="Range ends here ( ] )">Range end</button>
+  <button id="bClear">Clear</button>
+  <span id="rangeText" class="dim">no range chosen</span>
+</div>
+<div id="timelineBox"><canvas id="timeline"></canvas></div>
+<div id="tip" hidden></div>
+
+<dialog id="computeDlg">
+  <h3>Compute tracker output</h3>
+  <p class="dim">Runs the tracker over the whole recording and checks the calibration against it. Allow 15 to 25 minutes for a 15-minute drive.</p>
+  <label><input type="checkbox" id="cComma" checked> use the comma's lane lines as an input</label>
+  <label><input type="checkbox" id="cEdge"> ignore detections at the dark rim of the lens (the comma does not)</label>
+  <label><input type="checkbox" id="cOwn" checked> remove tracks inside our own car</label>
+  <label><input type="checkbox" id="cMask" checked> ignore detections that lie on our own car (as the comma does)</label>
+  <label>Calibration <select id="cCal"></select></label>
+  <menu><button id="cCancel">Close</button><button id="cGo" class="primary">Compute</button></menu>
+</dialog>
+
+<dialog id="exportDlg">
+  <h3>Export video</h3>
+  <label>From (seconds) <input type="number" id="eFrom" step="0.1" min="0"></label>
+  <label>To (seconds) <input type="number" id="eTo" step="0.1" min="0"></label>
+  <label>Pictures per second <select id="eFps"><option value="20">20</option><option value="10">10</option></select></label>
+  <label>Size <select id="eSize"><option value="1080p">1920x1080, full</option><option value="720p">1280x720, for sharing (under 30 MB per minute)</option></select></label>
+  <p id="eLayers" class="dim"></p>
+  <p class="warn">The pictures themselves show streets, houses and perhaps number plates.</p>
+  <p id="eResult"></p>
+  <menu><button id="eReveal" hidden>Show in folder</button><button id="eCancel">Close</button><button id="eGo" class="primary">Export</button></menu>
+</dialog>
+
+<dialog id="setupDlg">
+  <h3>Set up this recording</h3>
+  <p id="sFrom" class="dim"></p>
+  <div class="grid">
+    <label>Pod is on the <select id="s_side"><option value="left">left</option><option value="right">right</option></select> side</label>
+    <label>Looks forward: <select id="s_front_camera"><option value="0">recorded camera 0 (pod_?f)</option><option value="1">recorded camera 1 (pod_?r)</option></select></label>
+    <label>Wheelbase, m <input id="s_wheelbase" type="number" step="0.001"></label>
+    <label>Front overhang, m <input id="s_front_overhang" type="number" step="0.001"></label>
+    <label>Car length, m <input id="s_length" type="number" step="0.001"></label>
+    <label>Car width, m <input id="s_width" type="number" step="0.001"></label>
+    <label>Lens height over the road, m <input id="s_lens_height" type="number" step="0.001"></label>
+    <label>Lens from the car's centre line, m <input id="s_lens_side" type="number" step="0.001"></label>
+    <label>Pod behind the front bumper, m <input id="s_lens_back" type="number" step="0.001"></label>
+    <label>Comma camera ahead of rear axle, m <input id="s_comma_x" type="number" step="0.01"></label>
+    <label>That figure is <select id="s_comma_x_source"><option value="assumed">assumed</option><option value="measured">measured</option></select></label>
+  </div>
+  <label>Front lens file <span id="s_lens_front_now" class="dim"></span><input id="s_lens_front" type="text" placeholder="leave empty to keep; else C:\...\homecal_....json"></label>
+  <label>Rear lens file <span id="s_lens_rear_now" class="dim"></span><input id="s_lens_rear" type="text" placeholder="leave empty to keep; else C:\...\homecal_....json"></label>
+  <label>Front mounting angles: yaw, down, roll (degrees) <input id="s_angles_front" type="text"></label>
+  <label>Rear mounting angles: yaw, down, roll (degrees) <input id="s_angles_rear" type="text"></label>
+  <label>...or take angles from a calibration file <input id="s_angles_file" type="text" placeholder="optional"></label>
+  <label>Note written on exported videos <input id="s_note" type="text" maxlength="200"></label>
+  <p id="sResult" class="warn"></p>
+  <menu><button id="sCancel">Close</button><button id="sSave" class="primary">Save</button></menu>
+</dialog>
+
+<script src="paint.js"></script>
+<script src="player.js"></script>
+<script src="timeline.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

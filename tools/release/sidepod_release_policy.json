@@ -138,6 +138,16 @@
       ]
     },
     {
+      "id": "review-tool",
+      "globs": [
+        "tools/sidepod_review/**"
+      ],
+      "samples": [
+        "tools/sidepod_review/server.py",
+        "tools/sidepod_review/web/app.js"
+      ]
+    },
+    {
       "id": "dev-access",
       "globs": [
         "openpilot/starpilot/sidepod/**/dev_access*",
