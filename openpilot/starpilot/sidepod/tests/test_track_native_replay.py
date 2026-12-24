@@ -242,6 +242,7 @@ def test_python_and_native_agree_with_the_new_rules_on():
 
 
 @needs
+@needs_test_api('pt_test_track_seen')
 def test_merged_tracks_keep_the_newer_last_seen_time_in_both_cores():
   """the fixture merges tracks both ways (the merge test and the new-duplicate test): the "last seen" time the zone uses is the same in both cores,
   and newer than the surviving track's own detection where the other one was seen later."""
