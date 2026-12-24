@@ -5,8 +5,11 @@ import subprocess
 import time
 from pathlib import Path
 
+import pytest
+
 from openpilot.common.basedir import BASEDIR
 from openpilot.starpilot.sidepod.tests.cxx import cxx_command
+from openpilot.starpilot.sidepod.tests.test_podlinkd_review_fixes import _limited_daemon
 from openpilot.starpilot.sidepod.tests.test_podlinkd_util import make_bench, podlinkd_bin, fakepod_bin, prefs_doc, seg_dir, check_files_decodable  # noqa: F401
 
 SIDEPOD = Path(BASEDIR) / "openpilot" / "starpilot" / "sidepod"
@@ -122,3 +125,61 @@ def test_byte_cap_holds_when_the_pictures_are_too_big_for_a_second(make_bench):
     # checked exactly in the C++ test)
     assert 11 <= len(held) <= 14, (key, len(held))
   check_files_decodable(b, _files(d0))
+
+
+def test_codec_change_while_holding_puts_one_codec_in_each_file(make_bench):
+  """H.265 -> H.264 shortly before the folder appears: the held H.265 pictures are given up (before start), the file that opens is H.264 only."""
+  b = make_bench()
+  b.add_pod("PA")
+  prefs = lambda **kw: prefs_doc({"PA": "left"}, video="max", budget=320000, **kw)
+  b.set_prefs(prefs())
+  b.set_onroad(True, ROUTE)
+  b.start()
+  b.wait_active("PA")
+  time.sleep(2.0)
+  b.set_prefs(prefs(codec="h264"))
+  b.pods[0].wait_out("codec=1 ")                      # the pod runs H.264 now
+  time.sleep(0.3)                                     # less than the kept span: H.265 pictures would still be held without the rule
+  d0 = seg_dir(b.logroot, ROUTE, 0)
+  time.sleep(2.0)
+  b.daemon.stop()
+  time.sleep(0.3)
+  assert sorted(f.name for f in d0.glob("pod_*")) == ["pod_lf.h264", "pod_lr.h264"]
+  per = {}
+  for _, e in b.collector.events("podEncodeIdx"):
+    per.setdefault(e.podEncodeIdx.cam, []).append(e.podEncodeIdx)
+  for cam, units in per.items():
+    units.sort(key=lambda u: u.auSeq)
+    assert [u.auSeq for u in units] == list(range(units[0].auSeq, units[-1].auSeq + 1)), cam       # each picture indexed once
+    assert {str(u.codec) for u in units if u.written} == {"h264"}, cam
+    n_pre = sum(1 for u in units if u.preStart)
+    assert n_pre > 0 and all(u.preStart and not u.written for u in units[:n_pre]) and all(u.written for u in units[n_pre:]), cam
+  p = b.pod_state("PA")
+  assert p.recording.dropped == 0 and p.loss.writerDropped == 0
+  check_files_decodable(b, lambda x: d0 / f"pod_l{'f' if x.cam == 0 else 'r'}.h264")
+
+
+@pytest.mark.parametrize("video,kib", [("max", 3000), ("record", 300)])
+def test_held_pictures_left_after_a_failed_write_are_counted(make_bench, video, kib):
+  """The file size limit makes a write fail while the held pictures are written: the rest of them are losses, in the index and in `dropped`
+  (the unit whose write failed is counted in partialWrites instead, and later pictures that wait for a keyframe in videoBeforeKeyframe)."""
+  b = make_bench()
+  _limited_daemon(b, kib)
+  b.add_pod("PA")
+  b.set_prefs(prefs_doc({"PA": "left"}, video=video, budget=320000))
+  b.set_onroad(True, ROUTE)
+  b.start()
+  b.wait_active("PA")
+  time.sleep(3.8)
+  seg_dir(b.logroot, ROUTE, 0)
+  time.sleep(2.0)
+  states = b.collector.events("podLinkState")
+  t_state, pod = states[-1][1].logMonoTime, states[-1][1].podLinkState.pods[0]
+  st, no_key = pod.recording, pod.loss.videoBeforeKeyframe
+  time.sleep(0.3)
+  lost = [e.podEncodeIdx for _, e in b.collector.events("podEncodeIdx") if not e.podEncodeIdx.written and not e.podEncodeIdx.preStart]
+  n_hi = sum(1 for u in lost if u.pubNs <= t_state)
+  n_lo = sum(1 for u in lost if u.pubNs <= t_state - 600_000_000)
+  assert st.partialWrites >= 1 and n_lo > 0, (st.partialWrites, n_lo)
+  counted = st.dropped + st.partialWrites + no_key
+  assert n_lo <= counted <= n_hi and st.dropped > 0, (n_lo, st.dropped, st.partialWrites, no_key, n_hi)

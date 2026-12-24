@@ -26,8 +26,11 @@ struct Cam {
 
     Cam(uint32_t gop_, uint32_t kbps_) : gop(gop_), kbps(kbps_), limit(pre_hold_limit(kbps_, gop_, 20)), by_time(keep_by_time(gop_, 20)) {}
 
+    uint8_t codec = 2;
+
     void step(size_t len, int64_t jitter_ns = 0, int force_key = 0) {
         AuInfo a;
+        a.codec = codec;
         a.au_seq = ++seq;
         a.sof_pod = static_cast<uint64_t>(1000000000 + seq * kFrameNs + jitter_ns);
         const bool key = (seq - 1) % gop == 0 || force_key;
@@ -132,4 +135,27 @@ TEST(prehold_unit_count_bound_and_clock_restart) {
     c.step(10, -402 * kFrameNs);                                 // the capture clock went back (a new pod clock): the old units go
     CHECK_EQ(c.hold.size(), 1);
     c.check_counts();
+}
+
+TEST(prehold_another_codec_gives_up_the_held_pictures) {
+    for (uint32_t gop : {1u, 5u, 20u}) {
+        Cam c(gop, 4000);
+        for (int i = 0; i < 12; i++) c.step(1000);
+        const size_t held = c.hold.size();
+        CHECK(held > 0);
+        c.codec = 1;                                             // the codec setting changed: the pod's next picture is a keyframe
+        c.step(1000, 0, 1);
+        CHECK_EQ(c.hold.size(), 1);
+        CHECK_EQ(c.hold.front().info.codec, 1);
+        c.check_counts();                                        // each given-up picture reported once, oldest first
+        c.step(1000);
+        for (const auto& u : c.hold.take()) CHECK_EQ(u.info.codec, 1);
+    }
+    Cam d(20, 4000);                                             // another codec without a keyframe: nothing left that it could follow
+    for (int i = 0; i < 5; i++) d.step(1000);
+    d.codec = 1;
+    d.step(1000);
+    CHECK(d.hold.empty());
+    CHECK_EQ(d.given_up.size(), 6);
+    for (size_t i = 0; i < d.given_up.size(); i++) CHECK_EQ(d.given_up[i], i + 1);
 }

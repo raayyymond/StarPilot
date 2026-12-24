@@ -49,8 +49,11 @@ class PreHold {
     // Takes one unit (key: a keyframe with parameter sets). Every held unit that is given up for it is passed to `drop`, oldest first.
     // Returns false when the unit itself is not taken: not a keyframe and nothing held, or its group does not fit (the camera then waits
     // for the next keyframe); the caller reports it. A keyframe is always taken, even alone above the limit (one message, at most 2 MiB).
+    // A unit of another codec than the held ones gives all of them up: one file holds one codec, named after its first unit. (A new picture
+    // size needs no such rule: a keyframe carries its own parameter sets.)
     template <class Drop>
     bool push(const AuInfo& info, const uint8_t* data, size_t len, bool key, size_t limit, bool by_time, Drop&& drop) {
+        if (!units_.empty() && info.codec != units_.back().info.codec) clear(drop);
         if (key && (!by_time || (!units_.empty() && info.sof_pod < units_.back().info.sof_pod))) clear(drop);   // (capture time went back: a new pod clock)
         if (!key && units_.empty()) return false;
         if (by_time) {

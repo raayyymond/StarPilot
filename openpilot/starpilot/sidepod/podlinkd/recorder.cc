@@ -510,7 +510,7 @@ void Recorder::try_open_pending(int slot, int ci, bool count_skip) {
     }
     for (auto& u : p.take()) {
         if (c.fd >= 0) write_one(slot, ci, c, u.info, u.data.data(), u.data.size());
-        else publish_idx(u.info, false, -1, 0);       // a write failed in the middle of the held units
+        else not_written(slot, ci, u.info);            // a write failed in the middle of the held units: the camera had started, a loss
     }
 }
 
