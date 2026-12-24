@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import zstandard as zstd
@@ -110,7 +111,8 @@ def check_isolation(stock_root: str, services=None):
       data = _bytes_of(f)
       assert SERIAL not in data and TOKEN not in data, f"pod marker in {f}"
   # what the uploader would send, and what athenad lists
-  uploader = Uploader("0000000000000000", stock_root)
+  with mock.patch.object(os, "nice"):      # Uploader.__init__ lowers its process's priority: here that is the test worker, for every later test
+    uploader = Uploader("0000000000000000", stock_root)
   for name, key, fn in uploader.list_upload_files(False):
     assert name in STOCK_SEGMENT_FILES and "pod" not in key.lower(), (name, key)
   listed = athenad.listDataDirectory()
@@ -120,6 +122,9 @@ def check_isolation(stock_root: str, services=None):
 class TestUploadIsolation(OpenpilotTestCase):
   def setUp(self):
     super().setUp()
+    # no test here may leave the worker at another priority (it cannot be raised back without privilege)
+    niceness = os.getpriority(os.PRIO_PROCESS, 0)
+    self.addCleanup(lambda: self.assertEqual(os.getpriority(os.PRIO_PROCESS, 0), niceness, "the test changed the worker's priority"))
     # A test must never write into the product's pod log folder (podlog_guard.py), so this class does not clear POD_LOG_ROOT: it points it at a folder of its
     # own, named `podlog` like the product one, and every expected path below is derived from the variable.
     saved = os.environ.get("POD_LOG_ROOT")
