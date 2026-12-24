@@ -183,7 +183,7 @@ def test_projection_red_light_missing_observation_and_offcenter_conflict_veto():
 
 @pytest.mark.parametrize('v_ego, expected', [(-.0002, 0.), (-0., 0.), (.01, .01), (-1., -1.)])
 def test_projection_clamps_standstill_speed_jitter_only(v_ego, expected):
-  # Route 00000008--30ceb9ab86: vEgo read -0.0000 on alternate frames at a stop, each one reset the takeoff
+  # On a recorded route: vEgo read -0.0000 on alternate frames at a stop, each one reset the takeoff
   from openpilot.starpilot.longitudinal.tests.test_conditional_handoff import Frame as NativeFrame
   sm = NativeFrame()
   sm.recv_time = dict.fromkeys(sm, (NOW-5_000_000)/1e9)
