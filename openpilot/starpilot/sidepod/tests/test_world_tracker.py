@@ -223,7 +223,7 @@ def test_capacity():
 
 def test_edge_reaches_the_zone_answer():
   xs = np.arange(-20.0, 20.1, 1.0)
-  e = {"left": (xs, np.full(len(xs), 0.93 + 1.5), np.ones(len(xs), bool), np.full(len(xs), 0.01))}
+  e = {"left": (xs, np.full(len(xs), 0.9 + 1.5), np.ones(len(xs), bool), np.full(len(xs), 0.01))}
   w = World(v=5.0, cfg=WorldConfig(no_lane=True))
   out = w.run(2.0, {}, rays=True, edges=e)
   assert (out[-1][1].state, out[-1][1].cause) == ("occupied", "noLane") and w.trk.edges["left"].dist == pytest.approx(1.5)

@@ -24,6 +24,12 @@ $(BUILD)/libpodtrack.so: $(OBJS)
 $(BUILD)/podtrack_bench: tools/bench.cpp $(OBJS) $(HDRS)
 	$(CXX) $(CXXFLAGS) $(DEFS) -Isrc -o $@ tools/bench.cpp $(OBJS)
 
+# cost of pw_frame / pw_publish on a made-up stream (not part of `all`)
+bench-world: $(BUILD)/bench_world
+
+$(BUILD)/bench_world: tools/bench_world.cpp $(OBJS) $(HDRS)
+	$(CXX) $(CXXFLAGS) $(DEFS) -I. -Isrc -o $@ tools/bench_world.cpp $(OBJS)
+
 asan:
 	$(MAKE) BUILD=build/asan OPT="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined" all
 
@@ -36,4 +42,4 @@ device-note:
 clean:
 	rm -rf build
 
-.PHONY: all asan prof clean device-note
+.PHONY: all bench-world asan prof clean device-note

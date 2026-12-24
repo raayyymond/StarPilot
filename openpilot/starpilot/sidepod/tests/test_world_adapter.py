@@ -11,7 +11,7 @@ from openpilot.starpilot.sidepod.track.world import Picture, WorldTracker
 from openpilot.starpilot.sidepod.track.world.adapter import PodFrontEnd
 from openpilot.starpilot.sidepod.track.zone import ZoneConfig
 
-ZCFG = ZoneConfig(ego_front=3.77, ego_rear=-1.13, ego_half_width=0.93)
+ZCFG = ZoneConfig(ego_front=3.5, ego_rear=-1.0, ego_half_width=0.9)
 
 
 def front_end(side):

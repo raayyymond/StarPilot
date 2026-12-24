@@ -82,7 +82,7 @@ typedef struct {
 
 typedef struct { double t, t_ref; int n; pw_track_out tracks[PW_MAX_OUT]; pw_zone_out zone[2]; } pw_out;
 
-typedef struct {                         /* counters, never reset by pw_reset */
+typedef struct {                         /* counters since pw_create or the last pw_reset (as the reference's reset()) */
   int64_t restart, refused_time, refused_future, refused_ahead, refused_late, reattached, start_inside_ego, duplicate_start, non_finite_dropped, capacity,
           bad_input;
 } pw_stats;
@@ -98,14 +98,15 @@ PT_API double pw_config_default(int i);
    native tracker cannot run (cells_along other than 11). */
 PT_API pw_tracker* pw_create(const pt_zone_config* zone, int sides, const double* cfg, int n_cfg);
 PT_API void pw_destroy(pw_tracker*);
-PT_API int pw_reset(pw_tracker*);        /* tracks, zones, clock, handle memory go; cameras, zone and the id counter stay */
+PT_API int pw_reset(pw_tracker*);        /* tracks, zones, clock, counters, handle memory go; cameras, zone and the id counter stay */
 PT_API int pw_set_zone(pw_tracker*, const pt_zone_config* zone);
 PT_API int pw_set_camera(pw_tracker*, const pw_camera* cam, int mode);
 PT_API int pw_remove_camera(pw_tracker*, int side, int view);
 /* one picture.  PT_OK: accepted.  1: refused by the time guard (counted, state otherwise unchanged). */
 PT_API int pw_frame(pw_tracker*, const pw_picture* pic);
 /* the output at t_ref (clamped to [t, t + lead_max_s]) and our pose there; the tracker's state is NOT changed.  reason: 2 codes or NULL = those of the
-   newest picture.  *out stays valid until the next call on this handle. */
+   newest picture.  While no picture has been accepted, out->t and out->t_ref are NaN, n = 0 and no zone is answered.
+   *out stays valid until the next call on this handle. */
 PT_API int pw_publish(pw_tracker*, double t_ref, const double pose[3], const int* reason, const pw_out** out);
 PT_API int pw_get_stats(pw_tracker*, pw_stats* out);
 

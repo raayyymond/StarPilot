@@ -9,9 +9,9 @@ from openpilot.starpilot.sidepod.track.world.filters import wrap
 from openpilot.starpilot.sidepod.track.world.shape import CORN
 from openpilot.starpilot.sidepod.track.zone import ZoneConfig
 
-ZCFG = ZoneConfig(ego_front=3.8, ego_rear=-1.1, ego_half_width=0.93)
-LENS = {("left", "front"): (2.5, 0.93, 45.0), ("left", "rear"): (2.4, 0.93, 135.0),
-        ("right", "front"): (2.5, -0.93, -45.0), ("right", "rear"): (2.4, -0.93, -135.0)}
+ZCFG = ZoneConfig(ego_front=3.5, ego_rear=-1.0, ego_half_width=0.9)
+LENS = {("left", "front"): (2.5, 0.9, 45.0), ("left", "rear"): (2.4, 0.9, 135.0),
+        ("right", "front"): (2.5, -0.9, -45.0), ("right", "rear"): (2.4, -0.9, -135.0)}
 AXIS_MAX = 1.15
 EGO_V = 10.0
 

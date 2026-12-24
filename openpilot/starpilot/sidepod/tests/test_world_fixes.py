@@ -172,8 +172,8 @@ def test_f5_a_short_drop_restarts_the_second():
 
 def near_row_view(z, t):
   """rays that stop just behind the nearest row of cells."""
-  d = z.cells[z.cells[:, 1] < 0.93 + 1.0] - np.array([2.5, 0.93])
-  z.add_view(t, (2.5, 0.93), np.arctan2(d[:, 1], d[:, 0]), np.hypot(d[:, 0], d[:, 1]) + 0.35)
+  d = z.cells[z.cells[:, 1] < 0.9 + 1.0] - np.array([2.5, 0.9])
+  z.add_view(t, (2.5, 0.9), np.arctan2(d[:, 1], d[:, 0]), np.hypot(d[:, 0], d[:, 1]) + 0.35)
 
 
 @pytest.mark.parametrize("on", [False, True])
@@ -232,7 +232,7 @@ def test_f7_zone_answer_is_for_the_reference_time():
 
 def test_f7_set_zone_moves_the_zone():
   w = beside()
-  w.trk.set_zone(ZoneConfig(ego_front=3.8, ego_rear=-1.1, ego_half_width=3.9))     # a much wider car: the other one is inside our lane, not beside
+  w.trk.set_zone(ZoneConfig(ego_front=3.5, ego_rear=-1.0, ego_half_width=3.9))     # a much wider car: the other one is inside our lane, not beside
   assert np.allclose(w.trk.zones["left"].cells[:, 1].min(), 3.9 + 0.85)
   w.trk.set_zone(ZCFG)
   assert np.allclose(w.trk.zones["left"].cells, cells(ZCFG, 1))

@@ -1,7 +1,6 @@
 // Package 7: cost of pw_frame and pw_publish of the native world tracker on this machine, on a made-up stream: one pod, two cameras at 20 pictures/s
-// each, five cars and four lane lines in every picture, a published cycle every 100 ms.  No build rule (a named binary in the Makefile must also be
-// registered in common/pod_isolation): by hand, in track/native after `make`:
-//   g++ -std=c++17 -O2 -I. -Isrc tools/bench_world.cpp build/*.o -o <somewhere>/bench_world && <somewhere>/bench_world [cycles]
+// each, five cars and four lane lines in every picture, a published cycle every 100 ms.
+// Build and run, in track/native:  make bench-world && build/bench_world [cycles]
 // Owner: W7.
 #include <algorithm>
 #include <chrono>

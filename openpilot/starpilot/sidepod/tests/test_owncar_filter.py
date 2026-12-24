@@ -14,7 +14,7 @@ from openpilot.starpilot.sidepod.tests import test_podtrackd_util as U
 from openpilot.starpilot.sidepod.tests.test_ownmask import CAR, H, PERSON, W, box, document, mirrored, side_daemon
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "body_outlines_synthetic.json"
-FOOT = OM.Footprint(-1.13, 3.77, 0.93)
+FOOT = OM.Footprint(-1.0, 3.5, 0.9)
 
 
 def outlines():

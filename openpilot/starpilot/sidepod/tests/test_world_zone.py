@@ -19,7 +19,7 @@ def tk(tid=1, x=1.0, y=2.8, age=0.0, cls=0):
 def clear_view(z, t, side=1):
   """a picture that sees through every cell."""
   az = np.arange(-math.pi, math.pi, 0.01)
-  z.add_view(t, (2.5, side * 0.93), az, np.full(len(az), 50.0))
+  z.add_view(t, (2.5, side * 0.9), az, np.full(len(az), 50.0))
 
 
 def edge(dist, sigma=0.0, source="slot"):
@@ -124,10 +124,10 @@ def test_pedestrian_does_not_latch():
 def test_cells_behind_a_valid_edge_are_left_out_of_seen_empty():
   z = make()
   c = z.cells
-  near = c[c[:, 1] < 0.93 + 2.2]
-  d = near - np.array([2.5, 0.93])
+  near = c[c[:, 1] < 0.9 + 2.2]
+  d = near - np.array([2.5, 0.9])
   az, r = np.arctan2(d[:, 1], d[:, 0]), np.hypot(d[:, 0], d[:, 1]) + 0.35      # rays that stop just behind the near rows
-  z.add_view(0.0, (2.5, 0.93), az, r)
+  z.add_view(0.0, (2.5, 0.9), az, r)
   assert z.seen_share(0.0, None) < CFG.clear_share
   assert z.seen_share(0.0, edge(2.2, 0.1)) >= CFG.clear_share
 

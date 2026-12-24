@@ -5,8 +5,8 @@ and `new` publish the OLD output and log that once; the Python reference is neve
 pipe="python".  In `shadow` every cycle is recorded in the pod log folder (ShadowRecorder).
 
 old     nothing here runs.
-shadow  the old tracker acts and publishes; the new one gets the same cycle inputs on its OWN thread (at most `queue` cycles wait, the
-        oldest are dropped; a cycle that takes longer than `budget_s` stops after the picture in hand) and is only logged.
+shadow  the old tracker acts and publishes; the new one gets the same cycle inputs in its OWN process (shadow_proc.py; a crash there ends the shadow,
+        not podtrackd; at most 2 cycles wait, the oldest are dropped; a cycle that takes longer than `budget_s` stops after the picture in hand) and is only logged.
 new     the old core still runs (it owns the lane and edge state); tracks and side zones of its output are replaced by the new tracker's.
         Whenever the new tracker cannot run (no body outline, no usable camera) the old output is published unchanged.
 
@@ -392,3 +392,16 @@ class Wiring:
       z = " ".join(f"{s}:old={o},new={n}/{c}" for s, (o, n, c) in self.last["zones"].items())
       self.log(f"podtrackd shadow: t={t_ref:.2f} tracks old={len(old.tracks)} new={len(views)} {z} overruns={self.pipe.overruns} "
                f"dropped={self.dropped}")
+
+
+def make_wiring(mode, cfg=None, log=None, threaded=True, pipe=None, record_dir=None, isolate=None):
+  """what podtrackd uses.  isolate (None = yes for the product's shadow mode): the shadow runs in a child process (shadow_proc.py), so that a
+  crash of the C++ tracker cannot end podtrackd and with it today's output.  In-process shadow is for tests and replay tools."""
+  if isolate is None:
+    isolate = mode == "shadow" and pipe is None and threaded
+  if isolate:
+    if mode != "shadow" or pipe is not None:
+      raise ValueError("only the shadow tracker can run in its own process")
+    from .shadow_proc import IsolatedShadow
+    return IsolatedShadow(cfg, log, record_dir)
+  return Wiring(mode, cfg, log, threaded, pipe, record_dir)

@@ -415,8 +415,8 @@ class PodTrackDaemon:
       self.world = None
     if mode in ("shadow", "new") and not self.per_frame:
       from openpilot.starpilot.sidepod.podlog.log import podlog
-      from openpilot.starpilot.sidepod.track.world.wiring import Wiring
-      self.world = Wiring(mode, log=podlog.info, **kw)
+      from openpilot.starpilot.sidepod.track.world.wiring import make_wiring
+      self.world = make_wiring(mode, log=podlog.info, **kw)
 
   def _world_inputs(self, used, snap):
     """plain data of the cycle's used frames for the new tracker (read in the worker thread, before the frames are let go)."""

@@ -52,6 +52,8 @@ def run(mode, T_ns=1_500 * U.MS, spy=None, **kw):
   d.load_calibration = lambda name, serial: calibration.parse(document(serial))
   d.reload_calibrations()
   d.body_outlines = outlines()
+  if mode == "shadow":
+    kw.setdefault("isolate", False)       # in process: these tests reach into the shadow (the child process has its own file)
   d.set_tracker_mode(mode, **kw)
   if spy is not None:
     spy(d)
@@ -202,7 +204,7 @@ def test_new_has_no_time_budget():
   d = U.new_daemon()
   d.set_tracker_mode("new", pipe=None)
   assert d.world.pipe.budget_s is None
-  d.set_tracker_mode("shadow")
+  d.set_tracker_mode("shadow", isolate=False)
   assert d.world.pipe.budget_s == wiring.SHADOW_BUDGET_S
   d.world.close()
 

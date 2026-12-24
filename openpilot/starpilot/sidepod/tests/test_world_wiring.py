@@ -32,7 +32,7 @@ def run(mode, T_ns=2_000 * U.MS, with_outlines=True, threaded=False):
   d.reload_calibrations()
   if with_outlines:
     d.body_outlines = outlines()
-  d.set_tracker_mode(mode, **({"threaded": threaded} if mode in ("shadow", "new") else {}))
+  d.set_tracker_mode(mode, **({"threaded": threaded, "isolate": False} if mode in ("shadow", "new") else {}))
   car = left_car()
   msgs = []
   U.feed_stream(d, U.T0, U.T0 + T_ns, cameras=(("left", 0), ("left", 1)), link_pods=[dict(serial="LSER")], yaw_rate=0.0,
