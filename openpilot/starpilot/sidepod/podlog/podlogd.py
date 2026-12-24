@@ -6,8 +6,9 @@ written); the directory holds `podlog.zst` (concatenated zstd frames of capnp Ev
 `segment.json` (route, segment, clocks) and whatever podlinkd writes there (pod_*.hevc, started with `--log-root <pod root>`).
 Every podlogd start writes a NEW file `podlog.<k>.zst` (k = number of existing files, opened exclusively); the reader decodes frame by frame and
 resynchronises on the zstd magic after a damaged frame. Offroad only the low-rate services are recorded, in `offroad_<UTC>--<n>` directories.
-Space: podlogd is the one owner of the pod tree's budget (cap Q, guaranteed share G, margin) and grants writing (and, through `<pod root>/.grant`,
-podlinkd's video) only while the tree is under its limit and the disk has room.
+Space: podlogd is the one owner of the pod tree's budget (POD_LIMIT_BYTES) and grants writing (and, through `<pod root>/.grant`, podlinkd's
+video) only while the tree is under its limit and the disk has room.  The pods may displace stock recordings (the stock deleter frees them as
+usual), but pod data yields before free space reaches the stock out-of-space alert (`yield_floor`).
 """
 import fcntl
 import json
@@ -29,8 +30,12 @@ ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 META_NAME = "segment.json"
 GRANT_NAME = ".grant"
 KNOWN_SERIALS_NAME = "known_serials"   # every pod serial podLinkState has named, one per line (the bootlog scrub treats them as pod lines)
-DEFAULT_CAP_BYTES = 16 * 2**30     # Q is min(this, 10 % of the filesystem)
-GUARANTEED_BYTES = 2 * 2**30       # G: the only amount of stock retention the pods may ever cost
+POD_LIMIT_BYTES = 36 * 10**9       # the pod tree's size limit (owner 2026-12-23: "give pods 36 GB"): 30 min of video at 160 Mbit/s
+# Q (disk with room above the stock floor) and G (disk near the floor, its normal state once stock recordings have filled it) are the same: with a
+# smaller G the limit fell from about 9 GiB to 2 GiB during a drive and pod data of that drive was deleted.
+DEFAULT_CAP_BYTES = POD_LIMIT_BYTES
+GUARANTEED_BYTES = POD_LIMIT_BYTES
+STOCK_ALERT_PERCENT = 7            # selfdrived raises outOfSpace (no engagement) below this much free space
 MARGIN_BYTES = 2**30               # above the stock floor
 # podlinkd (another work package, not edited here) keeps writing video after podlogd stops touching `.grant`: up to ~11 s measured, ~29 s when the
 # clock steps back, at most the link's maximum rate. The budget therefore reserves the worst case: 30 s at the largest linkBudgetKbps. It is part of
@@ -51,6 +56,12 @@ def stock_floor(fs_total: int) -> int:
   """The stock deleter's floor on a filesystem of `fs_total` bytes: MIN_BYTES or MIN_PERCENT, whichever is more."""
   from openpilot.system.loggerd.deleter import MIN_BYTES, MIN_PERCENT
   return int(max(MIN_BYTES, fs_total * MIN_PERCENT / 100.0))
+
+
+def yield_floor(fs_total: int) -> int:
+  """Free space below which pod data gives way, whatever its limit: 1 GiB above the stock out-of-space alert.  It lies under the stock deleter's
+  floor (10 %), so in normal running the deleter makes room from stock recordings and this never acts."""
+  return fs_total * STOCK_ALERT_PERCENT // 100 + MIN_FREE_BYTES
 
 
 def log_files(seg_dir: str) -> list[str]:
@@ -279,18 +290,23 @@ class PodLog:
 
   # ---- space (podlogd is the only owner of the pod tree's budget) ----
   def limit_and_free(self) -> tuple[int, int]:
-    """-> (limit, free bytes): Q = min(cap, 10 % of the filesystem) while the disk has room above the stock floor + margin, else G."""
+    """-> (limit, free bytes): Q = cap while the disk has room above the stock floor + margin, else G (both POD_LIMIT_BYTES).  With less than
+    `yield_floor` free, the limit is what the tree holds now minus the shortfall."""
     try:
       st = self.statvfs(self.root)
     except OSError:
       return self.cap, 1 << 62
     total, free = st.f_blocks * st.f_frsize, st.f_bavail * st.f_frsize
-    q = min(self.cap, int(total * 0.10))
-    limit = q if free >= stock_floor(total) + self.margin else min(q, self.guaranteed)
+    limit = self.cap if free >= stock_floor(total) + self.margin else min(self.cap, self.guaranteed)
+    short = yield_floor(total) - free
+    if short > 0:
+      used = sum(dir_bytes(os.path.join(self.root, n)) for n in segment_dirs(self.root))
+      limit = min(limit, max(0, used - short))
     return limit, free
 
   def retention(self) -> int:
-    """Delete oldest segments while the tree is over its limit (never the open one, never one podlinkd holds locked), then decide the grant and
+    """Delete oldest segments while the tree is over its limit (those of the drive in progress only after every other one; never the open one,
+    never one podlinkd holds locked), then decide the grant and
     touch `<pod root>/.grant` when writing (and podlinkd's video) is allowed; -> number deleted."""
     limit, free = self.limit_and_free()
     dirs = []
@@ -300,7 +316,12 @@ class PodLog:
         dirs.append((os.stat(path).st_mtime, name, path, dir_bytes(path)))
       except OSError:
         pass
-    dirs.sort()
+
+    def age(d):                                   # the drive in progress last, its own segments by number (the comma's clock can jump)
+      m = SEGMENT_RE.fullmatch(d[1])
+      current = bool(self.route) and m.group(1) == self.route
+      return current, int(m.group(2)) if current else 0, d[0], d[1]
+    dirs.sort(key=age)
     total = sum(d[3] for d in dirs)
     deleted = 0
     for _, name, path, size in dirs:
@@ -311,7 +332,12 @@ class PodLog:
       if self._delete(path):
         total -= size
         deleted += 1
-    self.granted = total < limit and free >= self.min_free + OVERSHOOT_BYTES
+    try:
+      st = self.statvfs(self.root)
+      floor = yield_floor(st.f_blocks * st.f_frsize)
+    except OSError:
+      floor = 0
+    self.granted = total < limit and free >= max(self.min_free + OVERSHOOT_BYTES, floor)    # under the yield floor nothing is written
     if self.granted:
       try:
         with open(os.path.join(self.root, GRANT_NAME), "a"):

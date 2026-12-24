@@ -445,7 +445,7 @@ def summary(snap: dict) -> list[str]:
     out.append("!! disk space could not be read")
   else:
     out.append(f"   free {d['freeBytes'] / 1e9:.1f} GB, the recorder keeps the last {d['limitMinutesOnePod']} minutes (older pod data is deleted)")
-    if d["podLimitBytes"] <= podlogd.GUARANTEED_BYTES:
+    if d["podLimitBytes"] < podlogd.POD_LIMIT_BYTES:
       out.append("!! low disk: keep parked time + drive shorter than that, or free space first")
   hot = [f"{k} {v:.0f} C" for k, v in snap["comma"]["temperaturesC"].items() if v >= 80]
   if hot:

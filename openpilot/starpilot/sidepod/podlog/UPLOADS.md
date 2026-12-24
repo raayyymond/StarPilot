@@ -123,8 +123,8 @@ Do them with the owner's hardware; append the results to the design document.
 - [ ] **D5** `deviceState.usbState` with hub and pods attached; panda and chestnut detection unchanged. Pass: pods absent, stock devices present.
 - [ ] **D6** Supervisor under the real manager: onroad / offroad cycles, preference toggled, `kill -9` of the manager, update / reboot. Pass: no
   orphan pod process; nothing pod-related on the manager's terminal or in `/tmp/launch_log`.
-- [ ] **D7** Disk: fill `/data` to the stock floor, drive with pods. Pass: the pod tree shrinks to G before the stock deleter removes a route that it
-  would have kept without pods beyond G; video stops when the grant stops (needs the podlinkd grant patch).
+- [ ] **D7** Disk: fill /data to the stock floor, drive with pods. Pass: the pod tree grows to 36 GB while the stock deleter removes its oldest routes;
+  free space stays above 7 % + 1 GiB; video stops when the grant stops.
 - [ ] **D8** Sentry: DSN pointed at a capture server; pod crash and stock crash. Pass: only the stock crash arrives (Q4 default).
 - [ ] **D9** CPU and memory of supervisor + podlogd on the comma, onroad. Pass: recorded; no stock process misses its rate.
 - [ ] **D10** A device that ran the first implementation: remove old `crash/` files and legacy pod files in stock segment folders by hand before its
@@ -173,6 +173,10 @@ On the device, after the first start of this commit (BUILD.md has the full steps
    comma connect. After any later update or `git checkout`, repeat 1 and 2.
 
 ## Space budget and podlinkd's grant overshoot (third check, item 7)
+
+The pod tree's limit is 36 GB (`POD_LIMIT_BYTES`; owner, 2026-12-23), in both disk states. The pods may displace stock recordings: the stock
+deleter keeps its floor (10 % free) by deleting them as usual. Pod data yields before free space reaches the stock out-of-space alert: below
+7 % + 1 GiB free (`yield_floor`) the oldest pod segments are deleted and nothing is granted. Segments of the drive in progress are deleted last.
 
 podlinkd stops writing video only about 11 s after podlogd stops touching `<pod root>/.grant` (it reads the age once per second and uses a grace
 period), and up to about 29 s if the clock steps back. That code is not part of this work package (`sidepod/podlinkd/**` is another agent's), so

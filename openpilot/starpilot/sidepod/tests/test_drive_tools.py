@@ -11,6 +11,7 @@ import zstandard as zstd
 
 from openpilot.cereal import messaging
 from openpilot.starpilot.sidepod.podlog import autosnap
+from openpilot.starpilot.sidepod.podlog import podlogd
 from openpilot.starpilot.sidepod.podlog.podlogd import PodLog
 from openpilot.starpilot.sidepod.tools import drive_copy as C
 from openpilot.starpilot.sidepod.tools import drive_snapshot as S
@@ -415,3 +416,60 @@ def test_copy_route_choice(drive, capsys):
 def test_copy_rejects_a_path_that_leaves_the_target(tmp_path):
   with pytest.raises(RuntimeError):
     C.local_path(tmp_path, {"side": "pod", "path": "a/../../x"})
+
+
+# ---------------------------------------------------------------------------- the pod tree's space limit (36 GB) and what yields to what
+GIB = 2**30
+COMMA_DISK_GIB = 83                                    # about the comma 4's data partition (89 GB)
+
+
+def _fs(free_gib):
+  return lambda path: SimpleNamespace(f_blocks=COMMA_DISK_GIB * GIB, f_bavail=int(free_gib * GIB), f_frsize=1)
+
+
+def _segments(root, route, n, mtime):
+  for i in range(n):
+    d = root / f"{route}--{i}"
+    d.mkdir(parents=True)
+    (d / "pod_lf.hevc").write_bytes(b"v" * 1000)
+    os.utime(d, (mtime + i, mtime + i))
+
+
+def _left(root):
+  return sorted(p.name for p in root.iterdir() if p.is_dir())
+
+
+def _log(tmp_path, free_gib, **kw):
+  return PodLog(str(tmp_path / "pod"), str(tmp_path / "stock"), [], lambda: "", sockets=[], statvfs=_fs(free_gib), **kw)
+
+
+# 60 GiB free: room above the stock floor. 8.3 GiB: at the floor (10 %), where the disk sits once stock recordings have filled it.
+@pytest.mark.parametrize("free_gib", [60, 8.3])
+def test_the_pod_limit_is_36_gb_with_room_and_at_the_stock_floor(tmp_path, free_gib):
+  assert _log(tmp_path, free_gib).limit_and_free()[0] == 36_000_000_000 == podlogd.POD_LIMIT_BYTES
+
+
+def test_the_oldest_drives_go_first_and_the_drive_in_progress_last(tmp_path):
+  pod = tmp_path / "pod"
+  _segments(pod, "old", 2, 1000)
+  _segments(pod, "newer", 2, 2000)
+  _segments(pod, "now", 3, 10)                         # the comma's clock was wrong: the drive in progress looks oldest
+  log = _log(tmp_path, 60, cap_bytes=5000, guaranteed_bytes=5000)
+  log.route = "now"
+  assert log.retention() == 2 and _left(pod) == ["newer--0", "newer--1", "now--0", "now--1", "now--2"]
+  log.cap = log.guaranteed = 2000                      # only the drive in progress is left to give: its oldest segments
+  assert log.retention() == 3 and _left(pod) == ["now--1", "now--2"]
+
+
+def test_pod_data_yields_before_the_stock_out_of_space_alert(tmp_path):
+  pod = tmp_path / "pod"
+  _segments(pod, "old", 4, 1000)
+  floor = podlogd.yield_floor(COMMA_DISK_GIB * GIB)
+  assert COMMA_DISK_GIB * GIB * 0.07 < floor < podlogd.stock_floor(COMMA_DISK_GIB * GIB)
+  log = _log(tmp_path, floor / GIB + 0.1)
+  assert log.retention() == 0 and log.granted          # under the stock floor, above the yield floor: the stock deleter's job
+  log.statvfs = _fs((floor - 1500) / GIB)              # 1500 bytes short: the two oldest segments give way, nothing is granted
+  assert log.retention() == 2 and _left(pod) == ["old--2", "old--3"] and not log.granted
+  log.statvfs = _fs(1)                                 # nothing else frees space: every pod segment gives way
+  assert log.retention() == 2 and _left(pod) == [] and not log.granted
+

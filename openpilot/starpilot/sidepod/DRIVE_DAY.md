@@ -29,7 +29,8 @@ If it breaks off, run it again. `--list` shows what is on the comma without copy
 ## Before the day
 
 1. Make and fill in the sheet (above): car side, which camera looks forward (H3 or H4), enclosure version, lens files.
-2. Free disk space. Without enough of it only the last part of a drive is kept (about 40 minutes when the disk is nearly full).
+2. Disk space: the pods keep up to 36 GB, taking it from old comma recordings if needed (about 30 minutes of the max preset; longer at record). Copy
+   comma drives you still want first.
 3. Do not touch lenses, camera screws, bezels or the IMU between lens calibration and the end of the analysis.
 
 ## On the day
