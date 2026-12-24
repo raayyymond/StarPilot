@@ -7,10 +7,16 @@ from openpilot.starpilot.sidepod.tests.test_podlinkd_util import make_bench, pod
 HOUR_NS = 3600 * 10**9
 
 
+def _behind_offset_ns():
+  """PB's offset: its clock BEHIND the comma's by ~25 min. The comma side (CLOCK_MONOTONIC_RAW) counts from boot and the pod clock is unsigned, so on a
+  freshly booted PC the full figure would put PB below zero (it then never locks): at most half of the uptime is taken."""
+  return -min(1500 * 10**9 + 987654321, time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW) // 2)
+
+
 def _run_two_pods(make_bench, seconds=8.0, **extra):
   b = make_bench()
   b.add_pod("PA", offset_ns=3 * HOUR_NS + 123456789, drift_ppm=50.0, delay_us=200, down_delay_us=200, jitter_us=60, **extra)
-  b.add_pod("PB", offset_ns=-1500 * 10**9 - 987654321, drift_ppm=-50.0, delay_us=350, down_delay_us=350, jitter_us=100, beat_us=137)
+  b.add_pod("PB", offset_ns=_behind_offset_ns(), drift_ppm=-50.0, delay_us=350, down_delay_us=350, jitter_us=100, beat_us=137)
   b.set_prefs(prefs_doc({"PA": "left", "PB": "right"}, video="off"))
   b.start()
   b.wait_locked("PA")
