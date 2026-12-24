@@ -460,7 +460,8 @@ class VideoQueue {
     static constexpr uint8_t kNil = 0xFF;
     struct Ent { size_t off, len; uint8_t cam; bool key; bool dropped_before; uint8_t next; };
 
-    bool fits(size_t len) const { return n_ < kMaxUnits - 1 && bytes_ + len <= limit_; }
+    // an empty queue takes any unit the arena holds: one large picture can be bigger than the limit of a low configured rate
+    bool fits(size_t len) const { return n_ < kMaxUnits - 1 && (bytes_ + len <= limit_ || (n_ == 0 && len <= hard_)); }
     void release(uint8_t e) {
         arena_.release(ent_[e].off);
         bytes_ -= ent_[e].len;

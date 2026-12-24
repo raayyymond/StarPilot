@@ -5,7 +5,7 @@
 //
 //   fakepod --socket PREFIX [--serial S] [--session-id N] [--offset-ns N] [--drift-ppm P] [--delay-us N] [--jitter-us N]
 //           [--down-delay-us N] [--beat-us A --beat-ms T] [--seconds S] [--truth-file F] [--step-at-ms T --step-ns N]
-//           [--corrupt-ppm N] [--features HEX] [--det-count N] [--lane-lines N] [--lane-pts N] [--once]
+//           [--corrupt-ppm N] [--proto-minor N] [--au-bytes N] [--features HEX] [--det-count N] [--lane-lines N] [--lane-pts N] [--once]
 //           [--factory none|empty|valid|design|corrupt|other|badcrc|badver] [--host-silence-ms N]
 //           [--health-ms N] [--thermal-guard 0|1]
 //
@@ -46,6 +46,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
 #include <atomic>
 #include <deque>
 #include <mutex>
@@ -78,6 +79,8 @@ struct Options {
     int64_t step_at_ms = -1, step_ns = 0;
     uint32_t corrupt_ppm = 0;
     unsigned proto_version = 0;   // 0 = this build's PL_PROTO_VERSION
+    unsigned proto_minor = PL_PROTO_MINOR;   // --proto-minor 0: an old pod (MAX_PAYLOAD bulk 1 MiB, takes video_kbps <= 40000 and video_gop >= 5 only)
+    size_t au_bytes = 0;          // --au-bytes N: every access unit is N bytes (capped to the largest one message carries)
     uint32_t features = PL_FEAT_LOOPBACK | PL_FEAT_BW_TEST | PL_FEAT_BLOB | PL_FEAT_DET | PL_FEAT_LANE | PL_FEAT_H264 |
                         PL_FEAT_H265 | PL_FEAT_IMU | PL_FEAT_INTR_RT | PL_FEAT_STANDBY;
     int det_count = 9, lane_lines = 7, lane_pts = 42;
@@ -202,9 +205,9 @@ struct Pod {
         snprintf(h.serial, sizeof h.serial, "%s", opt.serial.c_str());
         h.has_features = true;
         h.features = opt.features;
-        h.has_max = true; h.max.rt = PL_MAX_MSG_RT_IN; h.max.bulk = PL_MAX_MSG_BULK_IN;
+        h.has_max = true; h.max.rt = PL_MAX_MSG_RT_IN; h.max.bulk = opt.proto_minor ? PL_MAX_MSG_BULK_IN : 1024u * 1024u;
         h.has_speed = true; h.usb_speed = 3;
-        h.has_minor = true; h.proto_minor = PL_PROTO_MINOR;
+        h.has_minor = true; h.proto_minor = static_cast<uint8_t>(opt.proto_minor);
         h.has_hw = true; h.hw.hw_rev = 2; h.hw.boot_count = 7; memcpy(h.hw.app_sha256_head, "\xde\xad\xbe\xef\x01\x02\x03\x04", 8);
         h.n_sensors = 2;
         for (unsigned i = 0; i < 2; i++) {
@@ -288,6 +291,11 @@ struct Pod {
                     std::lock_guard<std::mutex> lk(s.mu);
                     pl_config c;
                     CfgCheck r = config_check_payload(f.payload, f.h.payload_len, caps, s.last_seq, s.have_seq, &c);
+                    if (r.ok() && !opt.proto_minor) {   // the limits of a minor 0 pod
+                        for (unsigned i = 0; i < 2 && r.ok(); i++)
+                            if (c.video_kbps[i] > 40000u) { r.status = PL_ST_BAD_ARG; r.bad_offset = static_cast<uint16_t>(16 + 4 * i); }
+                        if (r.ok() && c.video_gop < 5) { r.status = PL_ST_BAD_ARG; r.bad_offset = 24; }
+                    }
                     if (r.ok() && reject_left.load() > 0) {
                         reject_left--;
                         r.status = static_cast<uint16_t>(reject_status.load());
@@ -295,6 +303,9 @@ struct Pod {
                     }
                     if (r.ok()) {
                         s.cfg = c; s.have_seq = true; s.last_seq = s.applied_seq = c.config_seq;
+                        uint32_t kbps = 0;   // the video queue limit, as podd sets it
+                        for (int i = 0; i < 2; i++) if (c.streams & (PL_STREAM_VIDEO0 << i)) kbps += c.video_kbps[i];
+                        s.vq.set_limit(std::max(VideoQueue::limit_for_kbps(kbps), 2 * opt.au_bytes));
                         if (s.state != PL_STATE_FAULT) s.state = c.mode == PL_MODE_ACTIVE ? PL_STATE_ACTIVE : PL_STATE_STANDBY;
                         if (opt.thermal_guard && hot() && s.state == PL_STATE_ACTIVE) {   // refused: too hot to start
                             s.fault_bits &= ~static_cast<uint32_t>(PL_FAULT_CAM0 | PL_FAULT_CAM1 | PL_FAULT_ISP);
@@ -303,8 +314,8 @@ struct Pod {
                         if (standby_left.load() > 0) { standby_left--; s.cfg.mode = PL_MODE_STANDBY; s.state = PL_STATE_STANDBY; }
                     }
                     char cl[200];
-                    snprintf(cl, sizeof cl, "config seq=%u status=%u mode=%u streams=%u codec=%u kbps=%u,%u gop=%u fps=%u side=%u", c.config_seq,
-                             static_cast<unsigned>(r.status), c.mode, c.streams, c.video_codec, c.video_kbps[0], c.video_kbps[1], c.video_gop, c.cam_fps, c.side);
+                    snprintf(cl, sizeof cl, "config seq=%u status=%u mode=%u streams=%u codec=%u kbps=%u,%u gop=%u fps=%u side=%u rc=%u", c.config_seq,
+                             static_cast<unsigned>(r.status), c.mode, c.streams, c.video_codec, c.video_kbps[0], c.video_kbps[1], c.video_gop, c.cam_fps, c.side, c.video_rc);
                     say(cl);
                     send_config_state(s, r);
                     break;
@@ -453,7 +464,7 @@ struct Pod {
         uint32_t frame_id[2] = {0, 0}, au_seq[2] = {0, 0}, frames_since_key[2] = {1u << 30, 1u << 30}, batch_seq = 0, tick = 1000;
         uint32_t my_epoch = epoch.load();
         int64_t active_since = 0;
-        std::vector<uint8_t> pl(65536), au(1 << 20), payload;
+        std::vector<uint8_t> pl(65536), au(PL_MAX_MSG_BULK_IN - PL_HDR_SIZE - 1 - sizeof(pl_video_au)), payload;
         struct Late { int64_t due; uint16_t type; std::vector<uint8_t> data; };
         std::deque<Late> late;   // the frame messages held back by rt-late
         auto frame_push = [&](Session& ss_, uint16_t type, const void* p, size_t n) {
@@ -531,8 +542,8 @@ struct Pod {
                         const bool key = !opt.no_key && (frames_since_key[cam] >= c.video_gop || (s.force_key & (1u << cam)));
                         if (key) { frames_since_key[cam] = 0; s.force_key &= static_cast<uint8_t>(~(1u << cam)); }
                         frames_since_key[cam]++;
-                        const size_t want = static_cast<size_t>(c.video_kbps[cam]) * 125u / c.cam_fps * (key ? 6u : 1u);
-                        const size_t len = make_au(au.data(), want, key, c.video_codec, fid);
+                        const size_t want = opt.au_bytes ? opt.au_bytes : static_cast<size_t>(c.video_kbps[cam]) * 125u / c.cam_fps * (key && c.video_gop > 1 ? 6u : 1u);
+                        const size_t len = make_au(au.data(), std::min(want, au.size()), key, c.video_codec, fid);
                         pl_video_au h = {};
                         h.cam = static_cast<uint8_t>(cam); h.codec = c.video_codec; h.flags = static_cast<uint16_t>(key ? PL_AU_KEY | PL_AU_PARAMS : 0); h.frame_id = fid;
                         h.au_seq = ++au_seq[cam]; h.t_sof_ns = static_cast<uint64_t>(t_sof); h.t_enc_ns = static_cast<uint64_t>(clk->now_ns());
@@ -726,6 +737,8 @@ bool parse_args(int argc, char** argv, Options* o) {
         if (val("--thermal-guard", &v)) { o->thermal_guard = v != "0"; continue; }
         if (val("--session-id", &v)) { o->session_id = static_cast<uint32_t>(strtoul(v.c_str(), nullptr, 0)); continue; }
         if (val("--proto-version", &v)) { o->proto_version = static_cast<unsigned>(strtoul(v.c_str(), nullptr, 0)); continue; }
+        if (val("--proto-minor", &v)) { o->proto_minor = static_cast<unsigned>(strtoul(v.c_str(), nullptr, 0)); continue; }
+        if (val("--au-bytes", &v)) { o->au_bytes = static_cast<size_t>(strtoull(v.c_str(), nullptr, 0)); continue; }
         if (val("--features", &v)) { o->features = static_cast<uint32_t>(strtoul(v.c_str(), nullptr, 16)); continue; }
         if (val("--offset-ns", &v)) { o->offset_ns = atoll(v.c_str()); continue; }
         if (val("--drift-ppm", &v)) { o->drift_ppm = atof(v.c_str()); continue; }
@@ -755,7 +768,7 @@ int main(int argc, char** argv) {
     if (!parse_args(argc, argv, &pod.opt)) {
         fprintf(stderr, "usage: fakepod --socket PREFIX [--serial S] [--session-id N] [--offset-ns N] [--drift-ppm P] [--delay-us N] [--jitter-us N]\n"
                         "               [--down-delay-us N] [--beat-us A --beat-ms T] [--seconds S] [--truth-file F] [--step-at-ms T --step-ns N]\n"
-                        "               [--corrupt-ppm N] [--features HEX] [--det-count N] [--lane-lines N] [--lane-pts N] [--once] [--host-silence-ms N] [--health-ms N] [--thermal-guard 0|1]\n");
+                        "               [--corrupt-ppm N] [--proto-minor N] [--au-bytes N] [--features HEX] [--det-count N] [--lane-lines N] [--lane-pts N] [--once] [--host-silence-ms N] [--health-ms N] [--thermal-guard 0|1]\n");
         return 2;
     }
     const int64_t origin = pod.base.now_ns();

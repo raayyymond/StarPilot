@@ -33,6 +33,8 @@ SIDES = ("left", "right")
 MAX_PODS = 8
 LINK_BUDGET_KBPS = (1000, 320000)  # the shared 480 Mb/s path carries about 40 MB/s
 MAX_ASYMMETRY_NS = 1_000_000
+DEFAULT_LINK_BUDGET_KBPS = 164000     # two cameras of one pod at 80 Mb/s, or four of two pods at 40
+OLD_DEFAULT_LINK_BUDGET_KBPS = 120000  # saved whole documents carry it: read as the new default (podlinkd does the same), nothing is rewritten
 
 _SERIAL = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _CALIBRATION = re.compile(r"[A-Za-z0-9_-]{1,64}\.json")
@@ -59,7 +61,7 @@ class Preferences:
   codec: str = "h265"
   ml: bool = True
   imu: bool = True
-  link_budget_kbps: int = 120000
+  link_budget_kbps: int = DEFAULT_LINK_BUDGET_KBPS
   block_lane_change: bool = False
   asymmetry_ns: int = 0
   pods: tuple[tuple[str, PodEntry], ...] = ()  # sorted by serial; a pod not listed is connected and kept in STANDBY
@@ -142,8 +144,11 @@ def decode(raw: bytes) -> Preferences | None:
       if type(entry) is not dict or set(entry) != {"side", "calibration"}:
         return None
       entries.append((serial, PodEntry(entry["side"], entry["calibration"])))
+    budget = data["linkBudgetKbps"]
+    if type(budget) is int and budget == OLD_DEFAULT_LINK_BUDGET_KBPS:
+      budget = DEFAULT_LINK_BUDGET_KBPS
     preferences = Preferences(data["enabled"], data["mode"], data["video"], data["codec"], data["ml"], data["imu"],
-                              data["linkBudgetKbps"], data["blockLaneChange"], data["asymmetryNs"], tuple(entries),
+                              budget, data["blockLaneChange"], data["asymmetryNs"], tuple(entries),
                               data.get("asymmetryCalibrated", False))
   except (UnicodeDecodeError, ValueError, TypeError, OverflowError, RecursionError):
     return None

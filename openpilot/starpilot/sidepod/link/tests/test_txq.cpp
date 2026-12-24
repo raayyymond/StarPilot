@@ -317,3 +317,18 @@ TEST(videoq_limit_formula_and_hard_cap) {
     CHECK(q.push(big.data(), big.size()) );  // key supersedes the older unit: still within 4 MiB
     CHECK(q.bytes() <= (4u << 20));
 }
+
+// A picture between 1 and 2 MiB is one message, also while the queue limit is that of a low configured rate.
+TEST(videoq_picture_over_1_mib_passes_at_a_low_rate) {
+    VideoQueue q;
+    q.set_limit(VideoQueue::limit_for_kbps(4000));
+    const size_t D = 3u << 19;   // 1.5 MiB
+    std::vector<uint8_t> big = au(0, true, 7, D);
+    CHECK(q.push(big.data(), big.size()));
+    std::vector<uint8_t> out(PL_MAX_MSG_BULK_IN + 64);
+    const size_t n = q.pop_frame(out.data(), out.size(), 0);
+    CHECK(n > (1u << 20) && n <= PL_MAX_MSG_BULK_IN);
+    Frame f;
+    CHECK(frame_parse(out.data(), n, &f, PL_MAX_MSG_BULK_IN) == Parse::Ok);
+    CHECK_EQ(f.h.payload_len, big.size());
+}

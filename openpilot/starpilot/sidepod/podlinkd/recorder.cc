@@ -20,7 +20,7 @@
 namespace podlinkd {
 namespace {
 
-constexpr size_t kRingBytes = 4u << 20;     // per pod: 8 MiB in all (section 2.3)
+constexpr size_t kRingBytes = 16u << 20;    // per pod: 32 MiB in all; an entry may be at most half, above PL_MAX_MSG_BULK_IN
 constexpr uint32_t kRingEntries = 256;      // power of two
 constexpr uint32_t kPendMin = 2u << 20, kPendMax = 6u << 20;   // per camera: the pre-roll held from the last keyframe (4 cameras: 24 MiB at most)
 constexpr int64_t kKeyRequestGapNs = 500000000;
@@ -476,7 +476,7 @@ void Recorder::hold(int slot, int ci, const AuInfo& info, const uint8_t* data, s
         not_written(slot, ci, info, false);           // after the start a loss (counted in before_key_), before it pre-start
         return;
     }
-    // (the first unit, a keyframe, is always held: at most one message, 1 MiB, so a hold limit below one keyframe cannot stop a file from opening)
+    // (the first unit, a keyframe, is always held: at most one message, 2 MiB, so a hold limit below one keyframe cannot stop a file from opening)
     if (!p.units.empty() && p.bytes + len > hold_limit_[ci].load()) {
         drop_pending(slot, ci);                        // too much to hold: the camera waits for the next keyframe
         not_written(slot, ci, info);

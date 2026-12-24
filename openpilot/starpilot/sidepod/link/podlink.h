@@ -28,7 +28,7 @@ extern "C" {
 
 #define PL_MAGIC 0x42535550u /* "PUSB" as bytes on the wire */
 #define PL_PROTO_VERSION 2
-#define PL_PROTO_MINOR 0
+#define PL_PROTO_MINOR 1 /* 1: video_kbps up to 80000, video_gop from 1, BULK_IN messages up to 2 MiB; an older pod takes 40000 / 5 */
 #define PL_HDR_SIZE 32
 #define PL_PAD_BASE 64 /* pad rule: 32 + payload_len multiple of 64 -> one zero byte, PAD1 set */
 #define PL_MAX_PAYLOAD (16u * 1024u * 1024u) /* sanity bound for resynchronisation */
@@ -40,7 +40,7 @@ extern "C" {
 /* Largest whole message (header + payload + pad) per logical endpoint (section 2.1). */
 #define PL_MAX_MSG_RT_OUT 1024u
 #define PL_MAX_MSG_RT_IN 16384u
-#define PL_MAX_MSG_BULK_IN (1024u * 1024u)
+#define PL_MAX_MSG_BULK_IN (2048u * 1024u)
 #define PL_MAX_MSG_BULK_OUT (128u * 1024u)
 #define PL_RT_PACKET_MAX 1024u /* one packet on RT_IN; up samples for the sync estimator need wire length <= this */
 
@@ -316,8 +316,8 @@ PL_STATIC_ASSERT(offsetof(struct pl_config_state, applied_seq) == 8 && offsetof(
 #define PL_CFG_FPS_MIN 10
 #define PL_CFG_FPS_MAX 30
 #define PL_CFG_KBPS_MIN 250u
-#define PL_CFG_KBPS_MAX 40000u
-#define PL_CFG_GOP_MIN 5
+#define PL_CFG_KBPS_MAX 80000u /* stays below 97000: above that the RV1126B driver silently encodes at about 8 Mbit/s */
+#define PL_CFG_GOP_MIN 1 /* 1 = every picture a keyframe */
 #define PL_CFG_GOP_MAX 300
 #define PL_CFG_LANE_PTS_MIN 64
 #define PL_CFG_LANE_PTS_MAX 1024

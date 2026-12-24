@@ -158,7 +158,7 @@ bool parse_prefs(const std::string& raw, Prefs* out) {
     p.enabled = o.at("enabled").bool_value(); p.ml = o.at("ml").bool_value(); p.imu = o.at("imu").bool_value();
     p.block_lane_change = o.at("blockLaneChange").bool_value();
     if (!as_int(o.at("linkBudgetKbps"), 1000, 320000, &v)) return false;
-    p.link_budget_kbps = static_cast<int>(v);
+    p.link_budget_kbps = v == kOldDefaultLinkBudgetKbps ? kDefaultLinkBudgetKbps : static_cast<int>(v);   // as preferences.py
     if (!as_int(o.at("asymmetryNs"), -1000000, 1000000, &v)) return false;
     p.asymmetry_ns = v;
     p.asymmetry_calibrated = has_cal && o.at("asymmetryCalibrated").bool_value();
@@ -187,11 +187,11 @@ bool parse_prefs(const std::string& raw, Prefs* out) {
 int preset_kbps(const std::string& video) {
     if (video == "record") return 4000;
     if (video == "high") return 12000;
-    if (video == "max") return 25000;
+    if (video == "max") return 80000;
     return 0;
 }
 
-PodConfig compute_config(const Settings& s, const PodPref* pref, const pl::Caps& caps, int sharing_pods) {
+PodConfig compute_config(const Settings& s, const PodPref* pref, const pl::Caps& caps, int sharing_pods, unsigned pod_minor) {
     PodConfig r;
     pl_config c = pl::config_default();
     c.side = pref ? pref->side : 0;
@@ -203,7 +203,10 @@ PodConfig compute_config(const Settings& s, const PodPref* pref, const pl::Caps&
     c.mode = PL_MODE_ACTIVE;
     uint32_t streams = 0;
     // video: preset, codec the pod can do, bitrate within the link budget shared by the listed pods
-    const int kbps = preset_kbps(p.video);
+    // `max` needs a pod of protocol minor 1 (HELLO PROTO_MINOR): an older one rejects a whole CONFIG_SET with 80000 kbps or GOP 1, so it
+    // gets what `max` was before (25000 kbps, VBR, GOP 20).
+    const bool all_key = p.video == "max" && pod_minor >= 1;
+    const int kbps = p.video == "max" && !all_key ? 25000 : preset_kbps(p.video);
     unsigned codec = p.codec == "h264" ? PL_CODEC_H264 : PL_CODEC_H265;
     const bool h264 = caps.features & PL_FEAT_H264, h265 = caps.features & PL_FEAT_H265;
     if (codec == PL_CODEC_H265 && !h265 && h264) codec = PL_CODEC_H264;
@@ -219,6 +222,7 @@ PodConfig compute_config(const Settings& s, const PodPref* pref, const pl::Caps&
             const int use = static_cast<int>(std::min<int64_t>({static_cast<int64_t>(kbps), share, static_cast<int64_t>(PL_CFG_KBPS_MAX)}));
             c.video_codec = static_cast<uint8_t>(codec);
             c.video_kbps[0] = c.video_kbps[1] = static_cast<uint32_t>(std::max<int>(use, static_cast<int>(PL_CFG_KBPS_MIN)));
+            if (all_key) { c.video_rc = 0; c.video_gop = 1; }   // CBR, every picture a keyframe
             if (caps.num_cams >= 1) streams |= PL_STREAM_VIDEO0;
             if (caps.num_cams >= 2) streams |= PL_STREAM_VIDEO1;
         }

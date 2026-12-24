@@ -16,6 +16,8 @@
 namespace podlinkd {
 
 constexpr int kMaxPods = 2;
+// linkBudgetKbps: a stored 120000 is the old default (saved whole documents carry it) and is read as the new one; preferences.py does the same.
+constexpr int kDefaultLinkBudgetKbps = 164000, kOldDefaultLinkBudgetKbps = 120000;
 constexpr int kNumStreams = 9;  // meta0 meta1 det0 det1 lane0 lane1 imu video0 video1
 enum StreamIndex { S_META0 = 0, S_DET0 = 2, S_LANE0 = 4, S_IMU = 6, S_VIDEO0 = 7 };
 enum StreamKind { K_META = 0, K_DET = 1, K_LANE = 2, K_IMU = 3, K_VIDEO = 4 };  // = PodLinkState.Pod.Stream.Kind
@@ -60,7 +62,7 @@ struct Prefs {
     bool enabled = false;
     std::string mode = "auto", video = "record", codec = "h265";
     bool ml = true, imu = true, block_lane_change = false;
-    int link_budget_kbps = 120000;
+    int link_budget_kbps = kDefaultLinkBudgetKbps;
     int64_t asymmetry_ns = 0;
     bool asymmetry_calibrated = false;   // a calibration record of asymmetry_ns exists (optional key asymmetryCalibrated; absent = false)
     std::vector<PodPref> pods;

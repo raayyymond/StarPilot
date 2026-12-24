@@ -32,8 +32,15 @@ def test_safe_defaults_are_disabled_and_do_not_block():
   assert defaults.mode == "auto" and defaults.asymmetry_ns == 0
   assert json.loads(encode(defaults)) == {
     "version": 1, "enabled": False, "mode": "auto", "video": "record", "codec": "h265", "ml": True, "imu": True,
-    "linkBudgetKbps": 120000, "blockLaneChange": False, "asymmetryNs": 0, "asymmetryCalibrated": False, "pods": {}}
+    "linkBudgetKbps": 164000, "blockLaneChange": False, "asymmetryNs": 0, "asymmetryCalibrated": False, "pods": {}}
   assert decode(encode(defaults)) == defaults
+
+
+def test_the_old_default_link_budget_is_read_as_the_new_one():
+  # saved documents are whole, so they carry the old default 120000; any other stored value is the user's and stays
+  for stored, read in ((120000, 164000), (164000, 164000), (119999, 119999), (120001, 120001), (80000, 80000)):
+    document = _valid_document() | {"linkBudgetKbps": stored}
+    assert decode(json.dumps(document).encode()).link_budget_kbps == read, stored
 
 
 def test_absent_document_is_valid_and_disabled(tmp_path):

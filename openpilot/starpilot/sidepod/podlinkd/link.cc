@@ -423,7 +423,8 @@ void PodLink::maybe_send_config(int64_t now, bool force) {
     refresh_settings();
     const PodPref* pref = s.settings.prefs.find(s.pod.serial);
     hub_.set_pod_active(slot_, pref != nullptr && s.settings.prefs.valid);
-    PodConfig pc = compute_config(s.settings, pref, s.caps, std::max(1, hub_.active_pods()));
+    PodConfig pc = compute_config(s.settings, pref, s.caps, std::max(1, hub_.active_pods()),
+                                  s.pod.has_minor ? s.pod.proto_minor : 0);
     pc.cfg.struct_version = 1;
     const bool differs = !s.have_sent || !same_config(pc.cfg, s.last_sent);
     const bool unacked = s.have_sent && s.applied_seq != s.last_sent.config_seq;

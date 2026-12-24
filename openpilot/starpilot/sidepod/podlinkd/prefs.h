@@ -25,7 +25,7 @@ struct PodConfig {
     bool active = false;             // mode ACTIVE requested
 };
 // sharing_pods: how many pods are connected and assigned right now (>= 1: this one); the link budget is divided among them.
-PodConfig compute_config(const Settings& s, const PodPref* pref, const pl::Caps& caps, int sharing_pods = 1);
+PodConfig compute_config(const Settings& s, const PodPref* pref, const pl::Caps& caps, int sharing_pods = 1, unsigned pod_minor = 0);
 
 // Preset names -> video kbit/s per camera (0 = no video).
 int preset_kbps(const std::string& video);

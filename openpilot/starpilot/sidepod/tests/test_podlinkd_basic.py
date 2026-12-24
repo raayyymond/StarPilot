@@ -8,7 +8,7 @@ import pytest
 
 from openpilot.starpilot.sidepod.tests.test_podlinkd_util import SEC, SERVICES, make_bench, podlinkd_bin, fakepod_bin, prefs_doc, check_drift, host_boot_minus_raw_ppb  # noqa: F401
 
-CFG = re.compile(r"config seq=(\d+) status=(\d+) mode=(\d+) streams=(\d+) codec=(\d+) kbps=(\d+),(\d+) gop=(\d+) fps=(\d+) side=(\d+)")
+CFG = re.compile(r"config seq=(\d+) status=(\d+) mode=(\d+) streams=(\d+) codec=(\d+) kbps=(\d+),(\d+) gop=(\d+) fps=(\d+) side=(\d+)(?: rc=(\d+))?")
 
 
 def configs(pod, start=0):
@@ -16,8 +16,8 @@ def configs(pod, start=0):
   for ln in pod.out[start:]:
     m = CFG.search(ln)
     if m:
-      k = ("seq", "status", "mode", "streams", "codec", "kbps0", "kbps1", "gop", "fps", "side")
-      out.append(dict(zip(k, map(int, m.groups()), strict=True)))
+      k = ("seq", "status", "mode", "streams", "codec", "kbps0", "kbps1", "gop", "fps", "side", "rc")
+      out.append(dict(zip(k, (None if g is None else int(g) for g in m.groups()), strict=True)))
   return out
 
 
@@ -26,19 +26,42 @@ def last_ok(pod):
   return c[-1] if c else None
 
 
-@pytest.mark.parametrize("video,kbps,streams", [("off", 0, 4 | 8 | 16), ("record", 4000, 31), ("high", 12000, 31), ("max", 25000, 31)])
-def test_every_preset_reaches_the_pod(make_bench, video, kbps, streams):
+# (preset, pod protocol minor) -> what the pod gets: kbps, GOP, rc (0 CBR, 1 VBR). Only `max` on a pod of minor >= 1 is new; a pod that has
+# not been updated gets exactly what it got before.
+@pytest.mark.parametrize("video,minor,kbps,gop,rc", [("off", 1, 0, 0, 1), ("record", 1, 4000, 20, 1), ("high", 1, 12000, 20, 1),
+                                                     ("max", 1, 80000, 1, 0), ("record", 0, 4000, 20, 1), ("high", 0, 12000, 20, 1),
+                                                     ("max", 0, 25000, 20, 1)])
+def test_every_preset_reaches_the_pod(make_bench, video, minor, kbps, gop, rc):
   b = make_bench()
-  pod = b.add_pod("PA")
+  pod = b.add_pod("PA", proto_minor=minor)
   b.set_prefs(prefs_doc({"PA": "left"}, video=video))
   b.start()
   b.wait_for(lambda: (last_ok(pod) or {}).get("mode") == 1, 15, "ACTIVE config")
   c = last_ok(pod)
-  assert c["streams"] == streams and c["side"] == 1 and c["codec"] == 2
+  assert c["streams"] == (31 if kbps else 4 | 8 | 16) and c["side"] == 1 and c["codec"] == 2 and c["rc"] == rc
   if kbps:
-    assert c["kbps0"] == c["kbps1"] == kbps and c["gop"] == 20
+    assert c["kbps0"] == c["kbps1"] == kbps and c["gop"] == gop
+  assert all(x["status"] == 0 for x in configs(pod)), configs(pod)          # nothing the pod had to reject
   b.wait_active("PA")
   assert b.pod_state("PA").side == "left" and b.pod_state("PA").listedInPreferences
+
+
+# 164000 kbit/s (the default, and what a stored 120000, the old default, is read as): one pod (164000 - 2000) / 2 = 81000, limited by the preset
+# to 80000; two pods (164000 - 4000) / 4 = 40000. A pod that has not been updated keeps 25000 beside an updated one.
+@pytest.mark.parametrize("budget", [120000, 164000])
+@pytest.mark.parametrize("minors,want", [((1,), (80000,)), ((1, 1), (40000, 40000)), ((1, 0), (40000, 25000))])
+def test_max_splits_the_link_budget_between_the_pods(make_bench, budget, minors, want):
+  b = make_bench()
+  pods = [b.add_pod(s, proto_minor=m) for s, m in zip(("PA", "PB"), minors, strict=False)]
+  b.set_prefs(prefs_doc(dict(zip(("PA", "PB"), ("left", "right"), strict=False)) if len(pods) == 2 else {"PA": "left"},
+                        video="max", budget=budget))
+  b.start()
+  b.wait_for(lambda: all((last_ok(p) or {}).get("mode") == 1 and last_ok(p)["kbps0"] == k for p, k in zip(pods, want, strict=True)),
+             20, f"{want} kbit/s")
+  for p, m, k in zip(pods, minors, want, strict=True):
+    c = last_ok(p)
+    assert c["kbps1"] == k and (c["gop"], c["rc"]) == ((1, 0) if m else (20, 1))
+    assert all(x["status"] == 0 for x in configs(p)), configs(p)
 
 
 def test_codec_and_link_budget_split(make_bench):
