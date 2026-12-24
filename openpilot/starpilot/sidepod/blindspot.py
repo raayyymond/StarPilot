@@ -95,8 +95,9 @@ class PodBlindspot:
         self.enabled = bool(self.read(self.params))
       except Exception:
         self.enabled = False
+      if not self.enabled:
+        self.measured = (False, False)
     if not self.enabled:
-      self.measured = (False, False)
       return None
     try:
       msg = sm['podTracks']
