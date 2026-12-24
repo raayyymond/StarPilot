@@ -2,6 +2,8 @@
 import hashlib
 import json
 import os
+from pathlib import Path
+import re
 import subprocess
 import time
 from types import SimpleNamespace
@@ -10,6 +12,7 @@ import pytest
 import zstandard as zstd
 
 from openpilot.cereal import messaging
+from openpilot.starpilot.sidepod import preferences
 from openpilot.starpilot.sidepod.podlog import autosnap
 from openpilot.starpilot.sidepod.podlog import podlogd
 from openpilot.starpilot.sidepod.podlog.podlogd import PodLog
@@ -498,3 +501,48 @@ def test_a_stop_request_ends_a_long_deletion_list_after_at_most_one_more_deletio
   assert log.retention() == 0 and len(deleted) == 2              # still stopping: nothing more
   stop.clear()
   assert log.retention() == 6 and _left(pod) == []
+
+
+def _pods(n, kbps=None, **extra):
+  """Made-up podLinkState pods; `kbps`: what each camera of a pod that is sending video reports."""
+  run = {"effectiveConfig": {"valid": True, "mode": 1, "streams": 3, "videoKbps": [kbps, kbps]}} if kbps else {}
+  return [{"connected": True, "listedInPreferences": True, "protoMinor": 1, **run, **extra} for _ in range(n)]
+
+
+def _estimate(tmp_path, pods, video=None, budget=164000):
+  if video:
+    doc = preferences.Preferences(enabled=True, video=video, link_budget_kbps=budget)
+    (tmp_path / preferences.LAST_GOOD_NAME).write_bytes(preferences.encode(doc))
+  return S.disk(str(tmp_path), S.Missing(), statvfs=_fs(60), pods=pods)
+
+
+# 36 GB; a camera at N Mbit/s writes N / 8 MB a second
+@pytest.mark.parametrize("video,pods,kbps,minutes", [
+  ("record", 1, 8000, 600), ("record", 2, 16000, 300),
+  ("max", 1, 160000, 30),
+  ("max", 2, 160000, 30),        # two pods share the link: 40 Mbit/s per camera, the same total as one pod
+])
+def test_the_minutes_left_follow_the_saved_quality_and_the_number_of_pods(tmp_path, video, pods, kbps, minutes):
+  d = _estimate(tmp_path, _pods(pods), video)
+  assert (d["videoKbps"], d["videoPods"], d["limitMinutes"], d["videoRateFrom"]) == (kbps, pods, minutes, "the saved preferences")
+
+
+@pytest.mark.parametrize("cam_kbps,pods,minutes", [(4000, 1, 600), (4000, 2, 300), (80000, 1, 30), (80000, 2, 15)])
+def test_the_minutes_left_use_what_the_pods_report_they_run(tmp_path, cam_kbps, pods, minutes):
+  d = _estimate(tmp_path, _pods(pods, cam_kbps), "high")           # what runs wins over what is saved
+  assert d["limitMinutes"] == minutes and d["videoRateFrom"] == "the running configuration the pods report"
+
+
+def test_the_minutes_left_without_preferences_or_video(tmp_path):
+  missing = S.Missing()
+  d = S.disk(str(tmp_path), missing, statvfs=_fs(60))
+  assert (d["videoPods"], d["limitMinutes"], d["videoRateFrom"]) == (1, 600, "the default preset") and "disk.videoRate" in missing
+  assert _estimate(tmp_path, _pods(1, protoMinor=0), "max")["videoKbps"] == 50000       # an older pod gets 25 Mbit/s a camera
+  d = _estimate(tmp_path, _pods(1), "off")
+  assert d["videoKbps"] == 0 and d["limitMinutes"] is None and d["podLimitBytes"] == podlogd.POD_LIMIT_BYTES
+
+
+def test_the_preset_table_is_the_one_of_podlinkd():
+  src = (Path(S.__file__).resolve().parents[1] / "podlinkd" / "prefs.cc").read_text()
+  found = {name: int(kbps) for name, kbps in re.findall(r'video == "(\w+)"\) return (\d+);', src)}
+  assert found == {k: v for k, v in S.PRESET_KBPS.items() if v}
