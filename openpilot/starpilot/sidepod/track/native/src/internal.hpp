@@ -9,6 +9,7 @@
 
 #include "../podtrack.h"
 #include "../podtrack_comp.h"
+#include "../podtrack_near.h"
 #include "../podtrack_timing.h"
 #include "numerics.hpp"
 
@@ -516,6 +517,26 @@ void comma_consume(const pt_comma_lanes& msg, const pt_lane_config& cfg, CommaOu
 void lane_heading_update(RectTracker& trk, const MapR& lm, const pt_lane_config& L, double dt = REF_CYCLE_S);
 void lane_zone(const MapR& lm, const OutRec* outs, int nouts, int sd, const pt_zone_config& zc, LaneZone& lz);
 
+// ================================================================================================ nearedge.py
+struct NearPic {                 // one picture with a lane part: its road-edge points (x, y pairs, ego dead-reckoning world frame), never changed
+  double t;
+  int side;                      // +1 left, -1 right
+  std::shared_ptr<const std::vector<double>> xy;
+};
+struct NearEdges {
+  std::vector<NearPic> pics;
+  bool has_ok[2] = {false, false}, has_t_last = false, has_last[2] = {false, false};
+  double ok_since[2] = {0, 0}, t_last = 0, last_t[2] = {0, 0}, last_d[2] = {0, 0};
+  int last_id[2] = {0, 0}, next_id = 1;
+  pt_near_edge out[2] = {};      // zero = not known, no data
+  void reset();
+  void forget();
+  void add_picture(double t, int side, const std::vector<double>& xy);
+  void evaluate(double t, const double (*Tend)[3], const MapR* em, const pt_zone_config& zc, const double lens_h[2], const bool has_h[2]);
+  pt_near_edge side_value(int zi, double t, const double (*Tend)[3], const MapR* em, const pt_zone_config& zc, const double lens_h[2],
+                          const bool has_h[2]);
+};
+
 // ================================================================================================ pod_tracker.py
 struct LastFrame {
   int cam;
@@ -568,6 +589,7 @@ struct Core {
 #endif
   MapR lm, em;
   bool has_em = false;
+  NearEdges near;          // information only: nothing reads it back
   SideZoneState zones[2];  // [0] left (+1), [1] right (-1)
   SideZoneState out_zone[2];   // delay compensation on the per-frame path: the output-only hold timers (never captured, never restored by a replay)
   EgoTrack ego;
@@ -615,6 +637,8 @@ struct Core {
   int set_camera(const pt_camera_calib* c, int mode);
   int remove_camera(const char* name);
   void drop_camera_state(int slot);
+  void near_picture(double t, int cam, const double Tend[3][3], size_t first_piece);   // the edge pieces DF got from this frame
+  void near_evaluate(double t, const double (*Tend)[3]);
   void sync_groups();   // RectTracker::cam_group from the calibrations
   void cam_geom(const pt_camera_calib& calib, const double T[12], const double* n, const double* h, CamGeom& g) const;
   void plane_update(const pt_camera_frame& f, int cam, const CamGeom& g0, const std::vector<Meas>* /*unused*/, const double* dets_box,
@@ -646,6 +670,7 @@ struct Core {
   struct CoreSnap {
     RtSnap tracker;
     MapR lm, em;
+    NearEdges near;
     SideZoneState zones[2];
     CamPlaneEstimator pe[MAXC];
     bool pe_init[MAXC];

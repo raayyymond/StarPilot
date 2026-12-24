@@ -186,6 +186,7 @@ std::unique_ptr<Core::CoreSnap> Core::capture() const {
   tracker.save(s->tracker);
   s->lm = lm;
   s->em = em;
+  s->near = near;
   for (int i = 0; i < 2; i++) {
     s->zones[i] = zones[i];
     s->zone_last[i] = zone_last[i];
@@ -214,6 +215,7 @@ void Core::restore(const CoreSnap& s) {
   tracker.load(s.tracker);
   lm = s.lm;
   em = s.em;
+  near = s.near;
   for (int i = 0; i < 2; i++) {
     zones[i] = s.zones[i];
     zone_last[i] = s.zone_last[i];
@@ -527,7 +529,9 @@ void Core::lane_state(double t, double Tend[3][3], double Tei[3][3], const std::
     mul3(Tei, Tf, D_);
     const pt_camera_calib& calib = cams[pf.cam];
     double ego_row = calib.has_ego_mask_row ? calib.ego_mask_row : 1e9;
+    const size_t first_piece = DF.pieces.size();
     project_lines(view, pf.g, D_, ego_row, L, DF);
+    if (ego.ready()) near_picture(pf.t, pf.cam, Tend, first_piece);
   }
   lane_meas(DF, lm, L, lmo);
   for (int k = 0; k < 4; k++)
@@ -540,6 +544,7 @@ void Core::lane_state(double t, double Tend[3][3], double Tei[3][3], const std::
   lm.end_frame(views_cyc, nvc, L.r_max, L.band_top, dt_frame);
   if (has_em) em.end_frame(views_cyc, nvc, L.r_max, L.band_top, dt_frame);
   if (L.c1) lane_heading_update(tracker, lm, L, dt_frame);
+  near_evaluate(t, ego.ready() ? Tend : nullptr);
 }
 
 // ---------------------------------------------------------------- PodTracker._close_bin
@@ -645,6 +650,7 @@ void Core::restart_timing(long long b_last) {
   tracker.restart();
   lm.init(4, NOMINAL_, L.confirm, L.q_miss, true, L.spacing, L.carry_info != 0, L.lane_max_gap, L.lane_max_extrap);
   if (has_em) em.init(2, E_NOM_, L.confirm, L.q_miss, false, L.spacing, L.carry_info != 0, L.edge_max_gap, L.edge_max_extrap);
+  near.reset();
   zones[0] = SideZoneState();
   zones[1] = SideZoneState();
   out_zone[0] = SideZoneState();

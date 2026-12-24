@@ -7,7 +7,8 @@ pipe="python".  In `shadow` every cycle is recorded in the pod log folder (Shado
 old     nothing here runs.
 shadow  the old tracker acts and publishes; the new one gets the same cycle inputs in its OWN process (shadow_proc.py; a crash there ends the shadow,
         not podtrackd; at most 2 cycles wait, the oldest are dropped; a cycle that takes longer than `budget_s` stops after the picture in hand) and is only logged.
-new     the old core still runs (it owns the lane and edge state); tracks and side zones of its output are replaced by the new tracker's.
+new     the old core still runs (it owns the lane and edge state and the near-edge signal, which pass through unchanged); tracks and side zones
+        of its output are replaced by the new tracker's.
         Whenever the new tracker cannot run (no body outline, no usable camera) the old output is published unchanged.
 
 Only the cycle path: the per-frame path stays on the old tracker."""

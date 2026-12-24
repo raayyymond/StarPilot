@@ -102,6 +102,17 @@ class SettingsHub {
     std::atomic<bool> act_[kMaxPods] = {};
 };
 
+struct AuInfo {                      // one access unit: everything PodEncodeIdx needs, converted at reception
+    uint8_t slot = 0, side = 0, cam = 0, codec = 0;
+    uint16_t flags = 0, width = 0, height = 0;
+    uint32_t frame_id = 0, au_seq = 0, seq = 0, len = 0;
+    uint64_t sof_pod = 0, enc_pod = 0, tx_pod = 0, rx_ns = 0, sof_ns = 0, mid_ns = 0, enc_ns = 0, tx_ns = 0, bound = 0, stamp_bound = 0;
+    uint16_t time_flags = 0;
+    bool converted = false, mid_valid = false;
+    uint8_t sync_state = 0;
+    char name[4] = {};               // "lf" "lr" "rf" "rr" (side, position): the file is pod_<name>.hevc / .h264
+};
+
 // ---- per-pod snapshot ---------------------------------------------------------------------------------------
 struct StreamSnap {
     bool running = false, stale = false;

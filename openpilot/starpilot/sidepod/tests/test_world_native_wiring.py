@@ -3,6 +3,7 @@ record, and the calls the pipe makes on the C interface.  Owner: package 7.
 
 The switch tests drive the whole daemon with a made-up new tracker whose answers differ from the old tracker's in every cycle, so they do not depend on
 the tracker halves.  The whole-run comparisons with the Python reference expect failure while those halves are still skeletons."""
+from dataclasses import replace
 import ctypes as C
 import gzip
 import json
@@ -20,6 +21,7 @@ from openpilot.starpilot.sidepod.tests.test_owncar_filter import outlines
 from openpilot.starpilot.sidepod.tests.test_ownmask import document
 from openpilot.starpilot.sidepod.tests.test_world_wiring import left_car
 from openpilot.starpilot.sidepod.track import native as core
+from openpilot.starpilot.sidepod.track.nearedge import NearEdgeOut
 from openpilot.starpilot.sidepod.track.native import world as N
 from openpilot.starpilot.sidepod.track.world import wiring
 from openpilot.starpilot.sidepod.track.world.tracker import TrackView
@@ -177,6 +179,31 @@ def test_new_publishes_the_new_tracker(monkeypatch):
   p = msgs[-1].podTracks
   assert str(p.left.state) == "occupied" and list(p.left.occupyingIds) == [MADE_UP_ID] and [t.id for t in p.tracks] == [MADE_UP_ID]
   assert d.counters.core_errors == 0 and d.world.record is None
+
+
+@pytest.mark.parametrize("mode", ["new", "shadow"])
+def test_the_near_edge_signal_of_the_old_core_passes_through_the_switch(monkeypatch, mode):
+  """there is one near-edge signal, the old core's: the new tracker neither computes a second one nor drops it."""
+  given = dict(left=NearEdgeOut(valid=True, dist=1.5, sigma=0.2, x_from=0.0, x_to=2.0, age=0.1, id=7, source="trackedEdge", reason="none", pictures=12))
+  monkeypatch.setattr(wiring.WorldPipe, "cycle", fake_cycle)
+  seen = []
+
+  def spy(d):
+    apply = d.world.apply
+
+    def wrapped(old, *a):
+      old = replace(old, near=dict(given))
+      got = apply(old, *a)
+      seen.append(got.near)
+      return got
+
+    d.world.apply = wrapped
+
+  _, _, msgs = run(mode, spy=spy)
+  assert seen and all(n == given for n in seen)
+  o = msgs[-1].podTracks.nearEdgeLeft
+  assert o.valid and str(o.reason) == "none" and str(o.source) == "trackedEdge" and (o.id, o.pictures) == (7, 12)
+  assert (round(o.dist, 3), round(o.sigma, 3), round(o.xFrom, 3), round(o.xTo, 3)) == (1.5, 0.2, 0.0, 2.0)
 
 
 def test_new_carries_no_evidence_as_the_reason_and_loses_the_cause(monkeypatch):
