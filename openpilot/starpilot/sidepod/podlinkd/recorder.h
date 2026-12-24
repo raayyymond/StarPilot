@@ -13,6 +13,7 @@
 #include <thread>
 
 #include "../link/txq.hpp"
+#include "prehold.h"
 #include "publisher.h"
 #include "types.h"
 
@@ -39,8 +40,8 @@ class Recorder {
     void pod_gone(int slot);
     // Ask for a keyframe of camera `cam` (rate limited unless `now`); the link thread sends the KEYFRAME_REQ.
     void request_key(int slot, int cam, bool now = false);
-    // Link thread, when the pod's effective configuration is known: the pre-roll hold of its cameras is sized to 1.25 x the largest group of
-    // pictures the encoder can produce (cap kbps x gop / fps), at least 2 MiB, at most 6 MiB per camera (4 cameras: 24 MiB at most).
+    // Link thread, when the pod's effective configuration is known: the rule and the byte limit of the pre-roll of its cameras (prehold.h:
+    // keyframe interval and cap rate; at most 12 MiB per camera, 48 MiB for four).
     void set_hold(int slot, uint32_t kbps_cam0, uint32_t kbps_cam1, uint32_t gop, uint32_t fps);
     bool recording() const { return target_valid_.load(); }
     uint64_t before_keyframe(int slot) const { return before_key_[slot].load(); }
@@ -53,7 +54,6 @@ class Recorder {
     struct Ring;
     struct CamFile;
     struct DirLock;
-    struct Pend;
     void thread_main();
     void process(int slot, const AuInfo& info, const uint8_t* data, size_t len);
     void on_route_change();
@@ -64,8 +64,8 @@ class Recorder {
     void close_cam(CamFile& c);
     void close_all();
     // Pre-roll (writer thread): while a camera has no file (no segment yet, route not known yet, directory locked, disk back-off) its units
-    // are held from the last keyframe with parameter sets, at most kPendBytes; the file opens at that keyframe and the held units are written
-    // first, so a recording starts on a decodable keyframe and loses no unit that arrived once the target existed.
+    // are held from a keyframe with parameter sets (prehold.h says which: about the last second); the file opens at that keyframe and the held
+    // units are written first, so a recording starts on a decodable keyframe and loses no unit that arrived once the target existed.
     void publish_idx(const AuInfo& info, bool written, int seg, uint64_t offset, bool pre_start = false);
     // A unit that is not written: before its camera started recording in this route it is pre-start (counted in not_started_, index
     // entry preStart = true; not a loss); after the start it is a loss (counted in dropped_ unless `count` is false).
@@ -82,7 +82,8 @@ class Recorder {
     std::unique_ptr<CamFile[]> cams_;     // [slot * 2 + cam]
     std::unique_ptr<DirLock[]> dirs_;
     std::atomic<uint32_t> hold_limit_[kMaxPods * 2];
-    std::unique_ptr<Pend[]> pend_;        // [slot * 2 + cam]: the units since the last keyframe while no file is open (writer thread only)
+    std::atomic<bool> hold_by_time_[kMaxPods * 2];
+    std::unique_ptr<PreHold[]> pend_;     // [slot * 2 + cam]: the units held while no file is open (writer thread only)
     std::unique_ptr<Publisher::Scratch> scratch_;
     std::thread th_;
     std::atomic<bool> stop_{false};

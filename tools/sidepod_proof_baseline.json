@@ -137,6 +137,7 @@
    "openpilot/starpilot/sidepod/tests/test_podlinkd_inspect.py",
    "openpilot/starpilot/sidepod/tests/test_podlinkd_keep.py",
    "openpilot/starpilot/sidepod/tests/test_podlinkd_manifest.py",
+   "openpilot/starpilot/sidepod/tests/test_podlinkd_prestart.py",
    "openpilot/starpilot/sidepod/tests/test_podlinkd_recording.py",
    "openpilot/starpilot/sidepod/tests/test_podlinkd_recovery.py",
    "openpilot/starpilot/sidepod/tests/test_podlinkd_soak.py",
@@ -144,7 +145,7 @@
    "openpilot/starpilot/sidepod/tests/test_podlinkd_times.py",
    "openpilot/starpilot/sidepod/tests/test_podlinkd_truth.py"
   ],
-  "min_tests": 120
+  "min_tests": 128
  },
  "release": {
   "files": [

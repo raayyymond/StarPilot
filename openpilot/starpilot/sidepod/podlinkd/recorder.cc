@@ -22,7 +22,6 @@ namespace {
 
 constexpr size_t kRingBytes = 16u << 20;    // per pod: 32 MiB in all; an entry may be at most half, above PL_MAX_MSG_BULK_IN
 constexpr uint32_t kRingEntries = 256;      // power of two
-constexpr uint32_t kPendMin = 2u << 20, kPendMax = 6u << 20;   // per camera: the pre-roll held from the last keyframe (4 cameras: 24 MiB at most)
 constexpr int64_t kKeyRequestGapNs = 500000000;
 constexpr int64_t kGrantMaxAgeNs = 10000000000ll;     // video only while the grant file is younger than this
 constexpr int64_t kGrantCheckGapNs = 1000000000ll;    // the file is looked at once per second while the grant holds,
@@ -60,20 +59,13 @@ struct Recorder::CamFile {
     bool bad = false;                  // a write failed: wait for the next keyframe to open a fresh file
 };
 
-struct Recorder::Pend {
-    struct Unit { AuInfo info; std::vector<uint8_t> data; };
-    std::vector<Unit> units;           // the first is a keyframe with parameter sets when valid
-    size_t bytes = 0;
-    bool valid = false;                // a keyframe with parameter sets starts the list; otherwise nothing is held
-};
-
 struct Recorder::DirLock {
     int seg = -1, fd = -1, refs = 0;
     std::string path;                  // identity of the lock: full directory path, so route changes never alias
 };
 
 Recorder::Recorder(const Options& opt, Publisher& pub)
-    : opt_(opt), pub_(pub), cams_(new CamFile[kMaxPods * 2]), dirs_(new DirLock[6]), pend_(new Pend[kMaxPods * 2]), scratch_(new Publisher::Scratch()) {
+    : opt_(opt), pub_(pub), cams_(new CamFile[kMaxPods * 2]), dirs_(new DirLock[6]), pend_(new PreHold[kMaxPods * 2]), scratch_(new Publisher::Scratch()) {
     for (int i = 0; i < kMaxPods; i++) {
         ring_[i].reset(new Ring());
         kf_[i] = 0;
@@ -81,6 +73,7 @@ Recorder::Recorder(const Options& opt, Publisher& pub)
         before_key_[i] = 0;
         queue_peak_[i] = 0;
         hold_limit_[i * 2] = hold_limit_[i * 2 + 1] = opt.test_hold_bytes > 0 ? static_cast<uint32_t>(opt.test_hold_bytes) : kPendMin;
+        hold_by_time_[i * 2] = hold_by_time_[i * 2 + 1] = false;
         dropped_[i] = partial_[i] = backoff_skipped_[i] = disk_errors_[i] = 0;
         backoff_until_[i * 2] = backoff_until_[i * 2 + 1] = 0;
         last_kf_req_[i * 2] = 0;
@@ -139,12 +132,11 @@ void Recorder::set_route(const std::string& route) {
 }
 
 void Recorder::set_hold(int slot, uint32_t kbps_cam0, uint32_t kbps_cam1, uint32_t gop, uint32_t fps) {
-    if (opt_.test_hold_bytes > 0 || fps == 0) return;
+    if (fps == 0) return;
     const uint32_t kbps[2] = {kbps_cam0, kbps_cam1};
     for (int c = 0; c < 2; c++) {
-        const double gop_bytes = kbps[c] * 125.0 * gop / fps;                // the cap rate over one group of pictures
-        const double want = std::min<double>(kPendMax, std::max<double>(kPendMin, 1.25 * gop_bytes));
-        hold_limit_[slot * 2 + c] = static_cast<uint32_t>(want);
+        hold_by_time_[slot * 2 + c] = keep_by_time(gop, fps);
+        if (opt_.test_hold_bytes <= 0) hold_limit_[slot * 2 + c] = pre_hold_limit(kbps[c], gop, fps);
     }
 }
 
@@ -232,7 +224,7 @@ void Recorder::thread_main() {
 // The grant: podlogd touches <log root>/.grant on every pass that allows writing. Younger than 10 s (and not from the future by more than
 // that: a clock set back must not keep an old file alive): video may be written. Otherwise every open file is closed (so its segment
 // directory is released to the deleter and no unit can follow a gap inside a file). Units are NOT refused meanwhile: they are held from the
-// last keyframe (bounded, see hold()); what the hold gives up is pre-start before the camera's first file of the route and a loss after it.
+// last keyframe or about the last second (bounded, see hold()); what the hold gives up is pre-start before the camera's first file of the route and a loss after it.
 // When the grant returns the cameras have no file, so each opens a new one at the held (or next) keyframe with parameter sets (the writer
 // asks the pod for one): a decoder always starts on a keyframe. Looked at once per second while granted, every 200 ms while it is missing.
 void Recorder::check_grant() {
@@ -464,30 +456,19 @@ bool Recorder::write_one(int slot, int ci, CamFile& c, const AuInfo& info, const
     return written;
 }
 
-// The units of a camera that has no file: the last keyframe with parameter sets and what followed it, bounded by hold_limit_ (see set_hold). A new keyframe
-// replaces them (the replaced units are reported as not written); a unit before any keyframe, or one that overflows the bound, is reported
-// as not written and the camera waits for the next keyframe.
+// The units of a camera that has no file (prehold.h: the newest keyframe's group, or about the last second when keyframes come closer
+// than that; bounded by hold_limit_, see set_hold). Units given up are reported as not written; so is a unit before any keyframe, or one that
+// overflows the bound, and the camera then waits for the next keyframe.
 void Recorder::hold(int slot, int ci, const AuInfo& info, const uint8_t* data, size_t len, bool key) {
-    Pend& p = pend_[ci];
-    if (key) drop_pending(slot, ci);
-    if (!key && !p.valid) {
+    PreHold& p = pend_[ci];
+    if (!key && p.empty()) {
         if (target_valid_.load() && now_ns() >= fail_[ci].next_try) request_key(slot, info.cam & 1);   // nothing to write into: ask for a keyframe
         if (started_[ci].load()) before_key_[slot]++;
         not_written(slot, ci, info, false);           // after the start a loss (counted in before_key_), before it pre-start
         return;
     }
-    // (the first unit, a keyframe, is always held: at most one message, 2 MiB, so a hold limit below one keyframe cannot stop a file from opening)
-    if (!p.units.empty() && p.bytes + len > hold_limit_[ci].load()) {
-        drop_pending(slot, ci);                        // too much to hold: the camera waits for the next keyframe
-        not_written(slot, ci, info);
-        return;
-    }
-    p.valid = true;
-    p.units.emplace_back();
-    p.units.back().info = info;
-    p.units.back().info.len = static_cast<uint32_t>(len);
-    p.units.back().data.assign(data, data + len);
-    p.bytes += len;
+    const auto drop = [&](const AuInfo& u) { not_written(slot, ci, u); };
+    if (!p.push(info, data, len, key, hold_limit_[ci].load(), hold_by_time_[ci].load(), drop)) not_written(slot, ci, info);   // too much to hold
 }
 
 void Recorder::not_written(int slot, int ci, const AuInfo& info, bool count) {
@@ -501,24 +482,20 @@ void Recorder::not_written(int slot, int ci, const AuInfo& info, bool count) {
 }
 
 void Recorder::drop_pending(int slot, int ci) {
-    Pend& p = pend_[ci];
-    for (auto& u : p.units) not_written(slot, ci, u.info);
-    p.units.clear();
-    p.bytes = 0;
-    p.valid = false;
+    pend_[ci].clear([&](const AuInfo& u) { not_written(slot, ci, u); });
 }
 
 // A target, a grant and no back-off: open the file at the held keyframe and write the held units, oldest first.
 void Recorder::try_open_pending(int slot, int ci, bool count_skip) {
-    Pend& p = pend_[ci];
-    if (!p.valid || p.units.empty() || !target_valid_.load() || !granted_.load()) return;
+    PreHold& p = pend_[ci];
+    if (p.empty() || !target_valid_.load() || !granted_.load()) return;
     CamFile& c = cams_[ci];
     const int64_t t_now = now_ns();
     if (t_now < fail_[ci].next_try) {
         if (count_skip) backoff_skipped_[slot]++;      // a disk error is being waited out: no open at this keyframe
         return;
     }
-    const AuInfo& first = p.units[0].info;
+    const AuInfo& first = p.front().info;
     if (open_cam(slot, c, first)) {
         started_[ci] = true;                           // the camera's recording starts here: from now on an unwritten unit is a loss
         std::lock_guard<std::mutex> lk(smu_);
@@ -531,13 +508,9 @@ void Recorder::try_open_pending(int slot, int ci, bool count_skip) {
         st_file_[ci].clear();
         return;                                        // the units stay held: the next try, or the next keyframe, decides
     }
-    std::vector<Pend::Unit> units;
-    units.swap(p.units);
-    p.bytes = 0;
-    p.valid = false;
-    for (auto& u : units) {
+    for (auto& u : p.take()) {
         if (c.fd >= 0) write_one(slot, ci, c, u.info, u.data.data(), u.data.size());
-        else publish_idx(u.info, false, -1, 0);       // a write failed in the middle of the held units
+        else not_written(slot, ci, u.info);            // a write failed in the middle of the held units: the camera had started, a loss
     }
 }
 
