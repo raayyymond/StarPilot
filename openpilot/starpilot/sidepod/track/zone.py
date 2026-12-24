@@ -231,7 +231,7 @@ class SideZone:
         part = 0.0
         occluded = occluded or (still_in and bool(o.get('hidden')))
         # last seen outside, predicted inside by now: too old to raise `occupied` (TH-2), too recent to call the side empty
-        hidden = hidden or (not rec[1] and po >= c.p_on and c.hold_tol_s < age <= c.unseen_in_s + 1e-6)
+        hidden = hidden or (not rec[1] and po >= c.p_on and age <= c.unseen_in_s + 1e-6)
       if part > 0:
         q *= 1.0 - part
         ids.append(o['id'])
