@@ -473,3 +473,28 @@ def test_pod_data_yields_before_the_stock_out_of_space_alert(tmp_path):
   log.statvfs = _fs(1)                                 # nothing else frees space: every pod segment gives way
   assert log.retention() == 2 and _left(pod) == [] and not log.granted
 
+
+
+def test_a_stop_request_ends_a_long_deletion_list_after_at_most_one_more_deletion(tmp_path, monkeypatch):
+  pod = tmp_path / "pod"
+  _segments(pod, "old", 8, 1000)
+  log = _log(tmp_path, 60, cap_bytes=1, guaranteed_bytes=1)      # over the limit by every segment: all of them are on the list
+  deleted, stop = [], []
+  log.stop_fn = lambda: bool(stop)
+  real = PodLog._delete
+
+  def delete(path):
+    ok = real(path)
+    deleted.append(os.path.basename(path))
+    if len(deleted) == 2:
+      stop.append(1)                                             # the stop request arrives during the second deletion
+    return ok
+
+  monkeypatch.setattr(log, "_delete", delete)
+  assert log.retention() == 2 and deleted == ["old--0", "old--1"]
+  assert _left(pod) == [f"old--{i}" for i in range(2, 8)]        # what is left is whole
+  assert all((pod / n / "pod_lf.hevc").stat().st_size == 1000 for n in _left(pod))
+  assert not log.granted and not (pod / podlogd.GRANT_NAME).exists()
+  assert log.retention() == 0 and len(deleted) == 2              # still stopping: nothing more
+  stop.clear()
+  assert log.retention() == 6 and _left(pod) == []
