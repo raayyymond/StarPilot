@@ -44,7 +44,9 @@ ID_MAX = 0x7FFFFFFF
 
 SOURCES = ('none', 'trackedEdge', 'lineMap')
 # the first one is the default of an empty record: a consumer of nothing reads "not known, no data"
-REASONS = ('noData', 'none', 'noStations', 'spread', 'range', 'hold', 'support', 'badValue')
+# 'tooNear': at or under GAP_MIN_M from the body side, or inside the body (maybe a wrong line): never to be read as far.  'range' is kept for a
+# gap that is neither (not a number).
+REASONS = ('noData', 'none', 'noStations', 'spread', 'range', 'hold', 'support', 'badValue', 'tooNear', 'tooFar')
 SIDES = (('left', 1, 'EL'), ('right', -1, 'ER'))
 
 
@@ -122,8 +124,20 @@ class NearEdges:
     if self.t_last is not None and not (0.0 <= t - self.t_last <= STEP_GAP_S):
       self.ok_since = dict.fromkeys(self.ok_since)
     self.t_last = t
-    self.out = {name: self._side(t, Tend, em, zone, lens_h, sd, key) for name, sd, key in SIDES}
+    out = {}
+    for name, sd, key in SIDES:
+      try:                                  # information only: a fault here must not stop the step (zones, tracks, lines)
+        out[name] = self._side(t, Tend, em, zone, lens_h, sd, key)
+      except Exception:
+        self.ok_since[sd] = None
+        out[name] = NearEdgeOut(reason='badValue')
+    self.out = out
     return self.out
+
+  def fail(self):
+    """the signal could not be computed at all: both sides not known."""
+    self.forget()
+    self.out = {name: NearEdgeOut(reason='badValue') for name, _, _ in SIDES}
 
   def _side(self, t, Tend, em, zone, lens_h, sd, key):
     def unknown(reason, pictures=0, keep_hold=False):
@@ -143,6 +157,10 @@ class NearEdges:
       return unknown('spread')
     j = int(np.argmin(gap))
     d = float(gap[j])
+    if d <= GAP_MIN_M:
+      return unknown('tooNear')
+    if d >= GAP_MAX_M:
+      return unknown('tooFar')
     if not GAP_MIN_M < d < GAP_MAX_M:
       return unknown('range')
     if self.ok_since[sd] is None:

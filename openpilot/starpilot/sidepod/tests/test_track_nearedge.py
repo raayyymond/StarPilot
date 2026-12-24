@@ -137,11 +137,11 @@ def test_mirrored_right_side(make):
   (slot(stations=(10.0, 20.0)), 'noStations'),                             # an edge far ahead says nothing beside us
   (slot(lambda x: np.where(x == 2.0, np.nan, 2.5), stations=(0.0, 2.0)), 'noStations'),
   (slot(lambda x: 2.5 + 0.25 * x), 'spread'),                              # 1 m over the body
-  (slot(1.19), 'range'),                                                   # 0.19 m
-  (slot(0.0), 'range'),                                                    # under our own car
-  (slot(-2.5), 'range'),                                                  # the left slot on the right of us
-  (slot(7.01), 'range'),                                                   # 6.01 m
-  (slot(1.0e5), 'range'),                                                  # a runaway line value
+  (slot(1.19), 'tooNear'),                                                   # 0.19 m
+  (slot(0.0), 'tooNear'),                                                    # under our own car
+  (slot(-2.5), 'tooNear'),                                                  # the left slot on the right of us
+  (slot(7.01), 'tooFar'),                                                   # 6.01 m
+  (slot(1.0e5), 'tooFar'),                                                  # a runaway line value
   (slot(var=0.09), 'noStations'),
 ])
 def test_shape_rules(make, em, reason):
@@ -500,3 +500,102 @@ def test_native_parity_a_camera_change_forgets_the_pictures_and_the_hold():
   assert a[19]['left'].valid and not any(o['left'].valid for o in a[20:25]) and a[-1]['left'].valid
   for x, y in zip(a, b, strict=True):
     same(x, y)
+
+
+# ======================================================================== a failure of the signal never reaches anything else
+def poisoned():
+  """core outputs that cannot be published: each makes the filling of the message fail."""
+  good = NE.NearEdgeOut(True, 'none', 'trackedEdge', 5, 12, 1.5, 0.2, -1.0, 3.0, 0.1)
+  return [NE.replace(good, dist=None), NE.replace(good, id=-1), NE.replace(good, pictures=70000),
+          NE.replace(good, valid=False, reason='noSuchWord'), object()]
+
+
+def rest(p):
+  """everything of the message that the near-edge signal must not touch."""
+  d = p.to_dict()
+  assert {'left', 'right', 'nearEdgeLeft', 'nearEdgeRight'} <= set(d)
+  for k in ('cycleMs', 'processMsP50', 'processMsP99', 'calibrationTimeNs'):     # clock readings: differ between any two runs
+    d['health'].pop(k)
+  return repr({k: v for k, v in d.items() if not k.startswith('nearEdge')})       # as text: stations without a line are NaN
+
+
+@pytest.mark.parametrize('sides', [('left',), ('right',), ('left', 'right')])
+@pytest.mark.parametrize('k', range(5))
+def test_a_failure_while_filling_one_side_withholds_only_that_side(sides, k):
+  good = NE.NearEdgeOut(True, 'none', 'trackedEdge', 5, 12, 1.5, 0.2, -1.0, 3.0, 0.1)
+  zones = {'left': 'occupied', 'right': 'free'}
+  near = {s: poisoned()[k] if s in sides else good for s in ('left', 'right')}
+  p, want = published(near, zones), published({'left': good, 'right': good}, zones)
+  unchanged = rest(p) == rest(want)
+  assert unchanged and (str(p.left.state), str(p.right.state)) == ('occupied', 'free')
+  for side, o in (('left', p.nearEdgeLeft), ('right', p.nearEdgeRight)):
+    if side in sides:
+      assert (o.valid, str(o.reason), str(o.source), o.dist, o.sigma, o.xFrom, o.xTo, o.age, o.id, o.pictures) == \
+             (False, 'badValue', 'none', 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0)
+    else:
+      assert o.valid and o.dist == pytest.approx(1.5)
+
+
+def test_a_withheld_value_is_logged_once_per_interval(monkeypatch):
+  from openpilot.starpilot.sidepod.podlog import log as podlog_module
+  from openpilot.starpilot.sidepod.tests import test_podtrackd_util as U
+  lines, now = [], [10**12]
+  monkeypatch.setattr(podlog_module.podlog, 'warning', lines.append)
+  d = U.new_daemon()
+  d.clock = lambda: now[0]
+  for _ in range(50):
+    d._note_near('left')
+  now[0] += 61 * 10**9
+  d._note_near('right')
+  assert len(lines) == 2 and d.near_errors == 51
+
+
+@pytest.mark.parametrize('broken', [('left',), ('right',), ('left', 'right'), ('evaluate',), ('add_picture',)])
+def test_a_failure_inside_the_python_core_leaves_zones_tracks_and_lines(monkeypatch, broken):
+  want = steps(PodTracker, {1: 1.5, -1: 2.6})[1]
+  orig = NE.NearEdges._side
+
+  def boom(*args, **kwargs):
+    raise ZeroDivisionError('injected')
+
+  def side(self, t, Tend, em, zone, lens_h, sd, key):
+    if ('left' if sd > 0 else 'right') in broken:
+      boom()
+    return orig(self, t, Tend, em, zone, lens_h, sd, key)
+  monkeypatch.setattr(NE.NearEdges, '_side', side)
+  for name in ('evaluate', 'add_picture'):
+    if name in broken:
+      monkeypatch.setattr(NE.NearEdges, name, boom)
+  got = steps(PodTracker, {1: 1.5, -1: 2.6})[1]
+  for x, y in zip(want, got, strict=True):
+    assert x.zones == y.zones and x.tracks == y.tracks
+    for p, q in zip(x.lanes + x.edges, y.lanes + y.edges, strict=True):
+      np.testing.assert_array_equal(p.y, q.y)
+  for name in ('left', 'right'):
+    if name in broken or 'evaluate' in broken:
+      assert (got[-1].near[name].valid, got[-1].near[name].reason) == (False, 'badValue')
+    elif 'add_picture' not in broken:
+      assert got[-1].near[name].valid
+
+
+@needs_native
+@pytest.mark.parametrize('broken', [(0,), (1,), (0, 1)])
+def test_a_value_the_binding_cannot_read_withholds_only_that_side(monkeypatch, broken):
+  offsets = {1: 1.5, -1: 7.5}                                    # left publishes code 'none', right code 'tooFar'
+  want = steps(N.NativePodTracker, offsets)[1]
+  assert want[-1].near['left'].reason == 'none' and want[-1].near['right'].reason == 'tooFar'
+  codes = [NE.REASONS.index('none'), NE.REASONS.index('tooFar')]
+
+  class Table:
+    def __getitem__(self, i):
+      if i in [codes[k] for k in broken]:
+        raise IndexError('injected')
+      return NE.REASONS[i]
+  monkeypatch.setattr(N, 'NEAR_REASONS', Table())
+  got = steps(N.NativePodTracker, offsets)[1]
+  for x, y in zip(want, got, strict=True):
+    assert x.zones == y.zones and x.tracks == y.tracks
+    for p, q in zip(x.lanes + x.edges, y.lanes + y.edges, strict=True):
+      np.testing.assert_array_equal(p.y, q.y)
+  for k, name in enumerate(('left', 'right')):
+    assert got[-1].near[name].reason == ('badValue' if k in broken else want[-1].near[name].reason)

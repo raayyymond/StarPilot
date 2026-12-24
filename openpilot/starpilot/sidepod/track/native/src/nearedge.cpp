@@ -99,6 +99,8 @@ pt_near_edge NearEdges::side_value(int zi, double t, const double (*Tend)[3], co
   }
   if (!(hi - lo < SPREAD_M)) return unknown(PT_NEAR_SPREAD);
   const double d = lo;
+  if (d <= GAP_MIN_M) return unknown(PT_NEAR_TOO_NEAR);
+  if (d >= GAP_MAX_M) return unknown(PT_NEAR_TOO_FAR);
   if (!(GAP_MIN_M < d && d < GAP_MAX_M)) return unknown(PT_NEAR_RANGE);
   if (!has_ok[zi]) { ok_since[zi] = t; has_ok[zi] = true; }
   if (t - ok_since[zi] < HOLD_S - HOLD_SLACK_S) return unknown(PT_NEAR_HOLD, 0, true);

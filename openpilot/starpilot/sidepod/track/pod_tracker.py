@@ -447,7 +447,10 @@ class PodTracker:
             edge_pts.append(X[:, :2])
       if Tn is not None:                  # the near-edge signal counts which pictures themselves showed an edge
         P = np.concatenate(edge_pts) if edge_pts else np.zeros((0, 2))
-        self.near.add_picture(f.t, self.side_of(calib), P @ Tn[:2, :2].T + Tn[:2, 2])
+        try:                      # information only: never stops the step
+          self.near.add_picture(f.t, self.side_of(calib), P @ Tn[:2, :2].T + Tn[:2, 2])
+        except Exception:
+          self.near.fail()
     for key, (xs, ys, sg) in lane_meas(DF, self.lm, st, L).items():
       st['pod_station_updates'] += self.lm.update(key, xs, ys, sg)
     if self.em is not None:
@@ -459,7 +462,10 @@ class PodTracker:
       self.em.end_frame(vis, dt_frame)
     if L.c1:
       lane_heading_update(self.tracker, self.lm.coarse(), st, L.c1_sig_deg, L.c1_gate_deg, L.c1_max_r, dt_frame)
-    self.near.evaluate(t, Tn, self.em, cfg.zone, self._lens_heights())
+    try:
+      self.near.evaluate(t, Tn, self.em, cfg.zone, self._lens_heights())
+    except Exception:
+      self.near.fail()
 
   def _lens_heights(self):
     """{side +1 / -1: mean height (m) of that side's cameras above the ground}."""

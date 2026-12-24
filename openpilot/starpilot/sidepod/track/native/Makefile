@@ -10,7 +10,7 @@ CXXFLAGS ?= -std=c++17 $(OPT) -ffp-contract=off -fno-fast-math -fPIC -fvisibilit
 DEFS     ?= -DPODTRACK_TEST_API
 SRCS     := $(wildcard src/*.cpp)
 OBJS     := $(patsubst src/%.cpp,$(BUILD)/%.o,$(SRCS))
-HDRS     := $(wildcard src/*.hpp) podtrack.h
+HDRS     := $(wildcard src/*.hpp) podtrack.h podtrack_comp.h podtrack_near.h
 
 all: $(BUILD)/libpodtrack.so $(BUILD)/podtrack_bench
 

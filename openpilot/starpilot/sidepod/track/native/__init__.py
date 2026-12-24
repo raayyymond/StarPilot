@@ -757,17 +757,34 @@ class NativePodTracker:
         for i, tk in enumerate(tracks):
           if co.contents.has_comp[i]:
             tk.comp = tuple(co.contents.comp[i])
-    near = {name: NearEdgeOut() for name in ('left', 'right')}
-    if has_near():                                   # podtrack_near.h; without it the signal reads not known / no data
-      no = NearOutC()
-      if lib().pt_get_near(self._h, C.byref(no)) == 0:
-        for zi, name in enumerate(('left', 'right')):
-          e = no.side[zi]
-          near[name] = NearEdgeOut(bool(e.valid), NEAR_REASONS[e.reason], NEAR_SOURCES[e.source], e.id, e.pictures, e.dist, e.sigma, e.x_from, e.x_to, e.age)
+    near = self._near()
     return TrackerOutput(t=t, tracks=tracks, lanes=lanes, edges=edges, zones=zones, health=health, near=near,
                          debug=dict(outs=outs, alive=alive, lane=snap, edge=esnap, lzone=lz, zone=zraw,
                                     native=dict(ref_raise_cases=H.ref_raise_cases, dropped_dets=H.dropped_dets, dropped_tracks=H.dropped_tracks,
                                                 dropped_other=H.dropped_other)), t_ref=t_ref, lead_s=lead)
+
+  def _near(self):
+    """the near-edge signal (podtrack_near.h; without it: not known / no data).  Information only: nothing here may fail the step, so a value the
+    binding cannot read makes THAT side not known (badValue)."""
+    out = {name: NearEdgeOut() for name in ('left', 'right')}
+    try:
+      if not has_near():
+        return out
+      no = NearOutC()
+      if lib().pt_get_near(self._h, C.byref(no)) != 0:
+        return out
+    except Exception:
+      return {name: NearEdgeOut(reason='badValue') for name in out}
+    for zi, name in enumerate(('left', 'right')):
+      try:
+        e = no.side[zi]
+        if e.reason < 0 or e.source < 0:
+          raise ValueError('near edge: negative code')
+        out[name] = NearEdgeOut(bool(e.valid), NEAR_REASONS[e.reason], NEAR_SOURCES[e.source], e.id, e.pictures, e.dist, e.sigma, e.x_from, e.x_to,
+                                e.age)
+      except Exception:
+        out[name] = NearEdgeOut(reason='badValue')
+    return out
 
   @staticmethod
   def _boundary(b, xs, key):

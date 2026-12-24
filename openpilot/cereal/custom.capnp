@@ -2195,10 +2195,12 @@ struct PodTracks @0xc679046b2570d6f8 {
       none @1;                           # valid
       noStations @2;                     # fewer than 3 points of the tracked edge beside us (nothing tracked there, which is not "no edge")
       spread @3;                         # the points disagree by 0.8 m or more
-      range @4;                          # nearer than 0.2 m or farther than 6 m
+      range @4;                          # outside the believable range and neither of the two below (not a number)
       hold @5;                           # not yet steady for 0.5 s
       support @6;                        # the lane model itself showed an edge there in fewer than 8 pictures of the last 3 s
-      badValue @7;                       # a value that cannot be true was withheld
+      badValue @7;                       # a value that cannot be true, or a failure of this signal, was withheld
+      tooNear @8;                        # 0.2 m or less from the body side, or inside the body (maybe a wrong line): never read as far
+      tooFar @9;                         # 6 m or more
     }
   }
 

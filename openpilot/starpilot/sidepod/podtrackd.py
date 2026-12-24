@@ -379,6 +379,7 @@ class PodTrackDaemon:
     self.rx_unsnapped_ns = None       # per-frame path: arrival of the OLDEST accepted frame not yet in a stored snapshot (None: every one is)
     self.clamped_total, self._clamped_prev = 0, 0
     self._bad_prev, self._bad_unlogged, self._bad_log_ns = 0, 0, None
+    self.near_errors, self._near_log_ns = 0, None      # near-edge sides withheld (information only)
     self.last_proc_ns = dict.fromkeys(SIDES)
     self.last_sync_refusal_ns = dict.fromkeys(SIDES)
     self.last_ok_ns = dict.fromkeys(SIDES)
@@ -1495,8 +1496,13 @@ class PodTrackDaemon:
       for s in SIDES:
         (p.left if s == "left" else p.right).rangeCoversZone = bool(self.snap.side.get(s) is None and self._range_covers(s))
       for s in SIDES:
-        self._fill_near(p.nearEdgeLeft if s == "left" else p.nearEdgeRight, out, s, reasons[s], now_ns,
-                        (int(p.validTimeNs) - int(p.measTimeNs)) * 1e-9 if comp_on else 0.0)
+        o = p.nearEdgeLeft if s == "left" else p.nearEdgeRight
+        try:                                    # information only: its failure must not reach the zones (build_safe would fault both sides)
+          self._fill_near(o, out, s, reasons[s], now_ns, (int(p.validTimeNs) - int(p.measTimeNs)) * 1e-9 if comp_on else 0.0)
+        except Exception:
+          self._withhold_near(o)
+        if o.reason == "badValue":
+          self._note_near(s)
       fill = out if fresh else None            # filled after the lock is released (they read `out` only: immutable, the worker stores a new one)
       last_seen = dict(self.last_seen)
       h = p.health
@@ -1660,6 +1666,26 @@ class PodTrackDaemon:
       o.lastMeasurementNs = int(last_seen.get(t.id, 0))
       comp = getattr(t, "comp", None)
       o.comp = [float(v) for v in comp] if comp is not None else []
+
+  def _withhold_near(self, o):
+    """not known, whatever a failed filling had already written."""
+    o.valid = False
+    o.reason, o.source = "badValue", "none"
+    o.dist = o.sigma = o.xFrom = o.xTo = o.age = 0.0
+    o.id = o.pictures = 0
+
+  def _note_near(self, side):
+    """a near-edge value was withheld as unusable: one pod-log line per interval, with the count."""
+    self.near_errors += 1
+    try:
+      now = self.clock()
+      if self._near_log_ns is not None and now - self._near_log_ns < BAD_LINE_LOG_NS:
+        return
+      from openpilot.starpilot.sidepod.podlog.log import podlog
+      podlog.warning(f"near-edge value withheld ({side} side, {self.near_errors} so far); the zones are not affected")
+      self._near_log_ns = now
+    except Exception:
+      pass
 
   def _fill_near(self, o, out, side, reason, now_ns, lead_s):
     """the near-edge signal of one side (information only, track/nearedge.py).  Not known / noData while the side's data cannot be used (the same
