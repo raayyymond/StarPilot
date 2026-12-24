@@ -36,6 +36,7 @@ from .kalman import EgoMotion, bias_col
 from .lanes import (EKEYS, E_NOM, KEYS, NOMINAL, DetFrame, LaneMapState, MapR, comma_consume, edge_meas, lane_heading_update, lane_meas,
                     lane_zone, project_lines)
 from .measurement import CamGeom, plane_basis
+from .nearedge import NearEdges
 from .rect_tracker import RectTracker
 from .tracker import CONFIRMED, TENTATIVE
 from .types import (BIN_S, CLOCK_BOUND_S, CYCLE_REF_S, FRAME_AGE_MAX_S, GAP_RESET_S, SLOW_LAG_S, CameraCalib, CameraFrame, FrameResult, Health,
@@ -123,6 +124,7 @@ class PodTracker:
                    max_gap=L.lane_max_gap, max_extrap=L.lane_max_extrap)
     self.em = MapR(EKEYS, E_NOM, L.confirm, L.q_miss, spacing=L.spacing, carry=L.carry,
                    max_gap=L.edge_max_gap, max_extrap=L.edge_max_extrap) if L.edges else None
+    self.near = NearEdges()            # the near-edge signal beside us (information only; nearedge.py)
     self.zones = {sd: SideZone(sd, cfg.zone) for sd in SIDES}
     self._t_hold = dict.fromkeys(SIDES)       # per side: the newest hold time (reference time) given to the zone, monotone
     self._out_zone = {sd: SideZone(sd, cfg.zone) for sd in SIDES}   # the per-frame path's output-only hold timers (never captured, never replayed)
@@ -214,6 +216,7 @@ class PodTracker:
     self.pe.pop(name, None)
     self.ghist.pop(name, None)
     self.last_frame.pop(name, None)
+    self.near.forget()
     self._drop_log()
 
   def _drop_log(self):
@@ -429,15 +432,25 @@ class PodTracker:
       for key, (xs, ys, sg) in comma_consume(msg, L).items():
         st['comma_station_updates'] += self.lm.update(key, xs, ys, sg)
     DF = DetFrame(L)
+    Tn = Tend if self.ego.ready() else None
     for f, g, calib, _T in done:
       if f.lanes is None:
         continue
       D_ = Tei @ self.ego.T(f.t)
       pieces = {'lane': [(ln.pts, ln.score) for ln in f.lanes if ln.kind == 0], 'edge': [(ln.pts, ln.score) for ln in f.lanes if ln.kind == 1]}
       ego_row = 1e9 if calib.ego_mask_row is None else calib.ego_mask_row
+      edge_pts = []
       for kind, Ls in project_lines(pieces, g, D_, ego_row, L).items():
         for X in Ls:
           DF.add(kind, X)
+          if kind == 'edge':
+            edge_pts.append(X[:, :2])
+      if Tn is not None:                  # the near-edge signal counts which pictures themselves showed an edge
+        P = np.concatenate(edge_pts) if edge_pts else np.zeros((0, 2))
+        try:                      # information only: never stops the step
+          self.near.add_picture(f.t, self.side_of(calib), P @ Tn[:2, :2].T + Tn[:2, 2])
+        except Exception:
+          self.near.fail()
     for key, (xs, ys, sg) in lane_meas(DF, self.lm, st, L).items():
       st['pod_station_updates'] += self.lm.update(key, xs, ys, sg)
     if self.em is not None:
@@ -449,6 +462,17 @@ class PodTracker:
       self.em.end_frame(vis, dt_frame)
     if L.c1:
       lane_heading_update(self.tracker, self.lm.coarse(), st, L.c1_sig_deg, L.c1_gate_deg, L.c1_max_r, dt_frame)
+    try:
+      self.near.evaluate(t, Tn, self.em, cfg.zone, self._lens_heights())
+    except Exception:
+      self.near.fail()
+
+  def _lens_heights(self):
+    """{side +1 / -1: mean height (m) of that side's cameras above the ground}."""
+    h = {}
+    for c in self.cams.values():
+      h.setdefault(self.side_of(c), []).append(float(c.T_cam_to_vehicle[2, 3]))
+    return {sd: sum(v) / len(v) for sd, v in h.items()}
 
   # ---------------------------------------------------------------- per-frame timing (docs/POD_TRACKER_LATENCY_ONE_STATE.md 2)
   @staticmethod
@@ -532,7 +556,7 @@ class PodTracker:
   # and bin closes, with their inputs) is applied again in the order of the log.  The result is what in-order processing of the same frames gives;
   # there is no retrodiction and no touched / untouched distinction.
   _STATE = ('tracker', 'lm', 'em', 'zones', 'pe', 'ghist', 'last_frame', 't_prev', 't_lane', 't_cycle', 't_start', 'cycle', 'st', 'bin_closed',
-            'lane_last', 'zone_last', 'last_close_frames')
+            'lane_last', 'zone_last', 'last_close_frames', 'near')
 
   def _capture(self):
     """the state every event can change (the log keeps one before each event)."""
@@ -912,7 +936,7 @@ class PodTracker:
     if lead > 0.0:
       dbg['outs_core'] = outs_c
     return TrackerOutput(t=t, tracks=tracks, lanes=lanes, edges=edges, zones=zones, health=health, debug=dbg,
-                         t_ref=None if ref is None else t + lead, lead_s=lead)
+                         t_ref=None if ref is None else t + lead, lead_s=lead, near={k: replace(v) for k, v in self.near.out.items()})
 
   @staticmethod
   def _boundary(state, key):

@@ -245,3 +245,4 @@ class TrackerOutput:
   debug: dict = field(default_factory=dict)    # research-format records (outs / alive / lane snapshots) for the replay test
   t_ref: float | None = None   # delay compensation (2.8): the reference time the tracks and zone states refer to (None: `t`, uncompensated)
   lead_s: float = 0.0          # the lead applied = clamp(t_ref - t, 0, COMP_MAX_S)
+  near: dict = field(default_factory=dict)     # 'left' | 'right' -> nearedge.NearEdgeOut at time `t` (information only, never predicted)

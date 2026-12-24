@@ -70,6 +70,7 @@ void Core::reset() {
   lm.init(4, NOMINAL, L.confirm, L.q_miss, true, L.spacing, L.carry_info != 0, L.lane_max_gap, L.lane_max_extrap);
   has_em = L.edges != 0;
   if (has_em) em.init(2, E_NOM, L.confirm, L.q_miss, false, L.spacing, L.carry_info != 0, L.edge_max_gap, L.edge_max_extrap);
+  near.reset();
   zones[0] = SideZoneState();
   zones[1] = SideZoneState();
   out_zone[0] = SideZoneState();
@@ -178,6 +179,7 @@ void Core::drop_camera_state(int slot) {
   reseat_retired += tracker.retire_source(slot);
   pe_init[slot] = false;
   ghist[slot].clear();
+  near.forget();
   for (int i = 0; i < nlast; i++)
     if (last[i].cam == slot) {
       for (int k = i; k + 1 < nlast; k++) last[k] = last[k + 1];
@@ -240,6 +242,7 @@ void Core::restart(double t) {
   tracker.restart();
   lm.init(4, NOMINAL, L.confirm, L.q_miss, true, L.spacing, L.carry_info != 0, L.lane_max_gap, L.lane_max_extrap);
   if (has_em) em.init(2, E_NOM, L.confirm, L.q_miss, false, L.spacing, L.carry_info != 0, L.edge_max_gap, L.edge_max_extrap);
+  near.reset();
   zones[0] = SideZoneState();
   zones[1] = SideZoneState();
   out_zone[0] = SideZoneState();
@@ -448,7 +451,9 @@ void Core::cycle_run(double t, const pt_measurements* meas) {
     mul3(Tei, Tf, D_);
     const pt_camera_calib& calib = cams[f.cam];
     double ego_row = calib.has_ego_mask_row ? calib.ego_mask_row : 1e9;
+    const size_t first_piece = DF.pieces.size();
     project_lines(f, dn.g, D_, ego_row, L, DF);
+    if (ego.ready()) near_picture(f.t, f.cam, Tend, first_piece);
   }
   lane_meas(DF, lm, L, lmo);
   for (int k = 0; k < 4; k++)
@@ -461,6 +466,7 @@ void Core::cycle_run(double t, const pt_measurements* meas) {
   lm.end_frame(views_cyc, nvc, L.r_max, L.band_top, dt_frame);   // cameras that delivered a frame in this cycle
   if (has_em) em.end_frame(views_cyc, nvc, L.r_max, L.band_top, dt_frame);
   if (L.c1) lane_heading_update(tracker, lm, L, dt_frame);
+  near_evaluate(t, ego.ready() ? Tend : nullptr);
   cycle += 1;
   t_cycle = t;
   has_t_cycle = true;

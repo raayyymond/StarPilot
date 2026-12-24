@@ -8,6 +8,10 @@
 
 using namespace pt;
 
+struct pt_tracker {   // the same definition as capi.cpp
+  pt::Core core;
+};
+
 #define TAPI extern "C" __attribute__((visibility("default")))
 
 static void load_cam(const double* c, CamGeom& g) {  // K9 n3 h W H M6 b2  (22 values)
@@ -265,4 +269,34 @@ TAPI int pt_test_linalg(int op, int n, const double* A, const double* b, double*
     default: return -1;
   }
 }
+// The near-edge rules on hand-made inputs (tests/test_track_nearedge.py), in the tracker's own NearEdges state; read back with pt_get_near.
+TAPI int pt_test_near_picture(pt_tracker* tr, double t, int side, const double* xy, int n) {
+  if (!tr) return 0;
+  tr->core.near.add_picture(t, side, std::vector<double>(xy, xy + 2 * n));
+  return 1;
+}
+
+// T9: the pose (NULL: no ego).  xs / y_left / var_left / y_right / var_right: ns stations (ns = 0: no edge state).
+// body3: rear, front, half width.  h2 / has_h2: lens height of the left / right side.
+TAPI int pt_test_near_eval(pt_tracker* tr, double t, const double* T9, int ns, const double* xs, const double* yl, const double* vl,
+                           const double* yr, const double* vr, const double* body3, const double* h2, const int* has_h2) {
+  if (!tr || ns < 0 || ns > PT_MAX_STATIONS) return 0;
+  MapR m;
+  m.ns = ns;
+  for (int i = 0; i < ns; i++) {
+    m.XS[i] = xs[i];
+    m.y[0][i] = yl[i]; m.var[0][i] = vl[i];
+    m.y[1][i] = yr[i]; m.var[1][i] = vr[i];
+  }
+  double T[3][3];
+  if (T9) std::memcpy(T, T9, sizeof T);
+  pt_zone_config zc = tr->core.cfg.zone;
+  zc.ego_rear = body3[0];
+  zc.ego_front = body3[1];
+  zc.ego_half_width = body3[2];
+  const bool has[2] = {has_h2[0] != 0, has_h2[1] != 0};
+  tr->core.near.evaluate(t, T9 ? T : nullptr, ns ? &m : nullptr, zc, h2, has);
+  return 1;
+}
+
 #endif  // PODTRACK_TEST_API
