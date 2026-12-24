@@ -157,6 +157,7 @@ def test_a_slow_pod_function_costs_the_frame_a_bounded_time(monkeypatch, clean):
   assert len(reached) == pod_gateway.STRIKES, len(reached)          # the bound itself: the stalling function ran 3 times, not 240
   # Wall time, against a gateway that is itself slow while skipping: a loaded machine holds up single frames, not a quarter of them.
   assert sorted(frames)[len(frames) * 3 // 4] < 0.05, sorted(frames)[len(frames) * 3 // 4]
+  assert sorted(frames)[len(frames) // 2] < 0.005, sorted(frames)[len(frames) // 2]
   assert sum(frames) < 6.0, sum(frames)                             # unbudgeted: 60 x 4 x 50 ms = 12 s
   assert len(clean.sent) <= 2
 
@@ -210,5 +211,6 @@ def test_normal_calls_stay_far_under_the_budget(monkeypatch, clean):
     gc.enable()
   assert cpu_per_call < pod_gateway.BUDGET_S / 20, cpu_per_call
   assert sorted(wall)[len(wall) // 2] < pod_gateway.BUDGET_S / 20, sorted(wall)[len(wall) // 2]
+  assert sorted(wall)[len(wall) * 99 // 100] < pod_gateway.BUDGET_S / 5, sorted(wall)[len(wall) * 99 // 100]
   assert pod_gateway.budget_counts()["ui_present"] == (0, 0)
   assert pod_gateway.budget_counts()["ui_texts"] == (0, 0)
