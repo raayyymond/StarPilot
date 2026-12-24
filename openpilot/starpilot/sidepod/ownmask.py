@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from functools import lru_cache
 import json
 import math
+import os
+import stat
 
 import numpy as np
 
@@ -161,7 +163,8 @@ def for_camera(spec, zone):
 #                                "polygons": [[[u, v], ...], ...],                       our own car, sensor pixels
 #                                "handle": {"box": [u0, v0, u1, v1], "maxWidth": px, "growPx": px, "growRadius": px},   optional
 #                                "car": "free text"}]}                                                                optional
-#
+# Refused as a whole (version 1 rule, one log line): anything else, a file over MAX_OUTLINE_BYTES, more than MAX_VIEW_POINTS corners in a
+# view, an outline as grown for lines over MAX_BODY_SHARE of the picture, a handle region over MAX_HANDLE_SHARE of it.
 #
 # Three answers per detection:
 #   CLEAR    may start, confirm and feed a track
@@ -174,6 +177,10 @@ PARTIAL_FEED_S = 1.0
 VIEW_NAMES = ("front", "rear")
 OUTLINE_FILE = "body_outlines.json"        # in the calibration folder (preferences.calibration_dir()), next to the pod calibrations
 MAX_OUTLINE_BYTES = 65536
+MAX_VIEW_POINTS = 512                      # polygon corners of one (side, view), all polygons together
+MAX_BODY_SHARE = 0.5                       # of the picture: an outline (as grown for lines) covering more is a mistake, not our car ...
+MAX_HANDLE_SHARE = 0.05                    # ... and so is a handle region (box plus growPx) larger than this
+LINE_MARGIN_PX = 12.0                      # lines are cut this far off the outline
 CORNERS_OWN = 3                            # corners on the body that make a box ours whatever its centre says
 ROAD_MIN_DOWN = 0.012                      # a ray must point down at least this much (unit ray z) to have a road point
 CENTRE_TRUST_RAD = 1.15                    # beyond this lens angle a road point is too poor to call a box "inside our car"
@@ -261,9 +268,24 @@ class Outlines:
 
 
 def _finite(v):
-  if type(v) not in (int, float) or not math.isfinite(v) or abs(v) > 1e5:
+  if type(v) not in (int, float) or not -1e5 <= v <= 1e5:      # also refuses NaN, infinities and integers too large for a float
     raise ValueError("outline: bad number")
   return float(v)
+
+
+def _check_share(view):
+  """ValueError when the outline or the handle region covers more of the picture than our own car plausibly can."""
+  u, v = np.meshgrid((np.arange(120) + 0.5) * view.width / 120, (np.arange(68) + 0.5) * view.height / 68)      # coarse: any picture size
+  share = float(_covered(view, u, v, LINE_MARGIN_PX, True).mean())
+  if share > MAX_BODY_SHARE:
+    raise ValueError(f"outline: {view.side} {view.view} covers {100 * share:.0f} % of the picture (limit {100 * MAX_BODY_SHARE:.0f} %)")
+  h = view.handle
+  if h is not None:
+    u0, v0, u1, v1 = h.box
+    g = h.grow_px
+    area = max(0.0, min(u1 + g, view.width) - max(u0 - g, 0.0)) * max(0.0, min(v1 + g, view.height) - max(v0 - g, 0.0))
+    if area > MAX_HANDLE_SHARE * view.width * view.height:
+      raise ValueError(f"outline: {view.side} {view.view} handle region is larger than {100 * MAX_HANDLE_SHARE:.0f} % of the picture")
 
 
 def parse_outlines(doc):
@@ -280,7 +302,7 @@ def parse_outlines(doc):
     if type(w) is not int or type(h) is not int or not (16 <= w <= 8192 and 16 <= h <= 8192):
       raise ValueError("outline: bad size")
     polys = tuple(tuple((_finite(u), _finite(v)) for u, v in p) for p in o["polygons"])
-    if not polys or any(not 3 <= len(p) <= 256 for p in polys) or len(polys) > 16:
+    if not polys or any(not 3 <= len(p) <= 256 for p in polys) or len(polys) > 16 or sum(map(len, polys)) > MAX_VIEW_POINTS:
       raise ValueError("outline: bad polygon")
     handle = None
     if o.get("handle") is not None:
@@ -289,18 +311,27 @@ def parse_outlines(doc):
         raise ValueError("outline: bad handle")
       handle = Handle(tuple(_finite(v) for v in d["box"]), _finite(d["maxWidth"]), _finite(d["growPx"]), _finite(d["growRadius"]))
     out.append(OutlineView(o["side"], o["view"], w, h, polys, handle))
+    _check_share(out[-1])
   return Outlines(out)
 
 
 def load_outlines(source):
-  """source: a document (dict) or a path -> `Outlines`."""
-  if not isinstance(source, dict):
-    with open(source, "rb") as f:
-      raw = f.read(MAX_OUTLINE_BYTES + 1)
-    if len(raw) > MAX_OUTLINE_BYTES:
-      raise ValueError("outline: file too large")
-    source = json.loads(raw)
-  return parse_outlines(source)
+  """source: a document (dict) or a path -> `Outlines`.  OSError when the file cannot be read; ValueError for EVERY other problem, whatever
+  the file holds (a number too large for a float, very deep nesting, ...): nothing else may reach the daemon."""
+  try:
+    if not isinstance(source, dict):
+      if not stat.S_ISREG(os.stat(source).st_mode):      # a pipe or a device could block or never end
+        raise ValueError("outline: not a regular file")
+      with open(source, "rb") as f:
+        raw = f.read(MAX_OUTLINE_BYTES + 1)
+      if len(raw) > MAX_OUTLINE_BYTES:
+        raise ValueError("outline: file too large")
+      source = json.loads(raw)
+    return parse_outlines(source)
+  except (OSError, ValueError):
+    raise
+  except Exception as e:
+    raise ValueError(f"outline: {type(e).__name__}") from e
 
 
 def _inside_and_distance(u, v, polygon):
@@ -316,6 +347,21 @@ def _inside_and_distance(u, v, polygon):
   return inside, dist
 
 
+def _covered(outline, u, v, margin, handle_growth):
+  """for point arrays: inside the polygons, within `margin` of one, or (handle_growth) in the grown part at the handle."""
+  mask, dist = np.zeros(u.shape, bool), np.full(u.shape, np.inf)
+  for p in outline.polygons:
+    i, d = _inside_and_distance(u, v, p)
+    mask |= i
+    dist = np.minimum(dist, d)
+  grown = mask | (dist <= margin)
+  h = outline.handle
+  if h is not None and handle_growth:
+    cu, cv = 0.5 * (h.box[0] + h.box[2]), 0.5 * (h.box[1] + h.box[3])
+    grown |= (dist <= margin + h.grow_px) & (np.hypot(u - cu, v - cv) <= h.grow_radius)
+  return grown
+
+
 class BodyMask:
   """the outline of one camera as a bit map of 1 / SCALE of the sensor size (the table the C++ port holds)."""
 
@@ -323,17 +369,8 @@ class BodyMask:
     u = (np.arange(outline.width // SCALE) + 0.5) * SCALE - 0.5
     v = (np.arange(outline.height // SCALE) + 0.5) * SCALE - 0.5
     u, v = np.meshgrid(u, v)
-    mask, dist = np.zeros(u.shape, bool), np.full(u.shape, np.inf)
-    for p in outline.polygons:
-      i, d = _inside_and_distance(u, v, p)
-      mask |= i
-      dist = np.minimum(dist, d)
-    grown = mask | (dist <= margin)
-    h = outline.handle
-    if h is not None and handle_growth:
-      cu, cv = 0.5 * (h.box[0] + h.box[2]), 0.5 * (h.box[1] + h.box[3])
-      grown |= (dist <= margin + h.grow_px) & (np.hypot(u - cu, v - cv) <= h.grow_radius)
-    self.mask, self.width, self.height = grown, outline.width, outline.height
+    self.mask = _covered(outline, u, v, margin, handle_growth)
+    self.width, self.height = outline.width, outline.height
 
   def on_body(self, u, v):
     c = mask_cell(u, v, self.width, self.height, self.mask.shape)
@@ -343,7 +380,7 @@ class BodyMask:
 class OwnCarFilter:
   """everything about our own car for ONE camera with an outline: boxes -> `Verdict`, line points -> the pieces off our body."""
 
-  def __init__(self, outline, model, footprint, line_margin_px=12.0):
+  def __init__(self, outline, model, footprint, line_margin_px=LINE_MARGIN_PX):
     """outline: `OutlineView`; model: `calibration.CameraModel` in force; footprint: `Footprint` or None."""
     if (outline.width, outline.height) != (model.width, model.height):
       raise ValueError("outline and lens are for different picture sizes")

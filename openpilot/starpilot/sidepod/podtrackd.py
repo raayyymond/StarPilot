@@ -1782,6 +1782,23 @@ def per_frame_enabled(env):
   return PER_FRAME_DEFAULT if v is None else v == "1"
 
 
+def load_body_outlines(directory):
+  """-> `ownmask.Outlines` from the calibration folder, or None (the version 1 rule).  Never raises; logs one line saying which outline is
+  active.  The file is optional calibration data: whatever it holds, it must not stop the daemon."""
+  from openpilot.starpilot.sidepod.podlog.log import podlog
+  try:
+    outlines = ownmask.load_outlines(os.path.join(directory, ownmask.OUTLINE_FILE))
+  except FileNotFoundError:
+    podlog.info("podtrackd: own-car outline: none (no file)")
+    return None
+  except Exception as e:
+    podlog.warning("podtrackd: own-car outline: none (file refused: %.160s)", f"{type(e).__name__}: {e}")
+    return None
+  views = ", ".join(sorted(f"{o.side} {o.view}" for o in outlines.views.values()))
+  podlog.info("podtrackd: own-car outline: %s", f"active for {views}" if views else "none (file lists no view)")
+  return outlines
+
+
 def main():  # pragma: no cover - needs sockets
   from openpilot.cereal import messaging
   from openpilot.common.params import Params
@@ -1794,10 +1811,7 @@ def main():  # pragma: no cover - needs sockets
   daemon = PodTrackDaemon(prefs, per_frame=per_frame, compensate=dev_env(COMP_ENV, "1") != "0")
   daemon.own_car_mask = dev_env(OWNCAR_ENV, "1") != "0"
   daemon.set_tracker_mode(dev_env("PODTRACKD_TRACKER", "old"))
-  try:        # optional calibration data: our car's outline per side and view; absent or unreadable = the version 1 rule
-    daemon.body_outlines = ownmask.load_outlines(os.path.join(daemon.directory, ownmask.OUTLINE_FILE))
-  except (OSError, ValueError, TypeError, KeyError):
-    daemon.body_outlines = None
+  daemon.body_outlines = load_body_outlines(daemon.directory)
   daemon.load_persisted_car(params)
   stopped = []      # the signal only sets this: an exception raised inside a failing capnp read crashes pycapnp 2.1.0
   for sig in (signal.SIGINT, signal.SIGTERM):
