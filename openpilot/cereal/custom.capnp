@@ -2228,6 +2228,7 @@ struct PodTracks @0xc679046b2570d6f8 {
       ego @7;                            # no usable ego motion source (no yaw rate / speed)
       hidden @8;                         # a car last seen outside is predicted in the zone, not detected (<= 2 s); blocks like occupied
       occluded @9;   # the hold of a car seen in the zone expired and its place cannot be seen
+      noEvidence @10;                    # everything works, the zone was not seen empty: the lane-change hook starts no automatic change
     }
   }
 

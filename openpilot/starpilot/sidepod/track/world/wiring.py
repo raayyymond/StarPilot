@@ -1,0 +1,257 @@
+"""podtrackd <-> the reference tracker: the switch SidepodTracker = old (default) / shadow / new (env PODTRACKD_TRACKER, development only).
+
+old     nothing here runs.
+shadow  the old tracker acts and publishes; the new one gets the same cycle inputs on its OWN thread (at most `queue` cycles wait, the
+        oldest are dropped; a cycle that takes longer than `budget_s` stops after the picture in hand) and is only logged.
+new     the old core still runs (it owns the lane and edge state); tracks and side zones of its output are replaced by the new tracker's.
+        Whenever the new tracker cannot run (no body outline, no usable camera) the old output is published unchanged.
+
+Only the cycle path: the per-frame path stays on the old tracker."""
+from collections import deque
+import copy
+from dataclasses import replace
+import math
+import threading
+import time
+
+import numpy as np
+
+from ..types import SideZoneOut, TrackOut
+from ...calibration import AdapterStats
+from ...ownmask import VIEW_NAMES
+from .adapter import PodFrontEnd
+from .config import WorldConfig
+from .tracker import Picture, WorldTracker
+
+MODES = ("old", "shadow", "new")
+TRACKER_ENV = "PODTRACKD_TRACKER"
+SIDES = ("left", "right")
+EGO_KEEP_S = 10.0           # ego history kept for the picture times
+SHADOW_BUDGET_S = 0.050     # C: processing time one shadow cycle may take (half a cycle)
+SHADOW_QUEUE = 2            # C: cycles waiting for the shadow thread
+LOG_EVERY_S = 1.0           # C: at most one comparison line per this long
+
+
+class EgoPath:
+  """dead reckoning of the daemon's ego samples (speed, turn rate): the road-fixed frame of the tracker."""
+
+  def __init__(self):
+    self.s = deque()        # (t, v, w, x, y, psi)
+
+  def add(self, samples):
+    for e in sorted(samples, key=lambda e: e.t):
+      v, w = float(e.speed), float(e.yaw_rate)
+      if not self.s:
+        self.s.append((float(e.t), v, w, 0.0, 0.0, 0.0))
+        continue
+      t0, v0, w0, x, y, psi = self.s[-1]
+      dt = float(e.t) - t0
+      if dt <= 0:
+        continue
+      if dt > 0.5:        # a gap of the ego input: we do not know how far we went
+        dt = 0.0
+      dp = (w0 + w) / 2 * dt
+      pm, ds = psi + dp / 2, (v0 + v) / 2 * dt
+      self.s.append((float(e.t), v, w, x + ds * math.cos(pm), y + ds * math.sin(pm), psi + dp))
+    while len(self.s) > 2 and self.s[-1][0] - self.s[1][0] > EGO_KEEP_S:
+      self.s.popleft()
+
+  def at(self, t):
+    """-> (pose (x, y, psi), speed, turn rate) at time t (held at the ends)."""
+    a = np.array(self.s)
+    v = [float(np.interp(t, a[:, 0], a[:, i])) for i in range(1, 6)]
+    return (v[2], v[3], v[4]), v[0], v[1]
+
+
+class WorldPipe:
+  """one WorldTracker for both pods, fed with plain data of one cycle at a time."""
+
+  def __init__(self, cfg=None, budget_s=None, clock=time.perf_counter):
+    self.cfg, self.budget_s, self.clock = cfg or WorldConfig(), budget_s, clock
+    self.reset()
+
+  def reset(self):
+    self.trk, self.ego, self.front, self.zone = None, EgoPath(), {}, None
+    self.overruns = 0
+
+  def _front_end(self, side, specs, zone, outlines):
+    """specs: camera number -> CamSpec of this side.  Rebuilt when a calibration or the car changes."""
+    key = (tuple(sorted((c, s.key) for c, s in specs.items())), zone, id(outlines))
+    have = self.front.get(side)
+    if have is not None and have[0] == key:
+      return have[1], have[2]
+    models, numbers = [None, None], {}
+    for cam, spec in specs.items():
+      view = 0 if spec.forward else 1
+      m = copy.copy(spec.model)            # the lens of the file with the mounting in force
+      T = np.array(spec.calib.T_cam_to_vehicle, float)
+      m.position = tuple(float(v) for v in T[:, 3])
+      m.rotation = lambda R=T[:, :3].copy(): R
+      m.stats = AdapterStats()
+      models[view], numbers[cam] = m, view
+    try:
+      fe = PodFrontEnd(tuple(models), zone, outlines, side, world_cfg=self.cfg)
+    except ValueError:                     # no body outline for this side: the new tracker does not run on it
+      fe = None
+    if have is not None and self.trk is not None:
+      for view in VIEW_NAMES:
+        self.trk.set_camera((side, view), "reseat")
+    self.front[side] = (key, fe, numbers)
+    return fe, numbers
+
+  def cycle(self, frames, specs, zone, outlines, ego, edges, t_ref):
+    """frames: [(side, cam, t, [(cls, score, kx, ky, vis)], [(xs, ys)] or None)]; specs: (side, cam) -> usable CamSpec; edges: side ->
+    (xs, ys, known, var) of the old tracker's edge slot.  -> (views, answers, sides that ran) or None when nothing can run."""
+    self.ego.add(ego)
+    if not self.ego.s or zone is None or outlines is None:
+      return None
+    fronts = {}
+    for side in SIDES:
+      s = {cam: sp for (sd, cam), sp in specs.items() if sd == side}
+      if s:
+        fe, numbers = self._front_end(side, s, zone, outlines)
+        if fe is not None:
+          fronts[side] = (fe, numbers)
+    if not fronts:
+      return None
+    if self.trk is None or self.trk.sides != tuple(fronts):
+      self.trk, self.zone = WorldTracker(zone, self.cfg, tuple(fronts)), zone
+    elif zone != self.zone:
+      self.trk.set_zone(zone)
+      self.zone = zone
+    t0 = self.clock()
+    for side, cam, t, dets, lines in sorted(frames, key=lambda f: f[2]):
+      if side not in fronts or cam not in fronts[side][1]:
+        continue
+      fe, numbers = fronts[side]
+      view = numbers[cam]
+      pose, speed, yaw = self.ego.at(t)
+      boxes = fe.boxes(view, t, dets, speed, yaw)
+      e = {side: edges[side]} if side in edges else {}
+      self.trk.frame(Picture(t, fe.cam_id(view), fe.origin(view), pose, speed, boxes, fe.views[view], fe.rays(view, lines or []), fe.placer, e))
+      if self.budget_s is not None and self.clock() - t0 > self.budget_s:
+        self.overruns += 1
+        break
+    if self.trk.t is None:
+      return None
+    views = self.trk.publish(t_ref, self.ego.at(t_ref)[0])
+    return views, self.trk.published, tuple(fronts)
+
+
+def track_out(v, numbers, age):
+  """TrackView -> the TrackOut the publisher reads.  numbers: (side, view) -> camera name."""
+  c, s = math.cos(v.heading), math.sin(v.heading)
+  vel = np.array([v.speed * c, v.speed * s])
+  cov = 0.5 * (v.cov + v.cov.T)
+  pc = np.zeros((4, 4))
+  pc[:2, :2] = cov[:2, :2]
+  pc[2:, 2:] = 0.5 * (v.vcov + v.vcov.T)
+  corners = [(v.x + c * a * v.length - s * b * v.width, v.y + s * a * v.length + c * b * v.width) for a, b in ((.5, .5), (.5, -.5), (-.5, -.5), (-.5, .5))]
+  near = (0.0, 0.0)
+  if not (abs(c * v.x + s * v.y) <= v.length / 2 and abs(-s * v.x + c * v.y) <= v.width / 2):
+    best = math.inf
+    for (ax, ay), (bx, by) in zip(corners, corners[1:] + corners[:1], strict=True):
+      u = min(1.0, max(0.0, -(ax * (bx - ax) + ay * (by - ay)) / max((bx - ax) ** 2 + (by - ay) ** 2, 1e-12)))
+      p = (ax + u * (bx - ax), ay + u * (by - ay))
+      if math.hypot(*p) < best:
+        best, near = math.hypot(*p), p
+  return TrackOut(v.id, v.cls, {v.cls: 1.0}, v.state, v.p_exist, v.x, v.y, v.heading, v.length, v.width, v.speed, cov,
+                  np.array([v.x, v.y, *vel]), pc, near, True, False, True, False, tuple(numbers[c] for c in v.seen_by if c in numbers),
+                  age, age + 1, 0, age + 1, None)
+
+
+class Wiring:
+  def __init__(self, mode, cfg=None, log=None, threaded=True):
+    if mode not in ("shadow", "new"):
+      raise ValueError(mode)
+    self.mode, self.log = mode, log or (lambda text: None)
+    self.pipe = WorldPipe(cfg, SHADOW_BUDGET_S if mode == "shadow" else None)
+    self.born = {}              # track id -> first time published
+    self.last = None            # shadow: the newest comparison (tests, tools)
+    self.errors, self.dropped, self._logged, self._reset = 0, 0, -math.inf, False
+    self.queue, self.wake, self.stop = deque(maxlen=SHADOW_QUEUE), threading.Event(), False
+    self.idle = threading.Event()
+    self.idle.set()
+    self.thread = None
+    if mode == "shadow" and threaded:
+      self.thread = threading.Thread(target=self._run, daemon=True)
+      self.thread.start()
+
+  def reset(self):
+    """the daemon dropped its core: start again (in shadow mode, before the next queued cycle)."""
+    self.queue.clear()
+    self._reset = True
+
+  def close(self):
+    self.stop = True
+    self.wake.set()
+    if self.thread is not None:
+      self.thread.join(1.0)
+
+  def _cycle(self, item):
+    if self._reset:
+      self._reset = False
+      self.pipe.reset()
+      self.born = {}
+    return self.pipe.cycle(*item)
+
+  def _convert(self, got, old, names, t_ref):
+    views, answers, sides = got
+    tracks = [track_out(v, names, max(0, int((t_ref - self.born.setdefault(v.id, t_ref)) / 0.1))) for v in views]
+    self.born = {v.id: self.born[v.id] for v in views}
+    zones = dict(old.zones)
+    for side, a in answers.items():
+      o = old.zones.get(side)
+      zones[side] = SideZoneOut(side, a.state, a.probability, a.state == "occupied", a.ids, a.cause if a.state == "unknown" else None,
+                                "rect" if o is None else o.lane_mode, False if o is None else o.lane_occupied)
+    return replace(old, tracks=tracks, zones=zones)
+
+  def apply(self, old, frames, specs, zone, outlines, ego, t_end):
+    """old: the old core's TrackerOutput of this cycle.  -> what is to be published.  'shadow' returns `old` itself, at once."""
+    edges = {"left" if b.key == "EL" else "right": (np.array(b.x), np.array(b.y), np.array(b.known), np.array(b.var))
+             for b in old.edges if b.key in ("EL", "ER")}
+    t_ref = old.t_ref if old.t_ref is not None else t_end
+    item = (frames, specs, zone, outlines, list(ego), edges, t_ref)
+    names = {(side, VIEW_NAMES[0 if sp.forward else 1]): sp.name for (side, _), sp in specs.items()}
+    if self.mode == "new":
+      got = self._cycle(item)
+      return old if got is None else self._convert(got, old, names, t_ref)
+    if len(self.queue) == self.queue.maxlen:
+      self.dropped += 1          # the shadow is behind: its oldest cycle goes
+    self.queue.append((item, old))
+    self.idle.clear()
+    self.wake.set()
+    if self.thread is None:
+      self.drain()
+    return old
+
+  def drain(self):
+    while self.queue:
+      try:
+        item, old = self.queue.popleft()
+        got = self._cycle(item)
+        if got is not None:
+          self._compare(got, old, item[-1])
+      except Exception as e:       # the shadow never touches the product
+        self.errors += 1
+        self._reset = True
+        if self.errors <= 3:
+          self.log(f"podtrackd shadow tracker failed: {type(e).__name__}: {e}")
+    self.idle.set()
+
+  def _run(self):
+    while not self.stop:
+      self.wake.wait(0.5)
+      self.wake.clear()
+      self.drain()
+
+  def _compare(self, got, old, t_ref):
+    views, answers, sides = got
+    self.last = dict(t=t_ref, n_old=len(old.tracks), n_new=len(views),
+                     zones={s: (old.zones[s].state if s in old.zones else None, a.state, a.cause) for s, a in answers.items()},
+                     views=views, answers=answers)
+    if t_ref - self._logged >= LOG_EVERY_S:
+      self._logged = t_ref
+      z = " ".join(f"{s}:old={o},new={n}/{c}" for s, (o, n, c) in self.last["zones"].items())
+      self.log(f"podtrackd shadow: t={t_ref:.2f} tracks old={len(old.tracks)} new={len(views)} {z} overruns={self.pipe.overruns} "
+               f"dropped={self.dropped}")

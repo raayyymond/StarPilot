@@ -299,6 +299,7 @@ class PodTrackDaemon:
     self.body_outlines = body_outlines    # ownmask.Outlines (calibration data) or None: the version 1 rule of ownmask.py
     self.core_takes_partial = False       # True for a core that handles Detection.own (feeds a confirmed track only); else such boxes are dropped
     self.last_ego = None                  # newest EgoSample (speed, turn rate) for the own-car filter
+    self.world = None     # track/world/wiring.Wiring when the tracker switch is shadow / new (set_tracker_mode); None: the old tracker alone
     self.own_cars = {}    # camera name -> (CamSpec, ZoneConfig, ownmask.OwnCar or None): rebuilt when the calibration or the car changes
     # per-frame path (docs/POD_TRACKER_LATENCY_ONE_STATE.md): every detection part is processed on arrival through core.frame, the slow path
     # (core.tick) runs when the queue is empty; a side's verdict change sets `publish_now` (the main loop publishes at once), the 20 Hz grid stays
@@ -407,6 +408,37 @@ class PodTrackDaemon:
     self.set_preferences(self.prefs)
 
   # ---------------------------------------------------------------- configuration
+  def set_tracker_mode(self, mode, **kw):
+    """SidepodTracker = old (default, also for anything unknown) / shadow / new; see track/world/wiring.py.  Cycle path only."""
+    if self.world is not None:
+      self.world.close()
+      self.world = None
+    if mode in ("shadow", "new") and not self.per_frame:
+      from openpilot.starpilot.sidepod.podlog.log import podlog
+      from openpilot.starpilot.sidepod.track.world.wiring import Wiring
+      self.world = Wiring(mode, log=podlog.info, **kw)
+
+  def _world_inputs(self, used, snap):
+    """plain data of the cycle's used frames for the new tracker (read in the worker thread, before the frames are let go)."""
+    frames, specs = [], {(sp.side, sp.cam): sp for sp in snap.cams.values() if sp.usable}
+    for pf in used:
+      dets = [(CLASSES[enum_name(d.cls)], float(d.score), list(d.kpX), list(d.kpY), list(d.kpVisibility)) for d in pf.det.detections]
+      lines = None if pf.lane is None else [(list(ln.xs), list(ln.ys)) for ln in pf.lane.lines if len(ln.xs) == len(ln.ys)]
+      frames.append((pf.side, pf.cam, pf.mid_ns * 1e-9, [d for d in dets if len(d[2]) == len(d[3]) == 5 and all(map(math.isfinite, d[2] + d[3]))],
+                     lines))
+    return frames, specs
+
+  def _apply_world(self, out, used, snap, cyc, ego):
+    """'new': -> the output with the new tracker's tracks and zones.  'shadow': -> `out` unchanged."""
+    try:
+      frames, specs = self._world_inputs(used, snap)
+      return self.world.apply(out, frames, specs, snap.zone, self.body_outlines, ego, cyc.t_end_ns * 1e-9)
+    except Exception:
+      if self.world.mode == "new":
+        raise
+      self.world.errors += 1
+      return out
+
   def set_preferences(self, prefs):
     self._reload(prefs)
 
@@ -535,6 +567,8 @@ class PodTrackDaemon:
     clear_input: also drop frames and cycles that were accepted under the old configuration."""
     self.gen += 1
     self.core, self.output, self.applied = None, None, {}
+    if self.world is not None:
+      self.world.reset()
     self.hold_since = dict.fromkeys(SIDES)
     self.ready_since = dict.fromkeys(SIDES)
     self.last_proc_ns = dict.fromkeys(SIDES)
@@ -1129,6 +1163,13 @@ class PodTrackDaemon:
         self._fault()
       return True
     ms = (time.perf_counter() - t0) * 1e3
+    if self.world is not None and valid_output(out):
+      try:
+        out = self._apply_world(out, used, snap, cyc, ego)
+      except Exception:
+        with self.lock:
+          self._fault()
+        return True
     with self.lock:
       if gen != self.gen:        # the configuration changed while the core ran: the result belongs to a geometry that is gone
         return True
@@ -1470,7 +1511,7 @@ class PodTrackDaemon:
           reason = "warmup"
         zo = out.zones.get(s) if out is not None else None
         if reason is None and (zo is None or zo.state == "unknown"):
-          reason = zo.unknown_reason if zo is not None and zo.unknown_reason in ("hidden", "occluded") else "warmup"
+          reason = zo.unknown_reason if zo is not None and zo.unknown_reason in ("hidden", "occluded", "noEvidence") else "warmup"
         state = "unknown" if reason is not None else zo.state
         if reason is None and state != "unknown":      # trust of the calibration (range) and of the data after an outage
           reason = self._trust_gate(s, state, zo, out, now_ns)
@@ -1752,6 +1793,7 @@ def main():  # pragma: no cover - needs sockets
   per_frame = per_frame_enabled(dev_environ())
   daemon = PodTrackDaemon(prefs, per_frame=per_frame, compensate=dev_env(COMP_ENV, "1") != "0")
   daemon.own_car_mask = dev_env(OWNCAR_ENV, "1") != "0"
+  daemon.set_tracker_mode(dev_env("PODTRACKD_TRACKER", "old"))
   try:        # optional calibration data: our car's outline per side and view; absent or unreadable = the version 1 rule
     daemon.body_outlines = ownmask.load_outlines(os.path.join(daemon.directory, ownmask.OUTLINE_FILE))
   except (OSError, ValueError, TypeError, KeyError):

@@ -49,6 +49,10 @@
       "class": "development-only",
       "why": "podtrackd: ignore detections on our own car on/off (ownmask.py)"
     },
+    "PODTRACKD_TRACKER": {
+      "class": "development-only",
+      "why": "podtrackd: tracker old (default) / shadow / new (track/world/wiring.py)"
+    },
     "PODTRACKD_LATENCY_BUDGET_MS": {
       "class": "development-only",
       "why": "limits: latency budget override (4K boards)"

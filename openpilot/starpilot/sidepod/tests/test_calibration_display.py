@@ -125,6 +125,8 @@ ROWS = [
   ("12 both stale", lambda: left_case(tracks=tracks_message(stale_mask=3)), YELLOW, 12, None, "cams not updating", False),
   ("13 zone unknown", lambda: left_case(tracks=tracks_message(left="unknown", left_reason="warmup")), YELLOW, 13, None, "zone unknown", False),
   ("13 side not confirmed", lambda: left_case(cal_extra={"sideConfirmed": False}), YELLOW, 13, None, "zone unknown", False),
+  ("21 zone not seen is not yellow", lambda: left_case(tracks=tracks_message(left="unknown", left_reason="noEvidence")), GRAY, 21, None, "zone not seen",
+   False),
   ("13 not measured", lambda: left_case(tracks=tracks_message(measured=False)), YELLOW, 13, None, "zone unmeasured", False),
   ("14 holdover", lambda: left_case({"sync": {"state": "holdover"}}), YELLOW, 14, None, "sync holdover", False),
   ("15 overtemp", lambda: left_case({"faultBits": D.OVERTEMP}), YELLOW, 15, None, "thermal throttle", False),
