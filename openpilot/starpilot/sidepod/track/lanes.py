@@ -31,6 +31,13 @@ EKEYS = ('EL', 'ER')
 ESIDE = {'EL': 1, 'ER': -1}
 E_NOM = {'EL': 6.0, 'ER': -6.0}
 X_MEAS = np.arange(-20.0, 20.1, 2.0)           # stations at which the candidates are read (-20 .. +20 m every 2 m)
+# resample(): where the local cubic is used instead of straight interpolation (the values of lanes.cpp).  A turn can bring two moved stations to
+# within millimetres of each other in x; the cubic divides by those gaps and returned up to millions of metres.
+CUBIC_MIN_GAP_M = 0.5                           # every x gap between the cubic's points (half the 1 m station spacing)
+CUBIC_MAX_BEND_M = 0.5                          # the cubic's distance from straight interpolation (a curve of radius 1 m bends 0.125 m)
+# A boundary with a lateral position beyond this (or not a number) is not a road line: MapR drops it.  Stations reach from 20 m behind to 40 m ahead and
+# pod measurements 20 m from the camera, so even a station turned fully sideways stays within hypot(40, 20) = 45 m.
+LINE_MAX_M = 60.0
 COMMA_ORDER = ('L2', 'L1', 'R1', 'R2')         # outer-left, inner-left, inner-right, outer-right
 W_NOM = 3.3                                     # nominal lane width (joint_proto.W_NOM)
 ZONE_STATIONS = np.array([-8.0, -4.0, 0.0, 4.0])       # the stations: the strip is judged over the zone's own x extent (ZoneConfig.bsz)
@@ -181,7 +188,9 @@ class LaneMapState:
 def resample(xn, yn, vn, xt, vmax=1.0):
   """lateral positions at the targets xt from the moved station points (xn sorted).  Local cubic (Lagrange) through
   the 4 surrounding points where all are known (var < vmax), else 3, else linear: plain linear resampling every
-  frame bends a curve inwards (R = 150 m: 0.18 m after 15 frames)."""
+  frame bends a curve inwards (R = 150 m: 0.18 m after 15 frames).  A cubic is taken only if its points are at least
+  CUBIC_MIN_GAP_M apart in x and it stays within CUBIC_MAX_BEND_M of the straight value, so a result is never further
+  than that outside the range of yn."""
   out = np.interp(xt, xn, yn)
   good = vn < vmax
   n = len(xn)
@@ -193,6 +202,8 @@ def resample(xn, yn, vn, xt, vmax=1.0):
       if idx[0] < 0 or idx[-1] >= n or not all(good[k] for k in idx):
         continue
       xs_, ys_ = xn[list(idx)], yn[list(idx)]
+      if not (np.diff(xs_) >= CUBIC_MIN_GAP_M).all():
+        continue
       val = 0.0
       for a in range(len(idx)):
         w = 1.0
@@ -200,6 +211,8 @@ def resample(xn, yn, vn, xt, vmax=1.0):
           if b != a:
             w *= (x - xs_[b]) / (xs_[a] - xs_[b])
         val += w * ys_[a]
+      if not abs(val - out[t]) <= CUBIC_MAX_BEND_M:
+        continue
       out[t] = val
       break
   return out
@@ -245,10 +258,12 @@ class MapR:
     self.nhit = {k: np.zeros(n) for k in self.keys}
     self.upd = {k: np.zeros(n, bool) for k in self.keys}
     self.stats = dict(updates=0, rejects=0, resets=0, shifts=0, expired=0, dropped_tentative=0)
+    self.bad_lines = 0                      # boundaries dropped by _guard (not in `stats`: published only when it has happened)
 
   def predict(self, dx, dy, dpsi, dt=None):
     """dt: elapsed time of the step (s).  The process noise per step is Q0 per research cycle (REF_CYCLE_S), i.e. a rate: Q0 x dt / 0.1 s
     (dt None = one research cycle), plus Q_M per metre travelled."""
+    self._guard()                           # before the move too: a NaN would poison the sort (and the cores would differ)
     c, s = math.cos(dpsi), math.sin(dpsi)
     q = self.Q0 * (1.0 if dt is None else dt / REF_CYCLE_S) + self.Q_M * math.hypot(dx, dy)
     n = len(self.XS)
@@ -280,6 +295,7 @@ class MapR:
       self.nrej[k] = np.where(inside, np.interp(self.XS, xn, rn).round().astype(int), 0)
       self.nhit[k] = np.where(inside, h_new, 0.0)
       self.upd[k] = np.zeros(n, bool)
+    self._guard()
     if self.lane_change:
       yl, vl = self.get('L1', 0.0)
       yr, vr = self.get('R1', 0.0)
@@ -287,6 +303,16 @@ class MapR:
         self._shift(['R2', 'R1', 'L1', 'L2'])
       elif vr < KNOWN and yr > 0.0:
         self._shift(['L2', 'L1', 'R1', 'R2'])
+
+  def _guard(self):
+    """a boundary with a lateral position that is not a number or beyond LINE_MAX_M is dropped as a whole: unknown again, so
+    neither published nor read by the zone, and the bad values do not feed the next step."""
+    n = len(self.XS)
+    for k in self.keys:
+      if not (np.abs(self.y[k]) <= LINE_MAX_M).all():       # a NaN fails the comparison too
+        self.y[k], self.var[k] = np.full(n, self.nominal[k]), np.full(n, self.VAR0)
+        self.nrej[k], self.nhit[k] = np.zeros(n, int), np.zeros(n)
+        self.bad_lines += 1
 
   def _shift(self, chain):
     for a, b in zip(chain[:-1], chain[1:], strict=False):
@@ -351,6 +377,7 @@ class MapR:
     although the pod could have: inside its measuring range and (vis_fn given) the station's ground point is in
     the image band of at least one camera within the ground range limit.  The ageing is q_miss per research cycle: a rate,
     q_miss x dt / 0.1 s for a cycle of dt seconds (dt None = one research cycle)."""
+    self._guard()
     if self.confirm <= 0 and self.q_miss <= 0:
       return
     rng = (self.XS >= self.x_meas[0]) & (self.XS <= self.x_meas[1])
