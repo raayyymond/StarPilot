@@ -38,6 +38,7 @@ ANGLES = {"h", "az_last", "heading", "psi", "paz", "az"}
 STAGES = ("time_guard", "begin", "boxes", "slow", "pair", "reattach", "update", "body", "twins", "distinct", "miss", "births", "exclude", "guard",
           "prune", "forget", "zones", "frame", "reset", "restart", "set_calibration", "remove_camera")     # numbers = pt_test_world_state_stage
 FRAME_ORDER = STAGES[1:17]                      # the order of tracker.py frame() after the time guard
+PARTS = ("predict", "motion", "zones")             # numbers = pt_test_world_state_part
 NOT_ON_LATE = ("miss", "zones")                 # skipped for a picture older than the state
 
 # ---------------------------------------------------------------- every attribute of the reference's state, by class.  "state": exchanged;
@@ -216,7 +217,7 @@ def restore(s, zone_cfg, cfg=None, sides=("left",), meas_cfg=None):
   return trk
 
 
-# ---------------------------------------------------------------- the flat form (the order of world_state.hpp + visit_extra)
+# ---------------------------------------------------------------- the flat form (the order of world_state.hpp)
 def _opt(x):
   return math.nan if x is None else x
 
@@ -258,7 +259,7 @@ def flat(s):
   o.append(len(s["held"]))
   for i, h in sorted(s["held"].items()):
     o += [i, h["cls"], *h["pos"], h["h"], h["L"], h["W"], *[v for r in h["cov"] for v in r], h["l"], h["car"]]
-  for d in s["sides"]:       # visit_extra
+  for d in s["sides"]:       # reason, answer
     a = d["answer"]
     o += [d["reason"], a is not None]
     a = a or dict(state=0, cause=0, reason=0, narrow=False, share=0.0, probability=0.0, ids=[])
@@ -624,7 +625,7 @@ class NativeWorld:
                             ("get", C.c_int, [vp, dp, C.c_int]), ("dump", C.c_int, [vp, C.c_char_p, C.c_int]),
                             ("lens", C.c_int, [vp, C.c_int, vp, dp, dp]), ("pic", C.c_int, [vp, dp, C.c_int]),
                             ("set_work", C.c_int, [vp, dp, C.c_int]), ("get_work", C.c_int, [vp, dp, C.c_int]),
-                            ("stage", C.c_int, [vp, C.c_int, C.c_double]), ("set_zone", None, [vp, vp]),
+                            ("stage", C.c_int, [vp, C.c_int, C.c_double]), ("part", C.c_int, [vp, C.c_int, dp, C.c_int]), ("set_zone", None, [vp, vp]),
                             ("publish", C.c_int, [vp, C.c_double, dp, C.POINTER(C.c_int), dp, C.c_int])):
       self.fn[name] = fn = getattr(L, "pt_test_world_state_" + name)
       fn.restype, fn.argtypes = res, args
@@ -718,6 +719,36 @@ class NativeWorld:
       raise ValueError(name)
     return r
 
+  def part(self, name, args=()):
+    """the leaf code of one package on the state, picture and work held (world_testapi.cpp).  -> False where the reference would raise."""
+    a = np.ascontiguousarray([*args, 0.0], float)[:-1]
+    r = self.fn["part"](self.h, PARTS.index(name), self._ptr(a), len(a))
+    if r < 0:
+      raise ValueError(name)
+    return r == 0
+
+  def near(self, tid, age=0.0, ahead=0.0):
+    """find + zone_track + near_zone of the track `tid` held -> (near, the 19 numbers of the ZoneTrack)."""
+    require_test_api("pt_test_world_state_near")
+    fn = self.lib.pt_test_world_state_near
+    fn.restype, fn.argtypes = C.c_int, [C.c_void_p, C.c_int64, C.c_double, C.c_double, C.POINTER(C.c_double)]
+    out = np.zeros(19)
+    r = fn(self.h, tid, float(age), float(ahead), self._ptr(out))
+    if r < 0:
+      raise ValueError(f"no track {tid}")
+    return bool(r), out
+
+  def row(self, tid):
+    """World::row of the track `tid` held -> heading or None."""
+    require_test_api("pt_test_world_state_row")
+    fn = self.lib.pt_test_world_state_row
+    fn.restype, fn.argtypes = C.c_int, [C.c_void_p, C.c_int64, C.POINTER(C.c_double)]
+    h = C.c_double()
+    r = fn(self.h, tid, C.byref(h))
+    if r < 0:
+      raise ValueError(f"no track {tid}")
+    return h.value if r else None
+
   def set_zone(self, zone_cfg):
     z = self._zone(zone_cfg)
     self.fn["set_zone"](self.h, C.byref(z))
@@ -782,6 +813,8 @@ def compare_frame(trk, nat, pic, reason=None, now=None, stages=None, tol=1e-9, s
     want = py_stage(trk, name, pic, w, reason, now)
     if check:
       d = differences(state_of(trk), nat.get(), tol)
+      if got == 2 and name != "frame":                        # the reference did not raise (we are here), so the native one must not either
+        d.insert(0, ("failed", False, True))
       if name == "time_guard" and bool(want) != bool(got):
         d.insert(0, ("return", bool(want), bool(got)))
       if name not in ("time_guard", "restart"):

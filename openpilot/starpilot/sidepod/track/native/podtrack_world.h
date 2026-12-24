@@ -94,7 +94,8 @@ PT_API int pw_config_count(void);
 PT_API const char* pw_config_name(int i);
 PT_API double pw_config_default(int i);
 
-/* sides: bit 0 left, bit 1 right (sides that have a pod).  cfg: pw_config_count() values, or NULL = defaults. */
+/* sides: bit 0 left, bit 1 right (sides that have a pod).  cfg: pw_config_count() values, or NULL = defaults; NULL is returned for values the
+   native tracker cannot run (cells_along other than 11). */
 PT_API pw_tracker* pw_create(const pt_zone_config* zone, int sides, const double* cfg, int n_cfg);
 PT_API void pw_destroy(pw_tracker*);
 PT_API int pw_reset(pw_tracker*);        /* tracks, zones, clock, handle memory go; cameras, zone and the id counter stay */

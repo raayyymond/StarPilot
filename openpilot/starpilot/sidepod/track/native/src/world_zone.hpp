@@ -9,6 +9,7 @@ struct EdgeFilter {
   Edge update(double t, const EdgeIn* e, const WorldCfg& c);                    // NULL = no news
 };
 double zone_overlap_p(const ZoneTrack& tk, const pt_zone_config& z, int sgn);   // the right side asked as the mirrored left; uses pt::p_overlap
+// NCELL is fixed (33 = 3 x 11): pw_create refuses cells_along != 11.  `c` points at the caller's WorldCfg, which must stay at its address.
 struct SideZone {
   int sgn = 1; const WorldCfg* c = nullptr; pt_zone_config zone{};
   double cells[NCELL][2];

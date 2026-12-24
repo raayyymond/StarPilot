@@ -33,6 +33,7 @@ double view_pd(const Lens& l, double az, double rng, const WorldCfg& c);        
 struct FrontEnd {                                      // one camera
   std::unique_ptr<pw_camera> cam; Lens lens; OwnCarFilter own;
   void init(const pw_camera& c, const pt_zone_config& z);
+  // boxes and rays REPLACE `out` (the reference returns new lists).  pw_reset also clears own.spots.s ("handle memory goes").
   void boxes(double t, const pw_det* d, int n, const MeasCfg& c, std::vector<BoxMeas>& out);
   void rays(const pw_line* l, int n, const WorldCfg& c, Rays& out) const;       // 4x interpolation, cut at line_body, line_rays
 };

@@ -1,6 +1,6 @@
 // Package 2 (world_filters.hpp): track/world/filters.py and track/world/shape.py, rule for rule.  Owner: W2.
 //
-// Where Python would raise, these void functions cannot say so (the header has no error return); see each place.  No allocation anywhere.
+// Where Python would raise, update and shape_update return false (see each place).  No allocation anywhere.
 #include "world_filters.hpp"
 
 namespace ptw {
@@ -169,7 +169,7 @@ template <int N> Innov<N> innovation(const double x[N], const double P[N][N], do
   return n;
 }
 
-template <int N> void update(double x[N], double P[N][N], const Innov<N>& n, double gate) {
+template <int N> bool update(double x[N], double P[N][N], const Innov<N>& n, double gate) {
   pt::Mat<2, N> H;
   for (int i = 0; i < 2; i++)
     for (int l = 0; l < N; l++) H.a[i][l] = n.H[i][l];
@@ -182,10 +182,7 @@ template <int N> void update(double x[N], double P[N][N], const Innov<N>& n, dou
     Rn = Rn * (n.d2 / gate);                          // the zeros too: 0 * inf is NaN, as in numpy
     const pt::Mat<2, 2> S = pt::mm(pt::mm(H, P0), pt::tr(H)) + Rn;
     if (!pt::inv<2>(S, Si)) {
-      // np.linalg.inv raises here (the reference then resets).  No error return in the header: poison the state, so that the track is dropped
-      // as non-finite.  Needs sa or sr = 0 or a broken P; the measurement model has floors on both.
-      for (int i = 0; i < N; i++) x[i] = NaN;
-      return;
+      return false;                                   // np.linalg.inv raises here, before x and P are touched
     }
   }
   const pt::Mat<N, 2> K = pt::mm(pt::mm(P0, pt::tr(H)), Si);
@@ -196,6 +193,7 @@ template <int N> void update(double x[N], double P[N][N], const Innov<N>& n, dou
   const pt::Mat<N, N> Q = pt::mm(pt::mm(A, P0), pt::tr(A)) + pt::mm(pt::mm(K, Rn), pt::tr(K));     // Joseph form
   for (int i = 0; i < N; i++)
     for (int l = 0; l < N; l++) P[i][l] = (Q.a[i][l] + Q.a[l][i]) / 2;
+  return true;
 }
 
 template <int N> double update_scalar(double x[N], double P[N][N], int i, double y, double var, double outlier) {
@@ -219,8 +217,8 @@ template <int N> double update_scalar(double x[N], double P[N][N], int i, double
 
 template Innov<3> innovation<3>(const double*, const double (*)[3], double, double, double, double, const double*, double);
 template Innov<5> innovation<5>(const double*, const double (*)[5], double, double, double, double, const double*, double);
-template void update<3>(double*, double (*)[3], const Innov<3>&, double);
-template void update<5>(double*, double (*)[5], const Innov<5>&, double);
+template bool update<3>(double*, double (*)[3], const Innov<3>&, double);
+template bool update<5>(double*, double (*)[5], const Innov<5>&, double);
 template double update_scalar<3>(double*, double (*)[3], int, double, double, double);
 template double update_scalar<5>(double*, double (*)[5], int, double, double, double);
 
@@ -244,7 +242,7 @@ void size_update(double& x0, double& V0, double z, double sg, double mu, double 
 }
 }  // namespace
 
-void shape_update(Track& k, const Box& b, const double O[2], double psi, const WorldCfg& c, const double* row_heading) {
+bool shape_update(Track& k, const Box& b, const double O[2], double psi, const WorldCfg& c, const double* row_heading) {
   const double* pp = k.pos();
   const double p[2] = {pp[0], pp[1]};
   const double r = py_max(c.sh_r_min, std::hypot(p[0] - O[0], p[1] - O[1]));
@@ -254,7 +252,7 @@ void shape_update(Track& k, const Box& b, const double O[2], double psi, const W
   if (k.cls != 0 && k.cls != 1) {
     k.h = speed > c.sh_move_min ? std::atan2(v1, v0) : psi;
     k.L = pr.L; k.W = pr.W;
-    return;
+    return true;
   }
   const Bins& bn = bins();
   // the centre tells this picture's common elevation error; the corners are moved by it, then read as (across, along) of their ray
@@ -326,15 +324,16 @@ void shape_update(Track& k, const Box& b, const double O[2], double psi, const W
     const double dk = std::fabs(wrap(bn.a[i] - k.h)), dp = std::fabs(wrap(bn.a[i] - psi));
     if (best < 0 || dk < bk || (dk == bk && dp < bp)) { best = i; bk = dk; bp = dp; }
   }
-  // best < 0 only when H holds a NaN; the reference raises there (header: no error return).  Heading and size are left as they are.
-  if (best < 0) return;
+  // best < 0 only when H holds a NaN; the reference raises there (min of an empty sequence)
+  if (best < 0) return false;
   const double a = H[(best + NB - 1) % NB], mid = H[best], cc = H[(best + 1) % NB];
   const double f = 0.5 * (a - cc) / py_min(a - 2 * mid + cc, -1e-6);
   double h = bn.a[best] + py_max(-0.5, py_min(0.5, f)) * 2 * PI / NB;
   if (row_heading && std::cos(h - k.h) < 0) h += PI;      // a row says the axis, not which end is the front
   const double turn = wrap(h - k.h);
   k.h = wrap(k.h + turn * ((k.n_shape < c.sh_quick_n || std::fabs(turn) > c.sh_quick_rad) ? 1.0 : c.sh_slow));
-  if (!all) return;
+  if (!all) return true;
+  if (std::isinf(b.az - k.h)) return false;            // math.sin raises for an infinite angle
   // size: read in the corrected footprint along / across the shown heading; slow, the class value is a permanent pull
   const double u[2] = {std::cos(k.h), std::sin(k.h)};
   const double w[2] = {-u[1], u[0]};
@@ -351,6 +350,7 @@ void shape_update(Track& k, const Box& b, const double O[2], double psi, const W
   pt::mv(q, w, qw);
   size_update(k.L, k.vL, ptp4(qu), sL, pr.L, pr.sL, c);
   size_update(k.W, k.vW, ptp4(qw), sW, pr.W, pr.sW, c);
+  return true;
 }
 
 double overlap(const double pa_in[2], double ha, double La, double Wa, const double pb_in[2], double hb, double Lb, double Wb) {

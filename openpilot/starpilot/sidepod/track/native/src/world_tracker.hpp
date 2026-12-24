@@ -28,6 +28,9 @@ struct World {
   bool has_answer[2] = {false, false}; ZoneAnswer answers[2];
   std::vector<std::pair<int64_t, Held>> held;                                   // ascending id
   pw_stats stats{};
+  // Set where the reference would raise (update / shape_update false, det <= 0, update_scalar NaN from finite inputs, math.log(0), a singular
+  // matrix).  pw_frame / pw_publish then return PT_ERR_INTERNAL and the caller resets; reset() clears it.  The stage functions stay void.
+  mutable bool failed = false;
   // --- world_step.cpp (package 4)
   bool time_guard(double t, bool has_now, double now);                          // uses restart()
   bool frame(const Pic& p);                                                     // false = refused; the stage order of tracker.py frame()
@@ -45,6 +48,8 @@ struct World {
   bool row(const Track& k, double& heading) const;                              // _row
   void confirm(Track& k);
   // --- world_life.cpp (package 5)
+  // zones[].init keeps a POINTER to this->cfg: a World is never copied or moved after init (or the pointers are set again).
+  // set_zone and restart build the edge filters anew (EdgeFilter::init), as the reference makes new ones.
   void init(const pt_zone_config& z, int sides_, const WorldCfg& c, const MeasCfg& m);
   void reset(); void restart(double t); void set_zone(const pt_zone_config& z); void set_calibration(int cam); void remove_camera(int cam);
   void stage_twins(Work& w);

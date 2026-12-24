@@ -27,11 +27,19 @@ template <class A> void visit(A& a, SideZone& z) {
 template <class A> void visit(A& a, EdgeFilter& f) {
   a.opt(f.has_since, f.since); a.opt(f.has_last, f.last.t); a(f.last.dist); a(f.last.sigma); a(f.last.x0); a(f.last.x1);
 }
+template <class A> void visit(A& a, ZoneAnswer& z) {
+  a(z.state); a(z.cause); a(z.reason); a(z.narrow); a(z.share); a(z.probability); a.ids(z.ids);      // ids: count, then each
+}
 template <class A> void visit(A& a, World& w) {
   a.opt(w.has_t, w.t); for (double& x : w.pose) a(x);
   a(w.speed); a.opt(w.has_still, w.still_since); a.opt(w.has_ahead, w.ahead); a.opt(w.has_back, w.back); a(w.next_id);
   a.tracks(w.tracks);                                  // count, then each track
   for (int s = 0; s < 2; s++) { visit(a, w.zones[s]); visit(a, w.edge_filters[s]); visit(a, w.edges[s]); a.opt(w.has_map[s], w.map_t[s]); visit(a, w.map_edge[s]); }
   a.held(w.held);                                      // count, then id cls pos2 h L W cov4 l car
+  for (int s = 0; s < 2; s++) { a(w.reason[s]); a(w.has_answer[s]); visit(a, w.answers[s]); }
+  pw_stats& c = w.stats;
+  a(c.restart); a(c.refused_time); a(c.refused_future); a(c.refused_ahead); a(c.refused_late); a(c.reattached); a(c.start_inside_ego);
+  a(c.duplicate_start); a(c.non_finite_dropped); a(c.capacity); a(c.bad_input);
+  // World::failed is not exchanged: it is about one call, not tracker state
 }
 }  // namespace ptw

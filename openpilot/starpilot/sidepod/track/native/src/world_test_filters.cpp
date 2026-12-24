@@ -45,12 +45,13 @@ template <int N> void run_innov(const double* x, const double* P, const double* 
   std::memcpy(Pm, P, sizeof Pm);
   innov_out<N>(innovation<N>(x, Pm, m[0], m[1], m[2], m[3], m + 4, m[6]), out);
 }
-template <int N> void run_update(double* x, double* P, const double* m, double gate) {
+template <int N> int run_update(double* x, double* P, const double* m, double gate) {
   double Pm[N][N];
   std::memcpy(Pm, P, sizeof Pm);
   const Innov<N> n = innovation<N>(x, Pm, m[0], m[1], m[2], m[3], m + 4, m[6]);
-  update<N>(x, Pm, n, gate);
+  const bool ok = update<N>(x, Pm, n, gate);
   std::memcpy(P, Pm, sizeof Pm);
+  return ok;
 }
 template <int N> double run_scalar(double* x, double* P, int i, double y, double var, double outlier) {
   double Pm[N][N];
@@ -91,9 +92,9 @@ PT_EXPORT void pt_test_world_filters_innovation(int n, const double* x, const do
   else run_innov<5>(x, P, m, out);
 }
 
-PT_EXPORT void pt_test_world_filters_update(int n, double* x, double* P, const double* m, double gate) {
-  if (n == 3) run_update<3>(x, P, m, gate);
-  else run_update<5>(x, P, m, gate);
+// -> 1, or 0 where the reference would raise
+PT_EXPORT int pt_test_world_filters_update(int n, double* x, double* P, const double* m, double gate) {
+  return n == 3 ? run_update<3>(x, P, m, gate) : run_update<5>(x, P, m, gate);
 }
 
 PT_EXPORT double pt_test_world_filters_update_scalar(int n, double* x, double* P, int i, double y, double var, double outlier) {
@@ -113,7 +114,7 @@ PT_EXPORT void pt_test_world_filters_shape_init(int cls, double psi, double* his
 }
 
 // iv: cls stand centre_ok pok[4]           dv: xS0 xS1 xM0 xM1 xM2 xM3 PM22 PM33 R az paz[4] pR[4]
-PT_EXPORT void pt_test_world_filters_shape_update(const int* iv, const double* dv, const double* O, double psi, int has_row, double row, double* hist,
+PT_EXPORT int pt_test_world_filters_shape_update(const int* iv, const double* dv, const double* O, double psi, int has_row, double row, double* hist,
                                                   double* size, int* n_shape) {
   const ptw::WorldCfg c;
   ptw::Track k;
@@ -130,10 +131,11 @@ PT_EXPORT void pt_test_world_filters_shape_update(const int* iv, const double* d
   std::memcpy(k.hist, hist, sizeof k.hist);
   k.L = size[0]; k.vL = size[1]; k.W = size[2]; k.vW = size[3]; k.h = size[4];
   k.n_shape = *n_shape;
-  ptw::shape_update(k, b, O, psi, c, has_row ? &row : nullptr);
+  const bool ok = ptw::shape_update(k, b, O, psi, c, has_row ? &row : nullptr);
   std::memcpy(hist, k.hist, sizeof k.hist);
   size[0] = k.L; size[1] = k.vL; size[2] = k.W; size[3] = k.vW; size[4] = k.h;
   *n_shape = k.n_shape;
+  return ok;
 }
 
 // a, b: x y h L W

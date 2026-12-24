@@ -1,5 +1,5 @@
 // Package 6 (world_state.hpp): flat state in / out and one stage at a time, test build only.  Exports are pt_test_world_*.  Owner: W6.
-// The order of the flat form is world_state.hpp (plus visit_extra below); tests/world_state.py walks the same order.
+// The order of the flat form is world_state.hpp; tests/world_state.py walks the same order.
 #ifdef PODTRACK_TEST_API
 #include <cstdio>
 #include <cstdlib>
@@ -25,7 +25,7 @@ namespace {
   { [[maybe_unused]] auto& [N3, d, e, f] = f_; }
   { [[maybe_unused]] auto& [N3, d, e] = f_.last; }
   { [[maybe_unused]] auto& [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25,
-                            a26] = w; }
+                            a26, a27] = w; }
   { [[maybe_unused]] auto& [N7] = za; }
   { [[maybe_unused]] auto& [N8] = hd; }
   { [[maybe_unused]] auto& [N7, h, i, j, k, l, m, n] = p; }
@@ -147,19 +147,6 @@ struct Reader {
     for (auto& x : v) (*this)(x);
   }
 };
-
-// what world_state.hpp leaves out (publish() reads reason and has_answer): see e2e-review/port-w6/HEADER_REQUEST.md
-template <class A> void visit_extra(A& a, World& w) {
-  for (int s = 0; s < 2; s++) {
-    ZoneAnswer& z = w.answers[s];
-    a(w.reason[s]); a(w.has_answer[s]);
-    a(z.state); a(z.cause); a(z.reason); a(z.narrow); a(z.share); a(z.probability); a.ids(z.ids);
-  }
-  pw_stats& c = w.stats;
-  a(c.restart); a(c.refused_time); a(c.refused_future); a(c.refused_ahead); a(c.refused_late); a(c.reattached); a(c.start_inside_ego);
-  a(c.duplicate_start); a(c.non_finite_dropped); a(c.capacity); a(c.bad_input);
-}
-template <class A> void visit_all(A& a, World& w) { visit(a, w); visit_extra(a, w); }
 
 template <class A> void visit_box(A& a, Box& b) {
   a(b.i); a(b.cls); a(b.own); a(b.score); a(b.az); a(b.lr); a(b.R); a(b.sa); a(b.sr); a(b.sb); a(b.centre_ok);
@@ -302,8 +289,9 @@ EXPORT int pt_test_world_state_set(void* hv, const double* v, int n) {
   auto* h = static_cast<Harness*>(hv);
   ptw::World tmp = h->w;
   ptw::Reader r{v, static_cast<size_t>(n)};
-  ptw::visit_all(r, tmp);
+  ptw::visit(r, tmp);
   if (!r.ok || r.i != r.n) return -1;
+  tmp.failed = false;
   h->w = std::move(tmp);
   for (int s = 0; s < 2; s++) h->w.zones[s].c = &h->w.cfg;   // the copy must not point into the old object
   return 0;
@@ -311,7 +299,7 @@ EXPORT int pt_test_world_state_set(void* hv, const double* v, int n) {
 // -> number of doubles; written only when cap is large enough
 EXPORT int pt_test_world_state_get(void* hv, double* out, int cap) {
   ptw::Writer wr;
-  ptw::visit_all(wr, static_cast<Harness*>(hv)->w);
+  ptw::visit(wr, static_cast<Harness*>(hv)->w);
   return ptw::give(wr.out, out, cap);
 }
 EXPORT int pt_test_world_state_dump(void* hv, char* out, int cap) {
@@ -416,8 +404,9 @@ EXPORT int pt_test_world_state_get_work(void* hv, double* out, int cap) {
   return ptw::give(wr.out, out, cap);
 }
 
-// ONE stage on the state, picture and work held.  The numbers are tests/world_state.py STAGES.  -> 0 / 1 (what the stage returns), -1 unknown stage
-EXPORT int pt_test_world_state_stage(void* hv, int stage, double arg) {
+// ONE stage on the state, picture and work held.  The numbers are tests/world_state.py STAGES.  -> 0 / 1 (what the stage returns), -1 unknown stage,
+// 2 the stage set World::failed (the reference raises there)
+static int run_stage(void* hv, int stage, double arg) {
   auto* h = static_cast<Harness*>(hv);
   ptw::World& w = h->w;
   const ptw::Pic& p = h->pic;
@@ -447,6 +436,95 @@ EXPORT int pt_test_world_state_stage(void* hv, int stage, double arg) {
     case 21: w.remove_camera(static_cast<int>(arg)); return 0;
     default: return -1;
   }
+}
+EXPORT int pt_test_world_state_stage(void* hv, int stage, double arg) {
+  auto* h = static_cast<Harness*>(hv);
+  h->w.failed = false;
+  int r = run_stage(hv, stage, arg);
+  return r >= 0 && h->w.failed ? 2 : r;
+}
+
+// PARTS: the leaf code of one package (W2, W3) run on the state, picture and work held, without the tracker code around it (W4 / W5), so that
+// state load -> real C++ -> state compare works before those exist.  tests/test_world_native_stages.py does the same calls on the reference.
+//   0 predict (W2): every track by arg[0] seconds
+//   1 motion (W2): for every pair of the Work: innovation and update of both guesses, then shape_update without a row heading
+//   2 zones (W3): arg = n, then per track id cls x y h L W cov9 age p_exist t_body (car frame).  Per side: edge filter, add_view, step
+// -> 0, 1 where the reference would raise, -1 bad arguments
+EXPORT int pt_test_world_state_part(void* hv, int part, const double* arg, int n) {
+  auto* h = static_cast<Harness*>(hv);
+  ptw::World& w = h->w;
+  const ptw::Pic& p = h->pic;
+  ptw::Work& k = h->work;
+  if (part == 0) {
+    if (n != 1) return -1;
+    for (ptw::Track& t : w.tracks) ptw::predict(t, arg[0], w.cfg);
+    return 0;
+  }
+  if (part == 1) {
+    for (ptw::Pair& pr : k.pairs) {
+      ptw::Track* t = nullptr;
+      for (ptw::Track& c : w.tracks)
+        if (c.id == pr.id) t = &c;
+      if (!t) return -1;
+      const ptw::Box& b = pr.b;
+      const auto iS = ptw::innovation<3>(t->xS, t->PS, b.az, b.lr, b.sa, b.sr, k.O, 0.0);
+      const auto iM = ptw::innovation<5>(t->xM, t->PM, b.az, b.lr, b.sa, b.sr, k.O, k.lag);
+      if (!ptw::update<3>(t->xS, t->PS, iS, w.cfg.gate) || !ptw::update<5>(t->xM, t->PM, iM, w.cfg.gate)) return 1;
+      if (!ptw::shape_update(*t, b, k.O, k.psi, w.cfg, nullptr)) return 1;
+    }
+    return 0;
+  }
+  if (part == 2) {
+    ptw::Reader r{arg, static_cast<size_t>(n)};
+    std::vector<ptw::ZoneTrack> tracks(r.count());
+    for (ptw::ZoneTrack& z : tracks) {
+      r(z.id); r(z.cls); r(z.x); r(z.y); r(z.h); r(z.L); r(z.W);
+      for (auto& row : z.cov)
+        for (double& x : row) r(x);
+      r(z.age); r(z.p_exist); r(z.t_body);
+    }
+    if (!r.ok || r.i != r.n || !w.has_t) return -1;
+    for (int s = 0; s < 2; s++) {
+      if (!(w.sides >> s & 1)) continue;
+      // World::init (W5) may still be a stub: the constants of the zone and the filter are taken from fresh ones, the STATE stays as loaded
+      ptw::SideZone fresh;
+      fresh.init(s ? -1 : 1, w.zone, w.cfg);
+      ptw::SideZone& z = w.zones[s];
+      z.sgn = fresh.sgn; z.c = &w.cfg; z.zone = fresh.zone;
+      std::memcpy(z.cells, fresh.cells, sizeof z.cells);
+      w.edge_filters[s].sgn = s ? -1 : 1;
+      w.edge_filters[s].half_width = w.zone.ego_half_width;
+      const ptw::EdgeIn& e = p.edge[s];
+      w.edges[s] = e.kind == PW_EDGE_NEAR ? e.near : w.edge_filters[s].update(w.t, e.kind == PW_EDGE_SLOT ? &e : nullptr, w.cfg);
+      z.add_view(w.t, p.origin, p.rays, p.cam.bit());
+      w.answers[s] = z.step(w.t, tracks, w.edges[s], p.reason[s]);
+      w.has_answer[s] = true;
+    }
+    return 0;
+  }
+  return -1;
+}
+// the shared helpers of world_life.cpp for track `id`: -> 0 / 1 = near_zone, -1 no such track.  out: the ZoneTrack for (our pose, age, ahead):
+// id cls x y h L W cov9 age p_exist t_body
+EXPORT int pt_test_world_state_near(void* hv, int64_t id, double age, double ahead, double out[19]) {
+  auto* h = static_cast<Harness*>(hv);
+  const ptw::Track* k = h->w.find(id);
+  if (!k) return -1;
+  const ptw::ZoneTrack z = h->w.zone_track(*k, h->w.pose, age, ahead);
+  ptw::Writer wr;
+  wr(z.id); wr(z.cls); wr(z.x); wr(z.y); wr(z.h); wr(z.L); wr(z.W);
+  for (auto& row : z.cov)
+    for (double x : row) wr(x);
+  wr(z.age); wr(z.p_exist); wr(z.t_body);
+  std::memcpy(out, wr.out.data(), 19 * sizeof(double));
+  return h->w.near_zone(*k);
+}
+// World::row (world_step.cpp) for track `id`: -> 1 and *heading, 0 none, -1 no such track
+EXPORT int pt_test_world_state_row(void* hv, int64_t id, double* heading) {
+  auto* h = static_cast<Harness*>(hv);
+  const ptw::Track* k = h->w.find(id);
+  if (!k) return -1;
+  return h->w.row(*k, *heading);
 }
 EXPORT void pt_test_world_state_set_zone(void* hv, const pt_zone_config* zone) { static_cast<Harness*>(hv)->w.set_zone(*zone); }
 

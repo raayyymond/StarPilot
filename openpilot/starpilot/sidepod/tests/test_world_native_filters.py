@@ -93,11 +93,11 @@ def c_innovation(x, P, az, lr, sa, sr, O, lag):
               Si=out[o + 6:o + 10].reshape(2, 2), d2=out[o + 10], det=out[o + 11])
 
 
-def c_update(x, P, az, lr, sa, sr, O, lag, gate):
-  f = native("update", None, C.c_int, D, D, D, C.c_double)
+def c_update(x, P, az, lr, sa, sr, O, lag, gate, raises=False):
+  f = native("update", C.c_int, C.c_int, D, D, D, C.c_double)
   (ax, px), (aP, pP) = buf(x), buf(P)
   _, pm = buf([az, lr, sa, sr, O[0], O[1], lag])
-  f(len(x), px, pP, pm, gate)
+  assert f(len(x), px, pP, pm, gate) == int(not raises)      # 0: the native one says the reference raises
   return ax, aP.reshape(len(x), len(x))
 
 
@@ -115,14 +115,14 @@ def c_shape_init(cls, psi):
   return hist, size, n.value
 
 
-def c_shape_update(k, box, O, psi, row):
-  f = native("shape_update", None, I, D, D, C.c_double, C.c_int, C.c_double, D, D, I)
+def c_shape_update(k, box, O, psi, row, raises=False):
+  f = native("shape_update", C.c_int, I, D, D, C.c_double, C.c_int, C.c_double, D, D, I)
   _, iv = ibuf([k.cls, k.stand, box.centre_ok, *box.pok])
   _, dv = buf([k.xS[0], k.xS[1], *k.xM[:4], k.PM[2, 2], k.PM[3, 3], box.R, box.az, *box.paz, *box.pR])
   _, po = buf(O)
   (hist, ph), (size, ps) = buf(k.hist), buf([k.L, k.vL, k.W, k.vW, k.h])
   n = C.c_int(k.n_shape)
-  f(iv, dv, po, psi, 0 if row is None else 1, 0.0 if row is None else row, ph, ps, C.byref(n))
+  assert f(iv, dv, po, psi, 0 if row is None else 1, 0.0 if row is None else row, ph, ps, C.byref(n)) == int(not raises)
   k.hist, (k.L, k.vL, k.W, k.vW, k.h), k.n_shape = hist, (float(v) for v in size), n.value
 
 
@@ -438,8 +438,31 @@ def test_shape_nan_heading_is_left_where_python_raises():
   with np.errstate(all="ignore"), pytest.raises(ValueError):
     S.update(k, box, k.pos() + [9.0, 4.0], 0.0, CFG, None)
   h = got.h
-  c_shape_update(got, box, got.pos() + [9.0, 4.0], 0.0, None)
+  c_shape_update(got, box, got.pos() + [9.0, 4.0], 0.0, None, raises=True)
   assert got.h == h
+
+
+def test_shape_infinite_box_direction_is_signalled_where_python_raises():
+  rng = np.random.default_rng(53)
+  k = random_shape_track(rng, 0)
+  box = sighting(rng, k.pos(), k.pos() + [9.0, 4.0], 0.0, 4.6, 1.8)
+  box.pok, box.az, box.centre_ok = np.ones(4, bool), math.inf, False
+  got = clone(k)
+  with np.errstate(all="ignore"), pytest.raises(ValueError):
+    S.update(k, clone_box(box), k.pos() + [9.0, 4.0], 0.0, CFG, None)
+  c_shape_update(got, box, got.pos() + [9.0, 4.0], 0.0, None, raises=True)
+
+
+def test_update_singular_is_signalled_and_nothing_is_written():
+  """a broken P: innovation is regular (d2 = 16 > gate 4), the inflated S is exactly singular, np.linalg.inv raises before x and P change."""
+  x, P, O = np.array([1.0, 0.0, 0.0]), np.diag([0.0, -4.0, 0.0]), np.zeros(2)
+  n = F.innovation(x, P, 2, 0.0, 4.0, 1.0, 1.0, O)
+  assert n.det != 0 and n.d2 > 4.0
+  xw, Pw = x.copy(), P.copy()
+  with pytest.raises(np.linalg.LinAlgError):
+    F.update(xw, Pw, n, 4.0)
+  xg, Pg = c_update(x, P, 0.0, 4.0, 1.0, 1.0, O, 0.0, 4.0, raises=True)
+  assert np.array_equal(xg, x) and np.array_equal(Pg, P) and np.array_equal(xw, x) and np.array_equal(Pw, P)
 
 
 # ------------------------------------------------------------ rectangles
