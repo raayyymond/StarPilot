@@ -266,6 +266,8 @@ void Core::records(bool count) {
     rec.state = trk.state;
     rec.age = trk.age;
     rec.p_exist = round3(trk.p);
+    rec.t_seen = std::max(trk.t_update, trk.t_merged);
+    rec.hidden = trk.occluded || !trk.in_view;
     bool withheld = false;
     if (trk.has_rect) {
       const double gate_d = std::hypot(trk.rect.x[0] - trk.kf.x[0], trk.rect.x[1] - trk.kf.x[1]);
@@ -290,31 +292,13 @@ void Core::records(bool count) {
 void Core::zone_eval(int zi, double tz, pt_zone_out& Z, bool& changed) {
   const int sd = zi == 0 ? 1 : -1;
   const pt_zone_config& zc = cfg.zone;
-  const int nouts = static_cast<int>(outs.size());
-  double x0, x1, y0, y1;
-  zone_bsz(zc, sd, x0, x1, y0, y1);
-  double q = 1.0;
   std::memset(&Z, 0, sizeof Z);
-  for (int i = 0; i < nouts; i++) {
-    double po = p_overlap(outs[static_cast<size_t>(i)], x0, x1, y0, y1, zc.scale);
-    if (po > 0) {
-      const double pe = outs[static_cast<size_t>(i)].p_exist;
-      q *= 1.0 - (std::isfinite(pe) ? std::min(1.0, pe) : 1.0) * po;
-      Z.ids[Z.n_ids++] = outs[static_cast<size_t>(i)].id;
-    }
-  }
-  const double p = 1.0 - q;
-  const bool raw_on = p >= zc.p_on;
-  SideZoneState& zs = zones[zi];
-  if (raw_on) { zs.last_on_t = tz; zs.has_last_on = true; }
-  const bool on = raw_on || (zs.has_last_on && tz - zs.last_on_t <= zc.hold_s + zc.hold_tol_s);
+  const int unseen = zone_rule(zc, sd, outs.data(), static_cast<int>(outs.size()), tz, tz, zones[zi], Z);
   const char* reason = unk_has[zi] ? unk_reason[zi] : nullptr;
   bool has_reason = reason != nullptr;
   if (!has_reason && tz - t_start < zc.warmup_s) { reason = "warmup"; has_reason = true; }
-  Z.state = has_reason ? 2 : (on ? 0 : 1);
-  Z.p_occupied = p;
-  Z.raw_on = raw_on;
-  Z.on_hold = on;
+  if (!has_reason && unseen && !Z.on_hold) { reason = unseen == 1 ? "hidden" : "occluded"; has_reason = true; }
+  Z.state = has_reason ? 2 : (Z.on_hold ? 0 : 1);
   Z.has_reason = has_reason;
   if (has_reason) {
     std::strncpy(Z.unknown_reason, reason, PT_REASON_LEN - 1);

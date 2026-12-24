@@ -1,21 +1,22 @@
 """The lane-change hook of the side pods (design 7.4, revised): modeld reads `podTracks`, this module turns it into the
 `(left, right)` booleans that `DesireHelper.update(..., pod_blindspot=...)` ORs into its own blind-spot test.
 
-Rules: the pod can only ADD a block.  `None` (preference off, message missing, stale, malformed) means "no input" and leaves
-`DesireHelper` bit-identical to the unmodified function.  A side is True only when the message is younger than STALE_NS and that
-side's zone state is `occupied` and its calibration is flagged `calibrationMeasured`; `free`, `unknown` and a zone from a
-calibration that is not "measured" (nominal / example: published for inspection only) are False, so an unmeasured calibration
-can neither add nor remove a block.  The preference is `blockLaneChange` of the side-pod preferences (default false) and is
-re-read at most once per PREFERENCE_PERIOD_NS.
+Rules: the pod can only ADD a block.  `None` (preference off) means "no input" and leaves `DesireHelper` bit-identical to the
+unmodified function.  Each side is False (no block), True (`occupied`, or `unknown` for the reason `hidden`: a car is there, no lane change starts) or NO_VIEW (the side
+cannot be checked: no AUTOMATIC change; one the driver starts by steering goes ahead as without pods).  A measured side is NO_VIEW
+unless a fresh message says `free` with a current verdict, so lost frames, a silent or dead daemon and `unknown` never release the
+automatic change (track-hold/REPORT.md, TH-5).  A side whose calibration is not flagged `calibrationMeasured`
+(nominal / example, or no pod) never blocks.  When the message itself is stale, missing or malformed, the sides that were
+measured in the last usable message read NO_VIEW; before any usable message nothing blocks.  The preference is `blockLaneChange`
+of the side-pod preferences (default false) and is re-read at most once per PREFERENCE_PERIOD_NS.
 
 Clock: `podTracks` is published by a Python process through `messaging.new_message`, which stamps `logMonoTime` with
 time.monotonic() (CLOCK_MONOTONIC), not the boot clock that C++ publishers use.  `now_ns` must be the same clock (modeld's
 `mono_now_ns`); with the boot clock the age would be wrong by (boot - monotonic) and above 300 ms the pod would never block.
 
 Verdict time (delay compensation): a zone carries `verdictTimeNs`, the boot-clock time its verdict refers to.  When it is stated (non-zero) and the
-boot clock is known, a verdict older than VERDICT_MAX_NS (or further ahead than STALE_NS) is not used: that side reads False, like a stale message.
-0 (an old message, an unknown zone) = not stated: judged by the message age alone, as before.  Only `occupied` can ever add a block, so ignoring a
-verdict never reads as `free`.
+boot clock is known, a verdict older than VERDICT_MAX_NS (or further ahead than STALE_NS) is not used: a measured side then reads NO_VIEW.
+0 (an old message, an unknown zone) = not stated: judged by the message age alone.  Ignoring a verdict never reads as `free`.
 """
 import time
 
@@ -27,6 +28,9 @@ VERDICT_MAX_NS = verdict_max_ns(latency_budget_ns())     # the daemon's own limi
 # PODTRACKD_LATENCY_BUDGET_MS setting: limits.py) plus a 100 ms allowance: 400 ms at the default budget, 550 ms at D = 250 ms
 PREFERENCE_PERIOD_NS = 1_000_000_000
 OCCUPIED = "occupied"
+HIDDEN = "hidden"        # podTracks reason (track/zone.py); not imported: this module runs in modeld
+FREE = "free"
+NO_VIEW = "unknown"      # DesireHelper holds back the AUTOMATIC change on it (worded "unavailable"); a change the driver steers goes ahead
 
 
 def verdict_fresh(zone, boot_now_ns):
@@ -40,13 +44,29 @@ def verdict_fresh(zone, boot_now_ns):
   return -STALE_NS <= boot_now_ns - v <= VERDICT_MAX_NS
 
 
+def side_block(zone, boot_now_ns):
+  """False / True (`occupied`) / NO_VIEW for one zone of a fresh message."""
+  if not bool(zone.calibrationMeasured):
+    return False
+  state = str(zone.state)
+  if state == "unknown" and str(getattr(zone, "reason", "")) == HIDDEN:
+    return True        # a car is predicted in the zone, not detected for at most UNSEEN_IN_S: stops a steered change too, like `occupied`
+  if state in (OCCUPIED, FREE) and verdict_fresh(zone, boot_now_ns):
+    return state == OCCUPIED
+  return NO_VIEW
+
+
+def usable(msg, log_mono_time_ns, now_ns):
+  return msg is not None and log_mono_time_ns > 0 and -STALE_NS <= now_ns - log_mono_time_ns <= STALE_NS
+
+
 def pod_zone_blocks(msg, log_mono_time_ns, now_ns, boot_now_ns=None):
-  """(left, right) from one podTracks reader; (False, False) when stale or malformed.  `now_ns` and `log_mono_time_ns` on the monotonic clock,
-  `boot_now_ns` (optional) on the boot clock of `verdictTimeNs`."""
+  """(left, right) from one podTracks reader; (False, False) when stale or malformed (`PodBlindspot` keeps the block of a measured side then).
+  `now_ns` and `log_mono_time_ns` on the monotonic clock, `boot_now_ns` (optional) on the boot clock of `verdictTimeNs`."""
   try:
-    if msg is None or log_mono_time_ns <= 0 or now_ns - log_mono_time_ns > STALE_NS or now_ns < log_mono_time_ns - STALE_NS:
+    if not usable(msg, log_mono_time_ns, now_ns):
       return (False, False)
-    return tuple(str(z.state) == OCCUPIED and bool(z.calibrationMeasured) and verdict_fresh(z, boot_now_ns) for z in (msg.left, msg.right))
+    return tuple(side_block(z, boot_now_ns) for z in (msg.left, msg.right))
   except Exception:
     return (False, False)
 
@@ -65,6 +85,7 @@ class PodBlindspot:
     self.boot_clock = boot_clock
     self.enabled = False
     self.checked_ns = None
+    self.measured = (False, False)      # per side: the calibration was measured in the last usable message
 
   def sample(self, sm, now_ns):
     """-> (left, right) or None; `now_ns` and `sm.logMonoTime` are on the same clock: CLOCK_MONOTONIC (see the module docstring)."""
@@ -74,9 +95,17 @@ class PodBlindspot:
         self.enabled = bool(self.read(self.params))
       except Exception:
         self.enabled = False
+      if not self.enabled:
+        self.measured = (False, False)
     if not self.enabled:
       return None
     try:
-      return pod_zone_blocks(sm['podTracks'], int(sm.logMonoTime['podTracks']), now_ns, self.boot_clock())
+      msg = sm['podTracks']
+      if usable(msg, int(sm.logMonoTime['podTracks']), now_ns):
+        boot_now = self.boot_clock()
+        blocks = tuple(side_block(z, boot_now) for z in (msg.left, msg.right))
+        self.measured = tuple(bool(z.calibrationMeasured) for z in (msg.left, msg.right))
+        return blocks
     except Exception:
-      return (False, False)
+      pass
+    return tuple(NO_VIEW if m else False for m in self.measured)

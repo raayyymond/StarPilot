@@ -82,10 +82,13 @@ class DesireHelper:
 
         blindspot_detected = ((carstate.leftBlindspot and self.lane_change_direction == LaneChangeDirection.left) or
                               (carstate.rightBlindspot and self.lane_change_direction == LaneChangeDirection.right))
+        no_view = False  # the side cannot be checked: only the automatic change waits, the driver's own steering still starts one
         if pod_blindspot is not None:  # side pods can only add a block (sidepod/blindspot.py)
-          blindspot_detected = blindspot_detected or ((pod_blindspot[0] and self.lane_change_direction == LaneChangeDirection.left) or
-                                                       (pod_blindspot[1] and self.lane_change_direction == LaneChangeDirection.right))
-        if not (self.policy.auto_lane_change and engaged and auto_evidence and not blindspot_detected and
+          side = ((self.lane_change_direction == LaneChangeDirection.left and pod_blindspot[0]) or
+                  (self.lane_change_direction == LaneChangeDirection.right and pod_blindspot[1]))
+          blindspot_detected = blindspot_detected or side is True
+          no_view = bool(side) and side is not True
+        if not (self.policy.auto_lane_change and engaged and auto_evidence and not (blindspot_detected or no_view) and
                 not self.auto_signal_blocked):
           self.pre_lane_change_timer = 0.0
         else:
@@ -95,14 +98,14 @@ class DesireHelper:
         if blindspot_detected:
           self.auto_status = "blindspotBlocked"
         elif self.policy.auto_lane_change and engaged:
-          self.auto_status = "waitingForDelay" if auto_evidence and not self.auto_signal_blocked else "laneUnavailable"
+          self.auto_status = "waitingForDelay" if auto_evidence and not (self.auto_signal_blocked or no_view) else "laneUnavailable"
 
         if not one_blinker or below_lane_change_speed:
           self.lane_change_state = LaneChangeState.off
           self.lane_change_direction = LaneChangeDirection.none
           self.lane_change_timer = 0.0
           self.pre_lane_change_timer = 0.0
-        elif (torque_applied or auto_ready) and not blindspot_detected and not (self.policy.one_per_signal and self.lane_change_performed):
+        elif (torque_applied or (auto_ready and not no_view)) and not blindspot_detected and not (self.policy.one_per_signal and self.lane_change_performed):
           self.lane_change_state = LaneChangeState.laneChangeStarting
           self.lane_change_timer = 0.0
           self.pre_lane_change_timer = 0.0

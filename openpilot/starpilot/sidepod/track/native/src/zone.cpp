@@ -63,6 +63,57 @@ void zone_bsz(const pt_zone_config& z, int side, double& x0, double& x1, double&
   if (side > 0) { y0 = a; y1 = b; } else { y0 = -b; y1 = -a; }
 }
 
+int zone_rule(const pt_zone_config& zc, int side, const OutRec* outs, int nouts, double t, double th, SideZoneState& zs, pt_zone_out& Z) {
+  double x0, x1, y0, y1;
+  zone_bsz(zc, side, x0, x1, y0, y1);
+  double q = 1.0, newest = 0.0;
+  bool held = false, now = false, hidden = false, occluded = false, any = false;
+  std::vector<SideZoneState::Seen> seen;
+  for (int i = 0; i < nouts; i++) {
+    const OutRec& o = outs[i];
+    const double po = p_overlap(o, x0, x1, y0, y1, zc.scale);
+    const double pe = std::isfinite(o.p_exist) ? std::min(1.0, o.p_exist) : 1.0;  // F.1: a non-finite existence counts as certain
+    const double t_seen = zc.unseen_in_s >= 0 ? o.t_seen : t;    // < 0: the unseen rule is off (the research-parity tests)
+    const double age = t - t_seen;
+    SideZoneState::Seen rec{o.id, t_seen, pe * po >= zc.p_on};
+    for (const auto& r : zs.seen)
+      if (r.id == o.id && !(t_seen > r.t_seen)) rec = r;
+    seen.push_back(rec);
+    const bool still_in = rec.was_in && po >= zc.p_on;
+    double part = 0.0;
+    if (still_in && age <= zc.unseen_in_s + 1e-6) {
+      part = std::max(pe * po, zc.p_on);
+      held = true;
+    } else if (age <= zc.unseen_out_s + 1e-6) {
+      part = pe * po;
+    } else {
+      occluded = occluded || (still_in && o.hidden);
+      // last seen outside, predicted inside by now: too old to raise `occupied` (TH-2), too recent to call the side empty
+      hidden = hidden || (!rec.was_in && po >= zc.p_on && age <= zc.unseen_in_s + 1e-6);
+    }
+    if (part > 0) {
+      q *= 1.0 - part;
+      Z.ids[Z.n_ids++] = o.id;
+      now = now || rec.was_in || age <= zc.hold_tol_s;
+      newest = any ? std::max(newest, t_seen) : t_seen;
+      any = true;
+    }
+  }
+  zs.seen.swap(seen);
+  const double p = 1.0 - q;
+  const bool raw_on = held || p >= zc.p_on;
+  if (raw_on) {
+    // the hold timer starts now, except when only unseen tracks that were never in the zone raise it: then from their last detection
+    const double start = (held || now) ? th : std::min(th, newest + (th - t));
+    zs.last_on_t = zs.has_last_on ? std::max(zs.last_on_t, start) : start;
+    zs.has_last_on = true;
+  }
+  Z.p_occupied = p;
+  Z.raw_on = raw_on;
+  Z.on_hold = raw_on || (zs.has_last_on && th - zs.last_on_t <= zc.hold_s + zc.hold_tol_s);
+  return hidden ? 1 : (occluded ? 2 : 0);    // the reason of an `unknown`: "hidden" / "occluded" (zone.py)
+}
+
 // rect_state(): (x, y, heading, L, W) and has_rect (the filter state when present, else the point state; `has` then
 // means "a heading is known" exactly as in the reference)
 void rect_state(const OutRec& o, double s[5], bool& has) {

@@ -210,3 +210,15 @@ def test_merge_is_examined_only_by_images_of_the_group_of_the_pair():
   tk = _two_duplicates({})
   tk._merge("zz")
   assert tk.tracks[0].merge_t == {2: 1.0}
+
+
+def test_a_merge_keeps_the_newer_last_seen_time():
+  """the zone counts "unseen" from the last detection: the older track that survives a merge takes the newer sighting over."""
+  tk = _two_duplicates({})
+  keep, gone = tk.tracks
+  gone.t_first, gone.t_update = 1.05, 1.9                           # the younger track was seen last
+  keep.t_update = 1.2
+  tk._merge("a")
+  tk.t = 1.05
+  tk._merge("a")
+  assert tk.tracks == [keep] and keep.t_merged == 1.9 and keep.t_update == 1.2

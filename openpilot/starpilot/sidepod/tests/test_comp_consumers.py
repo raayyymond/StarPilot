@@ -46,10 +46,10 @@ def test_a_fresh_stated_verdict_blocks_like_before():
 
 def test_an_old_verdict_is_not_used_and_never_reads_as_free():
   m = message(left=("occupied", BOOT - 450 * MS), right=("occupied", BOOT - 100 * MS))
-  assert blocks(m) == (False, True)                                      # the old side contributes nothing; the fresh side still blocks
+  assert blocks(m) == ("unknown", True)                                  # the old side cannot be checked (blocks); the fresh side sees a car
   assert blindspot.verdict_fresh(m.left, BOOT) is False
-  assert blocks(message(left=("free", BOOT - 900 * MS), right=("free", BOOT - 900 * MS))) == (False, False)      # the hook has no way to say free
-  assert blocks(message(left=("occupied", BOOT + 400 * MS))) == (False, False)                                # a verdict from the future: a clock that cannot be trusted
+  assert blocks(message(left=("free", BOOT - 900 * MS), right=("free", BOOT - 900 * MS))) == ("unknown", "unknown")   # an old `free` is not free
+  assert blocks(message(left=("occupied", BOOT + 400 * MS)))[0] == "unknown"                                  # a verdict from the future: a clock that cannot be trusted
 
 
 def test_a_verdict_without_a_time_is_judged_by_the_message_age_alone():
@@ -63,7 +63,7 @@ def test_the_hook_object_reads_the_boot_clock_and_a_consumer_without_the_fields_
   class SM(dict):
     logMonoTime = {"podTracks": NOW - 20 * MS}
   s = SM(podTracks=message(left=("occupied", BOOT - 450 * MS)))
-  assert blindspot.PodBlindspot(None, read=lambda _p: True, boot_clock=lambda: BOOT).sample(s, NOW) == (False, False)
+  assert blindspot.PodBlindspot(None, read=lambda _p: True, boot_clock=lambda: BOOT).sample(s, NOW)[0] == "unknown"
   assert blindspot.PodBlindspot(None, read=lambda _p: True, boot_clock=lambda: BOOT - 400 * MS).sample(s, NOW) == (True, False)
   assert blindspot.PodBlindspot(None, read=lambda _p: True, boot_clock=lambda: None).sample(s, NOW) == (True, False)
   # a plain object that has no verdictTimeNs at all (an old writer / reader): fresh, as before

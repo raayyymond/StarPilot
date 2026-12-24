@@ -28,7 +28,7 @@ import numpy as np
 
 from openpilot.starpilot.sidepod.tests import test_track_parity as TP
 from openpilot.starpilot.sidepod.tests.test_track_scene import rotvec
-from openpilot.starpilot.sidepod.track import PodTracker, TrackerConfig
+from openpilot.starpilot.sidepod.track import PodTracker
 
 HERE = Path(__file__).parent
 SCENARIOS = ('P0', 'P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7')
@@ -120,7 +120,7 @@ def run(F, make_core, scenario, config=None, cycles=None):
   for ci in range(len(F['c_t'])) if cycles is None else cycles:
     si = int(F['c_seq'][ci])
     if si != cur_seq:
-      core, cur_seq, fed, j = make_core(config or TrackerConfig(), rp.initial(calibs)), si, -np.inf, 0
+      core, cur_seq, fed, j = make_core(config or TP.research_config(), rp.initial(calibs)), si, -np.inf, 0
       cur = {x.name: x for x in rp.initial(calibs)}
     for op in rp.ops(si, j, calibs, cur):
       if op[0] == 'set':

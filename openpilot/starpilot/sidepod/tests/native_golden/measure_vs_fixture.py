@@ -10,7 +10,6 @@ from pathlib import Path
 import numpy as np
 
 from openpilot.starpilot.sidepod.tests import test_track_parity as TP
-from openpilot.starpilot.sidepod.track import TrackerConfig
 
 STATES = TP.STATES
 # columns of e_tr_f: p_exist, yaw, x(x y vx vy), P2(4), rect(x y psi L W dh v), rect_P(3x3)
@@ -40,12 +39,12 @@ def run(path, which='python', cycles=None, k2p_off=False):
       f.argtypes = [C.c_void_p, C.c_int, C.c_int]
       f.restype = C.c_int
       assert f(tr._h, 1, 1) == 1
-    got = list(native_replay(F, TrackerConfig(), cycles=cycles, setup=setup if k2p_off else None))
+    got = list(native_replay(F, TP.research_config(), cycles=cycles, setup=setup if k2p_off else None))
   elif k2p_off:
     with TP.k2p_off():
-      got = list(TP.replay(F, TrackerConfig(), cycles=cycles))
+      got = list(TP.replay(F, TP.research_config(), cycles=cycles))
   else:
-    got = list(TP.replay(F, TrackerConfig(), cycles=cycles))
+    got = list(TP.replay(F, TP.research_config(), cycles=cycles))
   ti, tf, ai, af = F['e_tr_i'], F['e_tr_f'], F['e_al_i'], F['e_al_f']
   seq = F['c_seq']
   disc, dev = [], {k: [] for k in QUANT}

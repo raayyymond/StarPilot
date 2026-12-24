@@ -341,13 +341,7 @@ def run_two_pods(which, case, n_s=15.0):
 
 
 _TA5_REF = {}
-DIES_XFAIL = ("CORE finding, not the daemon: 3 s after the right pod dies, a coasting right-side track (the first right car) is counted "
-              "in the LEFT zone (occupying_ids gains it, p_occupied +0.016) while its covariance grows; the zone state itself is unchanged. "
-              "The window rule is not involved (same frames, same windows, same publish times); reported to the orchestrator")
-
-
-@pytest.mark.parametrize("case", [c if c != "dies_5s" else pytest.param(c, marks=pytest.mark.xfail(strict=True, reason=DIES_XFAIL))
-                                  for c in RIGHT_CASES[1:]])
+@pytest.mark.parametrize("case", RIGHT_CASES[1:])
 @pytest.mark.parametrize("which", CORES)
 def test_TA5_left_side_independent_of_the_right_pod(which, case):
   if which not in _TA5_REF:

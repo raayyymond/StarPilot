@@ -34,7 +34,7 @@ def native_replay(F, config=None, cycles=None, setup=None):
   for ci in (range(len(F['c_t'])) if cycles is None else cycles):
     si = int(F['c_seq'][ci])
     if si != cur:
-      tracker, cur, fed = N.NativePodTracker(config or TrackerConfig(), cams), si, -np.inf
+      tracker, cur, fed = N.NativePodTracker(config or TP.research_config(), cams), si, -np.inf
       if setup is not None:
         setup(tracker)
     t = float(F['c_t'][ci])
@@ -220,3 +220,51 @@ def test_native_replay_old_fixture():
   if not TP.OLD_FIXTURE.exists():
     pytest.skip("old fixture missing")
   TP.check_old_fixture("native")
+
+
+@needs
+def test_python_and_native_agree_with_the_new_rules_on():
+  """the recorded fixture with the SHIPPED settings (hold rule and standing state on): the two cores give the same zones and tracks."""
+  F = TP.load_fixture()
+  py = dict(TP.replay(F, TrackerConfig()))
+  stood = 0
+  for ci, no in native_replay(F, TrackerConfig()):
+    po = py[ci]
+    for s in ('left', 'right'):
+      a, b = po.zones[s], no.zones[s]
+      assert (a.state, a.unknown_reason, a.raw_on, sorted(a.occupying_ids)) == (b.state, b.unknown_reason, b.raw_on, sorted(b.occupying_ids)), (ci, s)
+      assert abs(a.p_occupied - b.p_occupied) <= 1e-6, (ci, s)
+    assert [t.id for t in po.tracks] == [t.id for t in no.tracks], ci
+    for a, b in zip(po.tracks, no.tracks, strict=True):
+      assert abs(a.x - b.x) <= 1e-3 and abs(a.y - b.y) <= 1e-3 and abs(a.speed - b.speed) <= 1e-3, (ci, a.id)
+    stood = max(stood, po.health.stats.get('stand_enter', 0))
+  assert stood > 0, 'the fixture must exercise the standing state'
+
+
+@needs
+def test_merged_tracks_keep_the_newer_last_seen_time_in_both_cores():
+  """the fixture merges tracks both ways (the merge test and the new-duplicate test): the "last seen" time the zone uses is the same in both cores,
+  and newer than the surviving track's own detection where the other one was seen later."""
+  import ctypes as C
+  F = TP.load_fixture()
+  cams = TP.make_calibs(F)
+  L = N.lib()
+  L.pt_test_track_seen.argtypes, L.pt_test_track_seen.restype = [C.c_void_p, C.c_int], C.c_double
+  py, nat, cur, fed, taken = None, None, None, -np.inf, 0
+  for ci in range(len(F['c_t'])):
+    si = int(F['c_seq'][ci])
+    if si != cur:
+      py, nat, cur, fed = PodTracker(TrackerConfig(), cams), N.NativePodTracker(TrackerConfig(), cams), si, -np.inf
+    t = float(F['c_t'][ci])
+    ego = TP.ego_samples(F, si, fed, t + 0.15)
+    fed = max([fed] + [s.t for s in ego])
+    py.step(t, TP.cycle_measurements(F, ci), ego)
+    nat.step(t, TP.cycle_measurements(F, ci), ego)
+    for tr in py.tracker.tracks:
+      got = L.pt_test_track_seen(nat._h, tr.id)
+      if got < 0:
+        continue                  # not published in this step: no zone record
+      seen = max(tr.t_update, tr.t_merged)
+      assert got == pytest.approx(seen, abs=1e-6), (ci, tr.id)
+      taken += seen > tr.t_update
+  assert taken > 20, 'the fixture must exercise the takeover'

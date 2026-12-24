@@ -41,6 +41,9 @@ PT_API void pt_config_default(pt_config* c) {
   pt_rect_tracker_config& r = c->rect;
   r.v0_abs = 1; r.assoc_rect = 1; r.kp_gate = 9.0; r.kp_w = 1.0; r.line2 = 1; r.pre_m = 4.0; r.pre_rel = 0.3;
   r.slave = 0; r.kp_fallback = 0; r.longveh = 1; r.long_share = 0.25; r.long_extent = 5.8; r.long_n = 1; r.dedup_guard = 0;
+  r.standing = 1; r.st_min_n = 8; r.st_confirm_n = 3; r.st_exit_min_n = 4;     // the defaults of rect_tracker.RectTrackerConfig
+  r.st_v_ego = 4.0; r.st_window_s = 1.5; r.st_min_span_s = 0.6; r.st_se_max = 0.7; r.st_ratio_in = 0.25; r.st_tol_in = 1.0;
+  r.st_exit_window_s = 0.8; r.st_tol_out = 1.5; r.st_lockout_s = 2.0;
   r.rect.fixed_size = 0; r.rect.no_dh = 1; r.rect.sig_scale = 3.0; r.rect.size_anchor = 0.3;
 
   pt_lane_config& l = c->lane;
@@ -53,6 +56,7 @@ PT_API void pt_config_default(pt_config* c) {
   pt_zone_config& z = c->zone;
   z.ego_front = 2.6; z.ego_rear = -2.6; z.ego_half_width = 1.0; z.lat_min = 0.5; z.lat_max = 3.0; z.bsz_behind = 3.0;
   z.p_on = 0.3; z.hold_s = 0.3; z.hold_tol_s = 0.05; z.warmup_s = 0.5; z.scale = 1.0;
+  z.unseen_in_s = 2.0; z.unseen_out_s = 0.3;     // the defaults of zone.py, where they are derived
 
   c->plane_enabled = 1; c->plane_imu = 1; c->plane_scene = 1;
   c->kconf = 0.3; c->use_rect_img = 1; c->min_score = 0.1; c->imu_window_s = 5.0;
@@ -250,6 +254,15 @@ PT_API int pt_test_zone_hold(pt_tracker* tr, int stored, int side, double* out) 
   out[2] = z.has_t_hold ? 1.0 : 0.0;
   out[3] = z.t_hold;
   return 1;
+}
+
+// test hook (not part of the device build): the "last seen" time in the record the zone was given for track `id` in the last step (its own newest
+// detection or one taken over by a merge), -1 when the track was not published.
+PT_API double pt_test_track_seen(pt_tracker* tr, int id) {
+  if (!tr) return -1.0;
+  for (const auto& o : tr->core.outs)
+    if (o.id == id) return o.t_seen;
+  return -1.0;
 }
 #endif
 

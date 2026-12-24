@@ -315,6 +315,114 @@ void RectTracker::init_track(Track& trk, int tid, const Meas& m) {
   trk.tied = false;
   trk.is_long = false;
   trk.long_ext_n = 0;
+  trk.st_n = 0;
+  trk.t_merged = -INF;
+  trk.standing = trk.st_has_locked = false;
+  trk.st_passes = 0;
+  trk.st_ratio = trk.st_locked = 0.0;
+}
+
+// ---------------------------------------------------------------------------------------------- "standing" (rect_tracker.py: stand_fit, set_standing)
+namespace {
+bool stand_fit(const Track::Place* p, int n, int cam, double t, double window, int min_n, double min_span, double& vx, double& vy, double& se) {
+  const Track::Place* w[Track::ST_HIST_MAX];
+  int k = 0;
+  for (int i = 0; i < n; i++)
+    if (p[i].cam == cam && t - p[i].t <= window + 1e-6) w[k++] = &p[i];
+  if (k < min_n || w[k - 1]->t - w[0]->t < min_span - 1e-6) return false;
+  double tm = 0, xm = 0, ym = 0;
+  for (int i = 0; i < k; i++) { tm += w[i]->t; xm += w[i]->x; ym += w[i]->y; }
+  tm /= k; xm /= k; ym /= k;
+  double stt = 0, sx = 0, sy = 0;
+  for (int i = 0; i < k; i++) stt += (w[i]->t - tm) * (w[i]->t - tm);
+  if (!(stt > 0)) return false;
+  for (int i = 0; i < k; i++) { sx += (w[i]->t - tm) * (w[i]->x - xm); sy += (w[i]->t - tm) * (w[i]->y - ym); }
+  vx = sx / stt; vy = sy / stt;
+  double rx = 0, ry = 0;
+  for (int i = 0; i < k; i++) {
+    const double a = w[i]->x - xm - vx * (w[i]->t - tm), b = w[i]->y - ym - vy * (w[i]->t - tm);
+    rx += a * a; ry += b * b;
+  }
+  se = std::sqrt(std::max(rx, ry) / (k - 2) / stt);
+  return true;
+}
+void set_standing(Track& trk) {
+  KF& kf = trk.kf;
+  kf.x[2] = kf.x[3] = 0.0;
+  for (int k = 2; k < 4; k++)
+    for (int j = 0; j < 5; j++) { kf.P[k][j] = 0.0; kf.P[j][k] = 0.0; }
+  kf.P[2][2] = kf.P[3][3] = 0.25;
+  if (trk.has_rect) {
+    RectKF& r = trk.rect;
+    r.x[6] = 0.0;
+    for (int j = 0; j < 7; j++) { r.P[6][j] = 0.0; r.P[j][6] = 0.0; }
+    r.P[6][6] = 0.25;
+  }
+}
+// a track that stops being "standing" starts from the fitted velocity, not from zero with the small variance of a standing one
+void let_go(Track& trk, double vx, double vy) {
+  trk.kf.x[2] = vx;
+  trk.kf.x[3] = vy;
+  trk.kf.P[2][2] = trk.kf.P[3][3] = 4.0;
+  if (trk.has_rect) {
+    trk.rect.x[6] = vx * std::cos(trk.rect.x[2]) + vy * std::sin(trk.rect.x[2]);
+    trk.rect.P[6][6] = 4.0;
+  }
+}
+}  // namespace
+
+void RectTracker::stand_predict(const EgoMotion& ego) {
+  const double c = std::cos(ego.dpsi), s = std::sin(ego.dpsi);
+  for (int i = 0; i < nt; i++) {
+    Track& trk = tracks[i];
+    if (trk.standing) set_standing(trk);
+    for (int k = 0; k < trk.st_n; k++) {
+      Track::Place& p = trk.st_hist[k];
+      const double x = p.x - ego.dx, y = p.y - ego.dy;
+      p.x = c * x + s * y;
+      p.y = -s * x + c * y;
+    }
+  }
+}
+
+void RectTracker::stand(Track& trk, const Meas& m, int cam) {
+  const pt_rect_tracker_config& Cc = *C;
+  int k = 0;
+  for (int i = 0; i < trk.st_n; i++)
+    if (t - trk.st_hist[i].t <= Cc.st_window_s + 1e-6) trk.st_hist[k++] = trk.st_hist[i];
+  if (k == Track::ST_HIST_MAX) {
+    for (int i = 1; i < k; i++) trk.st_hist[i - 1] = trk.st_hist[i];
+    k--;
+  }
+  trk.st_hist[k++] = Track::Place{t, cam, m.zv[0], m.zv[1]};
+  trk.st_n = k;
+  const double ve = ego_v[0];
+  double vx, vy, se;
+  if (trk.standing) {
+    if (stand_fit(trk.st_hist, trk.st_n, cam, t, Cc.st_exit_window_s, Cc.st_exit_min_n, 0.5 * Cc.st_min_span_s, vx, vy, se) &&
+        se <= Cc.st_se_max + Cc.st_tol_out) {
+      const double base = trk.st_ratio * std::max(ve, 0.0);
+      if (vx > base + Cc.st_tol_out || vx < -Cc.st_tol_out || std::fabs(vy) > Cc.st_tol_out) {
+        trk.standing = false;
+        trk.st_passes = 0;
+        trk.st_locked = t + Cc.st_lockout_s;
+        trk.st_has_locked = true;
+        let_go(trk, vx, vy);
+        stat_add(S_stand_exit);
+      }
+    }
+    return;
+  }
+  bool ok = false;
+  if (stand_fit(trk.st_hist, trk.st_n, cam, t, Cc.st_window_s, Cc.st_min_n, Cc.st_min_span_s, vx, vy, se) && ve >= Cc.st_v_ego &&
+      (!trk.st_has_locked || t >= trk.st_locked))
+    ok = se <= Cc.st_se_max && -Cc.st_tol_in <= vx && vx <= Cc.st_ratio_in * ve + Cc.st_tol_in && std::fabs(vy) <= Cc.st_tol_in;
+  trk.st_passes = ok ? trk.st_passes + 1 : 0;
+  if (trk.st_passes >= Cc.st_confirm_n) {
+    trk.standing = true;
+    trk.st_ratio = std::min(std::max(vx / ve, 0.0), Cc.st_ratio_in);
+    stat_add(S_stand_enter);
+  }
 }
 
 // ---------------------------------------------------------------------------------------------- K2: the tie at the first miss
@@ -446,6 +554,7 @@ void RectTracker::merge_tracks(int cam) {
           Track& gone = a_ge_b ? b : a;
           keep.hit_frames.unite(gone.hit_frames);
           keep.p = std::max(keep.p, gone.p);
+          keep.t_merged = std::max(keep.t_merged, std::max(gone.t_merged, gone.t_update));
           drop[a_ge_b ? j : i] = true;
           any = true;
         }
@@ -650,6 +759,7 @@ void RectTracker::dedup_new(Meas* meas, int nm, int cam) {
     }
     if (best >= 0) {
       tracks[best].rect.update(m->kpts, m->cls, geom, m->box, rc, C->line2 != 0);
+      tracks[best].t_merged = t;
       drop[ni] = true;
       any = true;
       stat_add(S_dup_new_merged);
@@ -691,6 +801,7 @@ void RectTracker::update(Meas* meas, int nm, int cam) {
     const Meas& m = *mp;
     bool cls_ok = Cc.line2 ? (m.cls == 0 || m.cls == 1 || m.cls == 2 || m.cls == 4) : (m.cls == 0 || m.cls == 1);
     if (!cls_ok) continue;
+    if (Cc.standing && (m.cls == 0 || m.cls == 1) && (trk.cls() == 0 || trk.cls() == 1)) stand(trk, m, cam);
     bool has_r = trk.has_rect;
     if (m.cls == 2 || m.cls == 4) {
       // riders / parked two-wheelers: a LINE SEGMENT (front wheel contact kp0 = kp1, rear kp2 = kp3, centre kp4) = the
@@ -841,6 +952,8 @@ void RectTracker::update(Meas* meas, int nm, int cam) {
       }
     }
   }
+  for (int i = 0; i < nt; i++)
+    if (tracks[i].standing) set_standing(tracks[i]);
 }
 
 }  // namespace pt

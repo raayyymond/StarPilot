@@ -77,6 +77,18 @@ Z_TABLE = np.array([
 Z_MAX_NORM = float(np.max(np.linalg.norm(Z_TABLE, axis=1)))   # the farthest any of the 48 samples is from the mean, in standard deviations (all three axes)
 
 
+# How long a track that is no longer detected may keep the zone `occupied` (rv_review_experiments/track-hold/REPORT.md "Recommended rule",
+# requirements TH-1, TH-2; derivation: longest detector gap on a real car in the zone 0.86 s, a passing car's 0.25 s).  Ages are measurement
+# (capture) time since the last detection.  The only place these two numbers are set (the native core receives them in pt_zone_config).
+UNSEEN_IN_S = 2.0      # TH-1: last seen overlapping the zone, held while the predicted footprint still overlaps it (then the zone hold hold_s on top)
+UNSEEN_OUT_S = 0.3     # TH-2: last seen outside the zone, may raise or keep `occupied` this long and no longer
+# Two reasons for `unknown` instead of `free`.  HIDDEN: a car last seen outside is predicted in the zone and not detected (at most unseen_in_s): the
+# lane-change hook treats it like `occupied`.  OCCLUDED (TH-4): the hold of a car last seen inside expired and its place cannot be seen: like any
+# other side without a view.
+HIDDEN = 'hidden'
+OCCLUDED = 'occluded'
+
+
 # The open rear padding of the zone: how far behind the ego car's rear edge it reaches (Line B).  3.0 m is the value in force; the owner has
 # NOT decided it (docs: 6.7 m vs 7.4 m of fore-aft reach behind the lens).  One name so that the decision is a one-line change.
 BSZ_BEHIND_M = 3.0
@@ -96,6 +108,8 @@ class ZoneConfig:
   hold_s: float = 0.3
   hold_tol_s: float = 0.05      # a hold of 3 frames at 10 Hz = 0.3 s; frame times jitter by a few ms
   warmup_s: float = 0.5
+  unseen_in_s: float = UNSEEN_IN_S
+  unseen_out_s: float = UNSEEN_OUT_S
   scale: float = 1.0            # covariance std scale of the sampled overlap probability (E34: x1)
 
   def bsz(self, side):
@@ -175,26 +189,66 @@ def p_occupied(outs, zone, scale, Z=Z_TABLE):
 
 
 class SideZone:
-  """one side's rule: P >= p_on, held hold_s, `unknown` while the start-up window runs or an external reason says so."""
+  """one side's rule: P >= p_on, held hold_s, `unknown` while the start-up window runs or an external reason says so.
+
+  A published record may state `t_seen` (the time of the track's last detection; absent: seen now) and `hidden` (its place is in no view of the
+  cameras that delivered, or behind another track).  A track that is not detected any more (lost frames included) counts as follows:
+  last seen overlapping the zone (existence x P >= p_on) and still overlapping it (P >= p_on): `occupied` without existence decay up to
+  unseen_in_s; any other: its ordinary contribution up to unseen_out_s, then none.  No speed enters: a standing car counts like any other."""
 
   def __init__(self, side, cfg=None):
     self.side = side
     self.cfg = cfg or ZoneConfig()
     self.last_on_t = None
+    self.seen = {}           # track id -> (t_seen, was overlapping the zone at that detection)
 
   def update(self, t, t_start, outs, unknown_reason=None, t_hold=None):
     """-> dict(state, p, raw_on, ids, unknown_reason).  t: time of this cycle; t_start: time of the first cycle.  t_hold (delay compensation, 2.8): the
     time the hold timer runs in = the reference time the footprints refer to (None: `t`); the warm-up window stays in `t`."""
     c = self.cfg
     x0, x1, (y0, y1) = c.bsz(self.side)
-    p, ids = p_occupied(outs, (x0, x1, y0, y1), c.scale)
-    raw_on = p >= c.p_on
     th = t if t_hold is None else t_hold
+    q, ids, seen = 1.0, [], {}
+    held = now = hidden = occluded = False
+    newest = None            # newest detection time among the contributing tracks
+    for o in outs:
+      po = p_overlap(o, (x0, x1, y0, y1), c.scale)
+      pe = float(o['p_exist'])
+      pe = min(1.0, pe) if math.isfinite(pe) else 1.0      # F.1: a non-finite existence counts as certain
+      t_seen = o.get('t_seen', t) if c.unseen_in_s >= 0 else t      # < 0: the unseen rule is off (the research-parity tests)
+      age = t - t_seen
+      rec = self.seen.get(o['id'])
+      if rec is None or t_seen > rec[0]:
+        rec = (t_seen, pe * po >= c.p_on)
+      seen[o['id']] = rec
+      still_in = rec[1] and po >= c.p_on
+      if still_in and age <= c.unseen_in_s + 1e-6:
+        part = max(pe * po, c.p_on)
+        held = True
+      elif age <= c.unseen_out_s + 1e-6:
+        part = pe * po
+      else:
+        part = 0.0
+        occluded = occluded or (still_in and bool(o.get('hidden')))
+        # last seen outside, predicted inside by now: too old to raise `occupied` (TH-2), too recent to call the side empty
+        hidden = hidden or (not rec[1] and po >= c.p_on and age <= c.unseen_in_s + 1e-6)
+      if part > 0:
+        q *= 1.0 - part
+        ids.append(o['id'])
+        now = now or rec[1] or age <= c.hold_tol_s
+        newest = t_seen if newest is None else max(newest, t_seen)
+    self.seen = seen
+    p = 1.0 - q
+    raw_on = held or p >= c.p_on
     if raw_on:
-      self.last_on_t = th
+      # the hold timer starts now, except when only unseen tracks that were never in the zone raise it: then from their last detection (TH-2)
+      start = th if held or now else min(th, newest + (th - t))
+      self.last_on_t = start if self.last_on_t is None else max(self.last_on_t, start)
     on = raw_on or (self.last_on_t is not None and th - self.last_on_t <= c.hold_s + c.hold_tol_s)
     reason = unknown_reason
     if reason is None and t - t_start < c.warmup_s:
       reason = 'warmup'
+    if reason is None and (hidden or occluded) and not on:
+      reason = HIDDEN if hidden else OCCLUDED
     state = 'unknown' if reason is not None else ('occupied' if on else 'free')
     return dict(state=state, p=p, raw_on=raw_on, on_hold=on, ids=ids, unknown_reason=reason)

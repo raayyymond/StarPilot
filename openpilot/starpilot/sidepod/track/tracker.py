@@ -93,6 +93,7 @@ class Track:
     self.state = TENTATIVE
     self.hits, self.miss, self.age = 1, 0, 0
     self.t_update = t
+    self.t_merged = -math.inf   # newest sighting taken over from a track merged into this one (the zone's "last seen")
     self.t_first = t
     self.p = P.P_INIT
     self.boxes = {m['cam']: (t, list(m['box']), None)}   # per camera: (time, box, box velocity px/s)
@@ -446,6 +447,7 @@ class Tracker:
             keep, gone = (a, b) if ka >= kb else (b, a)
             keep.hit_frames |= gone.hit_frames
             keep.p = max(keep.p, gone.p)
+            keep.t_merged = max(keep.t_merged, gone.t_merged, gone.t_update)
             drop.add(id(gone))
             self._log_del(gone, f'merged_into_{keep.id}')
         else:

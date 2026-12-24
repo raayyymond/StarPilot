@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 
 from openpilot.starpilot.sidepod.tests import test_track_parity as TP
-from openpilot.starpilot.sidepod.track import PodTracker, TrackerConfig
+from openpilot.starpilot.sidepod.track import PodTracker
 
 REF_LEAD_S = 0.09
 OUT = Path(__file__).parents[1] / 'track_parity_comp.npz'
@@ -40,7 +40,7 @@ def replay_with_reference(F, make_tracker, cycles=None):
   for ci in (range(len(F['c_t'])) if cycles is None else cycles):
     si = int(F['c_seq'][ci])
     if si != cur:
-      tracker, cur, fed = make_tracker(TrackerConfig(), cams), si, -np.inf
+      tracker, cur, fed = make_tracker(TP.research_config(), cams), si, -np.inf
     t = float(F['c_t'][ci])
     ego = TP.ego_samples(F, si, fed, t + 0.15)
     fed = max([fed] + [s.t for s in ego])
