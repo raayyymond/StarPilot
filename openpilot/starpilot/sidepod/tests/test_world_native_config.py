@@ -4,11 +4,11 @@ import ctypes as C
 import math
 
 from openpilot.starpilot.sidepod.track import native as N
-from openpilot.starpilot.sidepod.track.native.tools import gen_world_config as G
+from openpilot.starpilot.sidepod.tests.tools import gen_world_config as G
 
 
 def test_world_config_def_is_up_to_date():
-  assert G.OUT.read_text() == G.text(), "run track/native/tools/gen_world_config.py"
+  assert G.OUT.read_text() == G.text(), "run tests/tools/gen_world_config.py"
 
 
 def test_library_constants_equal_the_reference():

@@ -24,12 +24,6 @@ $(BUILD)/libpodtrack.so: $(OBJS)
 $(BUILD)/podtrack_bench: tools/bench.cpp $(OBJS) $(HDRS)
 	$(CXX) $(CXXFLAGS) $(DEFS) -Isrc -o $@ tools/bench.cpp $(OBJS)
 
-# bench of the native world tracker (not part of `all`)
-bench-world: $(BUILD)/podtrack_world_bench
-
-$(BUILD)/podtrack_world_bench: tools/bench_world.cpp $(OBJS) $(HDRS)
-	$(CXX) $(CXXFLAGS) $(DEFS) -I. -Isrc -o $@ tools/bench_world.cpp $(OBJS)
-
 asan:
 	$(MAKE) BUILD=build/asan OPT="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined" all
 
@@ -42,4 +36,4 @@ device-note:
 clean:
 	rm -rf build
 
-.PHONY: all bench-world asan prof clean device-note
+.PHONY: all asan prof clean device-note
