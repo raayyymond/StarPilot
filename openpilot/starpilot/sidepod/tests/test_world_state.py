@@ -225,7 +225,7 @@ def apply_item(trk, item):
 
 
 # ---------------------------------------------------------------- the stage runner
-@pytest.mark.parametrize("name", ["on_body", "clock", "right_pod", "camera_removed", "recalibrate"])
+@pytest.mark.parametrize("name", ["on_body", "clock", "right_pod", "camera_removed", "recalibrate", "parked_row"])
 def test_the_reference_stage_by_stage_is_the_reference(name):
   """py_stage repeats the body of tracker.py frame(); a change there that is not repeated shows here."""
   h, _ = S.scene(name)
@@ -379,6 +379,8 @@ def test_matching_takes_the_largest_set_of_near_pairs():
   a = [dict(x=0.0, y=0.0), dict(x=0.07, y=0.0)]
   b = [dict(x=0.04, y=0.0), dict(x=-0.04, y=0.0)]        # nearest first alone would leave one without a partner
   assert WC.match_by_place(a, b, 0.05) == {0: 1, 1: 0}
+  a, b = ([dict(x=x, y=0.0) for x in xs] for xs in ((0.11, 0.15, 0.17), (0.17, 0.15, 0.07)))    # fewest choices first is not enough either
+  assert len(WC.match_by_place(a, b, 0.05)) == 3
 
 
 def test_a_one_step_delay_and_a_shorter_run_are_caught(reference):
