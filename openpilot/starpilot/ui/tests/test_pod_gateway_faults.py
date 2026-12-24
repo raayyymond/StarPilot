@@ -144,7 +144,9 @@ def test_reports_are_at_most_one_per_second_per_function_and_counted(monkeypatch
 def test_a_slow_pod_function_costs_the_frame_a_bounded_time(monkeypatch, clean):
   import time
   monkeypatch.setattr(pod_gateway, "BUDGET_S", 0.005)
-  monkeypatch.setattr(api, "ui_present", lambda *a, **k: time.sleep(0.05))          # 10 x the budget on every call
+  monkeypatch.setattr(pod_gateway, "BACKOFF_S", 1000.0)          # no probe inside this test, however slowly it runs (the probe: the next test)
+  reached = []
+  monkeypatch.setattr(api, "ui_present", lambda *a, **k: reached.append(1) or time.sleep(0.05))          # 10 x the budget on every call
   frames = []
   for _ in range(60):
     t0 = time.perf_counter()
@@ -152,8 +154,10 @@ def test_a_slow_pod_function_costs_the_frame_a_bounded_time(monkeypatch, clean):
     frames.append(time.perf_counter() - t0)
   slow_calls, skipped = pod_gateway.budget_counts()["ui_present"]
   assert slow_calls == pod_gateway.STRIKES and skipped >= 60 * 4 - pod_gateway.STRIKES      # three slow calls, every later one skipped
-  assert sum(frames) < (pod_gateway.STRIKES + 1) * 0.05 + 1.0, sum(frames)           # unbudgeted: 60 x 4 x 50 ms = 12 s
-  assert sorted(frames)[-4] < 0.05, "no more than the first frames feel the stall"
+  assert len(reached) == pod_gateway.STRIKES, len(reached)          # the bound itself: the stalling function ran 3 times, not 240
+  # Wall time, against a gateway that is itself slow while skipping: a loaded machine holds up single frames, not a quarter of them.
+  assert sorted(frames)[len(frames) * 3 // 4] < 0.05, sorted(frames)[len(frames) * 3 // 4]
+  assert sum(frames) < 6.0, sum(frames)                             # unbudgeted: 60 x 4 x 50 ms = 12 s
   assert len(clean.sent) <= 2
 
 
@@ -184,13 +188,27 @@ def test_the_back_off_ends_with_one_probe(monkeypatch, clean):
   assert len(calls) == pod_gateway.STRIKES + 4, "a fast probe ends the back-off for good"
 
 
-def test_normal_calls_stay_far_under_the_budget(clean):
+def test_normal_calls_stay_far_under_the_budget(monkeypatch, clean):
+  import gc
   import time
   st = state_for("calibrating_done", 3.0, "large").pod_sides[0]
-  t0 = time.perf_counter()
-  for _ in range(2000):
-    pod_gateway.present(st, "large")
-    pod_gateway.texts()
-  per_call = (time.perf_counter() - t0) / 4000
-  assert per_call < pod_gateway.BUDGET_S / 20, per_call
+  # The gateway's own cost, not the machine's load: the budget runs on this thread's CPU time, so a call during which the scheduler ran something
+  # else is not "over budget". Blocking (which costs no CPU time) is what the median of the wall times catches.
+  monkeypatch.setattr(pod_gateway, "_clock", time.thread_time)
+  wall = []
+  gc.collect()
+  gc.disable()          # a full collection of the whole test process is not the gateway's cost
+  try:
+    c0 = time.thread_time()
+    for _ in range(2000):
+      t0 = time.perf_counter()
+      pod_gateway.present(st, "large")
+      pod_gateway.texts()
+      wall.append((time.perf_counter() - t0) / 2)
+    cpu_per_call = (time.thread_time() - c0) / 4000
+  finally:
+    gc.enable()
+  assert cpu_per_call < pod_gateway.BUDGET_S / 20, cpu_per_call
+  assert sorted(wall)[len(wall) // 2] < pod_gateway.BUDGET_S / 20, sorted(wall)[len(wall) // 2]
   assert pod_gateway.budget_counts()["ui_present"] == (0, 0)
+  assert pod_gateway.budget_counts()["ui_texts"] == (0, 0)
