@@ -1004,6 +1004,10 @@ class PodCalibrator:
     cams, bands, wanted_reasons = [], [], set()
     mount_event = self._event_flag
     self._event_flag = False
+    # a preliminary estimate (no A1 rotation yet, or one block of it: sigma 5 deg) is judged by its roll alone, else a lean well inside the
+    # limit reads "rolled" at every start; the range is 0 in that phase
+    measured = est.source == "a1" and counts["a1"] >= NEED["a1"]
+    roll_sigma = math.degrees(float(est.sigma[0])) if measured else 0.0
     for role in (frames.ROLE_FORWARD, frames.ROLE_REAR):
       slot = frames.physical_of_role(side, role) if side else role
       r_bc = frames.body_from_camera(slot)
@@ -1011,7 +1015,7 @@ class PodCalibrator:
       if est.r_vb is not None and side is not None:
         r_vc = est.r_vb @ r_bc
         r_design = frames.nominal_vehicle_from_camera(side, slot)
-        band, br = self.bands[role].update(mount.attitude_error_deg(r_vc, r_design), side, math.degrees(float(est.sigma[0])))
+        band, br = self.bands[role].update(mount.attitude_error_deg(r_vc, r_design), side, roll_sigma)
         wanted_reasons.update(br)
         wx, wy, wd, limited = mount.wanted_window(self._lens(slot), r_vc, r_design, role)
         if limited and band == MOUNT_FULL:

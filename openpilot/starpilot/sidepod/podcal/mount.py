@@ -8,12 +8,12 @@ import math
 
 import numpy as np
 
-from . import frames, rot
+from . import frames, limits, rot
 from .msg import MOUNT_FULL, MOUNT_INVALID, MOUNT_REDUCED, Reason
 
-# ---- PROVISIONAL (owner decision 1): graded limits in degrees, (full, reduced); beyond reduced = invalid.  Roll is provisional
-# (no evidence yet that the models tolerate it); pitch / yaw are the owner's 2026-12-12 values.  One place, change here only.
-LIMITS_DEG = {"pitch": (10.0, 15.0), "yaw": (10.0, 15.0), "roll": (8.0, 12.0)}
+# ---- graded limits in degrees, (full, reduced); beyond reduced = invalid.  Pitch / yaw are the owner's 2026-12-12 values; roll (the
+# static lean) has no reduced step and comes from limits.py.  One place, change there or here only.
+LIMITS_DEG = {"pitch": (10.0, 15.0), "yaw": (10.0, 15.0), "roll": (limits.STATIC_LEAN_LIMIT_DEG, limits.STATIC_LEAN_LIMIT_DEG)}
 HYSTERESIS_DEG = 0.5                  # on every boundary
 REDUCED_RANGE_CAP_M = 6.0             # [A] to be measured with shims on the first drive
 

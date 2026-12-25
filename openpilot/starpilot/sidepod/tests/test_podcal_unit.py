@@ -45,14 +45,11 @@ def test_ceiling_starts_at_zero_rises_from_the_decided_side_and_restarts():
 
 
 def test_roll_band_is_tested_on_the_estimate_plus_sigma():
-  for sigma, full_to in ((1.0, 7.0), (1.5, 6.5)):
+  for sigma, full_to in ((1.0, 19.0), (1.5, 18.5)):
     b = mount.BandState()
     assert b.update((full_to - 0.1, 0, 0), frames.LEFT, sigma)[0] == MOUNT_FULL
     b = mount.BandState()
-    assert b.update((full_to + 0.1, 0, 0), frames.LEFT, sigma)[0] == MOUNT_REDUCED
-  b = mount.BandState()
-  assert b.update((10.4, 0, 0), frames.LEFT, 1.0)[0] == MOUNT_REDUCED and b.update((10.6, 0, 0), frames.LEFT, 1.0)[0] == MOUNT_REDUCED
-  assert b.update((11.1, 0, 0), frames.LEFT, 1.0)[0] == MOUNT_INVALID
+    assert b.update((full_to + 0.1, 0, 0), frames.LEFT, sigma)[0] == MOUNT_INVALID           # roll has no reduced band
   assert mount.BandState().update((0, 9.9, 0), frames.LEFT, 1.5)[0] == MOUNT_FULL      # pitch and yaw are tested on the estimate alone
 
 
@@ -89,8 +86,8 @@ def test_bands_and_hysteresis():
   assert b.update((0, 9.4, 0), frames.LEFT)[0] == MOUNT_FULL
   assert b.update((0, 0, 16.0), frames.LEFT)[0] == MOUNT_INVALID
   b = mount.BandState()
-  assert b.update((9.0, 0, 0), frames.LEFT)[0] == MOUNT_REDUCED            # roll: full only to 8 deg
-  assert b.update((13.0, 0, 0), frames.LEFT)[0] == MOUNT_INVALID
+  assert b.update((19.9, 0, 0), frames.LEFT)[0] == MOUNT_FULL              # roll: the static lean limit of 20 deg, no reduced step
+  assert b.update((20.1, 0, 0), frames.LEFT)[0] == MOUNT_INVALID
   assert b.update((float("nan"), 0, 0), frames.LEFT)[0] == MOUNT_INVALID
 
 
