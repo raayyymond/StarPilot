@@ -39,6 +39,8 @@ def pictures(name):
 
 
 def same(want, got, step=None, stage="", tol=1e-9):
+  if WS.close(WS.flat(want), WS.flat(got), tol):
+    return
   d = WS.differences(want, got, tol)
   if d:
     raise WS.Difference(stage, d, step)

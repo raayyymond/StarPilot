@@ -14,8 +14,10 @@ SECONDS = float(os.environ.get("PW_PARITY_SECONDS", "120"))
 
 
 def check(make, what):
-  """make() -> a new copy of the stream (lazy streams are read once)."""
-  rep = WC.compare_stream(make, wiring.WorldPipe(), NativeWorldPipe(), mode="exact")
+  """make() -> the stream.  It is made once and fed to both trackers (WC.run reads a cycle and never writes into it)."""
+  head, cycles = make()
+  stream = head, list(cycles)
+  rep = WC.compare_stream(lambda: stream, wiring.WorldPipe(), NativeWorldPipe(), mode="exact")
   print(f"PARITY {what}: {rep.steps} steps, {rep.answered} answered, {rep.bad_steps} differ, worst {rep.worst:.3g} m, "
         f"states {sorted(rep.states)}")
   assert rep.ok, str(rep)

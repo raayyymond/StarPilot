@@ -157,7 +157,7 @@ def _side_state(trk, side):
   if side not in trk.zones:
     return out
   z, f = trk.zones[side], trk.edge_filters[side]
-  out.update(window=[dict(t=float(t), cam=cam_code(c), seen=sum(1 << i for i, b in enumerate(m) if b)) for t, c, m in z.window],
+  out.update(window=[dict(t=float(t), cam=cam_code(c), seen=int.from_bytes(np.packbits(np.asarray(m, bool), bitorder="little").tobytes(), "little")) for t, c, m in z.window],
              latch={int(i): float(v) for i, v in sorted(z.latch.items())}, body={int(i): float(v) for i, v in sorted(z.body.items())},
              released_t=_f(z.released_t), t0=_f(z.t0), nl_since=_f(z.nl_since), nl_last=_f(z.nl_last), filter_since=_f(f.since),
              filter_last=None if f.last is None else [float(v) for v in f.last], edge=edge_of(trk.edges[side]),
@@ -419,6 +419,16 @@ def named(trk):
 
 
 # ---------------------------------------------------------------- differences
+def close(want, got, tol):
+  """two flat forms equal within the tolerance?  The quick test before `differences`, which is slow and names what differs.  It is not looser: the
+  same relative limit, no 2 pi for angles, whole numbers and flags equal."""
+  want, got = np.asarray(want, float), np.asarray(got, float)
+  if len(want) != len(got):
+    return False
+  with np.errstate(invalid="ignore"):
+    return bool(np.all((want == got) | (np.isnan(want) & np.isnan(got)) | (np.abs(want - got) <= tol * (1 + np.abs(want)))))
+
+
 def differences(want, got, tol=0.0, path="", key="", out=None, limit=20):
   """-> [(path, reference value, native value)].  Floats within tol * (1 + |reference|) (NaN = NaN); everything else equal; angles modulo 2 pi.
   Lists of tracks are matched by id."""
@@ -802,25 +812,34 @@ def compare_frame(trk, nat, pic, reason=None, now=None, stages=None, tol=1e-9, s
   stages = set(STAGES[:17] if stages is None else stages)
   w = new_work()
 
+  now_flat = None                               # flat(state_of(trk)) as it is now, when already made (nothing changes trk between two stages)
+
   def run(name):
+    nonlocal now_flat
     check = name in stages
     if check:
-      nat.set(state_of(trk))
+      nat.set_flat(flat(state_of(trk)) if now_flat is None else now_flat)
       nat.picture(pic, now, reason)
       if name != "begin":
         nat.set_work(work_state(w))
       got = nat.stage(name)
     want = py_stage(trk, name, pic, w, reason, now)
+    now_flat = None
     if check:
-      d = differences(state_of(trk), nat.get(), tol)
-      if got == 2 and name != "frame":                        # the reference did not raise (we are here), so the native one must not either
-        d.insert(0, ("failed", False, True))
-      if name == "time_guard" and bool(want) != bool(got):
-        d.insert(0, ("return", bool(want), bool(got)))
-      if name not in ("time_guard", "restart"):
-        d += differences(work_state(w), nat.work(), tol, "work")
-      if d:
-        raise Difference(name, d, step)
+      now_flat = flat(state_of(trk))
+      failed = got == 2 and name != "frame"                   # the reference did not raise (we are here), so the native one must not either
+      returned = name == "time_guard" and bool(want) != bool(got)
+      work = name not in ("time_guard", "restart")
+      if failed or returned or not close(now_flat, nat.get_flat(), tol) or (work and not close(flat_work(work_state(w)), flat_work(nat.work()), tol)):
+        d = differences(state_of(trk), nat.get(), tol)
+        if failed:
+          d.insert(0, ("failed", False, True))
+        if returned:
+          d.insert(0, ("return", bool(want), bool(got)))
+        if work:
+          d += differences(work_state(w), nat.work(), tol, "work")
+        if d:
+          raise Difference(name, d, step)
     return want
 
   if not run("time_guard"):

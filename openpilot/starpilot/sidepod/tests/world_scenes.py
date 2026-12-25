@@ -375,7 +375,7 @@ def zone_of(h):
 
 # ---------------------------------------------------------------- the Picture stream (stage tests)
 def pictures(stream, cfg=None):
-  """run the reference's own front end (wiring.WorldPipe) over a stream and keep what it gave the tracker:
+  """run the reference's own front end (wiring.WorldPipe) over a stream and keep what it gives the tracker (the tracker itself is not run):
   [("picture", Picture) | ("set_camera", cam, mode) | ("set_zone", zone) | ("reset",)], and {cam: lens model} of the last pictures."""
   from openpilot.starpilot.sidepod.tests import world_compare as WC
   from openpilot.starpilot.sidepod.track.world import wiring
@@ -383,8 +383,8 @@ def pictures(stream, cfg=None):
 
   class Recorder(wiring.WorldTracker):
     def frame(self, pic, reason=None, now=None):
-      out.append(("picture", pic))
-      return super().frame(pic, reason, now)
+      out.append(("picture", pic))      # not tracked here: the front end does not depend on the tracker, and the caller runs the tracker itself
+      return False
 
     def set_camera(self, cam, mode="refine"):
       out.append(("set_camera", cam, mode))

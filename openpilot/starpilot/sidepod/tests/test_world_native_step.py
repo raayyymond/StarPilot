@@ -5,8 +5,10 @@
   random        thousands of made-up states and pictures: many tracks and boxes, late pictures, gaps, corner-placed and partly hidden boxes, NaN
   rules         equal-cost associations, empty inputs, the body rule, the time guard and where the reference would raise, each named
 
+The scene and traffic tests compare each picture twice from one run of the reference: stage by stage, and the native frame() as a whole.
+
 What the other tracker half (world_life.cpp) provides while it is missing: `restart`.  Until it is there the reference's restart is switched off as
-well, and the whole-picture comparison is skipped; both switch over by themselves."""
+well; it switches over by itself."""
 import copy
 import math
 from collections import Counter
@@ -221,13 +223,14 @@ def native_for(zone, sides, lenses, cfg=None):
 
 
 def run_stream(stream):
-  """every picture of a scene, my stages compared.  -> number of pictures compared."""
+  """every picture of a scene, from the reference's state, with ONE run of the reference: my stages compared one by one, and the native frame() as a
+  whole against the reference after the same picture (both halves of the tracker).  -> number of pictures compared."""
   head, cycles = stream
   items, lenses = S.pictures((head, list(cycles)))
   sides = tuple(head["calibration"])
   zone = S.zone_of(head)
   trk = reference(zone, None, sides)
-  nat = native_for(zone, sides, lenses)
+  nat, whole = (native_for(zone, sides, lenses) for _ in range(2))
   n = done = 0
   for item in items:
     if item[0] != "picture":
@@ -238,10 +241,19 @@ def run_stream(stream):
       else:
         getattr(trk, item[0])(*item[1:])
         if item[0] == "set_zone":
-          nat = native_for(item[1], sides, lenses)
+          nat, whole = (native_for(item[1], sides, lenses) for _ in range(2))
       continue
     n += 1
-    run_mine(trk, nat, item[1], step=n, whole=True)
+    pic = item[1]
+    whole.set_flat(WS.flat(WS.state_of(trk)))
+    whole.picture(pic)
+    taken = whole.stage("frame")
+    w = run_mine(trk, nat, pic, step=n, whole=True)
+    assert taken == int(w.taken), n
+    want = WS.state_of(trk)
+    if not WS.close(WS.flat(want), whole.get_flat(), TOL):
+      d = WS.differences(want, whole.get(), TOL)
+      assert not d, ("whole picture", n, d[:5])
     done += 1
   return done
 
@@ -324,14 +336,6 @@ def test_nan_inputs_are_carried_as_the_reference_carries_them(monkeypatch):
   assert ran > 800, ran
 
 
-def close(want, got):
-  """two flat forms within the tolerance (quick; a difference is then named by world_state.differences, which also knows angles)."""
-  if len(want) != len(got):
-    return False
-  with np.errstate(invalid="ignore"):
-    return bool(np.all((want == got) | (np.isnan(want) & np.isnan(got)) | (np.abs(want - got) <= TOL * (1 + np.abs(want)))))
-
-
 def run_mine(trk, nat, pic, step=None, stages=MINE, reason=None, now=None, whole=False):
   """world_state.compare_frame for the stages of this package: before each, the reference's state and work are loaded into the native tracker, the
   stage runs on both and they are compared.  whole=False stops after the last of them (the other half of the reference is then not run).  -> the Work."""
@@ -350,11 +354,13 @@ def run_mine(trk, nat, pic, step=None, stages=MINE, reason=None, now=None, whole
       got = nat.stage(name)
     want = WS.py_stage(trk, name, pic, w, reason, now)
     state = None
+    if name == "time_guard":
+      w.taken = bool(want)
     if check:
       state = WS.flat(WS.state_of(trk))
-      bad = got == 2 or (name == "time_guard" and bool(want) != bool(got)) or not close(state, nat.get_flat())
+      bad = got == 2 or (name == "time_guard" and bool(want) != bool(got)) or not WS.close(state, nat.get_flat(), TOL)
       if not bad and name != "time_guard":
-        bad = not close(WS.flat_work(WS.work_state(w)), WS.flat_work(nat.work()))
+        bad = not WS.close(WS.flat_work(WS.work_state(w)), WS.flat_work(nat.work()), TOL)
       if bad:
         d = WS.differences(WS.state_of(trk), nat.get(), TOL)
         if got == 2:
@@ -692,7 +698,7 @@ def frame_against_stages(state, pic, whole, parts, where):
     for s in WS.FRAME_ORDER[1:]:
       if not (lag and s in WS.NOT_ON_LATE):
         parts.stage(s)
-  assert close(parts.get_flat(), whole.get_flat()), (where, WS.differences(parts.get(), whole.get(), TOL)[:5])
+  assert WS.close(parts.get_flat(), whole.get_flat(), TOL), (where, WS.differences(parts.get(), whole.get(), TOL)[:5])
   return lag > 0
 
 
@@ -715,39 +721,3 @@ def test_frame_is_the_stages_in_order():
   for seed in range(3000):
     trk, pic = rand_case(seed)
     frame_against_stages(WS.flat(WS.state_of(trk)), pic, *pairs[trk.sides], seed)
-
-
-def whole_pictures(stream):
-  """needs both halves of the tracker: native frame() against the reference's frame(), each picture from the reference's state."""
-  if not life_is_native():
-    pytest.skip("world_life.cpp is not written yet")
-  head, cycles = stream
-  items, lenses = S.pictures((head, list(cycles)))
-  sides = tuple(head["calibration"])
-  zone = S.zone_of(head)
-  trk = WorldTracker(zone, None, sides)
-  nat = native_for(zone, sides, lenses)
-  for n, item in enumerate(items):
-    if item[0] != "picture":
-      getattr(trk, item[0])(*item[1:])
-      if item[0] == "set_zone":
-        nat = native_for(item[1], sides, lenses)
-      continue
-    nat.set_flat(WS.flat(WS.state_of(trk)))
-    nat.picture(item[1])
-    got = nat.stage("frame")
-    assert got == int(trk.frame(item[1])), n
-    want = WS.state_of(trk)
-    if not close(WS.flat(want), nat.get_flat()):
-      d = WS.differences(want, nat.get(), TOL)
-      assert not d, (n, d[:5])
-
-
-@pytest.mark.parametrize("name", list(S.SCENES))
-def test_whole_pictures_equal_the_reference(name):
-  whole_pictures(S.scene(name))
-
-
-@pytest.mark.parametrize(("seed", "sides"), [(3, ("left",)), (4, ("left", "right"))])
-def test_whole_pictures_equal_the_reference_on_long_mixed_traffic(seed, sides):
-  whole_pictures(S.traffic(seed, 150, sides=sides))

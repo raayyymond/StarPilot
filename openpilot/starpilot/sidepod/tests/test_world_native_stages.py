@@ -47,6 +47,8 @@ def check_part(part, trk, nat, pic, work, args, reference, step, reason=None):
   nat.set_work(WS.work_state(work))
   native_ok = nat.part(part, args)
   reference()
+  if native_ok and WS.close(WS.flat(WS.state_of(trk)), nat.get_flat(), 1e-9):
+    return
   d = WS.differences(WS.state_of(trk), nat.get(), 1e-9)
   if not native_ok:
     d.insert(0, ("failed", False, True))
