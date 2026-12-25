@@ -715,3 +715,24 @@ def test_every_picture_of_a_cycle_gets_the_road_edge_of_that_cycles_old_output(m
       assert set(got) == ({"left"} if edges else set())
       if edges:
         assert np.array_equal(got["left"][1], np.array(edges[0].y), equal_nan=True)
+
+
+def test_shadow_with_a_failing_input_step_publishes_the_old_bytes():
+  _, old, _ = run("old")
+
+  def spy(d):
+    def boom(*a):
+      raise RuntimeError("no inputs")
+    d._world_inputs = boom
+
+  d, out, _ = run("shadow", spy=spy)
+  assert out == old and d.world.errors > 0 and d.counters.core_errors == 0
+
+
+def test_the_unknown_reason_numbers_are_fixed():
+  """the numbers go over the wire and are read by other programs: a number is never moved or used again."""
+  from openpilot.cereal import custom
+  zone = custom.PodTracks.Zone
+  assert dict(zone.UnknownReason.schema.enumerants) == dict(none=0, disconnected=1, stale=2, unsynced=3, uncalibrated=4, fault=5, warmup=6,
+                                                         ego=7, hidden=8, occluded=9, noEvidence=10)
+  assert dict(zone.State.schema.enumerants) == dict(unknown=0, free=1, occupied=2)

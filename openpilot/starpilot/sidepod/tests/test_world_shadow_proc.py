@@ -244,6 +244,63 @@ def test_the_shadow_child_never_outlives_podtrackd(tmp_path, kind, how):
       os.kill(child, signal.SIGKILL)
 
 
+# The real podtrackd.main() in an interpreter that imports nothing of the new tracker itself: the sockets are replaced, the first tick reports what
+# main() has set up and ends it.
+MAIN_REPORT = """
+import subprocess, sys
+from openpilot.cereal import messaging
+from openpilot.starpilot.sidepod import podtrackd, supervisor
+started, popen = [], subprocess.Popen.__init__
+
+def counted(self, *a, **kw):
+  started.append(a[0] if a else kw.get("args"))
+  popen(self, *a, **kw)
+
+class PubMaster:
+  def __init__(self, services):
+    pass
+
+  def send(self, service, message):
+    pass
+
+def safe_tick(self, now):
+  world = "none" if self.world is None else self.world.mode
+  loaded = sorted(m.rsplit(".", 1)[-1] for m in sys.modules if m.endswith((".world.wiring", ".world.shadow_proc", ".native.world")))
+  children = sum("shadow_proc" in str(c) for c in started)
+  print("REPORT", world, ",".join(loaded) or "none", children, flush=True)
+  raise KeyError("done")
+
+subprocess.Popen.__init__ = counted
+messaging.sub_sock = lambda service, **kw: service
+messaging.drain_sock = lambda s: []
+messaging.PubMaster = PubMaster
+podtrackd.PodTrackDaemon.safe_tick = safe_tick
+try:
+  supervisor.pod_launcher("openpilot.starpilot.sidepod.entry_podtrackd", "podtrackd")
+except KeyError:
+  pass
+"""
+
+
+def main_report(tmp_path, mode):
+  env = {k: v for k, v in os.environ.items() if k != "PODTRACKD_TRACKER"}
+  env.update(SIDEPOD_PROC="1", POD_LOG_ROOT=str(tmp_path / "podlog"))
+  if mode is not None:
+    env["PODTRACKD_TRACKER"] = mode
+  p = subprocess.run([sys.executable, "-c", MAIN_REPORT], env=env, capture_output=True, text=True, timeout=60)
+  lines = [x.split()[1:] for x in p.stdout.splitlines() if x.startswith("REPORT ")]
+  assert len(lines) == 1, (p.returncode, p.stdout[-2000:], p.stderr[-2000:])
+  return lines[0]
+
+
+def test_main_without_the_switch_makes_no_new_tracker_and_no_child(tmp_path):
+  assert main_report(tmp_path, None) == ["none", "none", "0"]
+
+
+def test_main_with_the_switch_set_is_seen_by_the_same_report(tmp_path):
+  assert main_report(tmp_path, "shadow")[0] == "shadow"     # the check above can fail
+
+
 def test_the_childs_loop_stops_when_its_parent_is_not_the_one_that_configured_it(tmp_path):
   """the second net under the parent-death signal: messages still in the pipe are not worked on for a parent that is gone."""
   def framed(message):
