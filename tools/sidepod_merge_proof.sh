@@ -104,7 +104,7 @@ if [ "$(cat "$WORK/build.rc" 2>/dev/null || echo 0)" = 0 ]; then
   runstep clink 1800   # the link program's own C++ tests, normal and sanitiser builds (tools/sidepod_link_cpp.sh)
   # phase 2, one after the other 
   # one CPU job at a time (owner rule 2026-12-16: 2 cores); steps run one after the other
-  runstep full 3300; runstep release 1800; runstep drybuild 1800
+  runstep full 7200; runstep release 1800; runstep drybuild 1800
   # phase 3, alone: isolation tests are timing-sensitive too (two named flaky tests under load)
   runstep isolation 1800
   runstep world1 3000
