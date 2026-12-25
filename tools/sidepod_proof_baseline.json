@@ -177,7 +177,7 @@
    "openpilot/starpilot/sidepod/tests/isolation/test_world_guard.py",
    "openpilot/starpilot/sidepod/tests/isolation/test_worldpool.py"
   ],
-  "min_tests": 408
+  "min_tests": 418
  },
  "link": {
   "files": [

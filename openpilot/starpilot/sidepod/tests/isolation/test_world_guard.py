@@ -1,10 +1,11 @@
 """The world's own precondition (no uncommitted tracked file: see `world.assert_clean_tree`) and the process-ancestry classifier's fork-before-exec case.
 No world is started here: a few git calls on a throw-away repository, and pure functions."""
 import subprocess
+import types
 
 import pytest
 
-from openpilot.starpilot.sidepod.tests.isolation import world
+from openpilot.starpilot.sidepod.tests.isolation import test_world, world
 
 
 def git(repo, *args):
@@ -273,3 +274,52 @@ def test_every_generated_path_is_accepted_and_only_those(checkout):
   (copy / "stock.py").write_text("x\n")
   with pytest.raises(world.DirtyTree, match=r"stock\.py"):
     world.assert_clean_tree(copy)
+
+
+# ---------------------------------------------------------------------------------------------- which procLog rows the world test calls persistent
+S = 10 ** 9
+
+
+def proclog_result(rows, before=20, mark=4, after=2, daemon_gap=None):
+  """`before` procLog samples 2 s apart and then `after` past the SIGTERM; the helpers were started at sample `mark` (None: no mark was recorded).
+  rows: name -> one state letter per sample, '.' = absent. logmessaged and proclogd are alive throughout, except logmessaged in sample `daemon_gap`."""
+  msgs = []
+  for i in range(before + after):
+    procs = [{"pid": k + 2, "name": d, "cmdline": [d], "state": ord("S")} for k, d in enumerate(test_world.STOCK_DAEMONS) if not (i == daemon_gap and k == 0)]
+    procs += [{"pid": 100 + k, "name": n, "cmdline": [n], "state": ord(s[i])} for k, (n, s) in enumerate(rows.items()) if i < len(s) and s[i] != "."]
+    msgs.append({"_t": (i + 1) * 2 * S, "procs": procs})
+  return types.SimpleNamespace(msgs={("procLog", "rlog"): msgs}, t_steady_ns=0 if mark is None else (mark + 1) * 2 * S, t_sigterm_ns=(before * 2 + 1) * S,
+                               tmp="/nowhere", route="")
+
+
+def persistent_names(res):
+  return {name for name, _ in test_world.persistent_rows(res)} - set(test_world.STOCK_DAEMONS)
+
+
+# 20 samples before the SIGTERM, the mark at sample 4: 16 are counted and 14 of them needed
+@pytest.mark.parametrize("states, persistent", [
+  ("." * 4 + "S" * 16, True),                  # starts exactly at the mark
+  ("." * 6 + "S" * 14, True),                  # 14 of 16
+  ("." * 7 + "S" * 13, False),                 # 13 of 16: starts late
+  ("." * 4 + "S" * 13 + "." * 3, False),       # 13 of 16: gone early
+  ("S" * 4 + "." * 3 + "S" * 13, False),       # samples before the mark do not help
+  ("." * 7 + "S" * 15, False),                 # samples after the SIGTERM do not help
+  ("S" + "Z" * 19, True),                      # alive at first sight, before the mark: a zombie later still counts
+  ("Z" * 20, False),                           # a zombie at first sight never counts
+])
+def test_a_row_is_persistent_by_its_share_of_the_samples_after_the_mark(states, persistent):
+  assert persistent_names(proclog_result({"x": states})) == ({"x"} if persistent else set())
+
+
+def test_persistent_rows_refuses_too_few_samples_and_a_missing_mark():
+  persistent_names(proclog_result({}, before=12, mark=4))                  # 8 counted: enough
+  for res in (proclog_result({}, before=11, mark=4),                       # 7 counted
+              proclog_result({}, before=7, mark=0),                        # 7 in all
+              proclog_result({}, mark=None)):
+    with pytest.raises(AssertionError):
+      persistent_names(res)
+
+
+def test_a_stock_daemon_missing_before_the_mark_is_still_an_error():
+  with pytest.raises(AssertionError, match="logmessaged"):
+    persistent_names(proclog_result({}, daemon_gap=1))

@@ -535,6 +535,7 @@ def persistent_rows(res: Result, file: str = "rlog"):
     for p in m.get("procs", []):
       first.setdefault(p["pid"], p)
   counted = [m for m in msgs if m["_t"] >= res.t_steady_ns]
+  assert res.t_steady_ns and len(counted) >= 8, f"{len(counted)} procLog samples after the helpers were started (mark {res.t_steady_ns}): too few, or no mark"
   for m in counted:
     for p in m.get("procs", []):
       seen[p["pid"]] += 1
