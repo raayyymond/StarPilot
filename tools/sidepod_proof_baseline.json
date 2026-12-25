@@ -101,13 +101,14 @@
    "openpilot/starpilot/sidepod/tests/test_track_xpod.py",
    "openpilot/starpilot/sidepod/tests/test_track_zone_free.py",
    "openpilot/starpilot/sidepod/tests/test_upload_isolation.py",
+   "openpilot/starpilot/sidepod/tests/test_withheld.py",
    "openpilot/starpilot/system/starport/tests/test_birds_eye_hud_pods.py",
    "openpilot/starpilot/ui/tests/test_onroad_pod_calibration.py",
    "openpilot/starpilot/ui/tests/test_pod_gateway.py",
    "openpilot/starpilot/ui/tests/test_pod_gateway_faults.py",
    "openpilot/starpilot/ui/tests/test_sidepod_settings.py"
   ],
-  "min_tests": 1996
+  "min_tests": 2045
  },
  "gate": {
   "files": [],
