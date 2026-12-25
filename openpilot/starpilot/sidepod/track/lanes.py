@@ -31,6 +31,7 @@ EKEYS = ('EL', 'ER')
 ESIDE = {'EL': 1, 'ER': -1}
 E_NOM = {'EL': 6.0, 'ER': -6.0}
 X_MEAS = np.arange(-20.0, 20.1, 2.0)           # stations at which the candidates are read (-20 .. +20 m every 2 m)
+MERGE_M = 0.8                                  # candidates closer than this are one line (merge_candidates)
 # resample(): where the local cubic is used instead of straight interpolation (the values of lanes.cpp).  A turn can bring two moved stations to
 # within millimetres of each other in x; the cubic divides by those gaps and returned up to millions of metres.
 CUBIC_MIN_GAP_M = 0.5                           # every x gap between the cubic's points (half the 1 m station spacing)
@@ -476,7 +477,7 @@ class DetFrame:
     self.lines[kind].append(np.c_[X[:, :2], sg])
 
   def boundaries(self, kind, x0):
-    """[(lateral position, sigma)] of the pieces running along the road at x0, sorted, merged within 0.8 m."""
+    """[(lateral position, sigma)] of the pieces running along the road at x0, sorted, merged within 0.8 m (merge_candidates)."""
     ys = []
     for X in self.lines[kind]:
       m = np.abs(X[:, 0] - x0) < 1.5
@@ -485,13 +486,29 @@ class DetFrame:
         if abs(d[0]) >= abs(d[1]):
           ys.append((float(X[m, 1].mean()), float(X[m, 2].mean())))
     ys.sort()
+    return merge_candidates(ys)
+
+
+def merge_candidates(ys, dist=MERGE_M):
+  """[(lateral position, sigma)] sorted -> one candidate per line.  Each side of the car is merged OUTWARD from it: a piece less than `dist` from
+  the running candidate is averaged into it (half and half, so the outer pieces weigh most: what a left pod always did), with the smaller sigma.
+  The two candidates nearest the car are joined the same way when they are that close across the centre line.  Nothing depends on which side is
+  which, so a mirrored input gives the mirrored output (a right pod behaves like a left one)."""
+  sides = []
+  for side in ([e for e in ys if e[0] > 0], [e for e in ys if e[0] <= 0][::-1]):     # each from the car outward
     out = []
-    for y, s in ys:
-      if out and y - out[-1][0] < 0.8:
+    for y, s in side:
+      if out and abs(y - out[-1][0]) < dist:
         out[-1] = (0.5 * (out[-1][0] + y), min(out[-1][1], s))
       else:
         out.append((y, s))
-    return out
+    sides.append(out)
+  left, right = sides
+  if left and right and left[0][0] - right[0][0] < dist:
+    (a, sa), (b, sb) = left.pop(0), right.pop(0)
+    mid = 0.5 * (a + b)
+    (left if mid > 0 else right).insert(0, (mid, min(sa, sb)))
+  return right[::-1] + left
 
 
 def lane_meas(DF, lm, st, cfg):

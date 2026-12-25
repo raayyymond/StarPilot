@@ -427,6 +427,39 @@ void DetFrame::clear() {
   run.clear();
 }
 
+// merge_candidates() of lanes.py: each side is merged outward from the car (half and half, smaller sigma), then the two
+// candidates nearest the car are joined across the centre line; nothing depends on which side is which, so mirrored pieces
+// give mirrored candidates.  n <= 256, sorted by y.
+static int merge_candidates(const Cand* ys, int n, Cand* out) {
+  const double dist = 0.8;
+  Cand side[2][256];  // 0: y > 0 (left), 1: the rest; both from the car outward
+  int cnt[2] = {0, 0};
+  int npos = 0;
+  while (npos < n && !(ys[n - 1 - npos].y <= 0)) npos++;
+  for (int s = 0; s < 2; s++) {
+    int len = s == 0 ? npos : n - npos;
+    for (int q = 0; q < len; q++) {
+      const Cand& e = s == 0 ? ys[n - npos + q] : ys[n - npos - 1 - q];
+      Cand* o = side[s];
+      if (cnt[s] > 0 && std::fabs(e.y - o[cnt[s] - 1].y) < dist)
+        o[cnt[s] - 1] = {0.5 * (o[cnt[s] - 1].y + e.y), std::min(o[cnt[s] - 1].s, e.s)};
+      else
+        o[cnt[s]++] = e;
+    }
+  }
+  int from[2] = {0, 0};
+  if (cnt[0] > 0 && cnt[1] > 0 && side[0][0].y - side[1][0].y < dist) {
+    Cand mid = {0.5 * (side[0][0].y + side[1][0].y), std::min(side[0][0].s, side[1][0].s)};
+    int keep = mid.y > 0 ? 0 : 1;
+    side[keep][0] = mid;
+    from[1 - keep] = 1;
+  }
+  int no = 0;
+  for (int i = cnt[1] - 1; i >= from[1]; i--) out[no++] = side[1][i];
+  for (int i = from[0]; i < cnt[0]; i++) out[no++] = side[0][i];
+  return no;
+}
+
 int DetFrame::boundaries(int kind, double x0, Cand* out) const {
   Cand ys[256];
   int ny = 0;
@@ -451,15 +484,7 @@ int DetFrame::boundaries(int kind, double x0, Cand* out) const {
     }
   }
   std::sort(ys, ys + ny, [](const Cand& a, const Cand& b) { return a.y < b.y || (a.y == b.y && a.s < b.s); });
-  int no = 0;
-  for (int i = 0; i < ny; i++) {
-    if (no > 0 && ys[i].y - out[no - 1].y < 0.8) {
-      out[no - 1] = {0.5 * (out[no - 1].y + ys[i].y), std::min(out[no - 1].s, ys[i].s)};
-    } else {
-      out[no++] = ys[i];
-    }
-  }
-  return no;
+  return merge_candidates(ys, ny, out);
 }
 
 // ================================================================================================ candidates -> association

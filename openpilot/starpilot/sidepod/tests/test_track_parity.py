@@ -11,6 +11,9 @@ Three fixture files with the SAME inputs (three PandaSet validation sequences 04
   `track_parity_research.npz`  outputs of the original research tracker (frame-count noise, no rectangle-start guard), the same.
 The fixtures hold the inputs the package consumes (detections, lane pieces, per-image extrinsics, gravity, emulated IMU noise, emulated comma report,
 ego poses).  Regenerate `track_parity_t.npz` with `dump_reference_t.py` of the twin (NOISE_MODE=r5, see tests/reports/k2p_rescore.md).
+2026-12-24: in `track_parity_t.npz` the lane / edge values and the track floats that follow from them were re-recorded from the Python core
+(`gen_parity_fixture.arrays_from_outputs`) after line pieces came to be merged alike on both sides of the car (lanes.merge_candidates).  Right-side
+lines moved (edges up to 0.18 m); no discrete value changed.  The twin does not have this rule.
 """
 # ruff: noqa: C408  (dict(...) calls kept as in the research code)
 import contextlib

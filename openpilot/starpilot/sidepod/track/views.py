@@ -69,7 +69,7 @@ def make_vis_fn(views, r_max, band_top):
       u = v.K[0, 0] * P[0] / P[2] + v.K[0, 2]
       w = v.K[1, 1] * P[1] / P[2] + v.K[1, 2]
       row = float(v.height) if v.ego_row is None else v.ego_row
-      if 0 <= u < v.width and band_top <= w < row:
+      if 0 <= u <= v.width - 1 and band_top <= w < row:        # the columns project_lines keeps: the same on both sides
         return True
     return False
   return fn

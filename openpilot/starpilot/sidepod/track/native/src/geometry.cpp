@@ -278,7 +278,7 @@ bool vis_test(const CamView* views, int nv, double r_max, double band_top, const
     double u = v.K[0][0] * P[0] / P[2] + v.K[0][2];
     double w = v.K[1][1] * P[1] / P[2] + v.K[1][2];
     double row = v.has_ego_row ? v.ego_row : static_cast<double>(v.height);
-    if (0 <= u && u < v.width && band_top <= w && w < row) return true;
+    if (0 <= u && u <= v.width - 1 && band_top <= w && w < row) return true;  // the columns project_lines keeps
   }
   return false;
 }
