@@ -1,6 +1,8 @@
 // Package 1.  own-car outline filter (ownmask.py version 2), measurement (measure.py), what a camera sees (views.py), front end (adapter.py).
 #pragma once
 #include <memory>
+#include <cstdint>
+#include <vector>
 #include "world_types.hpp"
 namespace ptw {
 struct Lens {                                          // calibration.CameraModel, the parts used

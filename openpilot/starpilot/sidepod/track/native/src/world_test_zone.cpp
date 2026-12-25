@@ -2,6 +2,8 @@
 #ifdef PODTRACK_TEST_API
 #include <chrono>
 #include <cstring>
+#include <cstdint>
+#include <vector>
 
 #include "world_zone.hpp"
 

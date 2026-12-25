@@ -4,6 +4,9 @@
 #include "world_filters.hpp"
 #include "world_front.hpp"
 #include "world_zone.hpp"
+#include <cstdint>
+#include <utility>
+#include <vector>
 namespace ptw {
 struct Pic {                                           // tracker.py Picture after the front end
   double t = 0; bool has_now = false; double now = 0;

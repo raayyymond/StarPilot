@@ -1,6 +1,9 @@
 // Package 3.  zone.py and edge.py.  sgn: +1 left, -1 right.
 #pragma once
 #include "world_types.hpp"
+#include <cstdint>
+#include <deque>
+#include <vector>
 namespace ptw {
 struct EdgeFilter {
   int sgn = 1; double half_width = 0; bool has_since = false, has_last = false; double since = 0;

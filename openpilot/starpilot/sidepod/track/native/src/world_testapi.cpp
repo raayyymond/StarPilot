@@ -6,6 +6,10 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <cstdint>
+#include <deque>
+#include <utility>
+#include <vector>
 #include "world_state.hpp"
 
 namespace ptw {

@@ -4,6 +4,9 @@
 #include "world_front.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <vector>
 
 namespace ptw {
 namespace {

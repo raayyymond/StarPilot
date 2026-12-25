@@ -2,6 +2,8 @@
 //
 // Where Python would raise, update and shape_update return false (see each place).  No allocation anywhere.
 #include "world_filters.hpp"
+#include <cmath>
+#include <utility>
 
 namespace ptw {
 namespace {

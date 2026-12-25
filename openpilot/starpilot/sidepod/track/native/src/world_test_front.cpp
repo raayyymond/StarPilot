@@ -2,6 +2,8 @@
 #ifdef PODTRACK_TEST_API
 #include <algorithm>
 #include <new>
+#include <cstdint>
+#include <vector>
 #include "world_front.hpp"
 
 namespace {

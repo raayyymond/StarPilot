@@ -3,6 +3,10 @@
 // comparison (NaN must answer as in Python).  Tracks are walked in ascending id everywhere.
 #include <algorithm>
 #include <cstring>
+#include <cmath>
+#include <cstdint>
+#include <utility>
+#include <vector>
 
 #include "world_tracker.hpp"
 

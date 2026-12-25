@@ -4,6 +4,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <utility>
+#include <vector>
 
 #include "internal.hpp"   // pt::p_overlap, pt::zone_bsz (the old core; used, not changed)
 
