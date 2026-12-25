@@ -1,4 +1,5 @@
 """Boxes the own-car filter withholds that reach into the zone speak against `free` (ownmask.evidence_against_free, podtrackd).  Invented scenes."""
+import dataclasses
 import functools
 
 import numpy as np
@@ -6,6 +7,7 @@ import pytest
 
 from openpilot.starpilot.sidepod import ownmask as OM, podtrackd
 from openpilot.starpilot.sidepod.tests import test_podtrackd_util as U
+from openpilot.starpilot.sidepod.track.world import wiring
 from openpilot.starpilot.sidepod.tests.test_ownmask import CAR, LENS_Y, PERSON, W, box, own, pixel, side_daemon
 
 SIDES = ["left", "right"]
@@ -46,12 +48,14 @@ def partly_covered(side):
   return (kx, ky), outline(side, [square([(kx[4], ky[4])], 30)])
 
 
-def run(side, dets, outlines=None, core="python", per_frame=False, secs=3.0, **kw):
+def run(side, dets, outlines=None, core="python", per_frame=False, secs=3.0, tracker=None, **kw):
   """the whole daemon, the rear camera sees dets(t) = [(kx, ky), ...]. -> ([(t, state, reason) published per tick], daemon)"""
   if core == "native":
     pytest.importorskip("openpilot.starpilot.sidepod.track.native")
   d, clk = side_daemon(side, body_outlines=outlines, per_frame=per_frame,
                        core_factory=lambda cfg, cal, w=None: podtrackd.make_core(cfg, cal, core), **kw)
+  if tracker is not None:      # the switch of track/world/wiring.py
+    d.set_tracker_mode(tracker)
   seen = []
 
   def frame(c, mid):
@@ -105,6 +109,30 @@ def test_vehicle_partly_covered_from_its_first_picture_is_not_free(side, core, p
   seen, d = run(side, lambda t: [car], outl, core, per_frame=per_frame)
   assert ignored(d) > 20 and not any(s == "free" for _, s, _ in seen)
   assert after(seen) == {("unknown", "occluded")}
+
+
+@pytest.mark.parametrize("side", SIDES)
+def test_the_new_trackers_free_is_stopped_too(side, monkeypatch):
+  """tracker switch 'new': its zones replace the core's before the message is built, and the block is applied to that message.  Here the new
+  tracker's answer is forced to 'free' on every cycle it takes part in."""
+  car, outl = partly_covered(side)
+  convert, cycles = wiring.Wiring._convert, []
+
+  def free(self, *a):
+    out = convert(self, *a)
+    cycles.append(1)
+    return dataclasses.replace(out, zones={s: dataclasses.replace(z, state="free", unknown_reason=None) for s, z in out.zones.items()})
+
+  monkeypatch.setattr(wiring.Wiring, "_convert", free)
+  # the new tracker runs only with an outline for every camera of the side: the front camera's is a patch away from the scene
+  away = square([(20 if side == "left" else W - 21, 20)], 10)
+  polygons = {"front": away, "rear": square([(car[0][4], car[1][4])], 30)}
+  outl = OM.parse_outlines({"version": 1, "outlines": [{"side": side, "view": v, "width": 1920, "height": 1080,
+                                                        "polygons": [[[float(a), float(b)] for a, b in p]]} for v, p in polygons.items()]})
+  seen, _ = run(side, lambda t: [car], outl, "native", tracker="new")
+  assert len(cycles) > 20 and after(seen) == {("unknown", "occluded")}
+  off, _ = with_block_off(monkeypatch, lambda: run(side, lambda t: [car], outl, "native", tracker="new"))
+  assert after(off) == {("free", "none")}       # not vacuous: it is the block that stops the 'free'
 
 
 @pytest.mark.parametrize("side", SIDES)
