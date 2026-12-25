@@ -10,6 +10,9 @@ two-wheeler only when the centre is.  The plane also covers our own lane ahead o
 reach into the zone (which extends behind our rear edge): a box whose centre lies on the road ahead of our front bumper (forward camera)
 or behind our rear edge (rear camera) is never ignored.
 
+A withheld box is not proof that the road is empty (`evidence_against_free`): podtrackd does not say `free` on a side while such boxes keep
+reaching into its zone (both versions of the rule).
+
 Pixels are SENSOR pixels, as the pod sends them.  The mask has 1 / SCALE of the sensor size; a point outside the picture is not on our car.
 """
 from dataclasses import dataclass
@@ -27,6 +30,11 @@ SCALE = 4                        # sensor pixels per mask pixel
 VEHICLES = (0, 1)                # car, largeVehicle (the CLASSES numbers of podtrackd)
 CORNERS_ON_CAR = 2               # design: 2, not 1 (1 would ignore real cars close beside us)
 CENTRE = 4                       # keypoints 0..3 are the corners, 4 is the centre
+ROAD_MIN_DOWN = 0.012            # a ray must point down at least this much (unit ray z) to have a road point
+# withheld boxes that reach into the zone: this many within the window stop `free` (podtrackd)
+WITHHELD_SCORE = 0.3
+WITHHELD_BOXES = 3
+WITHHELD_WINDOW_S = 0.5
 
 
 def mask_cell(u, v, width, height, shape):
@@ -80,6 +88,10 @@ class OwnCar:
     rays = lens_rays(model.width, model.height, lens.fx, lens.fy, lens.cx, lens.cy, tuple(lens.k))
     with np.errstate(invalid="ignore"):
       self.mask = self.sign * (rays @ self.R[1]) < 0.0       # the ray goes from the lens towards the car side; False for NaN
+
+  def road_point(self, u, v):
+    """-> (x, y, lens angle) of the road point the pixel sees, or None (at or above the horizon, or beyond the lens model)."""
+    return road_point(self.model, self.R, self.p, u, v)
 
   def on_car(self, u, v):
     c = mask_cell(u, v, self.width, self.height, self.mask.shape)
@@ -138,6 +150,41 @@ class OwnCar:
     return self._picture_lines(d / np.linalg.norm(d) for d in out)
 
 
+def road_point(model, R, p, u, v):
+  """the road point (x, y, lens angle) seen by the pixel of a camera mounted at rotation R, position p, or None."""
+  ray, theta = model.pixel_to_ray(float(u), float(v))
+  d = R @ ray
+  if not d[2] < -ROAD_MIN_DOWN:
+    return None
+  s = p[2] / -d[2]
+  return p[0] + s * d[0], p[1] + s * d[1], theta
+
+
+def evidence_against_free(own, cls, score, kx, ky, reason, side, zone):
+  """True when a box the own-car filter has withheld still speaks against an empty zone: a vehicle box (score at least WITHHELD_SCORE) with a
+  road corner inside the zone of `side` that is only partly ours.
+
+  own: the `OwnCar` or `OwnCarFilter` of the camera; reason: None for the version 1 rule, else the `Verdict.reason` of the outline filter;
+  zone: the ego car's `ZoneConfig`.  Our own body and door handle ("body", "handle") never count.  An "inside our car" box counts when its
+  centre lies beside our side (not on our car).  Under the version 1 rule a withheld box with a corner in the zone is partly off our car by
+  construction: the zone starts outboard of the body plane, so a box wholly on the car side has no corner there."""
+  if own is None or cls not in VEHICLES or not score >= WITHHELD_SCORE or reason in ("", "body", "handle"):
+    return False
+  if len(kx) != 5 or len(ky) != 5:
+    return False
+  sign = 1.0 if side == "left" else -1.0
+  if reason == "inside":
+    g = own.road_point(kx[CENTRE], ky[CENTRE])
+    if g is None or not sign * g[1] > zone.ego_half_width:
+      return False
+  x0, x1, (y0, y1) = zone.bsz(1 if side == "left" else -1)
+  for i in range(CENTRE):
+    g = own.road_point(kx[i], ky[i])
+    if g is not None and x0 <= g[0] <= x1 and y0 <= g[1] <= y1:
+      return True
+  return False
+
+
 def build(model, T_cam_to_vehicle, side, front_x, rear_x):
   """the ONE constructor with both ends of our car (service and review tool): a forward camera gets the front edge, a rear one the rear."""
   forward = bool(np.asarray(T_cam_to_vehicle, float)[0, 2] > 0.0)
@@ -182,7 +229,6 @@ MAX_BODY_SHARE = 0.5                       # of the picture: an outline (as grow
 MAX_HANDLE_SHARE = 0.05                    # ... and so is a handle region (box plus growPx) larger than this
 LINE_MARGIN_PX = 12.0                      # lines are cut this far off the outline
 CORNERS_OWN = 3                            # corners on the body that make a box ours whatever its centre says
-ROAD_MIN_DOWN = 0.012                      # a ray must point down at least this much (unit ray z) to have a road point
 CENTRE_TRUST_RAD = 1.15                    # beyond this lens angle a road point is too poor to call a box "inside our car"
 HANDLE_STILL_S = 1.0                       # a box in the handle region is the handle only after it has stayed this long ...
 HANDLE_STILL_PX = 8.0                      # ... with its centre less than this far from where it was first seen ...
@@ -392,12 +438,7 @@ class OwnCarFilter:
 
   def road_point(self, u, v):
     """-> (x, y, lens angle) of the road point the pixel sees, or None (at or above the horizon, or beyond the lens model)."""
-    ray, theta = self.model.pixel_to_ray(float(u), float(v))
-    d = self.R @ ray
-    if not d[2] < -ROAD_MIN_DOWN:
-      return None
-    s = self.p[2] / -d[2]
-    return self.p[0] + s * d[0], self.p[1] + s * d[1], theta
+    return road_point(self.model, self.R, self.p, u, v)
 
   def box(self, t, cls, kx, ky, speed=0.0, yaw_rate=0.0):
     """t: picture time, s; cls: class number; kx, ky: the 5 keypoints (FL FR RR RL centre) in sensor pixels.  speed and yaw_rate are not

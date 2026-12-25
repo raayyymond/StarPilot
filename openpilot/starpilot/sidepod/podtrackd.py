@@ -86,6 +86,7 @@ CYCLE_S = 0.100            # PROVISIONAL: one tracker step per window of this le
 # published) is replaced by a per-frame, event-driven design that is being written.  Kept as the single named parameter until then.
 COMP_ENV = "PODTRACKD_COMP"                            # delay compensation of the output (2.8): on unless this is "0" (main() only; the constructor default is off)
 OWNCAR_ENV = "PODTRACKD_OWNCAR"                          # boxes on our own car are ignored (ownmask.py) unless this is "0" (development trees only)
+WITHHELD_REASON = "occluded"                              # the nearest schema reason ("its place cannot be seen") for `_withheld_block`
 T_PROC_NS = int(round(comp_module.T_PROC_S * 1e9))     # processing allowance added to the receive stamp to form the reference time
 PHOTON_BUDGET_MS = 100.0                               # owner: photon to the USB packet at the comma
 PHOTON_RING = 200                                      # frames per camera behind photonToRxMs
@@ -300,6 +301,7 @@ class PodTrackDaemon:
     self.body_outlines = body_outlines    # ownmask.Outlines (calibration data) or None: the version 1 rule of ownmask.py
     self.core_takes_partial = False       # True for a core that handles Detection.own (feeds a confirmed track only); else such boxes are dropped
     self.last_ego = None                  # newest EgoSample (speed, turn rate) for the own-car filter
+    self.withheld_ns = {s: deque(maxlen=64) for s in SIDES}   # picture times of withheld boxes that reach into the zone (`_withheld_block`)
     self.own_cars = {}    # camera name -> (CamSpec, ZoneConfig, ownmask.OwnCar or None): rebuilt when the calibration or the car changes
     # per-frame path (docs/POD_TRACKER_LATENCY_ONE_STATE.md): every detection part is processed on arrival through core.frame, the slow path
     # (core.tick) runs when the queue is empty; a side's verdict change sets `publish_now` (the main loop publishes at once), the 20 Hz grid stays
@@ -940,6 +942,7 @@ class PodTrackDaemon:
     side = "left" if name[0] == "l" else "right"
     self.ready_since[side] = self.last_proc_ns[side] = self.last_ok_ns[side] = self.hold_since[side] = None
     self.last_cam_ns.pop((side, int(name[1])), None)
+    self.withheld_ns[side].clear()     # the road places of the old mounting
 
   def _sync_core(self, core, snap):
     """worker thread, under the lock, between two steps: bring the core's cameras to `snap` with set_camera / remove_camera.  A camera whose pod
@@ -1039,6 +1042,7 @@ class PodTrackDaemon:
         own, ignored = self._own_car(spec, snap.zone) if self.own_car_mask else None, 0
         body = own if isinstance(own, ownmask.OwnCarFilter) else None     # outline of this camera (else the version 1 rule, or nothing)
         ego, t_pic = self.last_ego, pf.mid_ns * 1e-9
+        zone, against_free = snap.zone or self.zone_wanted, 0
         if len(pf.det.detections) > calibration_module.MAX_DETECTIONS or (pf.lane is not None and len(pf.lane.lines) > calibration_module.MAX_LINES):
           raise ValueError("more items than the protocol allows")
         for d in pf.det.detections:
@@ -1050,12 +1054,15 @@ class PodTrackDaemon:
           if det is None:
             continue
           if body is not None:
-            level = body.box(t_pic, cls, kx, ky, 0.0 if ego is None else ego.speed, 0.0 if ego is None else ego.yaw_rate).level
+            v = body.box(t_pic, cls, kx, ky, 0.0 if ego is None else ego.speed, 0.0 if ego is None else ego.yaw_rate)
+            level = v.level        # a PARTIAL box a core takes still cannot start a track: it counts against `free` either way
+            against_free += ownmask.evidence_against_free(body, cls, d.score, kx, ky, v.reason, pf.side, zone)
             if level == ownmask.OWN or (level == ownmask.PARTIAL and not self.core_takes_partial):
               ignored += 1
               continue
             det.own = level
           elif own is not None and own.ignores(cls, kx, ky):
+            against_free += ownmask.evidence_against_free(own, cls, d.score, kx, ky, None, pf.side, zone)
             ignored += 1       # on our own car: it feeds no track
             continue
           dets.append(det)
@@ -1082,6 +1089,7 @@ class PodTrackDaemon:
       c.malformed += model.stats.malformed - bad0
       if ignored:
         c.own_car_ignored[SIDES.index(pf.side) * 2 + pf.cam] += ignored
+      self.withheld_ns[pf.side].extend([pf.mid_ns] * against_free)
       self.gravity_cams[f"{pf.side[0]}{pf.cam}"] = g is not None
       frames.append(CameraFrame(f"{pf.side[0]}{pf.cam}", pf.mid_ns * 1e-9, dets, lines, gravity_cam=g))
       used.append(pf)
@@ -1477,6 +1485,8 @@ class PodTrackDaemon:
         if reason is None and state != "unknown":      # trust of the calibration (range) and of the data after an outage
           reason = self._trust_gate(s, state, zo, out, now_ns)
           state = "unknown" if reason is not None else state
+        if state == "free" and self._withheld_block(s):
+          state, reason = "unknown", WITHHELD_REASON
         zone_out[s] = (state, reason, zo)
       for s in SIDES:
         state, reason, zo = zone_out[s]
@@ -1602,6 +1612,13 @@ class PodTrackDaemon:
           self.ready_since[s] = now_ns
         self.hold_since[s] = None
     return reasons
+
+  def _withheld_block(self, side):
+    """True while the own-car filter has withheld enough boxes that reach into the zone of `side` (`ownmask.evidence_against_free`) in the
+    last WITHHELD_WINDOW_S of measurement time.  The side then may not read `free`.  It is no proof of a vehicle, so never `occupied`, and
+    nothing is held: it ends with the boxes."""
+    since = self.valid_ns - int(ownmask.WITHHELD_WINDOW_S * 1e9)
+    return sum(t > since for t in self.withheld_ns[side]) >= ownmask.WITHHELD_BOXES
 
   def _trust_gate(self, side, state, zo, out, now_ns):
     """-> a reason when a verdict of a usable side may not be published: `free` right after an outage (not yet confirmed by fresh frames), `free`
