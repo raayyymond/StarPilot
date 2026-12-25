@@ -317,3 +317,17 @@ class TestUploadIsolation(OpenpilotTestCase):
     assert "podlogd" in table
     assert not any("pod" in name.lower() for name in managed_processes), "the stock manager knows no pod process (design 2.2)"
     shutil.rmtree(pod_log_root(), ignore_errors=True)
+
+
+def test_report_closes_its_socket_when_nobody_listens(monkeypatch):
+  """A socket dropped open is freed with a ResourceWarning, and a SIGTERM exit that lands inside that warning is silently lost."""
+  import gc
+  import warnings
+  from openpilot.common import pod_isolation
+  monkeypatch.setattr(pod_isolation, "pod_log_ipc", lambda: "/nonexistent/pod-log-socket")     # nobody listens: sendto fails
+  gc.collect()                                                                                 # leftovers of earlier tests warn here, not below
+  with warnings.catch_warnings(record=True) as seen:
+    warnings.simplefilter("always")
+    pod_isolation.report("nobody hears this")
+    gc.collect()
+  assert not [str(w.message) for w in seen if issubclass(w.category, ResourceWarning) and "socket" in str(w.message)]

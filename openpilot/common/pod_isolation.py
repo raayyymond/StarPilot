@@ -365,10 +365,11 @@ def take_tombstone(path) -> bool:
 def report(text: str) -> None:
   """A line for the pod log (only the pod socket; never a stock logger). Best effort."""
   try:
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-    s.setblocking(False)
-    s.sendto(chr(40).encode() + str(text)[:4000].encode("utf8", "replace"), pod_log_ipc())
-    s.close()
+    # closed on every path: a socket left open after a failed send is freed with a ResourceWarning, and a SystemExit that the SIGTERM handler raises
+    # while that warning is written is dropped (the manager then misses its stop request)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+      s.setblocking(False)
+      s.sendto(chr(40).encode() + str(text)[:4000].encode("utf8", "replace"), pod_log_ipc())
   except Exception:
     pass
 
