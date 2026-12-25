@@ -728,3 +728,25 @@ def test_podDetections_is_subscribed_only_while_the_shadow_is_on():
   d0 = DU.new_daemon()
   PD.sync_shadow_sub(d0, socks, subscribe)                            # no shadow object at all
   assert "podDetections" not in socks
+
+
+@pytest.mark.parametrize("physical", [(0, 1), (1, 0)])
+def test_each_cameras_pixels_are_turned_into_rays_with_its_own_lens(physical):
+  """a pod whose record states two lenses: the shadow is offered both, by wire camera, whichever role each camera has"""
+  from openpilot.starpilot.sidepod.podcal.lens import Lens
+  lenses = (Lens(1600, 1000, 700.0, 700.0, 800.0, 500.0), Lens(1600, 1000, 900.0, 900.0, 800.0, 500.0))
+  sh, _out = _shadow()
+  sh.offer_cal("P0", True, "left", (0.0, 0.0, 0.0), (0.0, 1.0, 0.9), 0, physical, lenses)
+  uv = [(900.0, 800.0)]
+  for t, cam in ((1.0, 0), (1.05, 1)):
+    sh.offer_det("P0", cam, t, uv)
+  sh.pump()
+  assert not sh.dead, sh.dead
+  pod = sh.pods["P0"]
+  rays = {row[3]: np.array(row[4:7]) for rows in pod.assoc.act.values() for row in rows}     # by role
+  assert sorted(rays) == [0, 1]
+  for cam in (0, 1):
+    role = physical.index(cam)
+    want = lenses[cam].rays(np.array(uv))[0][0] @ pod.est.cfg.pod.axes[role].T
+    assert np.abs(rays[role] - want).max() < 1e-12, cam
+  assert pod.lens_rec["used"] != _shadow()[0]._lens_rec(lenses[0], None)["used"]           # the records name the pair

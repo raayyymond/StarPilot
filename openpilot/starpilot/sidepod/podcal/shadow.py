@@ -4,7 +4,8 @@ measured the range structure).
 What it is: a side-car of podcalibd.  The daemon hands it cheap, already-validated inputs (an enqueue, nothing else, on the daemon's real-time path):
   * detections   per frame: the footprint-centre pixel of each car / large-vehicle detection (`offer_det`)
   * ego motion   speed and yaw rate of the car, 20 Hz (`offer_ego`)
-  * the pod's published state, 4 Hz: calibrated or not, side, rotation, position, `mountEvents`, camera roles, lens (`offer_cal`)
+  * the pod's published state, 4 Hz: calibrated or not, side, rotation, position, `mountEvents`, camera roles, lens (`offer_cal`; one lens for
+    both cameras, or a tuple by wire camera when the pod's record states two)
   * clears       a redo / another car (`offer_clear`)
 A WORKER THREAD (lowest Linux priority) does everything else: pixel -> ray, a small nearest-neighbour association to tracks (the daemon has no tracker;
 the ids here exist only for this estimator), the stretch closing of 16.13 ruling 3 on the ended tracks, `HeightEstimator.fit_stretch` per closed
@@ -446,7 +447,8 @@ class HeightShadow:
 
   @staticmethod
   def _lens_rec(lens, lens_id):
-    """what every record says about the lens: `used` = the lens object the rays were made with (crc32 of its numbers), `src` / `crc` = the pod's factory
+    """what every record says about the lens: `used` = the lens object, or the pair of them, the rays were made with (crc32 of its
+    numbers), `src` / `crc` = the pod's factory
     record in force (design or factory record, and its checksum).  They differ while the estimator still uses the design lens for a pod with a factory record"""
     src, crc = (tuple(lens_id) + (None, None))[:2] if lens_id else (None, None)
     return {"used": None if lens is None else "%08x" % (zlib.crc32(repr(lens).encode()) & 0xffffffff), "src": src, "crc": crc}
@@ -476,7 +478,8 @@ class HeightShadow:
     arr = np.asarray(uv, float).reshape(-1, 2)
     pts, extra = np.zeros((0, 2)), []
     if len(arr):
-      cam_ray, _t, ok = p.lens.rays(arr)
+      lens = p.lens[cam] if isinstance(p.lens, tuple) else p.lens
+      cam_ray, _t, ok = lens.rays(arr)
       ray = cam_ray @ p.est.cfg.pod.axes[role].T            # camera axes (right, down, forward) -> pod frame, z up
       wv = ray @ p.M.T
       ok &= wv[:, 2] < -1e-3
