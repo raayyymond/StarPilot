@@ -5,11 +5,14 @@ import math
 import numpy as np
 import pytest
 
-from openpilot.starpilot.sidepod.podcal import budget, facade, frames, fusion, limits, mount, rot, side
+from openpilot.starpilot.sidepod import calibration
+from openpilot.starpilot.sidepod.podcal import budget, facade, frames, fusion, limits, mount, record, rot, side
 from openpilot.starpilot.sidepod.podcal.msg import MOUNT_FULL, MOUNT_INVALID, Reason
 from openpilot.starpilot.sidepod.tests import podcal_odd as odd
 from openpilot.starpilot.sidepod.tests import podcal_sim as ps
 from openpilot.starpilot.sidepod.tests.test_podcal_odd_pod import TRUE
+from openpilot.starpilot.sidepod.tests.test_podcal_record import SIZES, odd_document
+from openpilot.starpilot.sidepod.tests.test_podcalibd_record import World, put
 
 D = math.pi / 180.0
 WIDE = (60.0, 60.0)                  # roll limits of the tests that look at something else than the limit
@@ -168,6 +171,94 @@ def test_the_trusted_range_is_the_formula_and_never_above_8_5(monkeypatch, formu
   res = ps.drive(scenario(0.0), {"P0": cal})
   assert [c.trustedRangeM for c in pods(res)[-1].cameras] == [published, published]
   assert set(cal.range_noresid.values()) == {published}
+
+
+# ---------------------------------------------------------------------------------------------------------------- stated optics uncertainties
+def sets(est):
+  return np.degrees([est.sigma, est.sigma_settled, est.sigma_rss, est.sigma_settled_rss])
+
+
+@pytest.fixture(scope="module")
+def learned():
+  """the fusion of a pod that has driven (rings filled)"""
+  cal = facade.PodCalibrator("P0", **TRUE)
+  ps.drive(scenario(0.0), {"P0": cal})
+  return cal
+
+
+def estimate_with(cal, design_lens, optics):
+  cal.fusion.design_lens, cal.fusion.optics_sigma_deg = design_lens, optics
+  return cal.fusion.estimate(cal.r_vw, g_b=cal.gravity_roll.vector())
+
+
+def test_without_stated_optics_the_design_lens_floor_stays(monkeypatch, learned):
+  assert fusion.FLOOR["design_lens"] == 1.0
+  monkeypatch.setitem(fusion.FLOOR, "design_lens", 3.0)        # above what the drive reaches, so that it is seen
+  plain, floored = sets(estimate_with(learned, False, None)), sets(estimate_with(learned, True, None))
+  assert plain[:, 1:].max() < 3.0
+  assert np.allclose(floored[:, 1:], 3.0)                      # pitch and yaw of all four sets
+  assert np.allclose(floored[[0, 2, 3], 0], plain[[0, 2, 3], 0]) and floored[1, 0] == pytest.approx(3.0)      # roll: the settled set only, as before
+
+
+@pytest.mark.parametrize("optics", [0.2, 0.5, 0.8])
+def test_stated_optics_are_root_summed_into_every_set_and_replace_the_floor(monkeypatch, learned, optics):
+  monkeypatch.setitem(fusion.FLOOR, "design_lens", 3.0)        # a floor that were still applied would be seen
+  plain = sets(estimate_with(learned, False, None))
+  assert np.allclose(sets(estimate_with(learned, True, optics)), np.hypot(plain, optics))
+
+
+def test_the_calibrator_hands_the_stated_optics_to_the_fusion_and_publishes_them():
+  none = facade.PodCalibrator("P0", **TRUE)
+  some = facade.PodCalibrator("P0", optics_sigma_deg=0.8, **TRUE)
+  some.redo("1:P0")
+  assert none.fusion.optics_sigma_deg is None and some.fusion.optics_sigma_deg == 0.8
+  out = [ps.drive(scenario(0.0), {"P0": c}).steps[-1][1]["P0"] for c in (none, facade.PodCalibrator("P0", optics_sigma_deg=0.8, **TRUE))]
+  assert all(math.degrees(min(c.rpyStd[i] for c in out[1].cameras)) >= 0.8 for i in range(3))
+  assert math.degrees(out[0].cameras[0].rpyStd[0]) < math.degrees(out[1].cameras[0].rpyStd[0])
+
+
+# the table of the design: (roll, pitch, yaw sigma) of three states x the extra camera sigma, height 10 cm
+TABLE = [((1.52, 0.94, 1.03), (6.5, 6.5, 6.5, 6.5, 6.0)),
+         ((1.52, 0.53, 0.63), (7.5, 7.5, 7.5, 7.0, 6.5)),
+         ((1.03, 0.53, 0.63), (8.0, 8.0, 7.5, 7.5, 6.5))]
+
+
+@pytest.mark.parametrize("sigma,ranges", TABLE)
+def test_the_range_that_follows_from_the_stated_optics(sigma, ranges):
+  for extra, want in zip((0.0, 0.2, 0.3, 0.5, 0.8), ranges, strict=True):
+    roll, pitch, yaw = (math.hypot(x, extra) * D for x in sigma)
+    assert budget.trusted_range({"roll": roll, "pitch": pitch, "yaw": yaw, "height": 0.10, "x": 0.30, "y": 0.06}) == want, extra
+
+
+def stated(**values):
+  doc = odd_document()
+  doc["podRecord"].update(values)
+  return calibration.parse(doc)
+
+
+def test_stated_optics_are_read_root_summed_and_leave_the_basis_alone():
+  with_them, without = stated(lensSigmaDeg=0.3, cameraAngleSigmaDeg=0.4), stated()
+  a, b = (record.from_calibration(c, odd.FLIP, SIZES)[0] for c in (with_them, without))
+  assert a.optics_sigma_deg == pytest.approx(0.5) and b.optics_sigma_deg is None
+  assert a.basis() == b.basis() and a.calibrator_args()["optics_sigma_deg"] == a.optics_sigma_deg
+  assert stated(lensSigmaDeg=0.05, cameraAngleSigmaDeg=0.1).pod_record_error == ""
+  assert stated(lensSigmaDeg=5.0, cameraAngleSigmaDeg=5.0).pod_record_error == ""
+
+
+@pytest.mark.parametrize("values", [{"lensSigmaDeg": 0.3}, {"cameraAngleSigmaDeg": 0.4}]
+                         + [{"lensSigmaDeg": bad, "cameraAngleSigmaDeg": 0.4} for bad in (0.0, 0.04, -0.3, 5.1, float("nan"), float("inf"), True, "0.3", None)]
+                         + [{"lensSigmaDeg": 0.3, "cameraAngleSigmaDeg": bad} for bad in (0.0, 0.09, -0.4, 5.1, float("nan"), False, None)])
+def test_a_block_with_unusable_optics_numbers_is_refused(values):
+  cal = stated(**values)
+  assert cal.pod_record is None and cal.pod_record_error in ("keys", "lensSigmaDeg", "cameraAngleSigmaDeg")
+
+
+def test_the_daemon_builds_the_calibrator_with_the_stated_optics(tmp_path):
+  doc = odd_document()
+  doc["podRecord"].update(lensSigmaDeg=0.3, cameraAngleSigmaDeg=0.4)
+  put(tmp_path, doc)
+  w = World(tmp_path).link(3)
+  assert w.cal.fusion.optics_sigma_deg == pytest.approx(0.5)
 
 
 pytestmark = pytest.mark.montecarlo

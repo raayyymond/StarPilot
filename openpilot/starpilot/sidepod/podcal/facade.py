@@ -74,9 +74,10 @@ GATE_REASONS = {"speed", "curvature", "vertical", "blinker", "heading", "spacing
 
 class PodCalibrator:
   def __init__(self, serial, slot=0, car=None, lens=None, preference="auto", factory_source="design",
-               factory_crc=0, body_from_imu=None, lever_enabled=True, lenses=None, flip=0, basis=0):
+               factory_crc=0, body_from_imu=None, lever_enabled=True, lenses=None, flip=0, basis=0, optics_sigma_deg=None):
     self.lenses = None if lenses is None else tuple(lenses)     # by wire camera
     self.flip, self.basis = int(flip) & 1, int(basis)
+    self.optics_sigma_deg = None if optics_sigma_deg is None else float(optics_sigma_deg)
     self.lever_enabled = bool(lever_enabled)           # test-only: False switches form 2 of the side check off (the form-1-alone Monte-Carlo set)
     self.serial, self.slot = serial, slot
     self.car = car if car is not None else _generic_car()
@@ -112,7 +113,7 @@ class PodCalibrator:
   # ================================================================== state
   def _full_reset(self):
     self.al = Aligner(self.body_from_imu)
-    self.fusion = Fusion(design_lens=self.factory_source == "design")
+    self.fusion = Fusion(design_lens=self.factory_source == "design", optics_sigma_deg=self.optics_sigma_deg)
     self.gyro_block, self.heading_block, self.hbinner = GyroBlock(), HeadingBlock(), HeadingBinner()
     self.tilt, self.gravity = TiltTracker(), Gravity()
     self.decider, self.check, self.lever = sd.SideDecider(), sd.SideCheck(), sd.LeverFitFast()

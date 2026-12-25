@@ -156,8 +156,9 @@ class Estimate:
 
 
 class Fusion:
-  def __init__(self, design_lens=False):
+  def __init__(self, design_lens=False, optics_sigma_deg=None):
     self.design_lens = design_lens
+    self.optics_sigma_deg = optics_sigma_deg     # stated uncertainty of the lens and camera angles (deg): replaces the design-lens floor
     self.mount_events = 0
     self.reset()
 
@@ -434,12 +435,18 @@ class Fusion:
       sp = self.s1_phi / D
       roll, pitch, yaw = math.hypot(roll, sp), math.hypot(pitch, sp), math.hypot(yaw, sp)
       rss = [math.hypot(x, sp) for x in rss]
-    if self.design_lens:
+    floor = self.design_lens and self.optics_sigma_deg is None
+    if self.optics_sigma_deg is not None:                    # stated optics: root-summed into every axis of every published set, no floor
+      o = self.optics_sigma_deg
+      roll, pitch, yaw = math.hypot(roll, o), math.hypot(pitch, o), math.hypot(yaw, o)
+      rss = [math.hypot(x, o) for x in rss]
+      settled, settled_rss = np.hypot(settled, o), np.hypot(settled_rss, o)
+    if floor:
       pitch, yaw = max(pitch, FLOOR["design_lens"]), max(yaw, FLOOR["design_lens"])
       rss[1], rss[2] = max(rss[1], FLOOR["design_lens"]), max(rss[2], FLOOR["design_lens"])
       settled_rss[1], settled_rss[2] = max(settled_rss[1], FLOOR["design_lens"]), max(settled_rss[2], FLOOR["design_lens"])
     est.r_vb, est.sigma = r_vb, np.array([roll, pitch, yaw]) * D
-    est.sigma_settled = settled * D if not self.design_lens else np.maximum(settled * D, FLOOR["design_lens"] * D)
+    est.sigma_settled = settled * D if not floor else np.maximum(settled * D, FLOOR["design_lens"] * D)
     est.sigma_rss, est.bias = np.array(rss) * D, bias * D
     est.sigma_settled_rss, est.bias_settled = settled_rss * D, bias_settled * D
     return est

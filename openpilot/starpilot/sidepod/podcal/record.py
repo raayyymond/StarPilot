@@ -13,6 +13,7 @@ dropped.  All built-in values: 0.
 """
 from dataclasses import dataclass
 import json
+import math
 import zlib
 
 import numpy as np
@@ -27,6 +28,8 @@ class Assumptions:
   body_from_imu: tuple = None        # 9 numbers, row-major; None: built in
   lenses: tuple = None               # (lens of wire camera 0, of wire camera 1); None: built in
   flip: int = 0
+  optics_sigma_deg: float = None     # the file's stated lens and camera-angle uncertainties, root-summed; None: not stated (the floor applies).
+  #                                    Not part of `basis`: it changes what is claimed about a result, not what was learned
 
   def basis(self):
     body = _IDENTITY if self.body_from_imu is None else tuple(float(x) for x in self.body_from_imu)
@@ -41,7 +44,8 @@ class Assumptions:
   def calibrator_args(self):
     """keyword arguments of `PodCalibrator`"""
     body = None if self.body_from_imu is None else np.array(self.body_from_imu, float).reshape(3, 3)
-    return {"body_from_imu": body, "lenses": self.lenses, "flip": self.flip, "basis": self.basis()}
+    return {"body_from_imu": body, "lenses": self.lenses, "flip": self.flip, "basis": self.basis(),
+            "optics_sigma_deg": self.optics_sigma_deg}
 
 
 DEFAULT = Assumptions()
@@ -64,7 +68,8 @@ def from_calibration(cal, flip, sizes):
   if rec.flip != int(flip):                      # the file's camera yaws say another order than the pod does
     return plain, "order"
   lenses = tuple(Lens(m.width, m.height, m.lens.fx, m.lens.fy, m.lens.cx, m.lens.cy, tuple(m.lens.k), rec.cal_field_deg) for m in cams)
-  return Assumptions(tuple(rec.body_from_imu), lenses, int(flip)), ""
+  optics = None if rec.lens_sigma_deg is None else math.hypot(rec.lens_sigma_deg, rec.camera_angle_sigma_deg)
+  return Assumptions(tuple(rec.body_from_imu), lenses, int(flip), optics), ""
 
 
 def flip_from_link(lp):

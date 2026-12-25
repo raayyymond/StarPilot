@@ -41,9 +41,11 @@ Pod record (optional top-level key `podRecord`): what `podcalibd` may not assume
 
   "podRecord": {"bodyFromImu": [9 numbers, row-major: motion-sensor vector -> pod body frame (x along the panel towards the camera that is
                                 forward on a left pod, y outward, z up)],
-                "calFieldDeg": 67.0}      # 55..89: how far from the optical axis the calibrator may use the lenses
+                "calFieldDeg": 67.0,      # 55..89: how far from the optical axis the calibrator may use the lenses
+                "lensSigmaDeg": 0.3,      # optional, both or neither: 1-sigma ray direction error of the lens model (0.05..5) and of the
+                "cameraAngleSigmaDeg": 0.4}   # angle of a camera in the pod (0.1..5).  Without them the floor of a design lens stays
 
-It is used only when all of this holds: exactly these two keys; cameras 0 and 1 both present, on one side, one yawed near 45 and one near
+It is used only when all of this holds: the two first keys and no unknown one; cameras 0 and 1 both present, on one side, one yawed near 45 and one near
 135 degrees (30 degrees); bodyFromImu a proper rotation; both lens curves still rising at calFieldDeg; every camera has `imuToCamera`
 and it agrees with bodyFromImu and the design camera angles within 10 degrees.  A block that fails is refused ALONE: the cameras of the
 file load as before, `pod_record` is None and `pod_record_error` names the rule.
@@ -108,6 +110,8 @@ MIN_LATERAL_M = 0.2                  # a camera of the left (right) pod is at le
 YAW_TOLERANCE_DEG = 30.0
 NOMINAL_YAW_DEG = {0: 45.0, 1: 135.0}   # left pod, camera 0 forward / 1 rear; the right pod is the mirror image
 CAL_FIELD_MIN_DEG, CAL_FIELD_MAX_DEG = 55.0, 89.0
+# stated optics uncertainties of a pod record: the lower bounds keep a zero from acting as an override of what the calibration knows
+LENS_SIGMA_DEG, CAMERA_ANGLE_SIGMA_DEG = (0.05, 5.0), (0.1, 5.0)
 IMU_TO_CAMERA_TOLERANCE_DEG = 10.0      # `imuToCamera` against bodyFromImu and the design camera angles
 _SERIAL = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
@@ -334,6 +338,8 @@ class PodRecordFields:
   body_from_imu: tuple           # 9 numbers, row-major
   cal_field_deg: float
   flip: int                      # the camera order the file's yaws state: 1 = wire camera 0 is the rear one on a left pod
+  lens_sigma_deg: float = None   # both None, or both stated by the file
+  camera_angle_sigma_deg: float = None
 
 
 @dataclass(frozen=True)
@@ -408,7 +414,9 @@ def _body_slot(model, sign):
 
 def _pod_record(block, cameras, with_imu):
   """-> PodRecordFields; raises CalibrationError with a short rule name (it is counted and logged: no values in it)"""
-  if type(block) is not dict or set(block) != {"bodyFromImu", "calFieldDeg"}:
+  sigma_keys = {"lensSigmaDeg", "cameraAngleSigmaDeg"}
+  if type(block) is not dict or not {"bodyFromImu", "calFieldDeg"} <= set(block) <= {"bodyFromImu", "calFieldDeg"} | sigma_keys \
+     or len(sigma_keys & set(block)) == 1:
     raise CalibrationError("keys")
   if set(cameras) != {0, 1}:
     raise CalibrationError("cameras")
@@ -431,6 +439,13 @@ def _pod_record(block, cameras, with_imu):
     field_deg = _num(block["calFieldDeg"], CAL_FIELD_MIN_DEG, CAL_FIELD_MAX_DEG)
   except CalibrationError as e:
     raise CalibrationError("calFieldDeg") from e
+  sigmas = [None, None]
+  if "lensSigmaDeg" in block:
+    for i, (key, bounds) in enumerate((("lensSigmaDeg", LENS_SIGMA_DEG), ("cameraAngleSigmaDeg", CAMERA_ANGLE_SIGMA_DEG))):
+      try:
+        sigmas[i] = _num(block[key], *bounds)
+      except CalibrationError as e:
+        raise CalibrationError(key) from e
   for cam, m in cameras.items():
     if not rising_end(tuple(m.lens.k)) > math.radians(field_deg):
       raise CalibrationError("lensCurve")
@@ -440,7 +455,7 @@ def _pod_record(block, cameras, with_imu):
     cos = (np.trace(design.T @ m.imu_to_camera) - 1.0) / 2.0
     if math.degrees(math.acos(max(-1.0, min(1.0, float(cos))))) > IMU_TO_CAMERA_TOLERANCE_DEG:
       raise CalibrationError("imuToCamera")
-  return PodRecordFields(tuple(float(x) for x in body.ravel()), field_deg, slots[0])
+  return PodRecordFields(tuple(float(x) for x in body.ravel()), field_deg, slots[0], *sigmas)
 
 
 def parse(document):
