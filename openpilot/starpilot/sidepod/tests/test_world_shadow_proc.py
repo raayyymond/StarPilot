@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from openpilot.starpilot.sidepod.tests import test_world_native_wiring as NW
-from openpilot.starpilot.sidepod.track.world import shadow_proc as SP
+from openpilot.starpilot.sidepod.track.world import shadow_proc as SP, wiring
 from openpilot.starpilot.sidepod.track.world.wiring import Wiring, make_wiring
 
 # a child whose new tracker does `body` instead of a cycle.  prctl: no core dump of the deliberate crash
@@ -51,6 +51,13 @@ def off_lines(log):
   return [x for x in log if "shadow is off" in x]
 
 
+def no_budget(monkeypatch):
+  """the record comparisons need both shadows to see every picture: on a loaded machine the 50 ms budget would cut a cycle short in one of them."""
+  monkeypatch.setattr(wiring, "SHADOW_BUDGET_S", 1e9)
+  patch = "__import__('openpilot.starpilot.sidepod.track.world.wiring', fromlist=['x']).__dict__.update(SHADOW_BUDGET_S=1e9) or runpy.run_module("
+  monkeypatch.setattr(SP, "CHILD", [*SP.CHILD[:2], SP.CHILD[2].replace("runpy.run_module(", patch)])
+
+
 def test_the_products_shadow_runs_in_a_child_and_tests_can_keep_it_in_process():
   w = make_wiring("shadow")
   assert isinstance(w, SP.IsolatedShadow) and w.proc.pid != os.getpid()
@@ -64,7 +71,8 @@ def test_the_products_shadow_runs_in_a_child_and_tests_can_keep_it_in_process():
     make_wiring("new", isolate=True)
 
 
-def test_child_shadow_publishes_the_old_bytes_and_records_what_the_in_process_shadow_records(tmp_path):
+def test_child_shadow_publishes_the_old_bytes_and_records_what_the_in_process_shadow_records(monkeypatch, tmp_path):
+  no_budget(monkeypatch)
   _, old, _ = NW.run("old")
   log = []
   d, out, _ = NW.run("shadow", isolate=True, record_dir=str(tmp_path / "child"), spy=lockstep(log))
@@ -142,7 +150,8 @@ def reset_at(n_th, then=None):
   return install
 
 
-def test_reset_reaches_the_child(tmp_path):
+def test_reset_reaches_the_child(monkeypatch, tmp_path):
+  no_budget(monkeypatch)
   NW.run("shadow", isolate=True, record_dir=str(tmp_path / "child"), spy=reset_at(8, lockstep([])))
   NW.run("shadow", threaded=False, record_dir=str(tmp_path / "in"), spy=reset_at(8))
   NW.run("shadow", threaded=False, record_dir=str(tmp_path / "none"))
