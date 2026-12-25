@@ -56,7 +56,8 @@ def _real(name):
 def link_msg(pods, real=False):
   """pods: [dict(serial, slot=0, connected=True, up=0, applied=None | 0 | 1 | 2 (valid effective side), sync='locked', bound=1000, state='active',
   factory=(factoryState name, factoryRecord bytes, factoryCrc))].  A pod without `factory` carries no factory fields: a plain object lacks the
-  attributes and a capnp message reads the defaults, which is what an old podlinkd's message looks like."""
+  attributes and a capnp message reads the defaults, which is what an old podlinkd's message looks like.
+  cameras=[(cam, "forward" | "rear", width, height)] (absent: the message lists none)."""
   if real:
     m = _real("podLinkState")
     lst = m.podLinkState.init("pods", len(pods))
@@ -67,12 +68,16 @@ def link_msg(pods, real=False):
         o.effectiveConfig.valid, o.effectiveConfig.side = True, p["applied"]
       if p.get("factory") is not None:
         o.factoryState, o.factoryRecord, o.factoryCrc = p["factory"]
+      if p.get("cameras") is not None:
+        for co, (cam, position, width, height) in zip(o.init("cameras", len(p["cameras"])), p["cameras"], strict=True):
+          co.cam, co.position, co.width, co.height = cam, position, width, height
     return m
   lst = []
   for p in pods:
     lst.append(NS(serial=p["serial"], slot=p.get("slot", 0), connected=p.get("connected", True), linkUpCount=p.get("up", 0), state=p.get("state", "active"),
                   sync=NS(state=p.get("sync", "locked"), boundNs=p.get("bound", 1000)),
-                  effectiveConfig=NS(valid=p.get("applied") is not None, side=p.get("applied") or 0)))
+                  effectiveConfig=NS(valid=p.get("applied") is not None, side=p.get("applied") or 0),
+                  cameras=[NS(cam=c, position=pos, width=w, height=h) for c, pos, w, h in p.get("cameras") or ()]))
     if p.get("factory") is not None:
       lst[-1].factoryState, lst[-1].factoryRecord, lst[-1].factoryCrc = p["factory"]
   return NS(podLinkState=NS(pods=lst))

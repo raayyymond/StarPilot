@@ -79,8 +79,15 @@ FACTORY_LENS = dict(f=815.0, cx=960.0, cy=640.0, k1=0.0, k2=0.0, w=1920, h=1280)
 
 
 def role_true(side, phys):
-  """the simulator's own map: the left pod's physical camera 0 looks forward, the right pod's physical camera 0 looks rearward"""
+  """the simulator's own map: the left pod's camera in body slot 0 looks forward, the right pod's camera in body slot 0 looks rearward.
+  Body slot 0 is at yaw 45 deg of the pod body, slot 1 at 135 deg.  The camera that is wired as `phys` sits in slot `phys ^ spec.flip`;
+  the callers apply that."""
   return phys if side == "left" else 1 - phys
+
+
+def mismatched(lens):
+  """the lens as it really is, when the stated one is a little off (the same offsets as the default pod's)"""
+  return dict(lens, f=lens["f"] * 1.005, cx=lens["cx"] + 4.0, cy=lens["cy"] - 3.0, k1=lens["k1"] - 0.01)
 
 
 # ======================================================================================== scenario
@@ -90,6 +97,10 @@ class PodSpec:
   side: str                                  # "left" | "right"
   dev_deg: tuple = (0.0, 0.0, 0.0)           # true mounting deviation about V x, y, z (roll, pitch, yaw) from the nominal side mount
   swapped_roles: bool = False
+  # ---- what may differ from the library's built-in assumptions (defaults: nothing differs)
+  imu_axes: tuple = None                     # 9 numbers, row-major: turns a motion-sensor chip vector into the pod body frame.  None: equal
+  flip: int = 0                              # 1: the camera wired as 0 sits in body slot 1
+  lenses: tuple = None                       # what the pod's record states, by WIRE camera: two dicts like FACTORY_LENS.  None: the default
 
 
 @dataclass
@@ -500,6 +511,13 @@ class World:
       self.blinker[int((a - 2) * BASE_HZ):int((b + 1) * BASE_HZ)] = True
     self.blinker[:] = self.blinker | (np.abs(om) > 0.15) * (v > 1)
 
+  def true_lens(self, spec, phys):
+    """the real lens of the camera wired as `phys`"""
+    if spec.lenses is None:
+      return self.lens
+    lens = spec.lenses[phys]
+    return mismatched(lens) if self.scn.inject.lens_mismatch else dict(lens)
+
   # ------------------------------------------------------------------ sensors
   def lever(self, r):
     d = r - self.r0
@@ -648,6 +666,9 @@ class World:
           omega_v = _log_rot(r1 @ r0.T) / 0.005
           fb[i] = f[i] @ r0
           wb[i] = (w[i] + omega_v) @ r0
+    if spec.imu_axes is not None:                             # body vectors (rows) -> chip vectors: chip = axes^T body
+      axes = np.array(spec.imu_axes, float).reshape(3, 3)
+      fb, wb = fb @ axes, wb @ axes
     if inj.pod_sign_error:                                    # the IMU frame is a half turn about z from `bodyFromImu`
       half = np.diag([-1.0, -1.0, 1.0])
       fb, wb = fb @ half, wb @ half
@@ -676,10 +697,12 @@ def lane_frame(world, spec, phys, k, state):
     return []
   rng = state["rng"]
   s = _sgn(spec.side)
-  role = role_true(spec.side, phys)                        # forward / rear in the TRUE sense
+  slot = phys ^ spec.flip
+  role = role_true(spec.side, slot)                        # forward / rear in the TRUE sense
+  lens = world.true_lens(spec, phys)
   t = world.t[k]
   r_vb = world.r_vb(spec, t)
-  yaw_c = (45.0 if phys == 0 else 135.0) * DEG
+  yaw_c = (45.0 if slot == 0 else 135.0) * DEG
   r_vc = r_vb @ camera_axes(yaw_c, 30 * DEG)
   cam = world.pod_position(spec)
   chi, y = world.chi[k], world.y_abs[k]
@@ -700,8 +723,8 @@ def lane_frame(world, spec, phys, k, state):
       zs = zs - np.tan(inj.crown_deg * DEG) * (np.abs(ys) - LANE_WIDTH) * (np.abs(ys) > LANE_WIDTH)
     rel = np.stack([xs, ys, zs], 1) - cam                       # from the camera; the ground is z = 0 of the car frame (under the wheels)
     camp = rel @ r_vc
-    u, v, theta = project(world.lens, camp)
-    ok = (camp[:, 2] > 0.05) & (theta < 67 * DEG) & (u >= 0) & (u <= 1919) & (v >= 0) & (v <= 1279)
+    u, v, theta = project(lens, camp)
+    ok = (camp[:, 2] > 0.05) & (theta < 67 * DEG) & (u >= 0) & (u <= lens["w"] - 1) & (v >= 0) & (v <= lens["h"] - 1)
     if ok.sum() < 6:
       continue
     bias = state["bias"][role][j]
@@ -831,10 +854,10 @@ def drive(scn, calibrators, step_hook=None, peers=True, limit_s=None, lanes=True
   def declared_role(sp, phys, told):
     mode = inj.declared_role_mode
     if mode == "truth":
-      return role_true(sp.side, phys)
+      return role_true(sp.side, phys ^ sp.flip)
     if told is None:
       return None
-    return role_true(told, phys) if mode == "told" else 1 - role_true(told, phys)
+    return role_true(told, phys ^ sp.flip) if mode == "told" else 1 - role_true(told, phys ^ sp.flip)
 
   for t, _, kind, payload in ev:
     if limit_s is not None and t > limit_s:
@@ -916,7 +939,7 @@ def drive(scn, calibrators, step_hook=None, peers=True, limit_s=None, lanes=True
       told = told_side(kind[1], t)
       if not linked[kind[1]] or told is None or abs(world.v[payload]) < 3.0:
         continue
-      expanding = object_event(orng, world.base, role_true(sp.side, kind[2]))
+      expanding = object_event(orng, world.base, role_true(sp.side, kind[2] ^ sp.flip))
       cal = calibrators[kind[1]]
       if api[kind[1]]["new"]:
         cal.feed_object(t, kind[2], expanding)
@@ -967,12 +990,14 @@ def position_error(world, spec, role, r_vb_true, r_vb_est, pos_used, d, lateral=
   rotation, FACTORY lens, the position in use), then intersected with the ground plane under the position in use.  `role` is the role
   in the TRUE sense; the camera is the one of the TRUE side that looks that way."""
   s = _sgn(spec.side)
-  phys = role_true(spec.side, role)
-  axes = camera_axes((45.0 if phys == 0 else 135.0) * DEG, 30 * DEG)
+  slot = role_true(spec.side, role)                        # the map is its own inverse
+  phys = slot ^ spec.flip
+  axes = camera_axes((45.0 if slot == 0 else 135.0) * DEG, 30 * DEG)
   cam = world.pod_position(spec)
   pt = np.array([cam[0] + (1.0 if role == 0 else -1.0) * d, cam[1] + s * lateral, 0.0])
-  u, v, _ = project(world.lens, ((pt - cam) @ (r_vb_true @ axes))[None])
-  ray = r_vb_est @ axes @ unproject(FACTORY_LENS, float(u[0]), float(v[0]))
+  u, v, _ = project(world.true_lens(spec, phys), ((pt - cam) @ (r_vb_true @ axes))[None])
+  stated = FACTORY_LENS if spec.lenses is None else spec.lenses[phys]
+  ray = r_vb_est @ axes @ unproject(stated, float(u[0]), float(v[0]))
   if ray[2] >= -1e-3:
     return float("inf"), float("inf")
   pos = np.asarray(pos_used, float)
@@ -993,7 +1018,7 @@ def first_time(res, serial, pred):
 
 def true_roles_of_cameras(spec, pod):
   """[(published camera, role in the TRUE sense)]: the library's cameras are listed by its role; the truth is by the physical index"""
-  return [(c, role_true(spec.side, c.physical)) for c in pod.cameras]
+  return [(c, role_true(spec.side, c.physical ^ spec.flip)) for c in pod.cameras]
 
 
 def steady_moments(scn, start=200.0, end=None, min_v=8.0, before_s=3.0, after_s=8.0, dv=0.2, max_yaw_rate=0.01):
