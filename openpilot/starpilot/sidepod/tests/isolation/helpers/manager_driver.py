@@ -2,6 +2,7 @@
 
 usage: manager_driver.py   (the environment carries BLOCK, OPENPILOT_PREFIX, PARAMS_ROOT ...). SIGTERM -> orderly exit.
 """
+import ctypes
 import signal
 import sys
 
@@ -9,6 +10,7 @@ from openpilot.system.manager import manager
 
 
 def main():
+  ctypes.CDLL(None).prctl(15, b"manager_driver", 0, 0, 0)       # PR_SET_NAME: as in world_worker.py, for the pod supervisor that the manager starts
   signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(0))
   try:
     manager.manager_thread(None)

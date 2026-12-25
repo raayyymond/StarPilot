@@ -197,6 +197,16 @@ def prebuild(pods: bool) -> dict:
   return out
 
 
+def shows_itself(pid: int) -> bool:
+  """False while a child of this process is still between fork and the end of its exec (Popen may return a moment earlier): it shows this process's name or no
+  command line yet. A process that has ended shows its own name and never gets a command line."""
+  try:
+    comm, stat = Path(f"/proc/{pid}/comm").read_text(), Path(f"/proc/{pid}/stat").read_text()
+    return comm != Path("/proc/self/comm").read_text() and (stat.rpartition(")")[2].split()[0] in "ZX" or bool(Path(f"/proc/{pid}/cmdline").read_bytes()))
+  except OSError:
+    return True                                       # gone
+
+
 class World:
   """pods: a pod is attached and the pod stack is configured; branch / origin: the build identity; missing: the pod package cannot be imported;
   words: stock log lines that contain pod words (C-BRANCH)."""
@@ -399,6 +409,7 @@ class World:
       # a C++ pod process that logs through common/swaglog.cc, the path podlinkd uses (mutant X5): built here, podlinkd is not touched
       self.popen([str(self.cpp_canary), str(self.duration)], env={"SIDEPOD_PROC": "1"}, out=self.tmp / "cpp_canary.out")
     self.mark("pods linked, canaries started" if self.pods else "stimulus started")
+    self.wait("every helper to show its own name", lambda: all(shows_itself(p.pid) for p in self.procs), 10)
     self.t_steady_ns = time.monotonic_ns()                # every long-running helper is started: procLog rows are counted from here
     self._crashes()
     self.mark("crashers done")

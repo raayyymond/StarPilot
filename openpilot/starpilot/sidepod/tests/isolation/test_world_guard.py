@@ -1,7 +1,11 @@
 """The world's own precondition (no uncommitted tracked file: see `world.assert_clean_tree`) and the process-ancestry classifier's fork-before-exec case.
 No world is started here: a few git calls on a throw-away repository, and pure functions."""
+import os
+import signal
 import subprocess
+import time
 import types
+from pathlib import Path
 
 import pytest
 
@@ -280,13 +284,15 @@ def test_every_generated_path_is_accepted_and_only_those(checkout):
 S = 10 ** 9
 
 
-def proclog_result(rows, before=20, mark=4, after=2, daemon_gap=None):
+def proclog_result(rows, before=20, mark=4, after=2, daemon_gap=None, lives=()):
   """`before` procLog samples 2 s apart and then `after` past the SIGTERM; the helpers were started at sample `mark` (None: no mark was recorded).
-  rows: name -> one state letter per sample, '.' = absent. logmessaged and proclogd are alive throughout, except logmessaged in sample `daemon_gap`."""
+  rows: name -> one state letter per sample, '.' = absent. logmessaged and proclogd are alive throughout, except logmessaged in sample `daemon_gap`.
+  lives: (start time, [(name, command line ..., state) or None per sample]) of processes that all have pid 200."""
   msgs = []
   for i in range(before + after):
-    procs = [{"pid": k + 2, "name": d, "cmdline": [d], "state": ord("S")} for k, d in enumerate(test_world.STOCK_DAEMONS) if not (i == daemon_gap and k == 0)]
-    procs += [{"pid": 100 + k, "name": n, "cmdline": [n], "state": ord(s[i])} for k, (n, s) in enumerate(rows.items()) if i < len(s) and s[i] != "."]
+    procs = [{"pid": k + 2, "startTime": 1.0, "name": d, "cmdline": [d], "state": ord("S")} for k, d in enumerate(test_world.STOCK_DAEMONS) if not (i == daemon_gap and k == 0)]
+    procs += [{"pid": 100 + k, "startTime": 1.0, "name": n, "cmdline": [n], "state": ord(s[i])} for k, (n, s) in enumerate(rows.items()) if i < len(s) and s[i] != "."]
+    procs += [{"pid": 200, "startTime": start, "name": s[i][0], "cmdline": s[i][1:-1], "state": ord(s[i][-1])} for start, s in lives if i < len(s) and s[i]]
     msgs.append({"_t": (i + 1) * 2 * S, "procs": procs})
   return types.SimpleNamespace(msgs={("procLog", "rlog"): msgs}, t_steady_ns=0 if mark is None else (mark + 1) * 2 * S, t_sigterm_ns=(before * 2 + 1) * S,
                                tmp="/nowhere", route="")
@@ -320,6 +326,55 @@ def test_persistent_rows_refuses_too_few_samples_and_a_missing_mark():
       persistent_names(res)
 
 
-def test_a_stock_daemon_missing_before_the_mark_is_still_an_error():
+def test_a_stock_daemon_must_be_in_every_sample_from_the_mark_on_and_not_before():
+  persistent_names(proclog_result({}, daemon_gap=3))
   with pytest.raises(AssertionError, match="logmessaged"):
-    persistent_names(proclog_result({}, daemon_gap=1))
+    persistent_names(proclog_result({}, daemon_gap=4))
+
+
+def shows(*parts):
+  """(program, state, samples) ... -> one entry per sample; OLD is A's command line under the parent's name (caught inside its exec)."""
+  return [None if prog is None else (*prog, state) for prog, state, n in parts for _ in range(n)]
+
+
+OLD, A, B = ("python", "/bin/a"), ("a", "/bin/a"), ("b", "/bin/b")
+
+
+@pytest.mark.parametrize("lives, rows", [
+  ([(1.0, shows((OLD, "R", 1), (A, "S", 19)))], [A]),                                   # the parent's name before the mark does not count
+  ([(1.0, shows((A, "S", 3), (B, "S", 17)))], [B]),                                     # an exec before the mark
+  ([(1.0, shows((A, "S", 12), (B, "S", 8)))], [A, B]),                                  # an exec after the mark shows both programs
+  ([(1.0, shows((A, "S", 19), (B, "S", 1)))], [A, B]),                                  # also in the last sample
+  ([(1.0, shows((A, "S", 4), (B, "S", 1), (A, "S", 15)))], [A, B]),                     # and in the first counted one only
+  ([(1.0, shows((OLD, "R", 1), (A, "S", 1), (A, "Z", 18)))], [A]),                      # a zombie since before the mark: what it last showed alive
+  ([(1.0, shows((A, "S", 10), (("a",), "Z", 10)))], [A]),                               # what a zombie shows never counts
+  ([(1.0, shows((A, "S", 12))), (25.0, shows((None, "", 12), (A, "S", 8)))], []),       # a reused pid: two processes, neither long enough
+  ([(1.0, shows((A, "S", 3))), (7.0, shows((None, "", 3), (B, "Z", 17)))], []),         # a reused pid: a zombie at its own first sight
+])
+def test_a_process_counts_under_every_program_it_shows_after_the_mark(lives, rows):
+  got = test_world.persistent_rows(proclog_result({}, lives=lives))
+  assert {r: n for r, n in got.items() if r[0] not in test_world.STOCK_DAEMONS} == dict.fromkeys(rows, 1)
+
+
+def test_a_child_caught_before_its_exec_does_not_show_itself_yet():
+  r, w = os.pipe()
+  pid = os.fork()                                                            # a copy of this process that waits before its exec
+  if pid == 0:
+    os.close(w)
+    os.read(r, 1)
+    os.execv("/bin/sleep", ["sleep", "60"])
+  os.close(r)
+  try:
+    assert not world.shows_itself(pid)
+    os.write(w, b"x")
+    t_end = time.monotonic() + 10
+    while not world.shows_itself(pid) and time.monotonic() < t_end:
+      time.sleep(0.01)
+    assert world.shows_itself(pid) and Path(f"/proc/{pid}/comm").read_text() == "sleep\n"
+    os.kill(pid, signal.SIGKILL)
+    os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+    assert world.shows_itself(pid)                                           # a zombie has no command line and is not waited for
+  finally:
+    os.close(w)
+    os.kill(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)

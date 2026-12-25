@@ -7,6 +7,7 @@ The job comes on stdin, not on the command line: the runner's row in procLog (`p
 the command line must name no pod word (`test_world.isolation_problem` checks both). The result (or the error) is written as a pickle to the path
 named in the job; the exit code is 0 whenever that file was written.
 """
+import ctypes
 import json
 import os
 import pickle
@@ -16,6 +17,9 @@ from pathlib import Path
 
 
 def main():
+  # a name of its own (PR_SET_NAME): a child sampled between fork and exec has its parent's name and command line, and proclogd keeps a command line until the
+  # name changes, so with the name `python` a python helper would be logged as `python world_worker.py` for the whole run
+  ctypes.CDLL(None).prctl(15, b"world_worker", 0, 0, 0)
   job = json.load(sys.stdin)
   os.dup2(os.open(os.devnull, os.O_RDONLY), 0)         # the world's processes inherit stdin: a terminal or an exhausted pipe must not be what they see
   out = Path(job["out"])

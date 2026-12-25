@@ -514,34 +514,46 @@ def steady_procLog(res: Result, file: str = "rlog") -> list:
 STOCK_DAEMONS = ("logmessaged", "proclogd")
 
 
+def counted_procLog(res: Result, file: str = "rlog") -> list:
+  """The steady samples from `t_steady_ns` on: every long-running process of the world is started and shows its own name and command line."""
+  counted = [m for m in steady_procLog(res, file) if m["_t"] >= res.t_steady_ns]
+  assert res.t_steady_ns and len(counted) >= 8, f"{len(counted)} procLog samples after the helpers were started (mark {res.t_steady_ns}): too few, or no mark"
+  return counted
+
+
 def assert_stock_daemons_in_every_steady_sample(res: Result, file: str = "rlog"):
-  """The manager-run stock daemons logmessaged and proclogd are in EVERY procLog sample before the shutdown, with the same pid (100 %, not 90 %)."""
-  msgs = steady_procLog(res, file)
+  """The manager-run stock daemons logmessaged and proclogd are in EVERY counted procLog sample, with the same pid (100 %, not 90 %). Not before the mark:
+  a daemon caught between its fork and its new title shows the manager's name there."""
+  msgs = counted_procLog(res, file)
   for daemon in STOCK_DAEMONS:
     per_msg = [{p["pid"] for p in m.get("procs", []) if chr(p["state"]) != "Z" and (p["name"] == daemon or daemon in " ".join(p.get("cmdline", [])))} for m in msgs]
-    common = set.intersection(*per_msg) if per_msg else set()
-    assert common, f"{daemon} is not in every one of the {len(msgs)} procLog samples before the SIGTERM with one pid (rows per sample: {[len(s) for s in per_msg]})"
+    common = set.intersection(*per_msg)
+    assert common, f"{daemon} is not in every one of the {len(msgs)} procLog samples from the mark to the SIGTERM with one pid (rows per sample: {[len(s) for s in per_msg]})"
 
 
 def persistent_rows(res: Result, file: str = "rlog"):
-  """Counter of (name, normalised command line) of the procLog rows that are present in nearly every procLog sample of the steady phase of the world
-  (before the manager's SIGTERM). The stock daemons logmessaged and proclogd must be in ALL of them. The share is counted from `t_steady_ns` on (a helper
-  started late in a slow world is otherwise short of it); the state at first sight is taken over all samples."""
+  """Counter of (name, normalised command line) of the processes that are present in nearly every counted procLog sample and were not a zombie at first sight
+  (over all samples before the SIGTERM). A process is a (pid, start time). It counts once under EVERY name and command line it shows alive in the counted
+  samples, so one that turns into another program shows; the names it had before the mark (the parent's, between fork and exec) do not count. One that is
+  a zombie in all counted samples counts under what it last showed alive."""
   from collections import Counter
   assert_stock_daemons_in_every_steady_sample(res, file)
-  msgs = steady_procLog(res, file)
-  seen, first = Counter(), {}
-  for m in msgs:
+  counted = counted_procLog(res, file)
+  seen, first, last_live, shown = Counter(), {}, {}, {}
+  for m in steady_procLog(res, file):
     for p in m.get("procs", []):
-      first.setdefault(p["pid"], p)
-  counted = [m for m in msgs if m["_t"] >= res.t_steady_ns]
-  assert res.t_steady_ns and len(counted) >= 8, f"{len(counted)} procLog samples after the helpers were started (mark {res.t_steady_ns}): too few, or no mark"
-  for m in counted:
-    for p in m.get("procs", []):
-      seen[p["pid"]] += 1
+      key = (p["pid"], p["startTime"])
+      first.setdefault(key, p)
+      row = (p["name"], normalise(" ".join(p.get("cmdline", [])), res)[:120])
+      alive = chr(p["state"]) != "Z"
+      if alive:
+        last_live[key] = row
+      if m["_t"] >= res.t_steady_ns:
+        seen[key] += 1
+        if alive:
+          shown.setdefault(key, set()).add(row)
   need = max(2, int(len(counted) * STOCK_ROW_SHARE))
-  return Counter((p["name"], normalise(" ".join(p.get("cmdline", [])), res)[:120]) for pid, p in first.items()
-                 if seen[pid] >= need and chr(p["state"]) != "Z")
+  return Counter(row for key, p in first.items() if seen[key] >= need and chr(p["state"]) != "Z" for row in shown.get(key, {last_live[key]}))
 
 
 POD_ROW = re.compile(r"pod|supervisor|cpp_canary|sleep")
