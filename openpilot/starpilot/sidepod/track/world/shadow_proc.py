@@ -4,12 +4,18 @@ today's output.
 The parent (podtrackd) only queues the plain cycle inputs; a sender thread pickles them into the child's stdin, so the output is never waited for.
 The child runs the ordinary `wiring.Wiring("shadow")` on them (comparison line, record file, error restarts) and answers one line per cycle.  A child
 that ends, or takes a cycle and says nothing for `HANG_S`, switches the shadow off for the rest of this process's life; that is logged once and
-today's output goes on.  The child ends by itself when the parent is gone (end of its input).
+today's output goes on.
 
-parent -> child (stdin)  4 bytes length (little endian) + pickle: ("config", cfg, record_dir), ("outlines", obj), ("reset",),
+The child never outlives the parent, hung or busy: the kernel kills it when the parent is gone (parent-death signal, set by the child before its
+imports), the parent kills one that does not answer when it stops (`close`, which podtrackd's `main` calls on every way out), and the child's own
+loop ends on end of input or when its parent id changes.  The parent-death signal is tied to the THREAD that started the child: podtrackd starts it
+from its main thread.
+
+parent -> child (stdin)  4 bytes length (little endian) + pickle: ("config", cfg, record_dir, parent pid), ("outlines", obj), ("reset",),
                          ("cycle", item without the outlines, the old output's compared fields, cycles dropped so far)
 child -> parent (stdout) lines: "A" one cycle done, "L <text>" one log line"""
 from collections import deque
+import ctypes
 import os
 import pickle
 import signal
@@ -27,9 +33,14 @@ from openpilot.common.basedir import BASEDIR
 QUEUE = 2            # C: cycles waiting to be sent; beyond that the oldest are dropped
 HANG_S = 20.0        # C: a child that owes an answer this long is killed (covers its start, about a second on a PC)
 CLOSE_S = 5.0        # C: at close, how long the child may take to finish and flush its record
+STOP_CLOSE_S = 1.0   # C: the same when podtrackd stops (the manager kills podtrackd after 5 s)
+PR_SET_PDEATHSIG = 1  # linux/prctl.h
 NICE = 5             # C: the shadow gives way to the tracker that drives
 HEAD = struct.Struct("<I")
-CHILD = [sys.executable, "-m", "openpilot.starpilot.sidepod.track.world.shadow_proc"]
+MODULE = "openpilot.starpilot.sidepod.track.world.shadow_proc"
+# the signal is set before the module's imports, so that a child stuck in them dies with its parent too
+CHILD = [sys.executable, "-c", f"import ctypes, runpy; ctypes.CDLL(None).prctl({PR_SET_PDEATHSIG}, {int(signal.SIGKILL)}); "
+                               f"runpy.run_module('{MODULE}', run_name='__main__', alter_sys=True)"]
 TRACK_FIELDS = ("id", "cls", "x", "y", "heading", "length", "width", "speed")     # what the record keeps of an old track
 
 
@@ -58,7 +69,7 @@ class IsolatedShadow:
     except Exception as e:
       self._off(f"could not be started ({type(e).__name__}: {e})")
       return
-    self.first = [("config", cfg, record_dir)]
+    self.first = [("config", cfg, record_dir, os.getpid())]
     self.sender = threading.Thread(target=self._send, daemon=True)
     self.reader = threading.Thread(target=self._read, daemon=True)
     self.sender.start()
@@ -95,20 +106,26 @@ class IsolatedShadow:
       time.sleep(0.005)
     return True
 
-  def close(self):
+  def close(self, timeout=None):
+    """end the child: it finishes what is queued and flushes its record; one that does not within `timeout` is killed."""
     if self.proc is None or self.closing:
       return
-    if not self.dead:
-      self.wait_idle(CLOSE_S)
+    timeout = CLOSE_S if timeout is None else timeout
+    idle = not self.dead and self.wait_idle(timeout)
     self.closing = True
     self.wake.set()
-    self.sender.join(1.0)
+    if not idle:                 # hung, busy or already off: nothing to wait for; this also frees a sender blocked on a full pipe
+      self.proc.kill()
+    self.sender.join(timeout)
+    if self.sender.is_alive():
+      self.proc.kill()
+      self.sender.join(1.0)
     try:
       self.proc.stdin.close()
     except (OSError, ValueError):
       pass
     try:
-      self.proc.wait(CLOSE_S)
+      self.proc.wait(timeout)
     except subprocess.TimeoutExpired:
       self.proc.kill()
       self.proc.wait(CLOSE_S)
@@ -193,7 +210,13 @@ def _messages(stream):
     yield pickle.loads(data)           # from our parent only (its own pipe)
 
 
+def die_with_parent():
+  """the kernel kills this process when the thread that started it ends.  (Also set by CHILD before the imports.)"""
+  ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, int(signal.SIGKILL))
+
+
 def main():
+  die_with_parent()
   from openpilot.starpilot.sidepod.track.world.wiring import Wiring
   out = os.fdopen(os.dup(1), "w", buffering=1)
   os.dup2(2, 1)                        # stray prints must not land between the answers
@@ -207,12 +230,17 @@ def main():
     out.write("L " + " ".join(str(text).splitlines()) + "\n")
 
   messages = _messages(sys.stdin.buffer)
-  _, cfg, record_dir = next(messages)
+  first = next(messages, None)
+  if first is None:                    # the parent went before it said anything
+    return 0
+  _, cfg, record_dir, parent = first
   wiring = Wiring("shadow", cfg=cfg, log=log, threaded=False, record_dir=record_dir)
   if wiring.pipe is None:              # the library cannot be used: said above
     return 3
   outlines = None
   for message in messages:
+    if os.getppid() != parent:         # the parent is gone (the signal above may have been set too late)
+      break
     if message[0] == "outlines":
       outlines = message[1]
     elif message[0] == "reset":

@@ -1,7 +1,11 @@
 """The shadow in its own process (track/world/shadow_proc.py): a crash, a hang or a slow new tracker never changes or delays today's output."""
 import os
+import pickle
+import signal
+import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -144,3 +148,109 @@ def test_reset_reaches_the_child(tmp_path):
   NW.run("shadow", threaded=False, record_dir=str(tmp_path / "none"))
   a, b, without = (NW.read_record(tmp_path / k) for k in ("child", "in", "none"))
   assert a == b and a != without      # the restart shows in the new tracker's answers, the same way in both
+
+
+# ---------------------------------------------------------------- the child never outlives podtrackd
+# The real podtrackd.main() in an interpreter of its own (sockets replaced, one made-up cycle handed to the shadow every 0.1 s), then stopped.
+# After main has ended that interpreter stays alive, so a stop path that forgets the child is seen: the parent-death signal cannot hide it.
+BODIES = {"hung": BROKEN.format(body="time.sleep(1000)"), "busy": BROKEN.format(body="while True: pass"),
+          # the product's own start line, stuck before the module's imports
+          "stuck at start": SP.CHILD[2].replace("runpy.run_module(", "__import__('time').sleep(1000) or runpy.run_module(")}
+
+
+def podtrackd_with_a_broken_shadow(kind, how):
+  from openpilot.cereal import messaging
+  from openpilot.starpilot.sidepod import podtrackd, supervisor
+  signal.signal(signal.SIGINT, signal.default_int_handler)
+  SP.CHILD = [sys.executable, "-c", BODIES[kind]]
+
+  class PubMaster:
+    def __init__(self, services):
+      pass
+
+    def send(self, service, message):
+      pass
+
+  messaging.sub_sock = lambda service, **kw: service
+  messaging.drain_sock = lambda s: []
+  messaging.PubMaster = PubMaster
+  tick, sent = podtrackd.PodTrackDaemon.safe_tick, [0.0, 0]
+  old = SimpleNamespace(tracks=[], zones={}, edges=[], t_ref=None)
+
+  def safe_tick(self, now):
+    tick(self, now)
+    if time.monotonic() - sent[0] > 0.1:
+      sent[0], sent[1] = time.monotonic(), sent[1] + 1
+      self.world.apply(old, [], {}, None, None, [], sent[1] * 0.1)
+      if sent[1] == 3:
+        print("child", self.world.proc.pid, flush=True)
+      if sent[1] == 8 and how == "error":
+        raise KeyError("the main loop fails")
+
+  podtrackd.PodTrackDaemon.safe_tick = safe_tick
+  try:
+    supervisor.pod_launcher("openpilot.starpilot.sidepod.entry_podtrackd", "podtrackd")
+  except KeyError:
+    pass
+  print("ended", flush=True)
+  time.sleep(60)
+
+
+def running(pid):
+  try:
+    with open(f"/proc/{pid}/stat") as f:
+      return f.read().rsplit(")", 1)[1].split()[0] not in "ZX"
+  except OSError:
+    return False
+
+
+def gone_within(pid, seconds):
+  end = time.monotonic() + seconds
+  while running(pid):
+    if time.monotonic() > end:
+      return False
+    time.sleep(0.02)
+  return True
+
+
+@pytest.mark.parametrize("kind,how", [(k, h) for k in ("hung", "busy", "stuck at start", "stopped") for h in ("SIGKILL", "SIGTERM")]
+                         + [("busy", "SIGINT"), ("hung", "error")])
+def test_the_shadow_child_never_outlives_podtrackd(tmp_path, kind, how):
+  code = ("from openpilot.starpilot.sidepod.tests.test_world_shadow_proc import podtrackd_with_a_broken_shadow as run; "
+          f"run({'hung' if kind == 'stopped' else kind!r}, {how!r})")
+  env = {**os.environ, "SIDEPOD_PROC": "1", "PODTRACKD_TRACKER": "shadow", "POD_LOG_ROOT": str(tmp_path / "podlog")}
+  parent = subprocess.Popen([sys.executable, "-c", code], env=env, stdout=subprocess.PIPE, stderr=open(tmp_path / "parent.err", "w"), text=True)
+  child = None
+  try:
+    line = parent.stdout.readline().split()
+    assert line and line[0] == "child", (tmp_path / "parent.err").read_text()[-3000:]
+    child = int(line[1])
+    time.sleep(1.0)                       # it is inside its broken cycle now
+    assert running(child)
+    if kind == "stopped":
+      os.kill(child, signal.SIGSTOP)
+    if how != "error":
+      os.kill(parent.pid, getattr(signal, how))
+    if how == "SIGKILL":
+      parent.wait(10.0)
+    else:
+      assert parent.stdout.readline().strip() == "ended"
+      assert parent.poll() is None        # still alive: the child went because main ended it
+    assert gone_within(child, 3.0), f"the {kind} child is still running after {how}"
+  finally:
+    parent.kill()
+    parent.wait(10.0)
+    if child is not None and running(child):
+      os.kill(child, signal.SIGKILL)
+
+
+def test_the_childs_loop_stops_when_its_parent_is_not_the_one_that_configured_it(tmp_path):
+  """the second net under the parent-death signal: messages still in the pipe are not worked on for a parent that is gone."""
+  def framed(message):
+    data = pickle.dumps(message)
+    return SP.HEAD.pack(len(data)) + data
+
+  cycle = ("cycle", ([], {}, None, [], {}, 0.1), SimpleNamespace(tracks=[], zones={}), 0)
+  for parent, answered in ((os.getpid(), 1), (os.getpid() + 10**7, 0)):
+    out = subprocess.run(SP.CHILD, input=framed(("config", None, str(tmp_path), parent)) + framed(cycle), capture_output=True, timeout=60)
+    assert out.returncode == 0 and out.stdout.count(b"A\n") == answered, out.stderr[-2000:]

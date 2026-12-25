@@ -701,3 +701,19 @@ def test_the_native_side_reports_where_the_reference_raises():
   w.boxes[0].paz = np.array([math.nan, 0.1, 0.2, 0.3])
   assert pair.run(plain_state([]), "zones", pic, w) == (None, None)
   pair.run(plain_state([]), "reset")
+
+
+def test_a_published_list_that_is_full_never_loses_the_zone_answer():
+  """64 live tracks and 100 held ones whose tracks are gone, all named by the zone: the 128-entry list cannot hold them; the answer stays."""
+  pair = Pair()
+  live = [plain_track(i, -20 + 0.5 * i, 3.3) for i in range(1, 65)]
+  state = plain_state(live, latch=dict.fromkeys(range(1, 165), T_NOW), held={i: held_entry(-1.0, 3.3) for i in range(65, 165)})
+  state["sides"][0]["answer"] = dict(state=1, cause=0, reason=0, narrow=False, share=1.0, probability=0.0, ids=[])
+  state["sides"][0]["t0"] = T_NOW - 100          # long past the warm-up
+  want = pair.reference(state)
+  want.publish(T_NOW, (0.0, 0.0, 0.0))
+  pair.nat.set(state)
+  got, zones = pair.nat.publish(T_NOW, (0.0, 0.0, 0.0))
+  assert len(got) == 128 and len({t["id"] for t in got}) == 128
+  assert WS.STATES[zones["left"]["state"]] == want.published["left"].state == "occupied"
+  assert set(zones["left"]["ids"]) == set(want.published["left"].ids) and len(zones["left"]["ids"]) > 100

@@ -9,18 +9,20 @@ import gzip
 import json
 from pathlib import Path
 import time
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from openpilot.starpilot.sidepod import calibration, podtrackd
+from openpilot.starpilot.sidepod import calibration, calsnap, ownmask as OM, podtrackd
 from openpilot.starpilot.sidepod.tests import test_podtrackd_util as U
 from openpilot.starpilot.sidepod.tests import world_compare as WC
 from openpilot.starpilot.sidepod.tests import world_scenes as S
-from openpilot.starpilot.sidepod.tests.test_owncar_filter import outlines
-from openpilot.starpilot.sidepod.tests.test_ownmask import document
+from openpilot.starpilot.sidepod.tests.test_owncar_filter import EXAMPLE, mirrored_outline_doc, outlines
+from openpilot.starpilot.sidepod.tests.test_ownmask import W, document, mirrored
 from openpilot.starpilot.sidepod.tests.test_world_wiring import left_car
 from openpilot.starpilot.sidepod.track import native as core
+from openpilot.starpilot.sidepod.track.ego import EgoSample
 from openpilot.starpilot.sidepod.track.nearedge import NearEdgeOut
 from openpilot.starpilot.sidepod.track.native import world as N
 from openpilot.starpilot.sidepod.track.world import wiring
@@ -524,3 +526,192 @@ def test_a_counter_reset_is_the_references():
 def test_the_native_pipe_gives_the_references_answers(scene):
   rep = WC.compare_stream(lambda: S.scene(scene), wiring.WorldPipe(), N.NativeWorldPipe(), mode="exact")
   assert rep.ok, str(rep)
+
+
+# ---------------------------------------------------------------- no outline, an outline for a part of the car only, a full list
+def run_two_pods(mode, doc, T_ns=1_500 * U.MS, record_dir=None):
+  """both pods, a car beside each (seen by that side's rear camera), the body outline `doc` (None: no file)."""
+  d = U.new_daemon(prefs=U.prefs(), own_car_mask=True, core_factory=lambda cfg, cal, which=None: podtrackd.make_core(cfg, cal, "native"))
+  d.load_calibration = lambda name, serial: calibration.parse(document(serial) if serial == "LSER" else mirrored(document(serial)))
+  d.reload_calibrations()
+  d.body_outlines = None if doc is None else OM.load_outlines(doc)
+  log = []
+  d.set_tracker_mode(mode, **(dict(isolate=False, threaded=False, record_dir=record_dir) if mode == "shadow" else {}))
+  if d.world is not None:
+    d.world.log = log.append
+  kx, ky = left_car()[2:4]
+  cars = {"left": left_car(), "right": ("car", 0.9, [W - 1 - kx[i] for i in (1, 0, 3, 2, 4)], [ky[i] for i in (1, 0, 3, 2, 4)], [1.0] * 5)}
+  out, msgs = [], []
+
+  def tick(t):
+    if t % (50 * U.MS) == 0:
+      m = d.build(t)
+      out.append(raw(m, t))
+      msgs.append(m)
+
+  U.feed_stream(d, U.T0, U.T0 + T_ns, yaw_rate=0.0, dets=lambda c, mid: [cars[c[0]]] if c[1] == 1 else [], on_tick=tick)
+  if d.world is not None:
+    d.world.close()
+  return d, out, msgs, log
+
+
+def both_sides():
+  doc = json.loads(EXAMPLE.read_text())
+  return dict(doc, outlines=doc["outlines"] + mirrored_outline_doc()["outlines"])
+
+
+def only(**want):
+  return dict(both_sides(), outlines=[o for o in both_sides()["outlines"] if all(o[k] == v for k, v in want.items())])
+
+
+def not_running(log):
+  return [x for x in log if "not running" in x]
+
+
+PARTS = [pytest.param(None, "no outline: not running", set(), id="no file"),
+         pytest.param(only(side="left"), "no outline: not running (right)", {"left"}, id="one side only"),
+         pytest.param(dict(both_sides(), outlines=both_sides()["outlines"][:-1]), "no outline: not running (right)", {"left"}, id="one view missing"),
+         pytest.param(only(view="front"), "no outline: not running (left, right)", set(), id="no rear views")]
+
+
+def test_with_both_outlines_both_sides_run(tmp_path):
+  """else the tests below would prove nothing."""
+  _, old, msgs, _ = run_two_pods("old", None)
+  d, new, msgs, log = run_two_pods("new", both_sides())
+  assert d.world.pipe.why is None and not not_running(log) and d.world.pipe.trk.sides == ("left", "right") and new != old
+  run_two_pods("shadow", both_sides(), record_dir=str(tmp_path))
+  lines = read_record(tmp_path)
+  assert lines and "status" not in lines[-1] and set(lines[-1]["new"]["zones"]) == {"left", "right"}
+
+
+@pytest.mark.parametrize("doc,why,ran", PARTS)
+def test_new_without_an_outline_for_a_side_publishes_the_old_output_whole_and_says_so(doc, why, ran):
+  _, old, was, _ = run_two_pods("old", doc)
+  d, new, msgs, log = run_two_pods("new", doc)
+  assert new == old and d.counters.core_errors == 0 and len(was) == len(msgs)
+  for a, b in zip(was, msgs, strict=True):
+    for side in ("left", "right"):
+      assert str(getattr(b.podTracks, side).state) == str(getattr(a.podTracks, side).state)     # never a `free` of our own making
+  assert len(not_running(log)) == 1 and why in not_running(log)[0] and "old tracker's output is published" in not_running(log)[0], log
+
+
+@pytest.mark.parametrize("doc,why,ran", PARTS)
+def test_shadow_without_an_outline_for_a_side_records_why_and_answers_only_the_sides_that_ran(tmp_path, doc, why, ran):
+  _, old, _, _ = run_two_pods("old", doc)
+  d, shadow, _, log = run_two_pods("shadow", doc, record_dir=str(tmp_path))
+  lines = read_record(tmp_path)
+  assert shadow == old and d.world.errors == 0 and len(lines) > 8
+  assert all(x["status"] == why for x in lines), {x.get("status") for x in lines}
+  assert all(set((x["new"] or {}).get("zones", {})) <= ran for x in lines)
+  assert (not ran) == all(x["new"] is None for x in lines)
+  assert len(not_running(log)) == 1 and why in not_running(log)[0], log
+
+
+def test_the_not_running_line_is_logged_once_a_minute():
+  log = []
+  w = wiring.Wiring("shadow", log=log.append, threaded=False)
+  specs = {("left", 0): SimpleNamespace(key=1)}
+  for t in (100.0, 100.1, 130.0, 159.9, 160.0, 161.0):
+    w._cycle(([], specs, object(), None, [EgoSample(t, speed=1.0, yaw_rate=0.0)], {}, t))
+  assert len(not_running(log)) == 2, log
+
+
+def test_a_full_list_of_128_tracks_in_new_mode_is_published_with_the_zone_answer(monkeypatch):
+  views = [TrackView(1000 + i, 0, -30.0 + 0.4 * i, 3.0, 0.0, 4.5, 1.8, 0.0, 0.9, "confirmed", (("left", "rear"),), np.eye(3)) for i in range(128)]
+
+  def cycle(self, *a):
+    return views, {"left": ZoneAnswer("occupied", "vehicle", False, 0.5, (views[-1].id,), 0.9)}, ("left",)
+
+  monkeypatch.setattr(wiring.WorldPipe, "cycle", cycle)
+  d, _, msgs = run("new")
+  p = msgs[-1].podTracks
+  assert len(p.tracks) == 128 and str(p.left.state) == "occupied" and list(p.left.occupyingIds) == [1127] and p.tracks[127].id == 1127
+  assert d.counters.core_errors == 0 and d.counters.worker_errors == 0 and msgs[-1].valid
+
+
+# ---------------------------------------------------------------- which camera is which, and which road edge a picture gets
+def swapped(serial):
+  """the same pod with its cameras wired the other way round: wire camera 0 looks rearwards, camera 1 forwards (a right pod is wired so)."""
+  doc = document(serial)
+  for c in doc["cameras"]:
+    c["cam"] = 1 - c["cam"]
+  return doc
+
+
+@pytest.mark.parametrize("mode", ["new", "shadow"])
+def test_the_new_path_takes_front_and_rear_from_the_calibration_not_from_the_wire_number(tmp_path, mode):
+  """today's tracker's only source (calsnap CamSpec.forward, from the camera's rotation in force).  A car behind us, seen by the rear-looking
+  camera; in the second run the pod calibration says it is wire camera 0 that looks rearwards (as on a right pod)."""
+  got = {}
+  cal = calibration.parse(document())
+  # the outline of the FRONT view covers where the rear camera sees the car: whoever takes that camera for the front one loses it
+  kx, ky = left_car()[2:4]
+  body = json.loads(EXAMPLE.read_text())
+  u0, u1, v0, v1 = min(kx) - 5, max(kx) + 5, min(ky) - 5, max(ky) + 5
+  next(o for o in body["outlines"] if o["view"] == "front")["polygons"].append([[u0, v0], [u1, v0], [u1, v1], [u0, v1]])
+  for name, cam in (("normal", 1), ("swapped", 0)):
+    d = U.new_daemon(prefs=U.prefs(right=None), own_car_mask=True, core_factory=lambda c, cal, which=None: podtrackd.make_core(c, cal, "native"))
+    d.load_calibration = lambda n, serial: calibration.parse(document(serial))
+    d.reload_calibrations()
+    d.body_outlines = OM.load_outlines(body)
+    if name == "swapped":
+      cams = {k: (tuple(cal.cameras[1 - k].rotation().ravel()), 100.0, 0) for k in (0, 1)}
+      d.pcal["LSER"] = calsnap.PodRec("LSER", "calibrated", "left", True, 1, tuple(cal.cameras[0].position), cams, U.T0 + 10**11)
+      d._rekey(U.T0)
+    d.set_tracker_mode(mode, **(dict(isolate=False, threaded=False, record_dir=str(tmp_path / name)) if mode == "shadow" else {}))
+    car, msgs = left_car(), []
+    U.feed_stream(d, U.T0, U.T0 + 1_500 * U.MS, cameras=(("left", 0), ("left", 1)), link_pods=[dict(serial="LSER")], yaw_rate=0.0,
+                  dets=lambda c, mid, cam=cam, car=car: [car] if c[1] == cam else [],
+                  on_tick=lambda t, d=d, msgs=msgs: msgs.append(d.build(t)) if t % (50 * U.MS) == 0 else None)
+    d.world.close()
+    if mode == "new":
+      p = msgs[-1].podTracks
+      got[name] = (str(p.left.state), [(round(o.x, 6), round(o.y, 6)) for o in p.tracks], [o.seenByMask for o in p.tracks])
+    else:
+      new = read_record(tmp_path / name)[-1]["new"]
+      got[name] = (new["zones"]["left"][0], [t[2:4] for t in new["tracks"]], None)
+  assert got["normal"][0] == got["swapped"][0] == "occupied", got
+  assert len(got["normal"][1]) == 1 and np.allclose(got["swapped"][1], got["normal"][1], atol=0.05), got      # the two cameras expose 11 ms apart
+  if mode == "new":
+    assert got["normal"][2] == [2] and got["swapped"][2] == [1]          # the published camera bit is the wire camera: l1, then l0
+
+
+def test_every_picture_of_a_cycle_gets_the_road_edge_of_that_cycles_old_output(monkeypatch):
+  """the old core has stepped on the cycle before the new tracker runs: its edge slot then is the newest there is, for every picture of the cycle
+  (not the slot of the cycle before, as a replay that feeds picture by picture would have it)."""
+  seen, cycles = [], []
+
+  class Spy:
+    def __init__(self, zone, sides, *a, **k):
+      self.sides, self.t, self.published = sides, None, {}
+
+    def frame(self, pic):
+      self.t = pic.t
+      seen.append(pic.edges)
+
+    def publish(self, t_ref, pose):
+      return []
+
+  monkeypatch.setattr(wiring.WorldPipe, "_new_tracker", lambda self, zone, sides: Spy(zone, sides))
+  pipe = wiring.WorldPipe()
+  w = wiring.Wiring("new", pipe=pipe)
+
+  def spy(d):
+    apply = d.world.apply
+
+    def wrapped(old, *a):
+      before = len(seen)
+      edges = [b for b in old.edges if b.key == "EL"]
+      got = apply(old, *a)
+      cycles.append((edges, seen[before:]))
+      return got
+
+    d.world.apply = wrapped
+
+  d, _, _ = run("new", spy=lambda d: (setattr(d, "world", w), spy(d)))
+  assert sum(len(p) >= 2 for _, p in cycles) > 4
+  for edges, pictures in cycles:
+    for got in pictures:
+      assert set(got) == ({"left"} if edges else set())
+      if edges:
+        assert np.array_equal(got["left"][1], np.array(edges[0].y), equal_nan=True)

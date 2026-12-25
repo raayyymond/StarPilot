@@ -422,6 +422,16 @@ class PodTrackDaemon:
       from openpilot.starpilot.sidepod.track.world.wiring import make_wiring
       self.world = make_wiring(mode, log=podlog.info, **kw)
 
+  def stop_tracker(self):
+    """the process is stopping: end the new tracker (shadow: its child process), quickly and without ever raising."""
+    if self.world is None:
+      return
+    try:
+      from openpilot.starpilot.sidepod.track.world.shadow_proc import STOP_CLOSE_S
+      self.world.close(STOP_CLOSE_S)
+    except Exception:
+      pass
+
   def _world_inputs(self, used, snap):
     """plain data of the cycle's used frames for the new tracker (read in the worker thread, before the frames are let go)."""
     frames, specs = [], {(sp.side, sp.cam): sp for sp in snap.cams.values() if sp.usable}
@@ -1892,6 +1902,19 @@ def main():  # pragma: no cover - needs sockets
   daemon.worker.start()
   next_pub = next_publish_ns(daemon.clock(), daemon.publish_phase_ns)     # phase-locked to the window grid (TIMING A.4)
   next_pref = time.monotonic()
+  try:
+    _serve(daemon, stopped, socks, pm, params, next_pub, next_pref, per_frame)
+  finally:                 # every way out, an exception too: the shadow tracker's process is ended (and killed when it does not answer)
+    daemon.stop_tracker()
+  stop.set()
+  daemon.worker.join(1.0)
+  from openpilot.starpilot.sidepod.podlog.log import podlog
+  podlog.info(f"podtrackd stopped by signal {stopped[0]}")
+
+
+def _serve(daemon, stopped, socks, pm, params, next_pub, next_pref, per_frame):  # pragma: no cover - needs sockets
+  """the main loop: until a stop signal."""
+  from openpilot.cereal import messaging
   while not stopped:
     daemon.refresh_clock_offset()
     now = daemon.clock()
@@ -1911,10 +1934,6 @@ def main():  # pragma: no cover - needs sockets
       next_pref = time.monotonic() + PREFERENCES_PERIOD_S
       daemon.poll_preferences(lambda: preferences_module.effective(params))
     time.sleep(0.001 if per_frame else 0.003)
-  stop.set()
-  daemon.worker.join(1.0)
-  from openpilot.starpilot.sidepod.podlog.log import podlog
-  podlog.info(f"podtrackd stopped by signal {stopped[0]}")
 
 
 if __name__ == "__main__":

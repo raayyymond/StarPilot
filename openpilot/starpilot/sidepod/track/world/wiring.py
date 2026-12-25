@@ -7,9 +7,13 @@ pipe="python".  In `shadow` every cycle is recorded in the pod log folder (Shado
 old     nothing here runs.
 shadow  the old tracker acts and publishes; the new one gets the same cycle inputs in its OWN process (shadow_proc.py; a crash there ends the shadow,
         not podtrackd; at most 2 cycles wait, the oldest are dropped; a cycle that takes longer than `budget_s` stops after the picture in hand) and is only logged.
+Without a body outline (body_outlines.json in the calibration folder) the new tracker does not run: one log line a minute says so and the shadow
+record carries it as "status".
+
 new     the old core still runs (it owns the lane and edge state and the near-edge signal, which pass through unchanged); tracks and side zones
         of its output are replaced by the new tracker's.
-        Whenever the new tracker cannot run (no body outline, no usable camera) the old output is published unchanged.
+        Whenever the new tracker cannot run (no usable camera, or no body outline for a camera of ANY side that has one) the old output is
+        published unchanged: never tracks of one side from one tracker beside the zone of the other side from the other.
 
 Only the cycle path: the per-frame path stays on the old tracker."""
 from collections import deque
@@ -40,6 +44,8 @@ EGO_KEEP_S = 10.0           # ego history kept for the picture times
 SHADOW_BUDGET_S = 0.050     # C: processing time one shadow cycle may take (half a cycle)
 SHADOW_QUEUE = 2            # C: cycles waiting for the shadow thread
 LOG_EVERY_S = 1.0           # C: at most one comparison line per this long
+NOT_RUNNING_LOG_S = 60.0    # C: at most one "not running" line per this long
+NO_OUTLINE = "no outline: not running"
 RECORD_FILE_BYTES = 20 * 10**6     # C: shadow record: a new file beyond this ...
 RECORD_TOTAL_BYTES = 200 * 10**6   # C: ... and the oldest are deleted beyond this
 RECORD_FLUSH_S = 1.0               # C: a gzip member at least this often (a crash loses at most this much)
@@ -87,6 +93,7 @@ class WorldPipe:
   def reset(self):
     self.trk, self.ego, self.front, self.zone = None, EgoPath(), {}, None
     self.overruns = 0
+    self.why = None          # why (a part of) the tracker did not run in the last cycle, for the log and the shadow record
 
   def _front_end(self, side, specs, zone, outlines):
     """specs: camera number -> CamSpec of this side.  Rebuilt when a calibration or the car changes."""
@@ -94,6 +101,7 @@ class WorldPipe:
     have = self.front.get(side)
     if have is not None and have[0] == key:
       return have[1], have[2]
+    why = None
     models, numbers = [None, None], {}
     for cam, spec in specs.items():
       view = 0 if spec.forward else 1
@@ -105,11 +113,12 @@ class WorldPipe:
       models[view], numbers[cam] = m, view
     try:
       fe = self._build_front(side, tuple(models), zone, outlines)
-    except ValueError:                     # no body outline for this side: the new tracker does not run on it
+    except ValueError as e:                # no body outline for this side: the new tracker does not run on it
       fe = None
+      why = NO_OUTLINE if str(e).startswith("no body outline") else f"outline refused ({e}): not running"
     if have is not None and self.trk is not None:
       self._reseat(side, fe)
-    self.front[side] = (key, fe, numbers)
+    self.front[side] = (key, fe, numbers, why)
     return fe, numbers
 
   # ---- the three places where the native pipe (track/native/world.py) differs
@@ -127,15 +136,23 @@ class WorldPipe:
     """frames: [(side, cam, t, [(cls, score, kx, ky, vis)], [(xs, ys)] or None)]; specs: (side, cam) -> usable CamSpec; edges: side ->
     (xs, ys, known, var) of the old tracker's edge slot.  -> (views, answers, sides that ran) or None when nothing can run."""
     self.ego.add(ego)
-    if not self.ego.s or zone is None or outlines is None:
+    self.why = None
+    if not self.ego.s or zone is None:
       return None
-    fronts = {}
+    if outlines is None:
+      self.why = NO_OUTLINE if specs else None
+      return None
+    fronts, missing = {}, {}
     for side in SIDES:
       s = {cam: sp for (sd, cam), sp in specs.items() if sd == side}
       if s:
         fe, numbers = self._front_end(side, s, zone, outlines)
         if fe is not None:
           fronts[side] = (fe, numbers)
+        else:
+          missing.setdefault(self.front[side][3], []).append(side)
+    if missing:
+      self.why = "; ".join(f"{why} ({', '.join(sides)})" for why, sides in missing.items())
     if not fronts:
       return None
     if self.trk is None or self.trk.sides != tuple(fronts):
@@ -192,7 +209,8 @@ class ShadowRecorder:
   line: {"t": reference time (boot clock, s; as podTracks.validTimeNs), "old": {"zones": {side: [state, ids, reason]}, "tracks": [[id, cls, x, y,
   heading, length, width, speed]]}, "new": null (the new tracker could not run) or {"zones": {side: [state, cause, narrow, ids, share,
   probability]}, "tracks": [[id, cls, x, y, heading, length, width, speed, p_exist, confirmed, cameras seeing it]]}, "over": budget overruns,
-  "drop": cycles the shadow missed, "err": errors so far}; a failed cycle: {"t", "fail": text}."""
+  "drop": cycles the shadow missed, "err": errors so far, and only when (a side of) the new tracker did not run "status": the reason, e.g.
+  "no outline: not running (right)"}; a failed cycle: {"t", "fail": text}."""
   NAME = re.compile(r"shadow_(\d+)\.jsonl\.gz")
 
   def __init__(self, folder=None, log=None):
@@ -285,6 +303,7 @@ class Wiring:
     self.born = {}              # track id -> first time published
     self.last = None            # shadow: the newest comparison (tests, tools)
     self.errors, self.dropped, self._logged, self._reset = 0, 0, -math.inf, False
+    self._why_logged = -math.inf
     self.queue, self.wake, self.stop = deque(maxlen=SHADOW_QUEUE), threading.Event(), False
     self.idle = threading.Event()
     self.idle.set()
@@ -310,11 +329,11 @@ class Wiring:
     self.queue.clear()
     self._reset = True
 
-  def close(self):
+  def close(self, timeout=None):
     self.stop = True
     self.wake.set()
     if self.thread is not None:
-      self.thread.join(1.0)
+      self.thread.join(1.0 if timeout is None else timeout)
     if self.record is not None and (self.thread is None or not self.thread.is_alive()):
       self.record.flush()
 
@@ -323,7 +342,12 @@ class Wiring:
       self._reset = False
       self.pipe.reset()
       self.born = {}
-    return self.pipe.cycle(*item)
+    got = self.pipe.cycle(*item)
+    why, t_ref = getattr(self.pipe, "why", None), item[-1]
+    if why and t_ref - self._why_logged >= NOT_RUNNING_LOG_S:
+      self._why_logged = t_ref
+      self.log(f"podtrackd tracker '{self.mode}': {why}" + ("; the old tracker's output is published" if self.mode == "new" else ""))
+    return got
 
   def _convert(self, got, old, names, t_ref):
     views, answers, sides = got
@@ -347,7 +371,9 @@ class Wiring:
     names = {(side, VIEW_NAMES[0 if sp.forward else 1]): sp.name for (side, _), sp in specs.items()}
     if self.mode == "new":
       got = self._cycle(item)
-      return old if got is None else self._convert(got, old, names, t_ref)
+      if got is None or getattr(self.pipe, "why", None):      # a side cannot run: today's output whole
+        return old
+      return self._convert(got, old, names, t_ref)
     if len(self.queue) == self.queue.maxlen:
       self.dropped += 1          # the shadow is behind: its oldest cycle goes
     self.queue.append((item, old))
@@ -367,7 +393,8 @@ class Wiring:
         if got is not None:
           self._compare(got, old, t_ref)
         if self.record is not None:
-          self.record.cycle(old, got, t_ref, over=self.pipe.overruns, drop=self.dropped, err=self.errors)
+          why = getattr(self.pipe, "why", None)
+          self.record.cycle(old, got, t_ref, over=self.pipe.overruns, drop=self.dropped, err=self.errors, **({"status": why} if why else {}))
       except Exception as e:       # the shadow never touches the product
         self.errors += 1
         self._reset = True
