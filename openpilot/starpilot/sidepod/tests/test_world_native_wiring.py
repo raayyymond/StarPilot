@@ -26,6 +26,7 @@ from openpilot.starpilot.sidepod.track.ego import EgoSample
 from openpilot.starpilot.sidepod.track.nearedge import NearEdgeOut
 from openpilot.starpilot.sidepod.track.native import world as N
 from openpilot.starpilot.sidepod.track.world import wiring
+from openpilot.starpilot.sidepod.track.world.rules import ZoneRules
 from openpilot.starpilot.sidepod.track.world.tracker import TrackView
 from openpilot.starpilot.sidepod.track.world.zone import ZoneAnswer
 
@@ -528,7 +529,7 @@ def test_a_counter_reset_is_the_references():
 @pytest.mark.xfail(SKELETON, reason="world_step.cpp / world_life.cpp are skeletons (packages 4 and 5)", strict=True)
 @pytest.mark.parametrize("scene", ["pass", "edge", "camera_removed", "recalibrate", "set_zone", "reset", "clock", "on_body", "right_pod", "both_pods"])
 def test_the_native_pipe_gives_the_references_answers(scene):
-  rep = WC.compare_stream(lambda: S.scene(scene), wiring.WorldPipe(), N.NativeWorldPipe(), mode="exact")
+  rep = WC.compare_stream(lambda: S.scene(scene), wiring.WorldPipe(rules=ZoneRules.as_ported()), N.NativeWorldPipe(), mode="exact")
   assert rep.ok, str(rep)
 
 
@@ -609,6 +610,20 @@ def test_shadow_without_an_outline_for_a_side_records_why_and_answers_only_the_s
   assert all(set((x["new"] or {}).get("zones", {})) <= ran for x in lines)
   assert (not ran) == all(x["new"] is None for x in lines)
   assert len(not_running(log)) == 1 and why in not_running(log)[0], log
+
+
+def test_the_switch_runs_the_cpp_only_with_rules_the_cpp_has():
+  """C++ has no zone safety rules yet: `new` says so (as_ported), and asking it for the reference's default set gives no tracker, never a silent downgrade."""
+  assert ZoneRules() != ZoneRules.as_ported() == N.IMPLEMENTED_RULES
+  for rules in (None, ZoneRules.as_ported()):
+    w = wiring.Wiring("new", rules=rules)
+    assert isinstance(w.pipe, N.NativeWorldPipe) and w.pipe.rules == N.IMPLEMENTED_RULES
+  for rules in (ZoneRules(), replace(ZoneRules.as_ported(), free_dwell_s=0.1)):
+    log = []
+    w = wiring.Wiring("new", log=log.append, rules=rules)
+    assert w.pipe is None and len(log) == 1 and "safety rules" in log[0] and "published as unknown" in log[0]
+    with pytest.raises(N.NativeWorldUnavailable, match="safety rules"):
+      N.NativeWorldPipe(rules=rules)
 
 
 def test_the_not_running_line_is_logged_once_a_minute():

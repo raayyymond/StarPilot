@@ -173,15 +173,15 @@ class SideZone:
     return ~(along & (out > edge.dist + c.edge_sigma_k * edge.sigma))
 
   def seen_share(self, t, edge, after=None, within=None):
-    """within: only what was seen in the last so many s (None: clear_window_s)."""
+    """within: only what was seen in the last so many s.  None: clear_window_s as ported to C++, where a late picture (out of time order) behind a newer
+    one stays until that one is dropped, so it can count for longer."""
     c, r = self.cfg, self.rules
-    within = c.clear_window_s if within is None else within
     keep = max(c.clear_window_s, r.free_window_s or 0.0, r.release_window_s or 0.0)
     while self.window and t - self.window[0][0] > keep + 1e-6:
       self.window.popleft()
     got = np.zeros(len(self.cells), bool)
     for tw, _, m in self.window:
-      if t - tw <= within + 1e-6 and (after is None or tw > after + 1e-6):
+      if (within is None or t - tw <= within + 1e-6) and (after is None or tw > after + 1e-6):
         got |= m
     d = self.drivable(edge)
     return float(got[d].mean()) if d.any() else 0.0

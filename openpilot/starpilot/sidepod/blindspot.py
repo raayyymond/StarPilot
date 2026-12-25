@@ -5,9 +5,10 @@ Rules: the pod can only ADD a block.  `None` (preference off) means "no input" a
 unmodified function.  Each side is False (no block), True (`occupied`, or `unknown` for the reason `hidden`: a car is there, no lane change starts) or NO_VIEW (the side
 cannot be checked: no AUTOMATIC change; one the driver starts by steering goes ahead as without pods).  A measured side is NO_VIEW
 unless a fresh message says `free` with a current verdict, so lost frames, a silent or dead daemon and `unknown` never release the
-automatic change (track-hold/REPORT.md, TH-5).  A side whose calibration is not flagged `calibrationMeasured`
-(nominal / example, or no pod) never blocks.  When the message itself is stale, missing or malformed, the sides that were
-measured in the last usable message read NO_VIEW; before any usable message nothing blocks.  The preference is `blockLaneChange`
+automatic change (track-hold/REPORT.md, TH-5).  A side whose pod is there but whose calibration is not flagged `calibrationMeasured`
+(not calibrated yet, nominal / example) is NO_VIEW whatever its zone says; a side without a pod never blocks (`pod_present`).  When the
+message itself is stale, missing or malformed, the sides that had a pod in the last usable message read NO_VIEW; before any usable message
+nothing blocks.  The preference is `blockLaneChange`
 of the side-pod preferences (default false) and is re-read at most once per PREFERENCE_PERIOD_NS.
 
 Clock: `podTracks` is published by a Python process through `messaging.new_message`, which stamps `logMonoTime` with
@@ -36,14 +37,17 @@ NO_VIEW = "unknown"      # DesireHelper holds back the AUTOMATIC change on it (w
 
 @dataclass(frozen=True)
 class HookRules:
-  """Requirements SR-04 / HR-02 as switches; all off = the rules of the module text."""
-  uncalibrated_no_view: bool = False      # a side without a measured calibration, or no usable message so far, reads NO_VIEW instead of "no block".
-  #                                         It cannot tell "pod not calibrated" from "no pod on that side": both lose the automatic change
-  unknown_blocks_steered: bool = False    # NO_VIEW also stops the change the driver steers, exactly like `occupied`
+  uncalibrated_no_view: bool = True       # a pod that is there but has no measured calibration: NO_VIEW (no automatic change); no pod on the side: no block
+  unknown_blocks_steered: bool = False    # NO_VIEW also stops the change the driver steers, exactly like `occupied` (HR-02 to the letter; not used)
 
-  @staticmethod
-  def strict():
-    return HookRules(True, True)
+
+def pod_present(zone, before=False):
+  """is there a pod on this side?  podtrackd says `disconnected` when none is set up (or a never calibrated one is unplugged).  `fault` can be the whole
+  daemon and says nothing about the side: what was known `before` stays.  An old message without a reason: no pod."""
+  if bool(zone.calibrationMeasured):
+    return True
+  reason = str(getattr(zone, "reason", ""))
+  return before if reason == "fault" else reason not in ("", "disconnected")
 
 
 def verdict_fresh(zone, boot_now_ns):
@@ -57,11 +61,11 @@ def verdict_fresh(zone, boot_now_ns):
   return -STALE_NS <= boot_now_ns - v <= VERDICT_MAX_NS
 
 
-def side_block(zone, boot_now_ns, rules=HookRules()):
-  """False / True (`occupied`) / NO_VIEW for one zone of a fresh message."""
+def side_block(zone, boot_now_ns, rules=HookRules(), before=False):
+  """False / True (`occupied`) / NO_VIEW for one zone of a fresh message.  before: a pod was known on this side (see pod_present)."""
   no_view = True if rules.unknown_blocks_steered else NO_VIEW
   if not bool(zone.calibrationMeasured):
-    return no_view if rules.uncalibrated_no_view else False
+    return no_view if rules.uncalibrated_no_view and pod_present(zone, before) else False
   state = str(zone.state)
   if state == "unknown" and str(getattr(zone, "reason", "")) == HIDDEN:
     return True        # a car is predicted in the zone, not detected for at most UNSEEN_IN_S: stops a steered change too, like `occupied`
@@ -100,7 +104,7 @@ class PodBlindspot:
     self.boot_clock = boot_clock
     self.enabled = False
     self.checked_ns = None
-    self.measured = (False, False)      # per side: the calibration was measured in the last usable message
+    self.watched = (False, False)       # per side, from the last usable message: a pod whose silence must not release the automatic change
 
   def sample(self, sm, now_ns):
     """-> (left, right) or None; `now_ns` and `sm.logMonoTime` are on the same clock: CLOCK_MONOTONIC (see the module docstring)."""
@@ -111,17 +115,18 @@ class PodBlindspot:
       except Exception:
         self.enabled = False
       if not self.enabled:
-        self.measured = (False, False)
+        self.watched = (False, False)
     if not self.enabled:
       return None
     try:
       msg = sm['podTracks']
       if usable(msg, int(sm.logMonoTime['podTracks']), now_ns):
         boot_now = self.boot_clock()
-        blocks = tuple(side_block(z, boot_now, self.rules) for z in (msg.left, msg.right))
-        self.measured = tuple(bool(z.calibrationMeasured) for z in (msg.left, msg.right))
+        zones = tuple(zip((msg.left, msg.right), self.watched, strict=True))
+        blocks = tuple(side_block(z, boot_now, self.rules, w) for z, w in zones)
+        self.watched = tuple(pod_present(z, w) if self.rules.uncalibrated_no_view else bool(z.calibrationMeasured) for z, w in zones)
         return blocks
     except Exception:
       pass
     no_view = True if self.rules.unknown_blocks_steered else NO_VIEW
-    return tuple(no_view if m or self.rules.uncalibrated_no_view else False for m in self.measured)
+    return tuple(no_view if w else False for w in self.watched)

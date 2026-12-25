@@ -29,6 +29,7 @@ from openpilot.starpilot.sidepod.track.world import tracker as T
 from openpilot.starpilot.sidepod.track.world.adapter import PodFrontEnd
 from openpilot.starpilot.sidepod.track.world.config import WorldConfig
 from openpilot.starpilot.sidepod.track.world.edge import NearEdge
+from openpilot.starpilot.sidepod.track.world.rules import ZoneRules
 
 pytestmark = needs_test_api("pt_test_world_state_part", "pt_test_world_front_new", "pt_test_world_filters_update", "pt_test_world_zone_overlap")
 
@@ -60,7 +61,7 @@ def run_stages(name, parts, predict_off=0.0):
   """the reference runs a scene; at its place in the frame order every part in `parts` is checked against it.  -> counts."""
   head, _ = S.scene(name)
   items, _ = S.pictures(S.scene(name))
-  trk = WorldTracker(S.zone_of(head), None, tuple(head["calibration"]))
+  trk = WorldTracker(S.zone_of(head), None, tuple(head["calibration"]), rules=ZoneRules.as_ported())
   nat = WS.NativeWorld(S.zone_of(head), None, trk.sides)
   seen, step = Counter(), 0
   for item in items:
@@ -157,7 +158,7 @@ def test_shared_row_equals_reference():
   for name in ("parked_row", "stop_and_go"):
     head, _ = S.scene(name)
     items, _ = S.pictures(S.scene(name))
-    trk = WorldTracker(S.zone_of(head), None, tuple(head["calibration"]))
+    trk = WorldTracker(S.zone_of(head), None, tuple(head["calibration"]), rules=ZoneRules.as_ported())
     nat = WS.NativeWorld(S.zone_of(head), None, trk.sides)
     for n, item in enumerate(items):
       if item[0] != "picture":
@@ -179,7 +180,7 @@ def test_shared_helpers_equal_reference(name):
   """find, zone_track and near_zone (written at integration, used by packages 4 and 5) on the reference's states along a scene."""
   head, _ = S.scene(name)
   items, _ = S.pictures(S.scene(name))
-  trk = WorldTracker(S.zone_of(head), None, tuple(head["calibration"]))
+  trk = WorldTracker(S.zone_of(head), None, tuple(head["calibration"]), rules=ZoneRules.as_ported())
   nat = WS.NativeWorld(S.zone_of(head), None, trk.sides)
   seen = Counter()
   for n, item in enumerate(items):
@@ -203,7 +204,7 @@ def test_shared_helpers_equal_reference(name):
 
 # ---------------------------------------------------------------- whole runs: the native leaves inside the reference tracker
 def records(name, pipe=None):
-  return list(WC.run(S.scene(name), pipe or wiring.WorldPipe()))
+  return list(WC.run(S.scene(name), pipe or wiring.WorldPipe(rules=ZoneRules.as_ported())))
 
 
 def meas_of(got):
@@ -218,8 +219,8 @@ def meas_of(got):
 
 def patch_front(monkeypatch, seen, az_off=0.0):
   class NativeFront(PodFrontEnd):
-    def __init__(self, models, zone_cfg, outlines, side, cfg=None, world_cfg=None):
-      super().__init__(models, zone_cfg, outlines, side, cfg, world_cfg)
+    def __init__(self, models, zone_cfg, outlines, side, cfg=None, world_cfg=None, rules=None):
+      super().__init__(models, zone_cfg, outlines, side, cfg, world_cfg, rules)
       self.nat = [None if m is None else W1.Nat(m, outlines.view(side, view), side, k, zone_cfg)
                   for k, (view, m) in enumerate(zip(("front", "rear"), self.models, strict=True))]
       self.views = [None if n is None else (lambda az, r, n=n: W1.api().view_pd(n.h, az, r, None)) for n in self.nat]

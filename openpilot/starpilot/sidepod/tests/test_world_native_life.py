@@ -23,6 +23,7 @@ from openpilot.starpilot.sidepod.track import measure as ME
 from openpilot.starpilot.sidepod.track.world import WorldTracker, tracker as T
 from openpilot.starpilot.sidepod.track.world.config import WorldConfig
 from openpilot.starpilot.sidepod.track.world.edge import NearEdge
+from openpilot.starpilot.sidepod.track.world.rules import ZoneRules
 from openpilot.starpilot.sidepod.track.zone import ZoneConfig
 
 pytestmark = needs_test_api("pt_test_world_state_new", "pt_test_world_state_stage")
@@ -55,7 +56,7 @@ def drive(head, items, publish_every=3):
   """the reference runs the stream; every life stage, publish, restart and reconfiguration is also run natively from the reference's state."""
   seen = Counter()
   zone, sides = S.zone_of(head), tuple(head["calibration"])
-  trk = WorldTracker(zone, None, sides)
+  trk = WorldTracker(zone, None, sides, rules=ZoneRules.as_ported())
   nat = WS.NativeWorld(zone, None, sides)
   step = 0
 
@@ -266,7 +267,7 @@ class Pair:
 
   def reference(self, state):
     if len(self.sides) < 2:       # a side without a pod keeps nothing
-      empty = WS.state_of(WorldTracker(ZONE, self.cfg, ()))["sides"]
+      empty = WS.state_of(WorldTracker(ZONE, self.cfg, (), rules=ZoneRules.as_ported()))["sides"]
       state = dict(state, sides=[d if s in self.sides else empty[i] for i, (s, d) in enumerate(zip(WS.SIDES, state["sides"], strict=True))])
     return WS.restore(state, ZONE, self.cfg, self.sides)
 
@@ -391,7 +392,7 @@ def closed_loop(head, items):
   """two references on the same pictures; in one the life stages are replaced by the native ones, whose result is what it goes on with."""
   seen = Counter()
   zone, sides = S.zone_of(head), tuple(head["calibration"])
-  ref, hyb = WorldTracker(zone, None, sides), WorldTracker(zone, None, sides)
+  ref, hyb = WorldTracker(zone, None, sides, rules=ZoneRules.as_ported()), WorldTracker(zone, None, sides, rules=ZoneRules.as_ported())
   nat = WS.NativeWorld(zone, None, sides)
   step = 0
 
@@ -469,7 +470,7 @@ def held_entry(x, y, **kw):
 
 
 def plain_state(tracks, latch=None, held=None, **kw):
-  s = WS.state_of(WorldTracker(ZONE, None, ("left", "right")))
+  s = WS.state_of(WorldTracker(ZONE, None, ("left", "right"), rules=ZoneRules.as_ported()))
   s.update(t=T_NOW, tracks=sorted(tracks, key=lambda k: k["id"]), next_id=1000, held=held or {})
   if latch:
     s["sides"][0]["latch"] = dict(latch)

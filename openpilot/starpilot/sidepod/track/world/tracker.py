@@ -107,7 +107,7 @@ def gain(score, cfg):
 
 class WorldTracker:
   def __init__(self, cfg_zone, cfg=None, sides=("left",), meas_cfg=None, rules=None):
-    """cfg_zone: our car's ZoneConfig (body edges); sides: the sides that have a pod; rules: ZoneRules (None: the frozen behaviour)."""
+    """cfg_zone: our car's ZoneConfig (body edges); sides: the sides that have a pod; rules: ZoneRules (None: the default set)."""
     self.rules = rules or ZoneRules()
     self.cfg, self.zone_cfg = cfg or WorldConfig(), cfg_zone
     self.meas_cfg = meas_cfg or ME.MeasureConfig()

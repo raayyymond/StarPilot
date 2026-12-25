@@ -295,12 +295,13 @@ def record_of(old, got, t_ref):
 
 
 class Wiring:
-  def __init__(self, mode, cfg=None, log=None, threaded=True, pipe=None, record_dir=None):
-    """pipe: None = the C++ tracker (the product), "python" = the reference (tests), or a pipe object."""
+  def __init__(self, mode, cfg=None, log=None, threaded=True, pipe=None, record_dir=None, rules=None):
+    """pipe: None = the C++ tracker (the product), "python" = the reference (tests), or a pipe object.  rules: ZoneRules; None = the pipe's own set, which
+    for the C++ is ZoneRules.as_ported(), WITHOUT the safety rules; a set the C++ does not have makes it unusable (`new`: both sides unknown)."""
     if mode not in ("shadow", "new"):
       raise ValueError(mode)
     self.mode, self.log = mode, log or (lambda text: None)
-    self.pipe = self._make_pipe(pipe, cfg, SHADOW_BUDGET_S if mode == "shadow" else None)      # None: the new tracker cannot be used
+    self.pipe = self._make_pipe(pipe, cfg, SHADOW_BUDGET_S if mode == "shadow" else None, rules)      # None: the new tracker cannot be used
     self.record = ShadowRecorder(record_dir, self.log) if mode == "shadow" else None
     self.born = {}              # track id -> first time published
     self.last = None            # shadow: the newest comparison (tests, tools)
@@ -314,14 +315,14 @@ class Wiring:
       self.thread = threading.Thread(target=self._run, daemon=True)
       self.thread.start()
 
-  def _make_pipe(self, pipe, cfg, budget_s):
+  def _make_pipe(self, pipe, cfg, budget_s, rules=None):
     if pipe == "python":
-      return WorldPipe(cfg, budget_s)
+      return WorldPipe(cfg, budget_s, rules=rules)
     if pipe is not None:
       return pipe
     try:
       from openpilot.starpilot.sidepod.track.native.world import NativeWorldPipe
-      return NativeWorldPipe(cfg, budget_s)
+      return NativeWorldPipe(cfg, budget_s, rules=rules)
     except Exception as e:
       self.log(f"podtrackd tracker '{self.mode}': the C++ tracker cannot be used, {self._instead()}: {type(e).__name__}: {e}")
       return None

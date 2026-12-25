@@ -487,6 +487,7 @@ def test_the_lane_change_hook_does_not_read_the_valid_flag():
     m = messaging.new_message("podTracks")
     m.valid = valid
     m.podTracks.left.state, m.podTracks.left.calibrationMeasured = "occupied", True
+    m.podTracks.right.reason = "disconnected"                             # no pod on the right
     assert blindspot.pod_zone_blocks(m.podTracks, 1_000_000, 1_000_000) == (True, False)
 
 

@@ -7,6 +7,9 @@ Only two things differ: a pod's front end is a set of `pw_camera` structs (the C
 One known difference from the Python pipe: when the SET of pods changes, the handle is made anew and every camera's door-handle memory starts again
 (the Python pipe keeps it; the C interface cannot move it).
 
+The C++ core does NOT have the zone safety rules yet (track/world/rules.py, the default of the Python reference): its answers are those of
+`ZoneRules.as_ported()`, so it can say `free` where the reference says `unknown`.
+
 Importing this module needs no library; making a `NativeWorldPipe` raises `NativeWorldUnavailable` when the library cannot be used."""
 import ctypes as C
 from dataclasses import replace
@@ -16,6 +19,7 @@ import struct
 import numpy as np
 
 from ...ownmask import VIEW_NAMES
+from ..world.rules import ZoneRules
 from ..world.tracker import TrackView
 from ..world.zone import ZoneAnswer
 from ..world.wiring import WorldPipe
@@ -35,6 +39,8 @@ ERR_ARG, ERR_RANGE, ERR_INTERNAL = -1, -2, -3
 STAT_NAMES = ("restart", "refused_time", "refused_future", "refused_ahead", "refused_late", "reattached", "start_inside_ego", "duplicate_start",
               "non_finite_dropped", "capacity", "bad_input")
 ELF_MACHINES = {0x3E: "x86_64", 0xB7: "aarch64", 0x28: "arm", 0x03: "x86"}
+
+IMPLEMENTED_RULES = ZoneRules.as_ported()     # the zone safety rules the C++ has: none yet
 
 D, I = C.c_double, C.c_int
 
@@ -389,9 +395,12 @@ class NativeFront:
 
 
 class NativeWorldPipe(WorldPipe):
-  def __init__(self, cfg=None, budget_s=None, clock=None):
+  def __init__(self, cfg=None, budget_s=None, clock=None, rules=None):
+    """rules: None = the preset the C++ implements; any other set is refused, it would silently not be applied."""
+    if rules is not None and rules != IMPLEMENTED_RULES:
+      raise NativeWorldUnavailable("the C++ tracker does not have these zone safety rules (only ZoneRules.as_ported())")
     self.lib = load()
-    super().__init__(cfg, budget_s, **({} if clock is None else {"clock": clock}))
+    super().__init__(cfg, budget_s, rules=IMPLEMENTED_RULES, **({} if clock is None else {"clock": clock}))
     NativeTracker(ZoneConfig(), ("left",), self.cfg, self.lib).close()     # a configuration C++ cannot hold is found now, not on the road
 
   def reset(self):

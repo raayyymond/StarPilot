@@ -318,24 +318,56 @@ def test_only_hidden_among_the_unknown_reasons_stops_the_drivers_change():
     assert side == (True if reason == "hidden" else blindspot.NO_VIEW), reason
     assert attempt(True, False, (side, False))[0] == (reason == "hidden"), reason
   unmeasured = SimpleNamespace(state="unknown", reason="hidden", calibrationMeasured=False)
-  assert blindspot.side_block(unmeasured, None) is False
+  assert blindspot.side_block(unmeasured, None) == blindspot.NO_VIEW        # not calibrated: not believed, so not a seen car
 
 
-@pytest.mark.parametrize("rules, unmeasured, unknown", [
-  (blindspot.HookRules(), False, blindspot.NO_VIEW), (blindspot.HookRules(uncalibrated_no_view=True), blindspot.NO_VIEW, blindspot.NO_VIEW),
-  (blindspot.HookRules(unknown_blocks_steered=True), False, True), (blindspot.HookRules.strict(), True, True)])
-def test_the_strict_rules_treat_uncalibrated_and_unknown_as_not_free(rules, unmeasured, unknown):
-  """SR-04 / HR-02 as switches: whatever is not a fresh `free` of a calibrated side holds back the automatic change, strictly also a steered one."""
-  def z(state, measured, reason="uncalibrated"):
-    return SimpleNamespace(state=state, reason=reason, calibrationMeasured=measured)
-  for state in ("free", "unknown", "occupied"):
-    assert blindspot.side_block(z(state, False), None, rules) == unmeasured, state
-  assert blindspot.side_block(z("unknown", True), None, rules) == unknown
-  assert blindspot.side_block(z("free", True), None, rules) is False and blindspot.side_block(z("occupied", True), None, rules) is True
-  pb = blindspot.PodBlindspot(None, read=lambda _p: True, rules=rules)
-  assert pb.sample(sm_for("absent", "absent"), NOW) == (unmeasured, unmeasured)          # nothing usable has ever arrived
-  assert attempt_auto(True, False, (unmeasured, False))[0] == (unmeasured is not False)
-  assert attempt(True, False, (unknown, False))[0] == (unknown is True)
+def side_zone(state, measured, reason):
+  return SimpleNamespace(state=state, reason=reason, calibrationMeasured=measured)
+
+
+@pytest.mark.parametrize("reason, blocks", [("uncalibrated", True), ("warmup", True), ("stale", True), ("none", True), ("disconnected", False)])
+def test_an_uncalibrated_pod_holds_back_the_automatic_change_and_a_side_without_a_pod_does_not(reason, blocks):
+  for state in ("free", "unknown", "occupied"):                 # an unmeasured zone is never believed, whatever it says
+    side = blindspot.side_block(side_zone(state, False, reason), None)
+    assert side == (blindspot.NO_VIEW if blocks else False), state
+    assert attempt_auto(True, False, (side, False))[0] == blocks
+    assert not attempt(True, False, (side, False))[0]           # the change the driver steers goes ahead
+  off = blindspot.HookRules(uncalibrated_no_view=False)
+  assert blindspot.side_block(side_zone("free", False, reason), None, off) is False
+
+
+def hook_msg(left, right, age_ns=20_000_000):
+  sm = FakeSM("unknown", "unknown", age_ns)
+  sm.data["podTracks"] = SimpleNamespace(left=left, right=right)
+  return sm
+
+
+def test_one_uncalibrated_pod_and_no_pod_on_the_other_side():
+  nv = blindspot.NO_VIEW
+  none, uncal = side_zone("unknown", False, "disconnected"), side_zone("unknown", False, "uncalibrated")
+  fault = side_zone("unknown", False, "fault")
+  pb = blindspot.PodBlindspot(None, read=lambda _p: True)
+  assert pb.sample(hook_msg(fault, fault), NOW) == (False, False)            # a fault before anything is known: no pod is known
+  assert pb.sample(hook_msg(uncal, none), NOW) == (nv, False)
+  assert pb.sample(hook_msg(fault, fault), NOW) == (nv, False)               # a dead daemon says `fault` for both sides: what was known stays
+  assert pb.sample(hook_msg(uncal, none, 400_000_000), NOW) == (nv, False)   # a stale message too
+  assert pb.sample(hook_msg(none, none), NOW) == (False, False)              # taken off
+  assert pb.sample(hook_msg(fault, fault), NOW) == (False, False)
+
+
+def test_the_daemon_tells_an_uncalibrated_pod_from_no_pod():
+  """the real message: a connected left pod without a calibration, no pod on the right."""
+  d = podtrackd.PodTrackDaemon(U.prefs(right=None, calibrated=(False, False)), U.loader, core_factory=U.fake_factory())
+  t = U.feed_stream(d, U.T0, U.T0 + 1000 * U.MS)
+  m = d.build(t).podTracks
+  assert [(str(z.reason), z.calibrationMeasured) for z in (m.left, m.right)] == [("uncalibrated", False), ("disconnected", False)]
+  assert [blindspot.side_block(z, None) for z in (m.left, m.right)] == [blindspot.NO_VIEW, False]
+
+
+def test_the_option_that_blocks_a_steered_change_on_unknown_is_off():
+  zone, rules = side_zone("unknown", True, "noEvidence"), blindspot.HookRules(unknown_blocks_steered=True)
+  assert blindspot.side_block(zone, None) == blindspot.NO_VIEW and blindspot.side_block(zone, None, rules) is True
+  assert blindspot.side_block(side_zone("free", True, "none"), None, rules) is False
 
 
 # each of the two gates of the automatic change on its own (desire_helper.py)

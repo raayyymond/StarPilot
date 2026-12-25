@@ -20,6 +20,7 @@ from openpilot.starpilot.sidepod.tests.native_api import require_test_api
 from openpilot.starpilot.sidepod.track.world import WorldTracker, tracker as T
 from openpilot.starpilot.sidepod.track.world.config import WorldConfig
 from openpilot.starpilot.sidepod.track.world.edge import NearEdge
+from openpilot.starpilot.sidepod.track.world.rules import ZoneRules
 from openpilot.starpilot.sidepod.track.world.zone import ZoneAnswer
 
 SIDES = ("left", "right")                       # index = PW_LEFT / PW_RIGHT
@@ -42,23 +43,25 @@ PARTS = ("predict", "motion", "zones")             # numbers = pt_test_world_sta
 NOT_ON_LATE = ("miss", "zones")                 # skipped for a picture older than the state
 
 # ---------------------------------------------------------------- every attribute of the reference's state, by class.  "state": exchanged;
-# "config": set when the tracker is made, not exchanged; "output": written by publish(), never read
+# "config": set when the tracker is made, not exchanged; "output": written by publish(), never read; "not_ported": state of the zone safety rules
+# (rules.py), which the C++ does not have: without effect under ZoneRules.as_ported(), to be moved to "state" when the rules are ported
 FIELDS = {
   "WorldTracker": {"state": {"tracks", "next_id", "t", "pose", "speed", "still_since", "_ahead", "_back", "zones", "edge_filters", "edges",
                              "_map_edge", "reason", "answers", "held", "stats"},
-                   "config": {"cfg", "zone_cfg", "meas_cfg", "sides"}, "output": {"published"}},
+                   "config": {"cfg", "zone_cfg", "meas_cfg", "sides", "rules"}, "output": {"published"}},
   "Track": {"state": {"id", "cls", "t0", "t_seen", "t_clear", "t_body", "cls_w", "stand", "conf", "in_view", "occluded", "p_stand", "az_last", "xS",
                       "PS", "xM", "PM", "cam", "last_cam_t", "l", "rate", "n_opp", "score_mean", "hits", "hist", "h", "L", "vL", "W", "vW",
                       "n_shape", "ov", "twin", "distinct"}, "config": set(), "output": set()},
-  "SideZone": {"state": {"window", "latch", "body", "released_t", "t0", "nl_since", "nl_last"}, "config": {"side", "cfg", "zone", "cells"},
-               "output": set()},
+  "SideZone": {"state": {"window", "latch", "body", "released_t", "t0", "nl_since", "nl_last"}, "config": {"side", "cfg", "zone", "cells", "rules"},
+               "output": set(), "not_ported": {"against", "kind", "empty_since", "expired", "ok_since"}},
   "EdgeFilter": {"state": {"since", "last"}, "config": {"side", "half_width", "cfg"}, "output": set()},
   "NearEdge": {"state": {"valid", "dist", "sigma", "x_from", "x_to", "age", "line_id", "source"}, "config": set(), "output": set()},
-  "ZoneAnswer": {"state": {"state", "cause", "narrow", "share", "ids", "probability"}, "config": set(), "output": set()},
+  "ZoneAnswer": {"state": {"state", "cause", "narrow", "share", "ids", "probability"}, "config": set(), "output": set(), "not_ported": {"block"}},
   "Held": {"state": {"cls", "pos", "h", "L", "W", "cov", "l", "car"}, "config": set(), "output": set()},
   "_Box": {"state": {"i", "cls", "own", "score", "az", "lr", "R", "sa", "sr", "sb", "centre_ok", "paz", "pR", "pok", "pcut"},
            "config": {"m"}, "output": set()},
-  "Picture": {"state": {"t", "cam", "origin", "pose", "speed", "boxes", "view", "rays", "placer", "edges"}, "config": set(), "output": set()},
+  "Picture": {"state": {"t", "cam", "origin", "pose", "speed", "boxes", "view", "rays", "placer", "edges"}, "config": set(), "output": set(),
+              "not_ported": {"withheld"}},
 }
 TRANSIENT = {"y", "H", "Rn", "S", "Si", "d2", "det"}       # filters.Innovation, not kept
 
@@ -179,7 +182,7 @@ def state_of(trk):
 # ---------------------------------------------------------------- canonical -> reference
 def restore(s, zone_cfg, cfg=None, sides=("left",), meas_cfg=None):
   """-> a reference WorldTracker holding state `s`."""
-  trk = WorldTracker(zone_cfg, cfg, sides, meas_cfg)
+  trk = WorldTracker(zone_cfg, cfg, sides, meas_cfg, rules=ZoneRules.as_ported())
   trk.t, trk.pose, trk.speed, trk.still_since = s["t"], tuple(s["pose"]), s["speed"], s["still_since"]
   trk._ahead, trk._back, trk.next_id = s["ahead"], s["back"], s["next_id"]
   for d in s["tracks"]:

@@ -15,6 +15,7 @@ from openpilot.starpilot.sidepod.tests.native_api import has_test_api, needs_tes
 from openpilot.starpilot.sidepod.track import native as N
 from openpilot.starpilot.sidepod.track.world.config import WorldConfig
 from openpilot.starpilot.sidepod.track.world.edge import EdgeFilter, NearEdge
+from openpilot.starpilot.sidepod.track.world.rules import ZoneRules
 from openpilot.starpilot.sidepod.track.world.zone import SideZone, ZoneTrack, cells, overlap_p, seen_through
 from openpilot.starpilot.sidepod.track.zone import ZoneConfig
 
@@ -99,7 +100,7 @@ class Pair:
 
   def __init__(self, side=1, cfg=None, zone=ZCFG):
     self.cfg = cfg or WorldConfig()
-    self.py = SideZone(side, zone, self.cfg)
+    self.py = SideZone(side, zone, self.cfg, rules=ZoneRules.as_ported())
     self.h = native("new")(side, zone_values(zone), cfg_values(self.cfg))
     self.check_cells()
 
@@ -696,7 +697,7 @@ def test_bench(ntracks, npoints):
     print(f"\nbench {name}: {ntracks} tracks, {npoints} rays: {ns / 1000:.1f} us per picture and side, of which cells {view[0] / 1000:.1f} us")
   native("free")(h)
   t0 = time.perf_counter()
-  py = SideZone(1, ZCFG, WorldConfig())
+  py = SideZone(1, ZCFG, WorldConfig(), rules=ZoneRules.as_ported())
   for i in range(20):
     py.add_view(i * 0.025, (1.0, 0.9), az, r, 0)
     py.step(i * 0.025, tracks)

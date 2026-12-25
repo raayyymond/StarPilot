@@ -13,6 +13,7 @@ from openpilot.starpilot.sidepod.tests import world_compare as WC, world_scenes 
 from openpilot.starpilot.sidepod.tests.native_api import needs_test_api
 from openpilot.starpilot.sidepod.track.world import WorldTracker, tracker as T, wiring
 from openpilot.starpilot.sidepod.track.world.edge import NearEdge
+from openpilot.starpilot.sidepod.track.world.rules import ZoneRules
 from openpilot.starpilot.sidepod.track.world.zone import ZoneAnswer
 from openpilot.starpilot.sidepod.track.zone import ZoneConfig
 
@@ -35,7 +36,7 @@ def random_tracker(seed):
   answer = lambda: ZoneAnswer(str(rng.choice(WS.STATES)), str(rng.choice([*WS.CAUSES, "link", "calibration"])), flag(), float(rng.random()),
                               tuple(sorted(rng.choice(50, whole(0, 6), replace=False).tolist())), float(rng.random()))
   sides = SIDE_SETS[whole(0, 3)]
-  trk = WorldTracker(ZCFG, None, sides)
+  trk = WorldTracker(ZCFG, None, sides, rules=ZoneRules.as_ported())
   ids = sorted(rng.choice(np.arange(1, 90), whole(0, 7), replace=False).tolist())
   for i in ids:
     k = T.Track(i, num())
@@ -122,6 +123,12 @@ def test_every_field_of_the_reference_is_in_the_exchange_tables():
     assert WS.unknown_fields(random_tracker(seed)[0]) == []
 
 
+def test_the_rules_state_is_exchanged_once_the_cpp_has_the_rules():
+  from openpilot.starpilot.sidepod.track.native.world import IMPLEMENTED_RULES
+  missing = set().union(*(f.get("not_ported", set()) for f in WS.FIELDS.values()))
+  assert bool(missing) == (IMPLEMENTED_RULES != ZoneRules()), missing
+
+
 def test_a_new_field_of_the_reference_is_reported(monkeypatch):
   trk, _ = next(x for x in map(random_tracker, range(20)) if x[0].tracks)
   trk.tracks[0].brand_new = 1
@@ -159,7 +166,7 @@ def test_every_attribute_counts_in_the_round_trip_comparison():
     z = [trk.zones[s] for s in sides]
     if len(trk.tracks) > 1 and trk.held and sides == ("left", "right") and all(v.window and v.latch for v in z):
       break
-  fresh = WorldTracker(ZCFG, None, sides)
+  fresh = WorldTracker(ZCFG, None, sides, rules=ZoneRules.as_ported())
   checked = 0
   for pick in (lambda t: t, lambda t: t.tracks[0], lambda t: t.zones["left"], lambda t: t.edge_filters["left"]):
     for name in list(vars(pick(trk))):
@@ -202,7 +209,7 @@ def drive(name, every):
   """copies of the reference tracker taken along a scene."""
   pics, _ = S.pictures(S.scene(name))
   h, _ = S.scene(name)
-  trk, out, n = WorldTracker(S.zone_of(h), None, tuple(h["calibration"])), [], 0
+  trk, out, n = WorldTracker(S.zone_of(h), None, tuple(h["calibration"]), rules=ZoneRules.as_ported()), [], 0
   for item in pics:
     apply_item(trk, item)
     n += item[0] == "picture"
@@ -230,8 +237,8 @@ def test_the_reference_stage_by_stage_is_the_reference(name):
   """py_stage repeats the body of tracker.py frame(); a change there that is not repeated shows here."""
   h, _ = S.scene(name)
   pics, _ = S.pictures(S.scene(name))
-  a = WorldTracker(S.zone_of(h), None, tuple(h["calibration"]))
-  b = WorldTracker(S.zone_of(h), None, tuple(h["calibration"]))
+  a = WorldTracker(S.zone_of(h), None, tuple(h["calibration"]), rules=ZoneRules.as_ported())
+  b = WorldTracker(S.zone_of(h), None, tuple(h["calibration"]), rules=ZoneRules.as_ported())
   nat = None
   for n, item in enumerate(pics):
     if item[0] != "picture":
@@ -247,7 +254,7 @@ def pictures_with_work():
   """a tracker, a picture and its Work half way through a scene."""
   h, _ = S.scene("on_body")
   pics, models = S.pictures(S.scene("on_body"))
-  trk = WorldTracker(S.zone_of(h), None, ("left",))
+  trk = WorldTracker(S.zone_of(h), None, ("left",), rules=ZoneRules.as_ported())
   for item in pics[:150]:
     apply_item(trk, item)
   pic = next(p[1] for p in pics[150:] if len(p[1].boxes) >= 2 and len(p[1].rays[0]))
@@ -320,7 +327,7 @@ def test_differences_wrap_angles_and_report_missing_tracks():
 @pytest.fixture(scope="module")
 def reference():
   stream = S.scene("both_pods")
-  return stream, list(WC.run(stream, wiring.WorldPipe()))
+  return stream, list(WC.run(stream, wiring.WorldPipe(rules=ZoneRules.as_ported())))
 
 
 def busy_step(records):
@@ -330,7 +337,7 @@ def busy_step(records):
 def test_a_pure_copy_and_a_second_run_give_no_alarm(reference):
   stream, ref = reference
   for mode in ("recording", "exact"):
-    for other in (copy.deepcopy(ref), WC.run(stream, wiring.WorldPipe())):
+    for other in (copy.deepcopy(ref), WC.run(stream, wiring.WorldPipe(rules=ZoneRules.as_ported()))):
       rep = WC.compare(ref, other, mode)
       assert rep.ok and rep.notes == 0 and rep.steps == len(ref) == 160 and rep.answered > 150, str(rep)
   assert rep.worst == 0.0 and rep.states >= {"free", "occupied", "unknown"}
@@ -397,7 +404,7 @@ class Faulty(wiring.WorldPipe):
   """the reference with a fault inside: the harness must catch it through run() too."""
 
   def __init__(self, fault):
-    super().__init__()
+    super().__init__(rules=ZoneRules.as_ported())
     self.fault, self.n, self.prev = fault, 0, None
 
   def cycle(self, frames, specs, zone, outlines, ego, edges, t_ref):
@@ -435,7 +442,7 @@ def test_the_same_seed_gives_the_same_stream_and_another_seed_another():
 def test_the_mirrored_scene_is_the_right_pod():
   left, right = S.scene("on_body"), S.mirror(S.scene("on_body"))
   right = (right[0], list(right[1]))
-  a, b = list(WC.run(left, wiring.WorldPipe())), list(WC.run(right, wiring.WorldPipe()))
+  a, b = list(WC.run(left, wiring.WorldPipe(rules=ZoneRules.as_ported()))), list(WC.run(right, wiring.WorldPipe(rules=ZoneRules.as_ported())))
   assert [(r["zones"]["left"]["state"], r["zones"]["left"]["cause"]) for r in a] == \
          [(r["zones"]["right"]["state"], r["zones"]["right"]["cause"]) for r in b]
   for p, q in zip(a, b, strict=True):
@@ -446,7 +453,7 @@ def test_the_mirrored_scene_is_the_right_pod():
 def test_the_scenes_reach_the_hard_places():
   seen, stats = set(), collections.Counter()
   for name in ("clock", "cap_10s", "camera_removed"):
-    pipe = wiring.WorldPipe()
+    pipe = wiring.WorldPipe(rules=ZoneRules.as_ported())
     records = list(WC.run(S.scene(name), pipe))
     seen |= {(z["state"], z["cause"]) for r in records for z in r["zones"].values()}
     stats.update(pipe.trk.stats)

@@ -11,7 +11,7 @@ from openpilot.starpilot.sidepod.track.world import NearEdge, WorldConfig, ZoneR
 from openpilot.starpilot.sidepod.track.world.zone import SideZone, ZoneTrack, quad_in_rect
 
 CFG = WorldConfig()
-FROZEN, NEW = ZoneRules(), ZoneRules.recommended()
+FROZEN, NEW = ZoneRules.as_ported(), ZoneRules()
 H = ZCFG.ego_half_width
 FRONT = np.array([2.5, H])
 
@@ -264,10 +264,10 @@ def test_the_rules_never_read_free_where_the_frozen_zone_does_not(seed):
   assert all(x.state == "free" for (_, x), (_, y) in zip(a, b, strict=True) if y.state == "free")
 
 
-def test_rules_off_is_the_frozen_zone():
-  a = random_scene(np.random.default_rng(9), None)
-  b = random_scene(np.random.default_rng(9), FROZEN)
-  assert [x for _, x in a] == [y for _, y in b]
+def test_the_rules_are_the_default():
+  a = random_scene(np.random.default_rng(9), None)          # nothing said: the default set
+  b = random_scene(np.random.default_rng(9), NEW)
+  assert [x for _, x in a] == [y for _, y in b] and NEW == ZoneRules.recommended() != FROZEN
 
 
 @pytest.mark.parametrize("seed", range(3))
@@ -317,3 +317,12 @@ def test_a_hold_that_runs_out_is_unknown_and_never_free():
     all_seen(z, t)
     a = z.step(t, [])
   assert a.state == "free"
+
+
+@pytest.mark.parametrize("rules, share", [(NEW, 0.0), (FROZEN, 1.0)], ids=["default", "as_ported"])
+def test_a_late_picture_does_not_count_longer_than_the_window(rules, share):
+  """a picture that arrives after a newer one: the ported zone keeps it as long as the newer one before it (found by the native parity test)."""
+  z = SideZone(1, ZCFG, WorldConfig(), rules)
+  z.window.append((9.9, 0, np.zeros(len(z.cells), bool)))
+  z.window.append((8.5, 0, np.ones(len(z.cells), bool)))
+  assert z.seen_share(10.0, None, within=rules.free_window_s) == share

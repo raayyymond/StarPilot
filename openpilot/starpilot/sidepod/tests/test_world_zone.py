@@ -5,10 +5,13 @@ import numpy as np
 import pytest
 
 from openpilot.starpilot.sidepod.track.world import NearEdge, WorldConfig, lane_change_rule
+from openpilot.starpilot.sidepod.track.world.rules import ZoneRules
 from openpilot.starpilot.sidepod.track.world.zone import SideZone, ZoneTrack, cells
 from openpilot.starpilot.sidepod.tests.world_util import ZCFG
 
 CFG = WorldConfig()
+PORTED, DEFAULT = ZoneRules.as_ported(), ZoneRules()        # no safety rules (what the C++ has); the reference's default
+BOTH = pytest.mark.parametrize("rules", [PORTED, DEFAULT], ids=["ported", "default"])
 ON = WorldConfig(no_lane=True, edge_no_lane_steady_s=0.0)     # the noLane switch (off in the product)
 
 
@@ -26,8 +29,8 @@ def edge(dist, sigma=0.0, source="slot"):
   return NearEdge(True, dist, sigma, -5.0, 5.0, 0.0, source=source)
 
 
-def make(side=1, cfg=CFG):
-  z = SideZone(side, ZCFG, cfg)
+def make(side=1, cfg=CFG, rules=None):
+  z = SideZone(side, ZCFG, cfg, rules)
   z.t0 = -10.0
   return z
 
@@ -51,12 +54,16 @@ TABLE = [
 
 @pytest.mark.parametrize("name,tracks,view,dist,reason,want", TABLE, ids=[r[0] for r in TABLE])
 @pytest.mark.parametrize("side", [1, -1], ids=["left", "right"])
-def test_decision_table(name, tracks, view, dist, reason, want, side):
-  z = make(side, ON)
-  if view:
-    clear_view(z, 0.0, side)
+@BOTH
+def test_decision_table(name, tracks, view, dist, reason, want, side, rules):
+  z = make(side, ON, rules)
   tracks = [tk(t.id, t.x, side * t.y, t.age, t.cls) for t in tracks]
-  a = z.step(0.0, tracks, None if dist is None else edge(dist), reason)
+  for t in (0.0,) if rules == PORTED else (0.0, 0.1, 0.2):
+    if view:
+      clear_view(z, t, side)
+    a = z.step(t, tracks, None if dist is None else edge(dist), reason)
+    if want[0] == "free" and rules == DEFAULT and t < 0.15:        # the same answer, but free only at the third cycle in a row
+      assert (a.state, a.cause, a.narrow) == ("unknown", "noEvidence", want[2])
   assert (a.state, a.cause, a.narrow) == want
 
 
@@ -84,13 +91,31 @@ def test_latch_holds_a_dropped_vehicle_up_to_the_cap():
   assert z.step(10.2, []).state == "unknown"
 
 
+def states_with_a_clear_view(z, t0, n):
+  """the zone is seen empty from t0 on, a picture every 0.1 s -> the states."""
+  out = []
+  for k in range(n):
+    clear_view(z, t0 + 0.1 * k)
+    out.append(z.step(t0 + 0.1 * k, []).state)
+  return out
+
+
 def test_latch_released_when_zone_seen_empty_after_the_last_box():
-  z = make()
+  z = make(rules=PORTED)
   clear_view(z, -0.05)                       # before the box: does not count against it
   z.step(0.0, [tk()])
   assert z.step(0.1, []).cause == "hold"
   clear_view(z, 0.2)
   assert z.step(0.2, []).state == "free"
+
+
+def test_latch_released_under_the_default_rules_takes_more_than_one_picture():
+  z = make()
+  clear_view(z, -0.05)
+  z.step(0.0, [tk()])
+  assert z.step(0.1, []).cause == "hold"
+  got = states_with_a_clear_view(z, 0.2, 8)
+  assert got == ["occupied"] + ["unknown"] * 2 + ["free"] * 5       # let go at the second cycle in a row (0.3 s), free at the third one after that
 
 
 def test_latch_released_when_tracked_elsewhere():
@@ -156,7 +181,7 @@ def test_no_evidence_holds_back_only_the_automatic_change_in_the_lane_change_hoo
 
 def test_a_partly_hidden_vehicle_is_not_released_within_the_window_of_its_last_box():
   """seen empty AFTER its last partial box is not enough: clear_window_s must also have passed since that box."""
-  z = make()
+  z = make(rules=PORTED)
   z.step(0.0, [tk()])
   hidden = ZoneTrack(1, 0, 1.0, 2.8, 0.0, 4.6, 1.85, np.diag([0.04, 0.04, 0.01]), 5.0, t_body=1.0)
   z.step(1.0, [hidden])
@@ -164,6 +189,14 @@ def test_a_partly_hidden_vehicle_is_not_released_within_the_window_of_its_last_b
   assert z.step(1.2, []).state == "occupied"
   clear_view(z, 2.1)
   assert z.step(2.2, []).state == "free"
+
+
+def test_a_partly_hidden_vehicle_under_the_default_rules():
+  z = make()
+  z.step(0.0, [tk()])
+  z.step(1.0, [ZoneTrack(1, 0, 1.0, 2.8, 0.0, 4.6, 1.85, np.diag([0.04, 0.04, 0.01]), 5.0, t_body=1.0)])
+  got = states_with_a_clear_view(z, 1.1, 15)
+  assert got == ["occupied"] * 11 + ["unknown"] * 2 + ["free"] * 2   # clear_window_s after the partial box (2.1 s), then two and three cycles
 
 
 def test_a_held_vehicle_is_not_released_by_seeing_only_the_cells_in_front_of_an_edge():

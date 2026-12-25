@@ -58,8 +58,9 @@ noLane is OFF (`no_lane`).  When on: today's edge slot only (NearEdge.source "sl
 edge_no_lane, steady for edge_no_lane_steady_s.
 
 ### Safety rules (`rules.py`, NOT in the C++ yet)
-`ZoneRules()` = all off = what the C++ does today; `ZoneRules.recommended()` = the proposed set.  The C++ pipe takes no rules, so mode `new` with the
-C++ core runs WITHOUT them.  They only turn `free` into `unknown` (`ZoneAnswer.block` names the rule) or keep a hold longer.  More state per side:
+`ZoneRules()` = the agreed set = the default of the reference; `ZoneRules.as_ported()` = every rule off = what the C++ does today.  The C++ pipe takes no
+rules, so mode `new` with the C++ core runs WITHOUT them: do not switch it on before they are ported.  Tests that compare the two give the reference
+`ZoneRules.as_ported()`; `world_state.py` does not carry the state below, so it works with the rules off only.  They only turn `free` into `unknown` (`ZoneAnswer.block` names the rule) or keep a hold longer.  More state per side:
 - `window` kept for the longest of the three windows; `against`: (time, camera, "weak" / "withheld", count) for 0.5 s, dropped with its camera;
 - per held id its class (`kind`) and since when the release condition holds (`empty_since`); `expired`: last sighting of a hold ended by the cap;
 - `ok_since` (rule `free_dwell_s`): since when every condition of `free` has held.

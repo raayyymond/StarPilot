@@ -25,6 +25,7 @@ import numpy as np
 
 from openpilot.starpilot.sidepod import calibration, ownmask
 from openpilot.starpilot.sidepod.track.world import wiring
+from openpilot.starpilot.sidepod.track.world.rules import ZoneRules
 from openpilot.starpilot.sidepod.track.zone import ZoneConfig
 
 NATIVE = "openpilot.starpilot.sidepod.track.native.world:NativeWorldPipe"     # package 7
@@ -255,7 +256,7 @@ def compare(reference, candidate, mode="recording", keep_going=True, pos_tol=POS
 
 def make_pipe(name):
   if name == "python":
-    return wiring.WorldPipe()
+    return wiring.WorldPipe(rules=ZoneRules.as_ported())
   mod, _, attr = (NATIVE if name == "native" else name).partition(":")
   return getattr(importlib.import_module(mod), attr)()
 
