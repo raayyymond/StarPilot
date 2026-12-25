@@ -1,10 +1,12 @@
 """Left and right behave as mirror images (the product is one pod turned round for the other side): a mirrored scene must give the mirrored lines.
 All numbers here are made up."""
+import math
+
 import numpy as np
 import pytest
 
 from openpilot.starpilot.sidepod.tests import test_track_nearedge as TN
-from openpilot.starpilot.sidepod.track import CameraFrame, EgoSample, LaneLine, Measurements, PodTracker
+from openpilot.starpilot.sidepod.track import CameraCalib, CameraFrame, EgoSample, LaneLine, Measurements, PodTracker
 from openpilot.starpilot.sidepod.track import native as N
 from openpilot.starpilot.sidepod.track.lanes import DetFrame, LaneConfig
 
@@ -47,8 +49,52 @@ def test_each_side_is_merged_outward_from_the_car(sd):
 
 @pytest.mark.parametrize('sd', [1, -1], ids=['left', 'right'])
 def test_two_pieces_close_across_the_centre_line_are_one_candidate(sd):
-  (y, _), = frame([(sd * 0.5, 1.0), (sd * -0.2, 1.0)])
-  assert y == pytest.approx(sd * 0.15)
+  for near, far in ((1.0, 9.0), (9.0, 1.0)):                        # the smaller sigma is kept, whichever side brings it
+    (y, s), = frame([(sd * 0.5, near), (sd * -0.2, far)])
+    assert y == pytest.approx(sd * 0.15) and s == frame([(2.0, 1.0)])[0][1]
+
+
+def over_the_centre_line(cls, sd):
+  """a camera 3 m above the centre line, looking down and 20 deg forward, sees painted lines 0.5 m on side `sd` and 0.2 m on the other."""
+  tilt = math.radians(20.0)
+  ahead = np.array([math.sin(tilt), 0.0, -math.cos(tilt)])
+  right = np.array([0.0, -1.0, 0.0])
+  R, p = np.stack([right, np.cross(ahead, right), ahead], 1), np.array([0.0, 0.0, 3.0])
+  K = np.array([[300.0, 0.0, 639.5], [0.0, 300.0, 360.0], [0.0, 0.0, 1.0]])
+  cam = CameraCalib('c', K, np.c_[R, p], 1280, 720)
+  cfg = TN.config()
+  cfg.lane.band_top = 0.0
+  tr = cls(cfg, [cam])
+  x = np.arange(-2.1, 2.3, 0.21)
+  for i in range(12):
+    t = 100.0 + 0.1 * i
+    lines = []
+    for y in (sd * 0.5, sd * -0.2):
+      q = (np.c_[x, np.full(len(x), y), np.zeros(len(x))] - p) @ R
+      lines.append(LaneLine(0, 0.9, (q / q[:, 2:]) @ K[:2].T))
+    out = tr.step(t, Measurements([CameraFrame('c', t - 0.02, [], lines)], None, {}), [EgoSample(t - 0.05, 0.0, 0.0), EgoSample(t, 0.0, 0.0)])
+  return {b.key: b for b in out.lanes}
+
+
+@pytest.mark.parametrize('cls', CORES)
+@pytest.mark.parametrize('sd', [1, -1], ids=['left', 'right'])
+def test_a_line_seen_on_both_sides_of_the_centre_line_is_one_line(cls, sd):
+  lanes = over_the_centre_line(cls, sd)
+  here, there = (lanes['L1'], lanes['R1']) if sd > 0 else (lanes['R1'], lanes['L1'])
+  i = list(here.x).index(0.0)
+  assert here.known[i] and not there.known[i]
+  assert here.y[i] == pytest.approx(sd * 0.15, abs=0.005)
+
+
+@TN.needs_native
+@pytest.mark.parametrize('sd', [1, -1], ids=['left', 'right'])
+def test_the_two_cores_agree_on_the_join_across_the_centre_line(sd):
+  """position and variance: the variance shows which of the two pieces' sigmas was kept."""
+  a, b = over_the_centre_line(PodTracker, sd), over_the_centre_line(N.NativePodTracker, sd)
+  for key in a:
+    np.testing.assert_array_equal(a[key].known, b[key].known, err_msg=key)
+    np.testing.assert_allclose(a[key].y, b[key].y, atol=1e-9, err_msg=key)
+    np.testing.assert_allclose(a[key].var, b[key].var, rtol=1e-9, atol=0, err_msg=key)
 
 
 def line(cam, y, kind):

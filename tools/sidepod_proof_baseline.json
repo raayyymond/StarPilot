@@ -99,6 +99,7 @@
    "openpilot/starpilot/sidepod/tests/test_track_frame_path.py",
    "openpilot/starpilot/sidepod/tests/test_track_invariance.py",
    "openpilot/starpilot/sidepod/tests/test_track_measure.py",
+   "openpilot/starpilot/sidepod/tests/test_track_mirror.py",
    "openpilot/starpilot/sidepod/tests/test_track_native_abi.py",
    "openpilot/starpilot/sidepod/tests/test_track_native_leaves.py",
    "openpilot/starpilot/sidepod/tests/test_track_native_reconfig.py",
@@ -156,7 +157,7 @@
    "openpilot/starpilot/ui/tests/test_pod_identity_base_tree.py",
    "openpilot/starpilot/ui/tests/test_sidepod_settings.py"
   ],
-  "min_tests": 3625
+  "min_tests": 3658
  },
  "gate": {
   "files": [],
