@@ -39,6 +39,7 @@
    "openpilot/starpilot/sidepod/tests/test_podcal_sim_world.py",
    "openpilot/starpilot/sidepod/tests/test_podcal_unchanged.py",
    "openpilot/starpilot/sidepod/tests/test_podcal_unit.py",
+   "openpilot/starpilot/sidepod/tests/test_podcal_wiring.py",
    "openpilot/starpilot/sidepod/tests/test_podcalibd_factory.py",
    "openpilot/starpilot/sidepod/tests/test_podcalibd_faults.py",
    "openpilot/starpilot/sidepod/tests/test_podcalibd_load.py",
@@ -106,7 +107,7 @@
    "openpilot/starpilot/ui/tests/test_pod_gateway_faults.py",
    "openpilot/starpilot/ui/tests/test_sidepod_settings.py"
   ],
-  "min_tests": 1976
+  "min_tests": 1996
  },
  "gate": {
   "files": [],

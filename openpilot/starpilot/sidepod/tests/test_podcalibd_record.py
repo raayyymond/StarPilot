@@ -43,10 +43,10 @@ class World:
     self.d = u.new_daemon(params=params, read_prefs=lambda: listed(side), read_record=podcalibd.file_record_reader(str(folder)),
                           log=self.lines.append)
 
-  def link(self, n=1, applied=1, cameras=FLIPPED):
+  def link(self, n=1, applied=1, cameras=FLIPPED, **more):
     for _ in range(n):
       self.t += S // 2
-      self.d.ingest(self.d.on_link_state, u.link_msg([{"serial": "P0", "applied": applied, "cameras": cameras}]), self.t)
+      self.d.ingest(self.d.on_link_state, u.link_msg([{"serial": "P0", "applied": applied, "cameras": cameras} | more]), self.t)
     return self
 
   def poll(self):

@@ -363,3 +363,12 @@ def test_positions_come_from_link_rows_with_a_side_and_two_opposite_cameras():
   assert store.positions_in([link("left", "forward"), link("left", "rear"), link("left", "rear")])[("left", 0)] == "r"
   assert store.positions_in([link("unknown", "rear"), link("left", "rear", "rear"), {"k": "link", "pods": []}, {"k": "frame"}]) == {}
   assert store.cam_name("left", 0) == "lf" and store.cam_name("left", 0, {("left", 0): "r"}) == "lr"
+
+
+def test_ledcheck_reads_the_video_of_the_camera_it_is_asked_for_by_position(tmp_path_factory, pod_root_env):
+  """the LED pictures are wire camera 0 of pod 0; on a pod that announces camera 0 as the rear one that is `lr`"""
+  r = make_fake_route(tmp_path_factory.mktemp("ledswapped") / "root", route="0000002a--ledswapped", n_segments=1, segment_s=4.0, defects=False,
+                      led_frames={5: 80, 12: 120}, reverse_positions=True)
+  found = {f["frame_id"]: f["step_row"] for f in C.cmd_ledcheck(r.route, r.root, "lr")["frames"]}
+  assert {fid: found.get(fid) for fid in r.led["rows"]} == r.led["rows"]
+  assert not {f["frame_id"] for f in C.cmd_ledcheck(r.route, r.root, "lf")["frames"]} & set(r.led["rows"])
