@@ -12,7 +12,8 @@ from collections import OrderedDict
 
 import numpy as np
 
-from openpilot.starpilot.sidepod.podinspect.store import CAMS, InspectError, cam_name, load_segment, route_t0, uncalibrated_terms, video_path
+from openpilot.starpilot.sidepod.podinspect.store import (CAMS, InspectError, cam_of, load_segment, positions, route_t0,
+                                                              uncalibrated_terms, video_path)
 
 LANE_COLORS = {"lane": (0, 220, 255), "roadEdge": (255, 150, 0)}
 DET_COLOR, TRACK_COLOR = (60, 255, 80), (255, 60, 220)
@@ -94,7 +95,7 @@ def locate(sel, cam, t_rel):
   """The nearest picture of camera `cam` (lf / lr / rf / rr) to route time t_rel (s): its rows and neighbours."""
   if cam not in CAMS:
     raise InspectError("bad_camera", f"camera must be one of {', '.join(CAMS)}")
-  side, c = CAMS[cam]
+  side, c = cam_of(cam, positions(sel))
   t_abs = route_t0(sel) + int(t_rel * 1e9)
   i = _segment_for(sel, t_abs)
   near = [s for s in sel.segs[max(0, i - 1):i + 2]]
@@ -174,7 +175,7 @@ def render_frame(sel, cam, t_rel, overlays=("dets", "lanes"), width=None, calib_
   from PIL import Image, ImageDraw
   loc = locate(sel, cam, t_rel)
   row, frow = loc["row"], loc["frame_row"]
-  side, c = CAMS[cam]
+  side, c = cam_of(cam, positions(sel))
   meta = _meta(loc, cam)
   notes = meta["notes"]
   img = None

@@ -9,9 +9,9 @@ from collections import OrderedDict, defaultdict
 import numpy as np
 
 from openpilot.starpilot.sidepod.podinspect.analyze import BIN_NS, CONVERTED, STAGES, SYNC_SENTINEL, Analysis, jitter, qstats
-from openpilot.starpilot.sidepod.podinspect.store import (CAMS, KIND_NAMES, SCHEMA_VERSION, TIME_FLAG_NAMES, InspectError, _log_file, cam_name,
-                                                       LEGACY_NOTE, has_pod_data, list_routes, load_segment, log_root, pod_root, route_t0,
-                                                       select, uncalibrated_terms)
+from openpilot.starpilot.sidepod.podinspect.store import (CAMS, KIND_NAMES, SCHEMA_VERSION, TIME_FLAG_NAMES, InspectError, _log_file, cam_name, cam_of,
+                                                       LEGACY_NOTE, has_pod_data, list_routes, load_segment, log_root, pod_root, positions,
+                                                       route_t0, select, uncalibrated_terms)
 
 DEFAULT_LIMIT = 1000
 FINDING_COMMANDS = ("summary", "streams", "sync", "usb")
@@ -54,7 +54,7 @@ def _finding_view(a, f):
   out = dict(f)
   if out["cam"] is not None:
     side = a.pods[out["pod"]].side if out["pod"] in a.pods else "unassigned"
-    out["camera"] = cam_name(side, out["cam"])
+    out["camera"] = cam_name(side, out["cam"], a.positions)
   return out
 
 
@@ -138,7 +138,7 @@ def cmd_routes(root=None, route=None, health=False, limit=20, all_routes=False, 
 
 def _stream_doc(a, s, limit, full=False):
   dur = sum(t1 - t0 for t0, t1 in s.presence) / 1e9   # time the stream was present (gaps of silence excluded)
-  d = {"pod": s.pod, "side": s.side, "kind": KIND_NAMES[s.kind], "cam": cam_name(s.side, s.cam) if s.cam >= 0 else None,
+  d = {"pod": s.pod, "side": s.side, "kind": KIND_NAMES[s.kind], "cam": cam_name(s.side, s.cam, a.positions) if s.cam >= 0 else None,
        "cam_index": s.cam, "count": s.count, "rate_hz": round((s.count - len(s.presence)) / dur, 3) if dur else None,
        "lost": dict(s.lost), "unconverted": s.unconverted,
        "unconverted_before_first_lock": s.unconverted_prelock}   # information: no clock model yet, expected
@@ -233,7 +233,7 @@ def cmd_streams(spec, root=None, pod=None, cam=None, stream=None, limit=DEFAULT_
   for s in a.streams.values():
     if pod is not None and s.pod != pod:
       continue
-    if cam is not None and (s.cam < 0 or cam_name(s.side, s.cam) != cam):
+    if cam is not None and (s.cam < 0 or cam_name(s.side, s.cam, a.positions) != cam):
       continue
     if stream is not None and s.kind != names[stream]:
       continue
@@ -470,10 +470,10 @@ def _ms(a, b):
   return round((a - b) / 1e6, 4) if a and b else ""
 
 
-def _merge(row, r):
+def _merge(row, r, positions_=None):
   k = r["k"]
   if k == "frame":
-    row.update(segment=r["seg"], pod=r["pod"], side=r["side"], cam=cam_name(r["side"], r["cam"]), frame_id=r["fid"],
+    row.update(segment=r["seg"], pod=r["pod"], side=r["side"], cam=cam_name(r["side"], r["cam"], positions_), frame_id=r["fid"],
                frame_flags=r["flags"], exposure_us=r["exp_us"], times_converted=int(r["conv"]), sync_state=r["sync"],
                sync_bound_ns=r["bound"], stamp_bound_ns=r.get("sbound", 0), time_flags=r.get("tflags", 0),
                not_calibrated=" ".join(uncalibrated_terms(r.get("tflags", 0))), sof_pod_ns=r["sof_p"], isp_pod_ns=r["isp_p"], frame_tx_pod_ns=r["tx_p"],
@@ -497,6 +497,7 @@ def _merge(row, r):
 def iter_export(sel):
   """Per-frame rows, joined across the frame / detection / lane / video messages of one frame, in frame order."""
   pending = OrderedDict()
+  where = positions(sel)
   epochs, last = defaultdict(int), {}
   for seg in sel.segs:
     d = load_segment(sel, seg)
@@ -511,10 +512,10 @@ def iter_export(sel):
       pk = (*key, epochs[key], r["fid"])
       row = pending.get(pk)
       if row is None:
-        row = pending[pk] = {"epoch": epochs[key], "_t": r["t"], "pod": r["pod"], "side": r["side"], "cam": cam_name(r["side"], r["cam"]),
+        row = pending[pk] = {"epoch": epochs[key], "_t": r["t"], "pod": r["pod"], "side": r["side"], "cam": cam_name(r["side"], r["cam"], where),
                              "frame_id": r["fid"], "segment": seg}
       r = {**r, "seg": seg}
-      _merge(row, r)
+      _merge(row, r, where)
       while pending:   # flush rows that can no longer gain a message
         k0, v0 = next(iter(pending.items()))
         if r["t"] - v0["_t"] <= 1_500_000_000:
@@ -598,8 +599,8 @@ def cmd_ledcheck(spec, root=None, cam="lf", edges=None, min_step=100.0, limit=DE
   sel = select(spec, root)
   if cam not in CAMS:
     raise InspectError("bad_camera", f"camera must be one of {', '.join(CAMS)}")
-  side, c = CAMS[cam]
   a = analysis(sel)
+  side, c = cam_of(cam, a.positions)
   frames = {}
   for seg in sel.segs:
     for r in load_segment(sel, seg).rows:

@@ -9,7 +9,7 @@ from collections import OrderedDict, defaultdict
 
 import numpy as np
 
-from openpilot.starpilot.sidepod.podinspect.store import KIND_NAMES, cam_name, load_segment, route_t0
+from openpilot.starpilot.sidepod.podinspect.store import KIND_NAMES, cam_name, load_segment, positions_in, route_t0
 
 BIN_NS = 500_000_000            # 5.3: bins of 0.5 s
 GRACE_NS = 250_000_000          # frames this close to the end of the data may still lack their DET / LANE
@@ -90,6 +90,7 @@ def counter_delta(prev, v, baseline):
 class Stream:
   def __init__(self, kind, pod, cam, side):
     self.kind, self.pod, self.cam, self.side = kind, pod, cam, side
+    self.positions = None           # the recording's camera positions (store.positions)
     self.count = self.unconverted = self.bytes = self.keyframes = self.flagged = 0
     self.t_first = self.t_last = None
     self.lost = defaultdict(int)
@@ -115,7 +116,7 @@ class Stream:
 
   @property
   def name(self):
-    return f"{cam_name(self.side, self.cam)}" if self.cam >= 0 else f"pod{self.pod}"
+    return f"{cam_name(self.side, self.cam, self.positions)}" if self.cam >= 0 else f"pod{self.pod}"
 
   def seen(self, r, t, rx, sof_p, kind, t_pres=None):
     # t_pres: the time presence, first / last time and arrival gaps are kept in, when it is not the log time. An IMU batch held by podlinkd for the IMU
@@ -194,6 +195,7 @@ class Pod:
 class Analysis:
   def __init__(self, sel):
     self.sel = sel
+    self.positions = {}                   # (side, wire camera) -> "f" | "r", from the link rows (store.positions_in)
     self.t0 = route_t0(sel)
     self.pods = {}
     self.streams = OrderedDict()
@@ -205,14 +207,19 @@ class Analysis:
     self.det_seen = defaultdict(set)      # (kind, pod, cam) -> {(epoch, fid)} of parts whose frame is not resolved yet
     self.t_end = 0
     self.n_rows = 0
+    links = []
     for seg in sel.segs:
       data = load_segment(sel, seg)
       self.seg_info[seg] = {"t_first": data.t_first, "t_last": data.t_last, "messages": len(data.rows), "events": data.n_events}
       for r in data.rows:
         getattr(self, "_" + r["k"])(r, seg)
       self.n_rows += len(data.rows)
+      links += [r for r in data.rows if r["k"] == "link"]
       if data.t_last:
         self.t_end = max(self.t_end, data.t_last)
+    self.positions = positions_in(links)
+    for s in self.streams.values():
+      s.positions = self.positions
     self._finalize()
 
   # ---- helpers ----------------------------------------------------------------------------------------------

@@ -181,7 +181,9 @@ def encode_group(frames, codec, w, h):
 
 def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=10.0, seed=7, video=True, codec="h265",
                     defects=True, led_frames=None, width=320, height=208, hz=20, prelock_s=0.0, layout="podlog", pod_root=None,
-                    boot_ppm=0.0, sync_bins=False, online_noise=1.0, online_step=None, online_drift_error_ppb=0.0, drop_ids=None, ml_replaced=None, disc_same_session=False, pod_temp=None, link_map_counters=None, stream_override=None):
+                    boot_ppm=0.0, sync_bins=False, online_noise=1.0, online_step=None, online_drift_error_ppb=0.0, drop_ids=None,
+                    ml_replaced=None, disc_same_session=False, pod_temp=None, link_map_counters=None, stream_override=None,
+                    reverse_positions=False):
   """Timing-fix options (all off by default): `boot_ppm` writes the frame / IMU receive stamps on a BOOTTIME clock that runs this many ppm
   off the link clock the estimator works in (the real comma: the system corrects BOOTTIME's rate); `sync_bins` records the estimator's own
   up-sample bins (link clock) in podLinkState; `online_noise` scales the online estimate's random error; `online_step=(pod, t_s, ns)`
@@ -189,6 +191,8 @@ def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=
   outputs; `ml_replaced={(pod, cam, "det"|"lane"): total}` is the pod's mlReplaced counter, 0 for the first third of the route, then total; `pod_temp(pod, t_s) -> (cpuTempC, throttleLevel, valid)`
   sets the health temperature and protection level of the link-state rows; `stream_override(pod, kind, cam, t_s) -> (stale, totalCount) | None` replaces the stale flag
   and the since-session-start message count of one stream in the link-state rows (start-up and never-started streams)."""
+  # the name podlinkd gives a camera's video: from the position the pod announces for it (`reverse_positions`: camera 0 is the rear one)
+  file_name = {(pod, cam): CAM_NAME[(pod, cam ^ int(reverse_positions))] for pod, cam in CAM_NAME}
   if video:
     try:
       import av  # noqa: F401
@@ -445,7 +449,7 @@ def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=
       for (fs, sess), grp in sorted(groups.items()):   # one encoder session per (file, pod session); files are appended to
         frames = [render(pod, cam, a["fid"], a["t"], width, height, (led_frames.get(a["fid"]) if key == (0, 0) else None)) for a in grp]
         blobs = encode_group(frames, codec, width, height)
-        path = os.path.join(out_dirs[fs], f"pod_{CAM_NAME[key]}.{ext}")
+        path = os.path.join(out_dirs[fs], f"pod_{file_name[key]}.{ext}")
         pos = os.path.getsize(path) if os.path.exists(path) else 0
         drop, unw = au_drop.get(key, (-1, -1, [])), au_unwritten.get(key, (-1, -1, []))
         with open(path, "ab") as fh:
@@ -628,7 +632,7 @@ def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=
         b.upMaxNs, b.upRxNs = int(theta(pod, tu)) - UP_MIN_NS - (j * 7919 % 5) * 1000, tu
       cams = q.init("cameras", 2)
       for ci, cm in enumerate(cams):
-        cm.cam, cm.position, cm.running, cm.width, cm.height, cm.fps = ci, "forward" if ci == 0 else "rear", True, width, height, hz
+        cm.cam, cm.position, cm.running, cm.width, cm.height, cm.fps = ci, "forward" if (ci == 0) != reverse_positions else "rear", True, width, height, hz
         cm.lineTimeNs, cm.sofToRow0Ns, cm.rowsPerOutputRowQ8, cm.name = LINE_NS, ROW0_NS, 256 * ROWS, "fake"
       sts = q.init("streams", len(stream_defs))
       for st, (kind, cam) in zip(sts, stream_defs):
@@ -663,7 +667,7 @@ def make_fake_route(root, route="0000002a--0123456789", n_segments=3, segment_s=
       fh.write(zstd.ZstdCompressor(level=3).compress(b"".join(blobs)))
   # ---- calibration for the projected-track overlay ----
   cal = {"cameras": {}}
-  for (pod, cam), name in CAM_NAME.items():
+  for (pod, cam), name in file_name.items():
     d, r, dn = cam_axes(pod, cam)
     cal["cameras"][name] = {"K": [[F_PX, 0, width / 2], [0, F_PX, height / 2], [0, 0, 1]],
                             "T_cam_to_vehicle": [[float(r[i]), float(dn[i]), float(d[i]), MOUNT[pod][i]] for i in range(3)]}
