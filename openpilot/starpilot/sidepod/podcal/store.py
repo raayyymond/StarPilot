@@ -1,7 +1,7 @@
 """Persistent part of the calibration per pod serial (design 7.3): a versioned, CRC-checked JSON document that the daemon keeps in Params
 (`SidePodCalibration`).  Corrupt, old, foreign-car or implausible data is never half-used: `loads` returns nothing and a reason, and the
 pods start uncalibrated.  The side is NOT stored (it is decided and confirmed again at every link-up).  A record is void when the factory
-record's CRC differs from the one it was learned with (checked by the facade).
+record's CRC differs from the one it was learned with, or the assumptions about the pod do (`basis`); both are checked by the facade.
 """
 from dataclasses import dataclass
 import json
@@ -27,6 +27,7 @@ class PodRecord:
   sigma: tuple               # roll, pitch, yaw (rad)
   n_a1: int
   n_a2: int
+  basis: int = 0             # checksum of the assumptions about the pod (podcal/record.py); 0 = all built-in, then not written
 
 
 def _canon(obj):
@@ -36,7 +37,8 @@ def _canon(obj):
 def dumps(records, car=""):
   """-> bytes.  At most 8 records are written (the first 8)."""
   pods = [dict(serial=r.serial, factoryCrc=int(r.factory_crc), gRefB=[float(x) for x in r.g_ref_b], eRef=[float(x) for x in r.e_ref], rWB=[float(x) for x in r.r_wb],
-               sigma=[float(x) for x in r.sigma], nA1=int(r.n_a1), nA2=int(r.n_a2)) for r in list(records)[:MAX_PODS]]
+               sigma=[float(x) for x in r.sigma], nA1=int(r.n_a1), nA2=int(r.n_a2), **({"basis": int(r.basis)} if r.basis else {}))
+          for r in list(records)[:MAX_PODS]]
   body = {"version": VERSION, "car": str(car), "pods": pods}
   return json.dumps({**body, "crc": zlib.crc32(_canon(body).encode())}).encode()
 
@@ -48,8 +50,11 @@ def _vec(v, n, lo, hi):
 
 
 def _pod(d):
-  if type(d) is not dict or set(d) != {"serial", "factoryCrc", "gRefB", "eRef", "rWB", "sigma", "nA1", "nA2"}:
+  if type(d) is not dict or set(d) - {"basis"} != {"serial", "factoryCrc", "gRefB", "eRef", "rWB", "sigma", "nA1", "nA2"}:
     raise ValueError("keys")
+  basis = d.get("basis", 0)
+  if type(basis) is not int or not 0 <= basis < 2 ** 32 or ("basis" in d and basis == 0):
+    raise ValueError("basis")
   if type(d["serial"]) is not str or not _SERIAL.fullmatch(d["serial"]):
     raise ValueError("serial")
   if type(d["factoryCrc"]) is not int or not 0 <= d["factoryCrc"] < 2 ** 32:
@@ -63,7 +68,7 @@ def _pod(d):
   for k in ("nA1", "nA2"):
     if type(d[k]) is not int or not 0 <= d[k] <= 1000:
       raise ValueError(k)
-  return PodRecord(d["serial"], d["factoryCrc"], g, e, tuple(r.ravel()), s, d["nA1"], d["nA2"])
+  return PodRecord(d["serial"], d["factoryCrc"], g, e, tuple(r.ravel()), s, d["nA1"], d["nA2"], basis)
 
 
 def loads(raw, car=""):
