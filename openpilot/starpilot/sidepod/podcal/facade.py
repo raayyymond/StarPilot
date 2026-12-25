@@ -28,7 +28,7 @@ import math
 
 import numpy as np
 
-from . import budget, frames, lane_direction as ld, mount, rot, side as sd
+from . import budget, frames, lane_direction as ld, limits, mount, rot, side as sd
 from .fusion import NEED, Fusion
 from .imu_align import (A1_MIN_SPEED, A2_CLOSE, COMMA_POS_V, QUIET_RATE, A1Gate, Aligner, Gravity, GravityRoll, GyroBlock, HeadingBinner, HeadingBlock,
                         TiltTracker, wrap)
@@ -1130,6 +1130,7 @@ class PodCalibrator:
     sig_s = dict(sig, roll=float(est.sigma_settled_rss[0]), pitch=float(est.sigma_settled_rss[1]), yaw=float(est.sigma_settled_rss[2])) if est.sigma_settled_rss is not None else sig
     bias_s = dict(roll=float(est.bias_settled[0]), pitch=float(est.bias_settled[1]), yaw=float(est.bias_settled[2])) if est.bias_settled is not None else None
     ceil_range = budget.trusted_range(sig_s, bias_s) if (est.r_vb is not None and side is not None) else 0.0
+    base_range, base_range_nr, ceil_range = (min(v, limits.TRUSTED_RANGE_CEILING_M) for v in (base_range, base_range_nr, ceil_range))
     has_attitude = est.source == "a1" and side is not None
     # no attitude evidence, or the side unknown (the nominal mount of the wrong side is 180 deg off): the honest sigma is "anything"
     sigma_pub = sigma_est if (est.r_vb is not None and side is not None) else np.full(3, math.pi)

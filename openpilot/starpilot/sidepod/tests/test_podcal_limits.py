@@ -5,7 +5,7 @@ import math
 import numpy as np
 import pytest
 
-from openpilot.starpilot.sidepod.podcal import facade, frames, fusion, limits, mount, rot, side
+from openpilot.starpilot.sidepod.podcal import budget, facade, frames, fusion, limits, mount, rot, side
 from openpilot.starpilot.sidepod.podcal.msg import MOUNT_FULL, MOUNT_INVALID, Reason
 from openpilot.starpilot.sidepod.tests import podcal_odd as odd
 from openpilot.starpilot.sidepod.tests import podcal_sim as ps
@@ -156,6 +156,18 @@ def test_a_moved_pod_is_noticed_at_the_same_time_whatever_the_lean(what):
 def test_a_small_change_at_a_replug_is_no_moved_event_at_any_lean():
   for lean in (0.0, -20.0, 20.0):
     assert moved(lean, replug=1.0, duration_s=130.0) == [], lean
+
+
+# ---------------------------------------------------------------------------------------------------------------- the ceiling on the range
+@pytest.mark.parametrize("formula,published", [(12.0, 8.5), (8.5, 8.5), (8.0, 8.0), (6.5, 6.5)])
+def test_the_trusted_range_is_the_formula_and_never_above_8_5(monkeypatch, formula, published):
+  assert limits.TRUSTED_RANGE_CEILING_M == 8.5
+  monkeypatch.setattr(budget, "trusted_range", lambda *a, **kw: formula)
+  monkeypatch.setattr(budget, "RISE_M_PER_S", 100.0)          # the rise limit is not what is looked at here
+  cal = facade.PodCalibrator("P0", **TRUE)
+  res = ps.drive(scenario(0.0), {"P0": cal})
+  assert [c.trustedRangeM for c in pods(res)[-1].cameras] == [published, published]
+  assert set(cal.range_noresid.values()) == {published}
 
 
 pytestmark = pytest.mark.montecarlo
