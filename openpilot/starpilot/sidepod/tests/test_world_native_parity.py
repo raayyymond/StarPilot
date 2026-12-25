@@ -56,7 +56,7 @@ def own_body(stream):
 
   def add(cs):
     for k, c in enumerate(cs):
-      frames = [[side, cam, t, dets + [d for i, (c_, d) in enumerate(mine) if c_ == cam and (k // 30) % 4 == i], lines]
+      frames = [[side, cam, t, dets + [d for i, (c_, d) in enumerate(mine) if c_ == cam and (k // 20) % len(mine) == i], lines]
                 for side, cam, t, dets, lines in c["frames"]]
       yield dict(c, frames=frames)
 
