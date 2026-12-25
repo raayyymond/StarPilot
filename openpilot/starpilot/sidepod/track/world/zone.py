@@ -8,21 +8,23 @@ Order of the answer:
   5. switch no_lane ON and today's edge slot says
      dist + edge_sigma_k sigma < edge_no_lane, steady
      for edge_no_lane_steady_s                         occupied / noLane     (OFF by default; never from the line map)
-  6. clear_share of the cells seen empty              free
+  6. clear_share of the cells seen empty              free               (rules.py: stricter numbers and what else must not be there)
   7. otherwise                                        unknown / noEvidence
 A vehicle still detected only by a box partly on our body (its centre on the body) renews its hold and cannot be released as "seen empty".
 The release of a held vehicle always asks for all sample cells, whatever an edge says.
 `narrow` (edge_no_lane <= edge < edge_narrow) is a flag beside any answer; it never blocks."""
 import collections
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 
 import numpy as np
 
 from ..zone import ZoneConfig, p_overlap
 from .config import WorldConfig
+from .rules import ZoneRules
 
+LARGE = 1                           # largeVehicle
 VEHICLE_CLASSES = (0, 1, 2, 4)      # classes that latch (C: pedestrians count only while seen)
 
 
@@ -34,6 +36,8 @@ class ZoneAnswer:
   share: float = 0.0          # share of the drivable cells seen empty in the window
   ids: tuple = ()
   probability: float = 0.0    # 0 while unknown; at least p_on while occupied (a hold has no live track to compute it from)
+  block: str = ""             # which safety rule (rules.py) kept a zone that would read free at unknown: tentative | maybe | weakBox | withheld |
+  #                             large | expired | dwell | stale ("" : none)
 
 
 @dataclass
@@ -55,6 +59,20 @@ class ZoneTrack:
 def rect_zone(cfg_zone: ZoneConfig, side):
   x0, x1, (y0, y1) = cfg_zone.bsz(side)
   return x0, x1, y0, y1
+
+
+def quad_in_rect(quad, rect, n=8):
+  """does the outline of the quadrilateral (4 x 2, in order) come into the rectangle (x0, x1, y0, y1), or contain it?  n samples per side."""
+  x0, x1, y0, y1 = rect
+  q = np.asarray(quad, float)
+  u = np.linspace(0.0, 1.0, n + 1)          # both ends included, so a mirrored box gives the mirrored samples
+  p = (q[:, None] + u[:, None] * (np.roll(q, -1, 0) - q)[:, None]).reshape(-1, 2)
+  if ((p[:, 0] >= x0) & (p[:, 0] <= x1) & (p[:, 1] >= y0) & (p[:, 1] <= y1)).any():
+    return True
+  c = np.array([(x0 + x1) / 2, (y0 + y1) / 2])
+  e, d = np.roll(q, -1, 0) - q, c - q
+  z = e[:, 0] * d[:, 1] - e[:, 1] * d[:, 0]
+  return bool((z > 0).all() or (z < 0).all())
 
 
 def overlap_p(tk: ZoneTrack, cfg_zone, side):
@@ -87,11 +105,16 @@ def seen_through(points, origin, az, rng, cfg):
 
 
 class SideZone:
-  def __init__(self, side, cfg_zone, cfg):
-    self.side, self.cfg = side, cfg
+  def __init__(self, side, cfg_zone, cfg, rules=None):
+    self.side, self.cfg, self.rules = side, cfg, rules or ZoneRules()
+    self.against = collections.deque()      # (t, camera, "weak" | "withheld", number of boxes that reach into the zone)
+    self.ok_since = None                    # rule free_dwell_s: every condition of free has held since
     self.window = collections.deque()       # (t, camera, bool per cell)
     self.latch = {}                         # track id -> time it was last seen overlapping the zone
     self.body = {}                          # track id -> time of its last box partly on our body (while latched)
+    self.kind = {}                          # track id -> its class (while latched)
+    self.empty_since = {}                   # rule release_dwell_s: track id -> since when the release condition holds
+    self.expired = None                     # rule expired_unknown: last sighting of a hold that ended by the time cap
     self.released_t = None
     self.t0 = None
     self.nl_since = self.nl_last = None     # noLane condition: true since / last true
@@ -102,23 +125,35 @@ class SideZone:
     self.zone = cfg_zone
     self.cells = cells(cfg_zone, self.side, self.cfg)
     self.window.clear()
+    self.against.clear()
+    self.ok_since = None
+
+  def add_against(self, t, kind, n, cam=None):
+    """boxes of one picture that speak against an empty zone."""
+    if n:
+      self.against.append((t, cam, kind, n))
 
   def add_view(self, t, origin, az, rng, cam=None):
     self.window.append((t, cam, seen_through(self.cells, origin, az, rng, self.cfg)))
 
   def drop_camera(self, cam):
     self.window = collections.deque(w for w in self.window if w[1] != cam)
+    self.against = collections.deque(w for w in self.against if w[1] != cam)
 
   def restart(self, t):
     """the clock jumped: evidence and timers go, holds stay (counted from the new time), warm-up runs again."""
     self.window.clear()
+    self.against.clear()
+    self.ok_since = None
     self.latch = dict.fromkeys(self.latch, t)
-    self.body, self.released_t, self.t0 = {}, None, None
+    self.body, self.released_t, self.t0, self.empty_since = {}, None, None, {}
+    self.expired = None if self.expired is None else t
     self.nl_since = self.nl_last = None
 
   def copy(self):
     c = copy.copy(self)
     c.window, c.latch, c.body = collections.deque(self.window), dict(self.latch), dict(self.body)
+    c.against, c.kind, c.empty_since = collections.deque(self.against), dict(self.kind), dict(self.empty_since)
     return c
 
   def merged(self, old_id, new_id):
@@ -137,13 +172,16 @@ class SideZone:
     along = (self.cells[:, 0] >= edge.x_from - c.cell_edge_margin) & (self.cells[:, 0] <= edge.x_to + c.cell_edge_margin)
     return ~(along & (out > edge.dist + c.edge_sigma_k * edge.sigma))
 
-  def seen_share(self, t, edge, after=None):
-    c = self.cfg
-    while self.window and t - self.window[0][0] > c.clear_window_s + 1e-6:
+  def seen_share(self, t, edge, after=None, within=None):
+    """within: only what was seen in the last so many s (None: clear_window_s)."""
+    c, r = self.cfg, self.rules
+    within = c.clear_window_s if within is None else within
+    keep = max(c.clear_window_s, r.free_window_s or 0.0, r.release_window_s or 0.0)
+    while self.window and t - self.window[0][0] > keep + 1e-6:
       self.window.popleft()
     got = np.zeros(len(self.cells), bool)
     for tw, _, m in self.window:
-      if after is None or tw > after + 1e-6:
+      if t - tw <= within + 1e-6 and (after is None or tw > after + 1e-6):
         got |= m
     d = self.drivable(edge)
     return float(got[d].mean()) if d.any() else 0.0
@@ -159,8 +197,41 @@ class SideZone:
     self.nl_last = t
     return t - self.nl_since >= c.edge_no_lane_steady_s - 1e-6
 
-  def step(self, t, tracks, edge=None, reason=None):
-    """tracks: ZoneTrack of the confirmed tracks."""
+  def release_ok(self, key, t, t_in):
+    """every sample point (whatever an edge says) seen empty after `t_in`, and that for release_dwell_s."""
+    r = self.rules
+    need = self.cfg.clear_share if r.release_share is None else r.release_share
+    if self.seen_share(t, None, t_in, r.release_window_s) < need - 1e-9:
+      self.empty_since.pop(key, None)
+      return False
+    return t - self.empty_since.setdefault(key, t) >= r.release_dwell_s - 1e-6
+
+  def why_not_free(self, t, tracks, tentative):
+    """the safety rules that keep an apparently empty zone from reading free -> name of the first that applies, or ""."""
+    r = self.rules
+    while self.against and t - self.against[0][0] > max(r.weak_window_s, r.withheld_window_s) + 1e-6:
+      self.against.popleft()
+
+    def boxes(kind, window):
+      return sum(n for tb, _, k, n in self.against if k == kind and t - tb <= window + 1e-6)
+
+    if r.tentative_p is not None and any(k.age <= r.tentative_seen_s + 1e-6 and overlap_p(k, self.zone, self.side) >= r.tentative_p for k in tentative):
+      return "tentative"
+    if r.maybe_p is not None and any(overlap_p(k, self.zone, self.side) >= r.maybe_p for k in tracks):
+      return "maybe"
+    if r.weak_n and boxes("weak", r.weak_window_s) >= r.weak_n:
+      return "weakBox"
+    if r.withheld_n and boxes("withheld", r.withheld_window_s) >= r.withheld_n:
+      return "withheld"
+    if r.large_p is not None:
+      for k in [*tracks, *tentative]:
+        if k.cls == LARGE and k.age <= r.large_seen_s + 1e-6 and \
+           overlap_p(replace(k, length=k.length + 2 * r.large_along, width=k.width + 2 * r.large_across), self.zone, self.side) >= r.large_p:
+          return "large"
+    return ""
+
+  def step(self, t, tracks, edge=None, reason=None, tentative=()):
+    """tracks: ZoneTrack of the confirmed tracks; tentative: of the unconfirmed ones (used by the safety rules only)."""
     c = self.cfg
     if self.t0 is None:
       self.t0 = t
@@ -185,19 +256,40 @@ class SideZone:
         elif tk.id in self.latch:     # tracked elsewhere
           del self.latch[tk.id]
           self.released_t = t
-    share = self.seen_share(t, edge)
+    r = self.rules
+    share = self.seen_share(t, None if r.free_all_cells else edge, within=r.free_window_s)
+    classes = {tk.id: tk.cls for tk in tracks}
+    for i in self.latch:
+      self.kind[i] = classes.get(i, self.kind.get(i, 0))
+    self.kind = {i: v for i, v in self.kind.items() if i in self.latch}
     for i, t_in in list(self.latch.items()):
       tb = self.body.get(i, -math.inf)
       if t - t_in > c.latch_s + 1e-6:
         del self.latch[i]
-      elif i not in seen and t - tb > c.clear_window_s + 1e-6 and self.seen_share(t, None, after=max(t_in, tb)) >= c.clear_share:
+        if r.expired_unknown:         # never seen empty since: not free either, until it is
+          self.expired = t_in if self.expired is None else max(t_in, self.expired)
+      elif r.large_no_release and self.kind[i] == LARGE:
+        continue                      # the road is seen under a high trailer: seen empty says nothing about it
+      elif i not in seen and t - tb > c.clear_window_s + 1e-6 and self.release_ok(i, t, max(t_in, tb)):
         del self.latch[i]             # the zone was seen empty (every cell) after that vehicle's last box
     self.body = {i: v for i, v in self.body.items() if i in self.latch}
+    if self.expired is not None and self.release_ok("expired", t, self.expired):
+      self.expired = None
+    self.empty_since = {i: v for i, v in self.empty_since.items() if i in self.latch or (i == "expired" and self.expired is not None)}
     ids = tuple(sorted(set(seen) | set(self.latch)))
 
-    def ans(state, cause):
+    empty = share >= (c.clear_share if r.free_share is None else r.free_share) - 1e-9
+    why = "expired" if self.expired is not None else self.why_not_free(t, tracks, tentative)
+    if not empty or why or seen or self.latch:
+      self.ok_since = None
+    elif self.ok_since is None:
+      self.ok_since = t
+    if empty and not why and self.ok_since is not None and t - self.ok_since < r.free_dwell_s - 1e-6:
+      why = "dwell"
+
+    def ans(state, cause, block=""):
       p = 0.0 if state == "unknown" else max(1.0 - q, c.p_on) if state == "occupied" else 1.0 - q
-      return ZoneAnswer(state, cause, narrow, share, ids, p)
+      return ZoneAnswer(state, cause, narrow, share, ids, p, block)
 
     if reason is not None:
       return ans("unknown", reason)
@@ -209,6 +301,6 @@ class SideZone:
       return ans("occupied", "hold")
     if no_lane:
       return ans("occupied", "noLane")
-    if share >= c.clear_share:
+    if empty and not why:
       return ans("free", "")
-    return ans("unknown", "noEvidence")
+    return ans("unknown", "noEvidence", why if empty else "")

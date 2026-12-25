@@ -5,7 +5,8 @@ change there.  Module list, state, update order and cost: PORTING.md in this fol
 from .config import WorldConfig
 from .edge import EdgeFilter, NearEdge
 from .hook import lane_change_rule
+from .rules import ZoneRules
 from .tracker import Picture, WorldTracker
 from .zone import SideZone, ZoneAnswer
 
-__all__ = ["WorldConfig", "EdgeFilter", "NearEdge", "lane_change_rule", "Picture", "WorldTracker", "SideZone", "ZoneAnswer"]
+__all__ = ["WorldConfig", "EdgeFilter", "NearEdge", "lane_change_rule", "Picture", "WorldTracker", "SideZone", "ZoneAnswer", "ZoneRules"]

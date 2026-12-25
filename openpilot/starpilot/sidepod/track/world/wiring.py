@@ -12,8 +12,9 @@ record carries it as "status".
 
 new     the old core still runs (it owns the lane and edge state and the near-edge signal, which pass through unchanged); tracks and side zones
         of its output are replaced by the new tracker's.
-        Whenever the new tracker cannot run (no usable camera, or no body outline for a camera of ANY side that has one) the old output is
-        published unchanged: never tracks of one side from one tracker beside the zone of the other side from the other.
+        A side the new tracker does not answer for (no library, no usable camera, no body outline, nothing accepted yet) is published as
+        `unknown`: never the old tracker's zone or tracks beside it, and above all never its `free` (SR-03).  An exception makes both sides
+        unknown (podtrackd).
 
 Only the cycle path: the per-frame path stays on the old tracker."""
 from collections import deque
@@ -86,8 +87,8 @@ class EgoPath:
 class WorldPipe:
   """one WorldTracker for both pods, fed with plain data of one cycle at a time."""
 
-  def __init__(self, cfg=None, budget_s=None, clock=time.perf_counter):
-    self.cfg, self.budget_s, self.clock = cfg or WorldConfig(), budget_s, clock
+  def __init__(self, cfg=None, budget_s=None, clock=time.perf_counter, rules=None):
+    self.cfg, self.budget_s, self.clock, self.rules = cfg or WorldConfig(), budget_s, clock, rules
     self.reset()
 
   def reset(self):
@@ -123,14 +124,14 @@ class WorldPipe:
 
   # ---- the three places where the native pipe (track/native/world.py) differs
   def _build_front(self, side, models, zone, outlines):
-    return PodFrontEnd(models, zone, outlines, side, world_cfg=self.cfg)
+    return PodFrontEnd(models, zone, outlines, side, world_cfg=self.cfg, rules=self.rules)
 
   def _reseat(self, side, fe):
     for view in VIEW_NAMES:
       self.trk.set_camera((side, view), "reseat")
 
   def _new_tracker(self, zone, sides):
-    return WorldTracker(zone, self.cfg, sides)
+    return WorldTracker(zone, self.cfg, sides, rules=self.rules)
 
   def cycle(self, frames, specs, zone, outlines, ego, edges, t_ref):
     """frames: [(side, cam, t, [(cls, score, kx, ky, vis)], [(xs, ys)] or None)]; specs: (side, cam) -> usable CamSpec; edges: side ->
@@ -169,7 +170,8 @@ class WorldPipe:
       pose, speed, yaw = self.ego.at(t)
       boxes = fe.boxes(view, t, dets, speed, yaw)
       e = {side: edges[side]} if side in edges else {}
-      self.trk.frame(Picture(t, fe.cam_id(view), fe.origin(view), pose, speed, boxes, fe.views[view], fe.rays(view, lines or []), fe.placer, e))
+      self.trk.frame(Picture(t, fe.cam_id(view), fe.origin(view), pose, speed, boxes, fe.views[view], fe.rays(view, lines or []), fe.placer,
+                             e, {side: getattr(fe, "withheld", (0, 0))[view]}))
       if self.budget_s is not None and self.clock() - t0 > self.budget_s:
         self.overruns += 1
         break
@@ -321,8 +323,11 @@ class Wiring:
       from openpilot.starpilot.sidepod.track.native.world import NativeWorldPipe
       return NativeWorldPipe(cfg, budget_s)
     except Exception as e:
-      self.log(f"podtrackd tracker '{self.mode}': the C++ tracker cannot be used, the old tracker's output is published: {type(e).__name__}: {e}")
+      self.log(f"podtrackd tracker '{self.mode}': the C++ tracker cannot be used, {self._instead()}: {type(e).__name__}: {e}")
       return None
+
+  def _instead(self):
+    return "its sides are published as unknown" if self.mode == "new" else "the old tracker's output is published"
 
   def reset(self):
     """the daemon dropped its core: start again (in shadow mode, before the next queued cycle)."""
@@ -346,24 +351,28 @@ class Wiring:
     why, t_ref = getattr(self.pipe, "why", None), item[-1]
     if why and t_ref - self._why_logged >= NOT_RUNNING_LOG_S:
       self._why_logged = t_ref
-      self.log(f"podtrackd tracker '{self.mode}': {why}" + ("; the old tracker's output is published" if self.mode == "new" else ""))
+      self.log(f"podtrackd tracker '{self.mode}': {why}" + (f"; {self._instead()}" if self.mode == "new" else ""))
     return got
 
   def _convert(self, got, old, names, t_ref):
-    views, answers, sides = got
+    views, answers, _ = got
     tracks = [track_out(v, names, max(0, int((t_ref - self.born.setdefault(v.id, t_ref)) / 0.1))) for v in views]
     self.born = {v.id: self.born[v.id] for v in views}
-    zones = dict(old.zones)
+    zones = {s: self._no_answer(s, o) for s, o in old.zones.items()}      # a side without an answer of the new tracker stays unknown
     for side, a in answers.items():
       o = old.zones.get(side)
       zones[side] = SideZoneOut(side, a.state, a.probability, a.state == "occupied", a.ids, a.cause if a.state == "unknown" else None,
                                 "rect" if o is None else o.lane_mode, False if o is None else o.lane_occupied)
     return replace(old, tracks=tracks, zones=zones)
 
+  @staticmethod
+  def _no_answer(side, o):
+    return SideZoneOut(side, "unknown", 0.0, False, (), "noEvidence", o.lane_mode, o.lane_occupied)
+
   def apply(self, old, frames, specs, zone, outlines, ego, t_end):
     """old: the old core's TrackerOutput of this cycle.  -> what is to be published.  'shadow' returns `old` itself, at once."""
     if self.pipe is None:
-      return old
+      return self._convert(([], {}, ()), old, {}, t_end) if self.mode == "new" else old
     edges = {"left" if b.key == "EL" else "right": (np.array(b.x), np.array(b.y), np.array(b.known), np.array(b.var))
              for b in old.edges if b.key in ("EL", "ER")}
     t_ref = old.t_ref if old.t_ref is not None else t_end
@@ -371,9 +380,7 @@ class Wiring:
     names = {(side, VIEW_NAMES[0 if sp.forward else 1]): sp.name for (side, _), sp in specs.items()}
     if self.mode == "new":
       got = self._cycle(item)
-      if got is None or getattr(self.pipe, "why", None):      # a side cannot run: today's output whole
-        return old
-      return self._convert(got, old, names, t_ref)
+      return self._convert(([], {}, ()) if got is None else got, old, names, t_ref)
     if len(self.queue) == self.queue.maxlen:
       self.dropped += 1          # the shadow is behind: its oldest cycle goes
     self.queue.append((item, old))

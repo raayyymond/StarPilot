@@ -25,7 +25,8 @@ from ...ownmask import CLEAR, OWN, PARTIAL  # noqa: F401  (the own-car level of 
 from .config import WorldConfig
 from .edge import EdgeFilter, NearEdge
 from .filters import wrap
-from .zone import SideZone, ZoneTrack, overlap_p
+from .rules import ZoneRules
+from .zone import VEHICLE_CLASSES, SideZone, ZoneTrack, overlap_p, quad_in_rect, rect_zone
 
 GROUP = {0: 0, 1: 0, 2: 1, 4: 1, 3: 2}              # vehicles / two-wheelers / persons
 PERSON = 3
@@ -45,6 +46,7 @@ class Picture:
   rays: tuple = ((), ())       # (az, R) of line points seen off our body, vehicle frame, from `origin`
   placer: object = None        # placer(box, heading_vehicle, L, W) -> box with az / lr / R filled, or None
   edges: dict = None           # side name -> NearEdge (line map), or (xs, ys, known, var) of today's edge slot, or None
+  withheld: dict = None        # side name -> number of boxes the own-car filter withheld that reach into that zone (rules.py 3c)
 
 
 class _Box:
@@ -104,12 +106,13 @@ def gain(score, cfg):
 
 
 class WorldTracker:
-  def __init__(self, cfg_zone, cfg=None, sides=("left",), meas_cfg=None):
-    """cfg_zone: our car's ZoneConfig (body edges); sides: the sides that have a pod."""
+  def __init__(self, cfg_zone, cfg=None, sides=("left",), meas_cfg=None, rules=None):
+    """cfg_zone: our car's ZoneConfig (body edges); sides: the sides that have a pod; rules: ZoneRules (None: the frozen behaviour)."""
+    self.rules = rules or ZoneRules()
     self.cfg, self.zone_cfg = cfg or WorldConfig(), cfg_zone
     self.meas_cfg = meas_cfg or ME.MeasureConfig()
     self.sides = tuple(sides)
-    self.zones = {s: SideZone(SIDE_SIGN[s], cfg_zone, self.cfg) for s in self.sides}
+    self.zones = {s: SideZone(SIDE_SIGN[s], cfg_zone, self.cfg, self.rules) for s in self.sides}
     self.edge_filters = {s: EdgeFilter(SIDE_SIGN[s], cfg_zone.ego_half_width, self.cfg) for s in self.sides}
     self.edges = {s: NearEdge() for s in self.sides}
     self.answers = {}
@@ -129,7 +132,7 @@ class WorldTracker:
   def reset(self):
     """forget everything (track ids are not used again)."""
     nid = self.next_id
-    self.__init__(self.zone_cfg, self.cfg, self.sides, self.meas_cfg)
+    self.__init__(self.zone_cfg, self.cfg, self.sides, self.meas_cfg, self.rules)
     self.next_id = nid
 
   def set_zone(self, zone):
@@ -707,16 +710,23 @@ class WorldTracker:
     for b in boxes:          # a vehicle seen behind a point shows that the view to it is free
       if b.own != CLEAR or b.score < cfg.cell_box_score or not b.pok.all():
         continue
+      if self.rules.box_clear_margin is not None and any(self._box_in_zone(b.m, s, self.rules.box_clear_margin) for s in self.sides):
+        continue               # it may itself stand in the zone, placed a little too far out
       a = np.unwrap(b.paz - psi)
       lo, hi = a.min(), a.max()         # both ends included, so a mirrored box gives the mirrored samples
       for x in np.linspace(lo, hi, max(1, int(math.ceil((hi - lo) / cfg.ray_box_step - 1e-9))) + 1):
         az.append(x)
         rng.append(float(b.pR.min()))
-    tracks = self._zone_tracks(self.pose)
+    tracks, tentative = self._zone_tracks(self.pose), self._tentative(self.pose)
     for side in self.sides:
       self.edges[side] = self._edge(side, (pic.edges or {}).get(side))
       self.zones[side].add_view(self.t, pic.origin, az, rng, pic.cam)
-      self.answers[side] = self.zones[side].step(self.t, tracks, self.edges[side], reason.get(side))
+      if self.rules.weak_n:
+        self.zones[side].add_against(self.t, "weak", sum(m.own != OWN and m.cls in VEHICLE_CLASSES and m.score >= self.rules.weak_score and
+                                                         self._box_in_zone(m, side) for m in pic.boxes), pic.cam)
+      if self.rules.withheld_n:
+        self.zones[side].add_against(self.t, "withheld", (pic.withheld or {}).get(side, 0), pic.cam)
+      self.answers[side] = self.zones[side].step(self.t, tracks, self.edges[side], reason.get(side), tentative)
     self._remember_held()
 
   def _edge(self, side, e):
@@ -741,6 +751,23 @@ class WorldTracker:
   def _zone_tracks(self, pose, ahead=0.0):
     held = self._latched()
     return [self._zone_track(k, pose, self.t - k.t_seen, ahead) for k in self.tracks if k.conf and (k.l >= 0 or k.id in held)]
+
+  def _tentative(self, pose, ahead=0.0):
+    """what the zone needs of the tracks that are not confirmed (or confirmed with an existence under one half and not held)."""
+    held = self._latched()
+    return [self._zone_track(k, pose, self.t - k.t_seen, ahead) for k in self.tracks if not (k.conf and (k.l >= 0 or k.id in held))]
+
+  def _box_in_zone(self, m, side, margin=0.0):
+    """does the road outline of a box (its four road corners, vehicle frame) reach into the zone of `side`, made larger by `margin`?"""
+    R, az = np.asarray(m.pt_R, float)[:4], np.asarray(m.pt_az, float)[:4]
+    if not (np.isfinite(R).all() and np.isfinite(az).all()):
+      ok = np.isfinite(R) & np.isfinite(az)        # corners above the horizon: only the ones on the road can tell
+      if not ok.any():
+        return False
+      R, az = R[ok], az[ok]
+    x0, x1, y0, y1 = rect_zone(self.zone_cfg, SIDE_SIGN[side])
+    quad = np.stack([m.origin[0] + R * np.cos(az), m.origin[1] + R * np.sin(az)], 1)
+    return quad_in_rect(quad, (x0 - margin, x1 + margin, y0 - margin, y1 + margin))
 
   def _remember_held(self):
     held = self._latched()
@@ -773,13 +800,17 @@ class WorldTracker:
       self.published = {}
       return []
     cfg = self.cfg
+    old = self.rules.free_max_age_s is not None and t_ref is not None and t_ref - self.t > self.rules.free_max_age_s
     t_ref = self.t if t_ref is None else max(self.t, min(t_ref, self.t + cfg.lead_max_s))
     pose = pose_ref or self.pose
     ahead = t_ref - self.t
     z = self.zone_cfg
     reason = self.reason if reason is None else reason
-    ztracks = self._zone_tracks(pose, ahead)
-    self.published = {s: self.zones[s].copy().step(self.t, ztracks, self.edges[s], reason.get(s)) for s in self.sides if s in self.answers}
+    ztracks, tentative = self._zone_tracks(pose, ahead), self._tentative(pose, ahead)
+    self.published = {s: self.zones[s].copy().step(self.t, ztracks, self.edges[s], reason.get(s), tentative) for s in self.sides if s in self.answers}
+    if old:                            # no picture was accepted for too long: what was seen empty then says nothing now
+      self.published = {s: replace(a, state="unknown", cause="noEvidence", probability=0.0, block="stale") if a.state == "free" else a
+                        for s, a in self.published.items()}
     held = self._latched()
     named = held | {i for a in self.published.values() for i in a.ids}
     c, s = math.cos(pose[2]), math.sin(pose[2])

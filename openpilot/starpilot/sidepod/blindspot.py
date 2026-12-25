@@ -18,6 +18,7 @@ Verdict time (delay compensation): a zone carries `verdictTimeNs`, the boot-cloc
 boot clock is known, a verdict older than VERDICT_MAX_NS (or further ahead than STALE_NS) is not used: a measured side then reads NO_VIEW.
 0 (an old message, an unknown zone) = not stated: judged by the message age alone.  Ignoring a verdict never reads as `free`.
 """
+from dataclasses import dataclass
 import time
 
 from openpilot.starpilot.sidepod import preferences
@@ -33,6 +34,18 @@ FREE = "free"
 NO_VIEW = "unknown"      # DesireHelper holds back the AUTOMATIC change on it (worded "unavailable"); a change the driver steers goes ahead
 
 
+@dataclass(frozen=True)
+class HookRules:
+  """Requirements SR-04 / HR-02 as switches; all off = the rules of the module text."""
+  uncalibrated_no_view: bool = False      # a side without a measured calibration, or no usable message so far, reads NO_VIEW instead of "no block".
+  #                                         It cannot tell "pod not calibrated" from "no pod on that side": both lose the automatic change
+  unknown_blocks_steered: bool = False    # NO_VIEW also stops the change the driver steers, exactly like `occupied`
+
+  @staticmethod
+  def strict():
+    return HookRules(True, True)
+
+
 def verdict_fresh(zone, boot_now_ns):
   """False for a zone whose stated verdict time is too old (or too far ahead) against the boot clock; True when not stated or no clock."""
   try:
@@ -44,16 +57,17 @@ def verdict_fresh(zone, boot_now_ns):
   return -STALE_NS <= boot_now_ns - v <= VERDICT_MAX_NS
 
 
-def side_block(zone, boot_now_ns):
+def side_block(zone, boot_now_ns, rules=HookRules()):
   """False / True (`occupied`) / NO_VIEW for one zone of a fresh message."""
+  no_view = True if rules.unknown_blocks_steered else NO_VIEW
   if not bool(zone.calibrationMeasured):
-    return False
+    return no_view if rules.uncalibrated_no_view else False
   state = str(zone.state)
   if state == "unknown" and str(getattr(zone, "reason", "")) == HIDDEN:
     return True        # a car is predicted in the zone, not detected for at most UNSEEN_IN_S: stops a steered change too, like `occupied`
   if state in (OCCUPIED, FREE) and verdict_fresh(zone, boot_now_ns):
     return state == OCCUPIED
-  return NO_VIEW
+  return no_view
 
 
 def usable(msg, log_mono_time_ns, now_ns):
@@ -79,8 +93,9 @@ def boot_ns():
 
 
 class PodBlindspot:
-  def __init__(self, params, read=preferences.block_lane_change, boot_clock=boot_ns):
+  def __init__(self, params, read=preferences.block_lane_change, boot_clock=boot_ns, rules=HookRules()):
     self.params = params
+    self.rules = rules
     self.read = read
     self.boot_clock = boot_clock
     self.enabled = False
@@ -103,9 +118,10 @@ class PodBlindspot:
       msg = sm['podTracks']
       if usable(msg, int(sm.logMonoTime['podTracks']), now_ns):
         boot_now = self.boot_clock()
-        blocks = tuple(side_block(z, boot_now) for z in (msg.left, msg.right))
+        blocks = tuple(side_block(z, boot_now, self.rules) for z in (msg.left, msg.right))
         self.measured = tuple(bool(z.calibrationMeasured) for z in (msg.left, msg.right))
         return blocks
     except Exception:
       pass
-    return tuple(NO_VIEW if m else False for m in self.measured)
+    no_view = True if self.rules.unknown_blocks_steered else NO_VIEW
+    return tuple(no_view if m or self.rules.uncalibrated_no_view else False for m in self.measured)

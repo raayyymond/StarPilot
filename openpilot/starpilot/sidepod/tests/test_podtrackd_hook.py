@@ -321,6 +321,23 @@ def test_only_hidden_among_the_unknown_reasons_stops_the_drivers_change():
   assert blindspot.side_block(unmeasured, None) is False
 
 
+@pytest.mark.parametrize("rules, unmeasured, unknown", [
+  (blindspot.HookRules(), False, blindspot.NO_VIEW), (blindspot.HookRules(uncalibrated_no_view=True), blindspot.NO_VIEW, blindspot.NO_VIEW),
+  (blindspot.HookRules(unknown_blocks_steered=True), False, True), (blindspot.HookRules.strict(), True, True)])
+def test_the_strict_rules_treat_uncalibrated_and_unknown_as_not_free(rules, unmeasured, unknown):
+  """SR-04 / HR-02 as switches: whatever is not a fresh `free` of a calibrated side holds back the automatic change, strictly also a steered one."""
+  def z(state, measured, reason="uncalibrated"):
+    return SimpleNamespace(state=state, reason=reason, calibrationMeasured=measured)
+  for state in ("free", "unknown", "occupied"):
+    assert blindspot.side_block(z(state, False), None, rules) == unmeasured, state
+  assert blindspot.side_block(z("unknown", True), None, rules) == unknown
+  assert blindspot.side_block(z("free", True), None, rules) is False and blindspot.side_block(z("occupied", True), None, rules) is True
+  pb = blindspot.PodBlindspot(None, read=lambda _p: True, rules=rules)
+  assert pb.sample(sm_for("absent", "absent"), NOW) == (unmeasured, unmeasured)          # nothing usable has ever arrived
+  assert attempt_auto(True, False, (unmeasured, False))[0] == (unmeasured is not False)
+  assert attempt(True, False, (unknown, False))[0] == (unknown is True)
+
+
 # each of the two gates of the automatic change on its own (desire_helper.py)
 def _auto_drive(h, pod, n):
   for _ in range(n):

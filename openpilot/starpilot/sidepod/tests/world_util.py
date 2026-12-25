@@ -53,9 +53,9 @@ def open_rays(cam):
 class World:
   """drive along +x at speed v; cars = {name: callable(t) -> (x, y, heading) or None}; per car options of `box` by name."""
 
-  def __init__(self, side="left", v=EGO_V, sides=None, cfg=None):
+  def __init__(self, side="left", v=EGO_V, sides=None, cfg=None, rules=None):
     self.side, self.v, self.t, self.k = side, v, 0.0, 0
-    self.trk = WorldTracker(ZCFG, cfg, sides or (side,))
+    self.trk = WorldTracker(ZCFG, cfg, sides or (side,), rules=rules)
 
   def pose(self, t):
     return (self.v * t, 0.0, 0.0)

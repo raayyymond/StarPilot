@@ -266,7 +266,7 @@ def bad_config(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("mode", ["new", "shadow"])
 @pytest.mark.parametrize("why", [missing, wrong_processor, stale, bad_config])
-def test_without_a_usable_library_the_old_output_is_published_and_logged_once(monkeypatch, tmp_path, mode, why):
+def test_without_a_usable_library_shadow_publishes_the_old_output_and_new_publishes_unknown_and_it_is_logged_once(monkeypatch, tmp_path, mode, why):
   why(monkeypatch, tmp_path)
   _, old, _ = run("old")          # with the same library trouble: today's tracker may be on its own Python fallback then
   for name in ("cycle", "_build_front", "_new_tracker"):
@@ -281,10 +281,14 @@ def test_without_a_usable_library_the_old_output_is_published_and_logged_once(mo
 
   from openpilot.starpilot.sidepod.podlog.log import podlog
   monkeypatch.setattr(podlog, "info", log.append)                    # the line of the constructor
-  d, out, _ = run(mode, spy=spy, record_dir=str(tmp_path / "rec"))
-  assert out == old and len(pairs) > 8 and all(o is got for o, got in pairs) and d.counters.core_errors == 0
+  d, out, msgs = run(mode, spy=spy, record_dir=str(tmp_path / "rec"))
+  assert len(pairs) > 8 and d.counters.core_errors == 0
+  if mode == "shadow":
+    assert out == old and all(o is got for o, got in pairs)
+  else:
+    assert {str(m.podTracks.left.state) for m in msgs} == {"unknown"} and not any(len(m.podTracks.tracks) for m in msgs)
   said = [line for line in log if "tracker" in line]
-  assert len(said) == 1 and "old tracker's output is published" in said[0], log
+  assert len(said) == 1 and ("old tracker's output is published" if mode == "shadow" else "published as unknown") in said[0], log
   assert not (tmp_path / "rec").exists()
 
 
@@ -585,14 +589,14 @@ def test_with_both_outlines_both_sides_run(tmp_path):
 
 
 @pytest.mark.parametrize("doc,why,ran", PARTS)
-def test_new_without_an_outline_for_a_side_publishes_the_old_output_whole_and_says_so(doc, why, ran):
-  _, old, was, _ = run_two_pods("old", doc)
-  d, new, msgs, log = run_two_pods("new", doc)
-  assert new == old and d.counters.core_errors == 0 and len(was) == len(msgs)
-  for a, b in zip(was, msgs, strict=True):
-    for side in ("left", "right"):
-      assert str(getattr(b.podTracks, side).state) == str(getattr(a.podTracks, side).state)     # never a `free` of our own making
-  assert len(not_running(log)) == 1 and why in not_running(log)[0] and "old tracker's output is published" in not_running(log)[0], log
+def test_new_without_an_outline_for_a_side_publishes_that_side_as_unknown_and_says_so(doc, why, ran):
+  _, _, was, _ = run_two_pods("old", doc)
+  d, _, msgs, log = run_two_pods("new", doc)
+  assert d.counters.core_errors == 0 and len(was) == len(msgs)
+  for side in ("left", "right"):
+    states = {str(getattr(m.podTracks, side).state) for m in msgs}
+    assert (states != {"unknown"}) if side in ran else (states == {"unknown"}), (side, states)     # never the old tracker's answer
+  assert len(not_running(log)) == 1 and why in not_running(log)[0] and "published as unknown" in not_running(log)[0], log
 
 
 @pytest.mark.parametrize("doc,why,ran", PARTS)

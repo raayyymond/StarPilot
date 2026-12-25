@@ -85,10 +85,12 @@ def test_new_publishes_the_new_trackers_tracks_and_zone():
   assert d.counters.core_errors == 0 and d.counters.worker_errors == 0
 
 
-def test_new_without_a_body_outline_keeps_the_old_output():
+def test_new_without_a_body_outline_is_unknown_never_the_old_answer():
+  """SR-03: the new tracker cannot run -> unknown, and no track of the old one beside it."""
   _, old = run("old", with_outlines=False)
-  _, new = run("new", with_outlines=False)
-  assert digest(new) == digest(old)
+  d, new = run("new", with_outlines=False)
+  assert {s for _, s, *_ in digest(old)} - {"unknown"} and d.counters.core_errors == 0
+  assert {(s, ids == [] and tracks == []) for _, s, _, ids, tracks in digest(new)} == {("unknown", True)}
 
 
 def test_new_tracker_fault_makes_the_sides_unknown(monkeypatch):

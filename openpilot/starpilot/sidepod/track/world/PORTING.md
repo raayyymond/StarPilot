@@ -57,6 +57,16 @@ only the answer `free` leaves out the cells behind a valid edge.
 noLane is OFF (`no_lane`).  When on: today's edge slot only (NearEdge.source "slot"), never the line map; dist + edge_sigma_k * sigma <
 edge_no_lane, steady for edge_no_lane_steady_s.
 
+### Safety rules (`rules.py`, NOT in the C++ yet)
+`ZoneRules()` = all off = what the C++ does today; `ZoneRules.recommended()` = the proposed set.  The C++ pipe takes no rules, so mode `new` with the
+C++ core runs WITHOUT them.  They only turn `free` into `unknown` (`ZoneAnswer.block` names the rule) or keep a hold longer.  More state per side:
+- `window` kept for the longest of the three windows; `against`: (time, camera, "weak" / "withheld", count) for 0.5 s, dropped with its camera;
+- per held id its class (`kind`) and since when the release condition holds (`empty_since`); `expired`: last sighting of a hold ended by the cap;
+- `ok_since` (rule `free_dwell_s`): since when every condition of `free` has held.
+Per picture, before `step`: count the vehicle boxes (own-car level not OWN, score) whose road outline reaches into the zone (`quad_in_rect`), and take
+the front end's count of withheld ones.  Order inside `step`: expired, tentative, maybe, weakBox, withheld, large, dwell.  `publish` works on the copy,
+so it must copy all of the above; it also applies `free_max_age_s` against the unclipped reference time.
+
 ## Outputs not yet in the message (PROPOSAL only: custom.capnp is the other session's code; it has only the reason `noEvidence` added)
 Per side: `cause @n :Text or enum` (vehicle / hold / noLane / noEvidence), `narrow @n :Bool`, and
 `nearEdge @n :{valid, dist, sigma, xFrom, xTo, ageS, lineId}` (distances from our body side, m).
@@ -64,9 +74,9 @@ The podTracks `reason` carries `noEvidence` when the state is unknown because th
 
 ## Wiring (podtrackd)
 `PODTRACKD_TRACKER` = old (default) / shadow / new; development only (a release ignores it).  See `wiring.py`.  Cycle path only.  The new tracker
-needs a body outline file (`body_outlines.json` in the calibration folder) for the side; without it that side is not run (`new`: the old output is
-published unchanged when no side can run).  With `new` the lane boundaries and edges still come from the old core, and a side that the new tracker
-does not run keeps the old zone.
+needs a body outline file (`body_outlines.json` in the calibration folder) for the side; without it that side is not run.  With `new` the lane
+boundaries and edges still come from the old core; a side the new tracker gives no answer for, whatever the cause, is published as `unknown`
+(`noEvidence`), never with the old tracker's zone.
 
 ## Cost
 Python reference: median 2-7 ms, 99th percentile 20-50 ms per picture on a shared PC core (single worst pictures up to 1.6 s on a loaded PC); at
