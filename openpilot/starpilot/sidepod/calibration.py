@@ -37,6 +37,17 @@ does not belong to the side it is assigned to: a left camera sits at y >= +MIN_L
 yaw of camera 0 / 1 is within YAW_TOLERANCE_DEG of +-45 / +-135 degrees (left positive).  The tolerance (30 degrees) is several times
 the +-5-8 degree mounting variation and far below the 90 degrees between a left and a right mount.
 
+Pod record (optional top-level key `podRecord`): what `podcalibd` may not assume about this pod (podcal/record.py).
+
+  "podRecord": {"bodyFromImu": [9 numbers, row-major: motion-sensor vector -> pod body frame (x along the panel towards the camera that is
+                                forward on a left pod, y outward, z up)],
+                "calFieldDeg": 67.0}      # 55..89: how far from the optical axis the calibrator may use the lenses
+
+It is used only when all of this holds: exactly these two keys; cameras 0 and 1 both present, on one side, one yawed near 45 and one near
+135 degrees (30 degrees); bodyFromImu a proper rotation; both lens curves still rising at calFieldDeg; every camera has `imuToCamera`
+and it agrees with bodyFromImu and the design camera angles within 10 degrees.  A block that fails is refused ALONE: the cameras of the
+file load as before, `pod_record` is None and `pod_record_error` names the rule.
+
 Pod IMU: each camera entry may carry "imuToCamera", a 3x3 row-major rotation (9 numbers) taking a vector in the pod IMU frame to
 the camera optical frame; absent = identity (so the version stays 1).  podtrackd turns the accelerometer into a unit gravity
 ('down') direction in the camera frame with it.  Measured values belong in the calibration file; the example has none.
@@ -71,6 +82,7 @@ import re
 
 import numpy as np
 
+from openpilot.starpilot.sidepod.podcal.frames import body_from_camera
 from openpilot.starpilot.sidepod.podcal.lens import bisect_theta, rising_end
 from openpilot.starpilot.sidepod.preferences import calibration_dir
 from openpilot.starpilot.sidepod.track import CameraCalib, Detection, LaneLine
@@ -95,6 +107,8 @@ PROVENANCES = ("measured", "nominal", "example")
 MIN_LATERAL_M = 0.2                  # a camera of the left (right) pod is at least this far left (right) of the vehicle centre line
 YAW_TOLERANCE_DEG = 30.0
 NOMINAL_YAW_DEG = {0: 45.0, 1: 135.0}   # left pod, camera 0 forward / 1 rear; the right pod is the mirror image
+CAL_FIELD_MIN_DEG, CAL_FIELD_MAX_DEG = 55.0, 89.0
+IMU_TO_CAMERA_TOLERANCE_DEG = 10.0      # `imuToCamera` against bodyFromImu and the design camera angles
 _SERIAL = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
@@ -315,11 +329,21 @@ class CameraModel:
 
 
 @dataclass(frozen=True)
+class PodRecordFields:
+  """a `podRecord` block that passed every rule of the module docstring"""
+  body_from_imu: tuple           # 9 numbers, row-major
+  cal_field_deg: float
+  flip: int                      # the camera order the file's yaws state: 1 = wire camera 0 is the rear one on a left pod
+
+
+@dataclass(frozen=True)
 class PodCalibration:
   serial: str
   cameras: dict  # cam -> CameraModel
   provenance: str = "example"
   digest: str = ""   # sha256 of the canonical document: a changed file (or a different file) is a different calibration
+  pod_record: PodRecordFields = None
+  pod_record_error: str = ""     # why a `podRecord` block was refused; "" when there is none or it is in use
 
   @property
   def measured(self):
@@ -328,14 +352,19 @@ class PodCalibration:
   def side_mismatch(self, side):
     """None when every camera's position and yaw belong to `side`, else a short reason (see the module docstring)."""
     sign = 1.0 if side == "left" else -1.0
+    strict = None
     for cam, m in self.cameras.items():
       if sign * m.position[1] < MIN_LATERAL_M:
         return f"camera {cam} at y={m.position[1]:.2f} m does not belong to the {side} side"
       want = sign * NOMINAL_YAW_DEG[cam]
-      diff = abs((m.yaw_deg - want + 180.0) % 360.0 - 180.0)
-      if diff > YAW_TOLERANCE_DEG:
-        return f"camera {cam} yaw {m.yaw_deg:.0f} deg is {diff:.0f} deg from the {side}-side mount ({want:.0f})"
-    return None
+      diff = _yaw_diff(m.yaw_deg, want)
+      if diff > YAW_TOLERANCE_DEG and strict is None:
+        strict = f"camera {cam} yaw {m.yaw_deg:.0f} deg is {diff:.0f} deg from the {side}-side mount ({want:.0f})"
+    # with a valid pod record the other camera order is accepted too: the record's writer states the order, the daemon checks it
+    if strict is not None and self.pod_record is not None \
+       and all(_yaw_diff(m.yaw_deg, sign * NOMINAL_YAW_DEG[1 - cam]) <= YAW_TOLERANCE_DEG for cam, m in self.cameras.items()):
+      return None
+    return strict
 
   def calibs(self, side):
     """{tracker camera name: CameraCalib}; names are `l0 l1 r0 r1` (side initial + wire cam)."""
@@ -346,6 +375,10 @@ class PodCalibration:
       cal.group = group
       out[camera_name(side, c)] = cal
     return out
+
+
+def _yaw_diff(a, b):
+  return abs((a - b + 180.0) % 360.0 - 180.0)
 
 
 def camera_name(side, cam):
@@ -365,8 +398,53 @@ def _rotation(m):
   return r
 
 
+def _body_slot(model, sign):
+  """the body slot (podcal/frames.py) a camera's yaw puts it in, on the side of `sign` (+1 left, -1 right); None when near neither"""
+  for cam, nominal in NOMINAL_YAW_DEG.items():
+    if _yaw_diff(model.yaw_deg, sign * nominal) <= YAW_TOLERANCE_DEG:
+      return cam if sign > 0 else 1 - cam
+  return None
+
+
+def _pod_record(block, cameras, with_imu):
+  """-> PodRecordFields; raises CalibrationError with a short rule name (it is counted and logged: no values in it)"""
+  if type(block) is not dict or set(block) != {"bodyFromImu", "calFieldDeg"}:
+    raise CalibrationError("keys")
+  if set(cameras) != {0, 1}:
+    raise CalibrationError("cameras")
+  sign = 1.0 if cameras[0].position[1] > 0 else -1.0
+  if not all(sign * m.position[1] >= MIN_LATERAL_M for m in cameras.values()):
+    raise CalibrationError("cameras")
+  slots = {cam: _body_slot(m, sign) for cam, m in cameras.items()}
+  if set(slots.values()) != {0, 1}:
+    raise CalibrationError("yaw")
+  values = block["bodyFromImu"]
+  try:
+    if type(values) is not list or len(values) != 9:
+      raise CalibrationError("shape")
+    body = np.array([_num(v, -1.0001, 1.0001) for v in values]).reshape(3, 3)
+  except CalibrationError as e:
+    raise CalibrationError("bodyFromImu") from e
+  if not (np.allclose(body @ body.T, np.eye(3), atol=1e-3) and abs(np.linalg.det(body) - 1.0) < 1e-3):
+    raise CalibrationError("bodyFromImu")
+  try:
+    field_deg = _num(block["calFieldDeg"], CAL_FIELD_MIN_DEG, CAL_FIELD_MAX_DEG)
+  except CalibrationError as e:
+    raise CalibrationError("calFieldDeg") from e
+  for cam, m in cameras.items():
+    if not rising_end(tuple(m.lens.k)) > math.radians(field_deg):
+      raise CalibrationError("lensCurve")
+    if cam not in with_imu:
+      raise CalibrationError("imuToCamera")
+    design = body_from_camera(slots[cam]).T @ body       # motion-sensor vector -> camera optical frame, as designed
+    cos = (np.trace(design.T @ m.imu_to_camera) - 1.0) / 2.0
+    if math.degrees(math.acos(max(-1.0, min(1.0, float(cos))))) > IMU_TO_CAMERA_TOLERANCE_DEG:
+      raise CalibrationError("imuToCamera")
+  return PodRecordFields(tuple(float(x) for x in body.ravel()), field_deg, slots[0])
+
+
 def parse(document):
-  _keys(document, {"version", "serial", "provenance", "cameras"})
+  _keys(document, {"version", "serial", "provenance", "cameras"}, {"podRecord"})
   if document["version"] != VERSION or type(document["serial"]) is not str or not _SERIAL.fullmatch(document["serial"]):
     raise CalibrationError("bad version or serial")
   if document["provenance"] not in PROVENANCES:
@@ -407,7 +485,15 @@ def parse(document):
     if not all(probe._dtheta_d(t) > 0.05 for t in np.linspace(0.0, math.radians(lens_.max_field_deg), 64)):
       raise CalibrationError("lens polynomial not monotonic over the field")
   digest = hashlib.sha256(json.dumps(document, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-  return PodCalibration(document["serial"], out, document["provenance"], digest)
+  record, why = None, ""
+  if "podRecord" in document:
+    try:
+      record = _pod_record(document["podRecord"], out, {c["cam"] for c in cams if c.get("imuToCamera") is not None})
+    except CalibrationError as e:
+      why = str(e)
+    except Exception:              # whatever a hostile block can provoke: refused, the cameras of the file stay
+      why = "content"
+  return PodCalibration(document["serial"], out, document["provenance"], digest, record, why)
 
 
 def _depth_ok(raw):

@@ -12,6 +12,12 @@ Output: `podCalibration` at 4 Hz (one message, every pod), never logged by logge
 Params: reads `SidePodPreferences` (side preference), `SidePodCalibrationReset` ("<generation>:<serial or all>", polled at 1 Hz), reads and
   writes `SidePodCalibration` (the library's store, atomic through Params).  Nothing stock is written.
 
+What is assumed about each pod (`podcal/record.py`): the camera order comes from the camera positions the pod announces in
+`podLinkState` (two consecutive messages must agree), the chip axes and lenses from the optional `podRecord` of the calibration file
+named by the pod's preference entry (read again when the file changes).  A change rebuilds that pod's calibrator, and a stored calibration
+learned under other assumptions is dropped.  A file or block that cannot be used is refused: built-in values, a `recordRefused:<reason>`
+count and one log line per change (slot and reason only).
+
 Clock: ONE clock, the comma boot clock in seconds (`ns / 1e9`).  Messages stamped with CLOCK_MONOTONIC (cereal Python publishers, sensord) are
 converted once at arrival (`mono_offset_ns`, refreshed every main-loop pass); pod messages are already on the boot clock.  Only `step`
 advances the library's clock.  A stamp more than PAST_NS behind or FUTURE_NS ahead of the arrival is refused and counted.
@@ -33,6 +39,7 @@ import math
 import os
 import re
 import signal
+import stat
 import time
 
 import numpy as np
@@ -40,6 +47,7 @@ import numpy as np
 from openpilot.starpilot.sidepod.podcal import car as car_mod
 from openpilot.starpilot.sidepod.podcal import factory as fac
 from openpilot.starpilot.sidepod.podcal import msg as pm
+from openpilot.starpilot.sidepod.podcal import record as record_mod
 from openpilot.starpilot.sidepod.podcal import shadow as shadow_mod
 from openpilot.starpilot.sidepod.podcal import store as store_mod
 from openpilot.starpilot.sidepod.podcal.facade import PodCalibrator
@@ -165,6 +173,27 @@ def library_source(source):
   return None if source is None else "design"
 
 
+def file_record_reader(directory=None):
+  """-> read(name, serial, stamp) of the pod's calibration file `name`: None while the file is as `stamp` says, else
+  (stamp, PodCalibration or None, reason).  Only a regular file is opened; a missing one is no record, not an error."""
+  def read(name, serial, stamp):
+    # imported here, inside the daemon's guard: the module pulls in the tracker package
+    from openpilot.starpilot.sidepod import calibration
+    from openpilot.starpilot.sidepod.preferences import calibration_dir
+    folder = directory or calibration_dir()
+    try:
+      st = os.stat(os.path.join(folder, name))
+    except (OSError, ValueError):
+      new = (name, None)
+      return None if new == stamp else (new, None, "")
+    new = (name, st.st_mtime_ns, st.st_size, st.st_ino, st.st_mode)
+    if new == stamp:
+      return None
+    cal = calibration.load(name, serial, folder) if stat.S_ISREG(st.st_mode) else None
+    return new, cal, "" if cal is not None else "unreadable"
+  return read
+
+
 # ======================================================================================== message conversion
 def validate_pod(p):
   """-> "" for a pod that may be published, else why not.  Finite, rotations orthonormal, sigmas positive, ranges in 0..15 m, enums in range,
@@ -279,16 +308,17 @@ class _Pod:
     self.status_prev = None
     self.out = None
     self.blocks_written = 0
-    self.physical = (0, 1)
+    self.physical = (cal.flip, 1 - cal.flip)          # wire camera of role 0 / 1 while the side is unknown
 
 
 class PodCalibDaemon:
   def __init__(self, params, read_prefs=None, clock_ns=boot_ns, car_table=None, factory_of=None, redo_state_path=None, now_ns=None,
-               shadow=None, shadow_off_path=None):
+               shadow=None, shadow_off_path=None, read_record=None, log=None):
     """params: get(key) -> bytes | str | None and put(key, value) (the real `Params`, or a fake).  read_prefs() -> Preferences.
     redo_state_path: where the last handled redo generation is kept (so a restarted daemon does not repeat it); None = in memory only.
     shadow: a `podcal.shadow.HeightShadow` (the height estimator in shadow mode: it only logs) or None = off; shadow_off_path: when this file exists the
-    shadow is switched off (polled at 1 Hz)"""
+    shadow is switched off (polled at 1 Hz)
+    read_record: `file_record_reader()` or None = no calibration file is read (every pod then has the built-in values); log(text) or None"""
     self.params, self.read_prefs, self.clock_ns = params, read_prefs, clock_ns
     self.factory_pending_since = {}        # serial -> now_ns when its record's bytes were first awaited (a pod with no calibrator yet)
     self.factory_held = {}               # serial -> (crc, label) of the last record that verified (podlinkd re-sends the bytes only when new / every 10 s)
@@ -296,6 +326,12 @@ class PodCalibDaemon:
     self.car_table = car_table if car_table is not None else car_mod.load()
     self.redo_state_path = redo_state_path
     self.shadow, self.shadow_off_path = shadow, shadow_off_path
+    self.read_record, self.log = read_record, log
+    self.record_files = {}               # serial -> (stamp, PodCalibration | None, reason) of the file its preference entry names
+    self.flips = {}                      # serial -> [camera order in use, the one the last link state said (None: it did not say), confirmed yet]
+    self.sizes = {}                      # serial -> {wire camera: (width, height)} last announced
+    self.assumed = {}                    # serial -> record_mod.Assumptions its calibrator was built with
+    self.refused = {}                    # serial -> why its record is refused ("" = it is not)
     self.stats = {}
     self.mono_offset_ns = 0
     self.pods = {}                         # serial -> _Pod
@@ -413,14 +449,78 @@ class PodCalibDaemon:
   def _make_cal(self, serial, slot, factory):
     car = car_mod.priors(self.car_table, self.fingerprint, self.wheelbase) if self.car_key is not None else None
     src, crc = factory
-    cal = PodCalibrator(serial, slot=slot, car=car, preference=self._pref_of(serial), factory_source=library_source(src), factory_crc=crc)
+    assumed = self.assumed[serial] = self._wanted(serial)[0]
+    cal = PodCalibrator(serial, slot=slot, car=car, preference=self._pref_of(serial), factory_source=library_source(src), factory_crc=crc,
+                        **assumed.calibrator_args())
     self._load_store()
     rec = self.records.get(serial)
     if rec is not None and not cal.restore(rec):
-      self.count("storeVoidFactory")
+      if rec.factory_crc != cal.factory_crc or rec.basis == cal.basis:
+        self.count("storeVoidFactory")
+      elif self._order_settled(serial):
+        self.count("storeVoidBasis")
     if self.comma_ready:
       cal.feed_comma_calibration(self.rpy_calib, True)
     return cal
+
+  # ---------------------------------------------------------------- what is assumed about a pod
+  def _poll_records(self):
+    """read the calibration file of every pod the preferences list, when it changed"""
+    listed = {}
+    for serial, entry in (self.prefs.pods if self.prefs is not None else ()):
+      if entry.calibration:
+        listed[serial] = entry.calibration
+    for serial in [s for s in self.record_files if s not in listed]:
+      del self.record_files[serial]
+    for serial, name in listed.items():
+      try:
+        have = self.record_files.get(serial)
+        got = self.read_record(name, serial, have[0] if have else None)
+        if got is not None:
+          self.record_files[serial] = got
+      except Exception:
+        self.record_files[serial] = (None, None, "unreadable")
+
+  def _note_link(self, serial, lp):
+    """camera order and sizes as this link state gives them; the order changes only when two consecutive messages agree"""
+    state = self.flips.setdefault(serial, [0, None, False])
+    said, before = record_mod.flip_from_link(lp), state[1]
+    state[1] = said
+    if said is not None and said == before:
+      state[0], state[2] = said, True
+    sizes = record_mod.sizes_from_link(lp)
+    if sizes:
+      self.sizes[serial] = sizes
+
+  def _order_settled(self, serial):
+    in_use, said, _ = self.flips.get(serial, (0, None, False))
+    return said is None or said == in_use
+
+  def _wanted(self, serial):
+    """-> (record_mod.Assumptions, why the pod's record is refused or "")"""
+    flip = self.flips.get(serial, (0, None, False))[0]
+    _, cal, why = self.record_files.get(serial, (None, None, ""))
+    try:
+      assumed, refused = record_mod.from_calibration(cal, flip, self.sizes.get(serial, {}))
+    except Exception:
+      assumed, refused = record_mod.Assumptions(flip=flip), "content"
+    return assumed, why or refused
+
+  def _note_refused(self, serial, slot, why):
+    """one count and one log line per change; nothing from the file, no serial"""
+    if why == "order" and not (self._order_settled(serial) and self.flips.get(serial, (0, None, False))[2]):
+      return                             # the pod's own order is not confirmed yet: its first link states often carry none
+    if self.refused.get(serial, "") == why:
+      return
+    self.refused[serial] = why
+    if not why:
+      return
+    self.count("recordRefused:" + why)
+    if self.log is not None:
+      try:
+        self.log(f"podcalibd: record of the pod in slot {slot} refused ({why}): using the built-in values")
+      except Exception:
+        self.count("logError")
 
   def _pref_of(self, serial):
     entry = self.prefs.pod(serial) if self.prefs is not None else None
@@ -443,6 +543,11 @@ class PodCalibDaemon:
             p.cal.preference = self._pref_of(p.serial)
       except Exception:
         self.count("prefsUnreadable")
+    if self.read_record is not None:
+      try:
+        self._poll_records()
+      except Exception:
+        self.count("recordError")
     try:
       self._poll_redo(now_ns)
     except Exception:
@@ -710,6 +815,12 @@ class PodCalibDaemon:
       factory = self.factory_of(lp)
       self._note_factory(serial, lp, factory)
       p = self.pods.get(serial)
+      if p is not None or len(self.pods) < MAX_PODS:
+        self._note_link(serial, lp)
+        assumed, why = self._wanted(serial)
+        self._note_refused(serial, slot, why)
+        if p is not None and assumed != self.assumed.get(serial):
+          self._rebuild_for_assumptions(p, factory, now_ns)
       if p is None:
         if len(self.pods) >= MAX_PODS:
           self.count("tooManyPods")
@@ -732,6 +843,19 @@ class PodCalibDaemon:
       if serial not in seen and p.connected:
         p.connected = False
         self._one(p, now_ns, lambda q: q.cal.disconnect(now_ns / 1e9), "link")
+
+  def _rebuild_for_assumptions(self, p, factory, now_ns):
+    """the pod is assumed to be something else now: what was learned is void (the stored record is judged again by its `basis`)"""
+    self.count("assumptionsChanged")
+    try:
+      self.factory_by_serial[p.serial] = factory
+      p.cal = self._make_cal(p.serial, p.slot, factory)
+      p.fault_until_ns, p.rebuild, p.last_imu_t, p.blocks_written = 0, False, None, 0
+      p.physical = (p.cal.flip, 1 - p.cal.flip)
+      if not p.connected:
+        p.cal.disconnect(now_ns / 1e9)
+    except Exception:
+      self._fault(p, now_ns, "rebuild", rebuild=True)
 
   def _factory_pending(self, serial, lp, factory, now_ns):
     """True while a pod that has no calibrator yet announces a record (state open / sealed, crc not 0) whose bytes have not reached this daemon.
@@ -893,7 +1017,8 @@ class PodCalibDaemon:
         return
       lines.append(LaneLine(0 if kind == "lane" else 1, score, np.stack([np.array(xs, float), np.array(ys, float)], 1) if xs else np.zeros((0, 2))))
     # the role the pod's own side gives this camera: a claim that the library only checks (design 8.1 item 3)
-    declared = cam if side == "left" else 1 - cam if side == "right" else None
+    slot = cam ^ p.cal.flip
+    declared = slot if side == "left" else 1 - slot if side == "right" else None
     t = t_ns / 1e9
     self._one(p, now_ns, lambda q: q.cal.feed_pod_lanes(t, cam, lines, declared), "feed")
 
@@ -947,7 +1072,8 @@ class PodCalibDaemon:
       if self.shadow is not None:
         self._shadow_lazy("offer_cal", lambda p=p, out=out, real=real: (
           p.serial, real and out.status == pm.Status.calibrated, out.side if real else "unknown", out.rpy, out.position,
-          out.mountEvents if real else None, p.physical, p.cal.lens, (p.cal.factory_source, p.cal.factory_crc)))
+          out.mountEvents if real else None, p.physical, p.cal.lens if p.cal.lenses is None else p.cal.lenses,
+          (p.cal.factory_source, p.cal.factory_crc)))
     self._persist_after_step(now_ns)
     return pm.PodCalibration(VERSION, self.reset_generation, bool(self.comma_ready), pods)
 
@@ -1036,7 +1162,7 @@ def main():  # pragma: no cover - needs sockets
   except Exception:
     shadow = None
   daemon = PodCalibDaemon(params, read_prefs=lambda: preferences_module.effective(params), redo_state_path=os.path.join(root, "podcalibd_redo.txt"),
-                          shadow=shadow, shadow_off_path=off_path)
+                          shadow=shadow, shadow_off_path=off_path, read_record=file_record_reader(), log=podlog.info)
   socks = {n: messaging.sub_sock(n, conflate=False) for n in HANDLERS if n != SHADOW_SUB}
   sub = lambda n: messaging.sub_sock(n, conflate=False)
   pub = messaging.PubMaster(["podCalibration"])

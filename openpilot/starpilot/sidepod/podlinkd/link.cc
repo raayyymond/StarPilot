@@ -991,6 +991,7 @@ void PodLink::on_message(const pl::RxMsg& m) {
         s.rt_gap.observe(m.h.seq);
     }
     if (type == PL_MSG_HELLO) { on_hello(m); return; }
+    if (type == PL_MSG_EVENT) on_event(m);   // also before HELLO: a pod announces a new session before it answers
     if (!s.have_pod) return;
     // one-packet messages are up samples; the estimator checks each against the bound in force and discards itself if a
     // sample contradicts it, so the conversion below (made after the feed) is then unconverted
@@ -1012,8 +1013,23 @@ void PodLink::on_message(const pl::RxMsg& m) {
             if (pl::parse_log(m.payload, m.h.payload_len, &lv)) LOGD("podlinkd[%d] pod log: %.*s", slot_, static_cast<int>(lv.text_len), lv.text);
             break;
         }
-        default: break;   // ACK, EVENT and anything unknown: nothing to do
+        default: break;   // ACK, EVENT (handled above) and anything unknown: nothing more to do
     }
+}
+
+void PodLink::on_event(const pl::RxMsg& m) {
+    pl::EventView ev;
+    const bool ok = pl::parse_event(m.payload, m.h.payload_len, &ev);
+    const uint16_t code = ok ? static_cast<uint16_t>(ev.e.code) : 0;   // unreadable: counted and limited with the unknown codes
+    uint64_t skipped = 0;
+    if (!pod_events_.take(code, m.t_rx_ns, &skipped)) return;
+    const std::string text = ok ? pod_event_text(ev.text, ev.text_len) : "unreadable EVENT message";
+    char line[256];
+    snprintf(line, sizeof line, "podlinkd[%d]: pod %s event %s (code %u, arg %u): %s%s", slot_, s_->have_pod ? s_->pod.serial : "?",
+             pod_event_name(code), static_cast<unsigned>(code), ok ? static_cast<unsigned>(ev.e.arg) : 0u, text.c_str(),
+             skipped ? (" [" + std::to_string(skipped) + " earlier of this kind not logged]").c_str() : "");
+    if (pod_event_is_warning(code)) LOGW("%s", line);
+    else LOG("%s", line);
 }
 
 // ---- over-temperature (design 4.4) ----------------------------------------------------------------------------
@@ -1265,7 +1281,7 @@ void PodLink::usb_events(int64_t now, uint32_t stale_mask) {
                                        static_cast<long long>(dt * 1000.0 + 0.5), ep.c_str(), r.queue_depth, r.queue_peak, static_cast<unsigned long long>(r.dropped),
                                        static_cast<unsigned long long>(r.disk_errors), static_cast<int>(est.state), static_cast<long long>(est.valid ? est.bound_ns : -1),
                                        est.violations, est.steps, stale_mask, ot_.attempts, static_cast<unsigned long long>(usbev().failed()), static_cast<unsigned long long>(usbev().suppressed()),
-                                       h.c_str()));
+                                       h.c_str()) + pod_events_.counts_json());
     for (int e = 0; e < 4; e++) s.usb_prev[e] = st[e];
     s.usb_ctr_prev_t = now;
     s.usb_ctr_next = now + opt_.usb_counters_ms * kMs;

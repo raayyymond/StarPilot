@@ -5,7 +5,7 @@ Frames
   S   sensord message: the three numbers `accelerometer.acceleration.v` / `gyroscope.gyroUncalibrated.v` as published.
   D   openpilot device frame: x forward (camera direction), y right, z down.
   K   calibrated frame: D turned by the road-camera calibration (`rpyCalib`); x forward, y right, z down.
-  I   pod IMU frame.     B  pod body: x along the panel towards physical camera 0, y outward, z up.
+  I   pod IMU frame.     B  pod body: x along the panel towards the camera that is forward on a left pod (body slot 0), y outward, z up.
   C   camera optical: x right, y down, z forward.
 
 `R_ab` takes a vector given in b to the same vector given in a.  Every hop is one function; no sign is hidden inside another.
@@ -16,8 +16,9 @@ the device frame; recorded comma routes agree (at rest S = (+g, 0, 0) roughly, i
 `DEVICE_FROM_SENSORD` is that map, and test_podcal_frames.py checks it on a real route when one is available.
 
 Left and right pods are one unit: the left pod's B has the directions of V, the right pod's B is V turned 180 deg about z, so the
-nominal R_VB is the identity (left) or Rz(180 deg) (right).  Physical camera 0 / 1 are at yaw 45 / 135 deg in B, 30 deg down.
-The pod maps roles by side: left: physical 0 = forward role, physical 1 = rear; right: physical 0 = rear, physical 1 = forward.
+nominal R_VB is the identity (left) or Rz(180 deg) (right).  Body slot 0 / 1 are at yaw 45 / 135 deg in B, 30 deg down.
+`physical` in this module means the BODY SLOT: which wire camera sits in which slot is the facade's `flip`.
+Roles by side: left: slot 0 = forward role, slot 1 = rear; right: slot 0 = rear, slot 1 = forward.
 """
 import math
 
@@ -63,7 +64,7 @@ def vehicle_from_sensord(rpy_calib):
 
 
 # ---- pod chain: I -> B -> V ; B -> C per physical camera
-BODY_FROM_IMU_NOMINAL = np.eye(3)       # `bodyFromImu`: a CAD constant of the enclosure (identity until the CAD value is known)
+BODY_FROM_IMU_NOMINAL = np.eye(3)       # `bodyFromImu`: the fallback for a pod whose record does not state it (chip axes = body axes)
 
 
 def vehicle_from_body_nominal(side):

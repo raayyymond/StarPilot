@@ -4,6 +4,11 @@ Feed methods take timestamps in SECONDS on one monotonic clock (the comma's); no
 (the design's `podCalibration.Pod`, field by field).  Garbage (NaN, wrong shapes, timestamps going backwards) is rejected and counted
 in `stats`.  Memory is bounded: fixed-size rings, short deques.
 
+Cameras: every `physical` taken or published here is the WIRE camera (the sensor / stream index of the link).  Inside, the calibrator thinks
+in BODY SLOTS (frames.py: slot 0 at yaw 45 deg of the pod body, slot 1 at 135 deg); `flip` says which wire camera sits in which slot
+(slot = wire ^ flip) and is applied at this boundary only.  `lenses` are the two real lenses by wire camera (None: `lens`, the built-in
+design lens, for both).  `basis` is the checksum of the assumptions in use (podcal/record.py), stored with what is learned under them.
+
 Typical use per pod:
   feed_comma_calibration(rpy_calib | None, calibrated)  at 4 Hz       feed_car(...)                       at 100 Hz
   feed_comma_imu(t, accel_sensord, gyro_sensord)        at 104 Hz      feed_comma_lanes(...)               at 20 Hz
@@ -69,7 +74,9 @@ GATE_REASONS = {"speed", "curvature", "vertical", "blinker", "heading", "spacing
 
 class PodCalibrator:
   def __init__(self, serial, slot=0, car=None, lens=None, preference="auto", factory_source="design",
-               factory_crc=0, body_from_imu=None, lever_enabled=True):
+               factory_crc=0, body_from_imu=None, lever_enabled=True, lenses=None, flip=0, basis=0):
+    self.lenses = None if lenses is None else tuple(lenses)     # by wire camera
+    self.flip, self.basis = int(flip) & 1, int(basis)
     self.lever_enabled = bool(lever_enabled)           # test-only: False switches form 2 of the side check off (the form-1-alone Monte-Carlo set)
     self.serial, self.slot = serial, slot
     self.car = car if car is not None else _generic_car()
@@ -244,6 +251,10 @@ class PodCalibrator:
   def clear_override(self):
     self.override = None
 
+  def _lens(self, slot):
+    """the lens of the camera in body slot `slot`"""
+    return self.lens if self.lenses is None else self.lenses[slot ^ self.flip]
+
   def set_factory(self, source, crc=0):
     changed = self.factory_crc != crc and self._estimate().r_wb is not None
     self.factory_source, self.factory_crc = source, crc
@@ -390,7 +401,7 @@ class PodCalibrator:
     side = self.decider.side
     if side is None or not (self.gear_forward and self.v > CHECK_MIN_SPEED):
       return
-    role = frames.role_of_physical(side, physical)
+    role = frames.role_of_physical(side, physical ^ self.flip)
     self._count(("objFwd" if role == frames.ROLE_FORWARD else "objRear") + ("Expand" if expanding else "Contract"))
 
   # ================================================================== binning -> blocks
@@ -732,8 +743,11 @@ class PodCalibrator:
     if side is None or not self.connected:
       self._count("noSide")
       return
-    role = frames.role_of_physical(side, physical)
+    slot = physical ^ self.flip
+    role = frames.role_of_physical(side, slot)
+    lens = self._lens(slot)                                  # the side, hence the role of a lens, is known only here
     acc = self.acc[role]
+    acc.lens = self.coarse[role].lens = lens
     self._check_declared_role(side, role, declared_role)
     if lines:
       self.lines_seen_t = t
@@ -752,13 +766,13 @@ class PodCalibrator:
     acc.sub_frames = ld.SUB_FRAMES * (1 if have_comma else 2)          # no comma lane lines: doubled sub-blocks (design 6.4 / 3.3)
     est = self._estimate()
     pos = self._position()[0]
-    r_bc = frames.body_from_camera(physical)
+    r_bc = frames.body_from_camera(slot)
     r_vb = est.r_vb if est.r_vb is not None else self.r_vw @ rot.project(self.r_vw.T @ frames.vehicle_from_body_nominal(side))
     r_vc = r_vb @ r_bc                                   # only the side check's near-line offset uses an attitude; B never does
     if why is not None:
       acc.reject(why)
       self.lane_why = (t, why)
-      self._coarse_frame(t, side, role, physical, lines, chi, have_comma, est)
+      self._coarse_frame(t, side, role, slot, lines, chi, have_comma, est)
     else:
       res, events = self.lanes.add_frame(role, lines, chi)
       if res is not None:
@@ -772,17 +786,17 @@ class PodCalibrator:
         self._count("laneStep")
     # side check, form 1: the camera the DECIDED side makes the forward one, every frame, whatever the pod calls it
     if role == frames.ROLE_FORWARD:
-      self._side_check_frame(t, side, lines, r_vc, pos, have_comma)
+      self._side_check_frame(t, side, lines, r_vc, pos, have_comma, lens)
 
-  def _block_direction_deg(self, d_cam, physical, est):
+  def _block_direction_deg(self, d_cam, slot, est):
     """angle in deg between a lane block's direction (camera frame; its sign is unknown) and the car's x axis, with the CURRENT rotation;
     None while the rotation is not A1's"""
     if est.source != "a1" or est.r_vb is None:
       return None
-    mv = (est.r_vb @ frames.body_from_camera(physical)) @ d_cam
+    mv = (est.r_vb @ frames.body_from_camera(slot)) @ d_cam
     return math.degrees(math.acos(max(-1.0, min(1.0, abs(float(mv[0]))))))
 
-  def _coarse_frame(self, t, side, role, physical, lines, chi, have_comma, est):
+  def _coarse_frame(self, t, side, role, slot, lines, chi, have_comma, est):
     """[4.2] the COARSE lane block of 6.4 (b): frames the fine gates refuse (stop-and-go: under 6.7 m/s) but a stop-and-go drive still delivers,
     5 accepted sub-blocks of EITHER camera; only while no block exists since this link-up; its direction must lie within 12 deg of the
     expected one.  It feeds nothing but (b): never the fusion"""
@@ -797,7 +811,7 @@ class PodCalibrator:
     out = cc.close_pending()
     if out is None:
       return
-    ang = self._block_direction_deg(out[0], physical, est)
+    ang = self._block_direction_deg(out[0], slot, est)
     if ang is None:
       return
     if ang <= VISION_AGREE_DEG:
@@ -861,14 +875,14 @@ class PodCalibrator:
       if self.rm_good >= ROLE_OK_FRAMES:
         self.role_mismatch = False
 
-  def _side_check_frame(self, t, side, lines, r_vc, pos, have_comma):
+  def _side_check_frame(self, t, side, lines, r_vc, pos, have_comma, lens):
     cl = self.comma_lane
     pod = comma = None
     if have_comma and self.gear_forward and self.v > CHECK_MIN_SPEED and t - self.blinker_t > 1.0:
       sign = 1.0 if side == frames.LEFT else -1.0
       y_c, p_c = (cl[1], cl[2]) if side == frames.LEFT else (cl[3], cl[4])
       if p_c >= 0.5:
-        pod = ld.near_line_offset(self.lens, lines, r_vc, sign * abs(pos[1]), pos[2])
+        pod = ld.near_line_offset(lens, lines, r_vc, sign * abs(pos[1]), pos[2])
         comma = y_c
         if pod is not None and (pod * sign < 0.2):          # the nearest line must be on the pod's own side
           pod = None
@@ -991,20 +1005,20 @@ class PodCalibrator:
     mount_event = self._event_flag
     self._event_flag = False
     for role in (frames.ROLE_FORWARD, frames.ROLE_REAR):
-      phys = frames.physical_of_role(side, role) if side else role
-      r_bc = frames.body_from_camera(phys)
+      slot = frames.physical_of_role(side, role) if side else role
+      r_bc = frames.body_from_camera(slot)
       band, dx, dy, ddy, rng = MOUNT_FULL, 0, 0, 0, 0.0
       if est.r_vb is not None and side is not None:
         r_vc = est.r_vb @ r_bc
-        r_design = frames.nominal_vehicle_from_camera(side, phys)
+        r_design = frames.nominal_vehicle_from_camera(side, slot)
         band, br = self.bands[role].update(mount.attitude_error_deg(r_vc, r_design), side, math.degrees(float(est.sigma[0])))
         wanted_reasons.update(br)
-        wx, wy, wd, limited = mount.wanted_window(self.lens, r_vc, r_design, role)
+        wx, wy, wd, limited = mount.wanted_window(self._lens(slot), r_vc, r_design, role)
         if limited and band == MOUNT_FULL:
           band = MOUNT_REDUCED
         dx, dy, ddy = self.steer[role].update(t, (wx, wy, wd), mount_event)
       bands.append(band)
-      cams.append([role, phys, band, dx, dy, ddy])
+      cams.append([role, slot, band, dx, dy, ddy])
     reasons |= wanted_reasons
 
     # ---- requirements, progress, waiting
@@ -1122,7 +1136,7 @@ class PodCalibrator:
       self.range_side = detected
     out_cams = []
     self.range_noresid = {}                              # [4.6 G3] per camera role: the range this message would carry without the slew residual (not in the message)
-    for role, phys, band, dx, dy, ddy in cams:
+    for role, slot, band, dx, dy, ddy in cams:
       comp, comp_c = base_range, ceil_range
       comp_nr = base_range_nr
       if band == MOUNT_REDUCED:
@@ -1134,9 +1148,9 @@ class PodCalibrator:
                and not imu_dead and self.synced and not self.comma_moved and band != MOUNT_INVALID)
       rng = min(ceiling, comp) if open_ else 0.0
       self.range_noresid[role] = min(ceiling, comp_nr) if open_ else 0.0
-      r_vc = (self.r_pub @ frames.body_from_camera(phys)) if self.r_pub is not None else np.eye(3)
+      r_vc = (self.r_pub @ frames.body_from_camera(slot)) if self.r_pub is not None else np.eye(3)
       acc = self.acc[role]
-      out_cams.append(Camera(role, phys, tuple(float(x) for x in r_vc.ravel()), tuple(float(sigma_pub[i]) for i in range(3)), float(rng),
+      out_cams.append(Camera(role, slot ^ self.flip, tuple(float(x) for x in r_vc.ravel()), tuple(float(sigma_pub[i]) for i in range(3)), float(rng),
                              band, dx, dy, ddy, acc.used, acc.rejected))
     rpy = rot.to_euler(self.r_pub) if self.r_pub is not None else (0.0, 0.0, 0.0)
     if not reasons and status == Status.calibrating:
@@ -1184,11 +1198,12 @@ class PodCalibrator:
     r_ref, g_ref, _, e_ref = self.tilt.ref
     c = self.fusion.counts()
     return PodRecord(self.serial, int(self.factory_crc), tuple(float(x) for x in g_ref), tuple(float(x) for x in e_ref),
-                     tuple(float(x) for x in est.r_wb.ravel()), tuple(float(x) for x in est.sigma), c["a1"], c["a2"])
+                     tuple(float(x) for x in est.r_wb.ravel()), tuple(float(x) for x in est.sigma), c["a1"], c["a2"], self.basis)
 
   def restore(self, rec):
-    """a stored record at start-up: voided (False) when the factory record it was learned with is not the one in use"""
-    if rec is None or rec.serial != self.serial or rec.factory_crc != self.factory_crc:
+    """a stored record at start-up: voided (False) when the factory record it was learned with is not the one in use, or when it was
+    learned under other assumptions about the pod (`basis`)"""
+    if rec is None or rec.serial != self.serial or rec.factory_crc != self.factory_crc or rec.basis != self.basis:
       return False
     r = np.array(rec.r_wb).reshape(3, 3)
     self.tilt.load_reference(r, rec.g_ref_b, rec.e_ref)      # only the gravity reference is carried over: it is compared at the first link-up reading

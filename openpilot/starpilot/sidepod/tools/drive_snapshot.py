@@ -32,6 +32,7 @@ from types import SimpleNamespace
 sys.dont_write_bytecode = True
 
 from openpilot.common.hardware.hw import Paths
+from openpilot.starpilot.sidepod import preferences
 from openpilot.starpilot.sidepod.podlog import podlogd
 from openpilot.starpilot.sidepod.podlog.paths import pod_log_root
 from openpilot.starpilot.sidepod.preferences import CALIBRATION_DIR
@@ -40,7 +41,8 @@ CODE_TREE = Path(__file__).resolve().parents[4]
 STAMP_PATH = "/data/sidepod-wt/DEPLOY_STAMP"
 SHEET_PATH = "/data/sidepod-wt/drive_sheet.txt"
 ACTIVE_S = 15.0                      # a drive is being recorded if its pod segment got data this recently
-BYTES_PER_MINUTE = 53e6              # one pod, measured on the bench (tracker-path PLAN.md section 6)
+PRESET_KBPS = {"off": 0, "record": 4000, "high": 12000, "max": 80000}   # video kbit/s per camera: preset_kbps of podlinkd/prefs.cc
+CAM_KBPS_MIN, CAM_KBPS_MAX = 250, 80000                                  # PL_CFG_KBPS_MIN / _MAX of link/podlink.h
 TAIL_FRAMES = 40                     # zstd frames (at most 1 s each) read back from the end of a log
 PROGRAMS = ("podlinkd",)
 # what "uncommitted changes" looks at: hand-written sources. A build rewrites tracked products (libraries, generated code), which would make
@@ -333,8 +335,42 @@ def recording_state(pod_root: str, stock_root: str, files: list, when: str, now:
   return out
 
 
-def disk(pod_root: str, missing: Missing, statvfs=os.statvfs) -> dict:
-  """Free space and the recorder's limit, by podlogd's own rule."""
+def video_rate(pods: list | None, pod_root: str, missing: Missing) -> tuple[int, int, str]:
+  """-> (video kbit/s of all cameras together, pods counted, where that comes from).
+
+  What the connected pods report they run (podLinkState effectiveConfig), when every one of them sends video. Else what the comma would tell
+  them: the saved preferences (the manager's copy in the pod root; params are not read), else the default preset, shared over the link budget
+  as podlinkd does it (compute_config of podlinkd/prefs.cc). No pod connected counts as one."""
+  connected = [p for p in pods or [] if p.get("connected")]
+  running = []
+  for p in connected:
+    e = p.get("effectiveConfig") or {}
+    cams = e.get("videoKbps") or []
+    kbps = sum(k for i, k in enumerate(cams[:2]) if e.get("streams", 0) & (1 << i))
+    if e.get("valid") and e.get("mode") == 1 and kbps:
+      running.append(kbps)
+  if connected and len(running) == len(connected):
+    return sum(running), len(connected), "the running configuration the pods report"
+  try:
+    prefs = preferences.decode(preferences._read_copy(os.path.join(pod_root, preferences.LAST_GOOD_NAME)))
+  except OSError:
+    prefs = None
+  source = "the saved preferences"
+  if prefs is None:
+    prefs, source = preferences.Preferences(), "the default preset"
+    missing.why("disk.videoRate", "no running pod configuration and no saved preferences copy: the default preset is assumed")
+  listed = [p for p in connected if p.get("listedInPreferences")] or connected
+  n = max(1, len(listed))
+  preset = PRESET_KBPS[prefs.video]
+  if prefs.video == "max" and any(p.get("protoMinor") == 0 for p in listed):
+    preset = 25000                                                  # what podlinkd sends a pod of protocol minor 0
+  share = (prefs.link_budget_kbps - 2000 * n) // (2 * n)
+  kbps = max(min(preset, share, CAM_KBPS_MAX), CAM_KBPS_MIN) if preset and share >= CAM_KBPS_MIN else 0
+  return 2 * n * kbps, n, source
+
+
+def disk(pod_root: str, missing: Missing, statvfs=os.statvfs, pods: list | None = None) -> dict:
+  """Free space, the recorder's limit (by podlogd's own rule) and the minutes of video that fit in it at the configured video rate."""
   probe = pod_root if os.path.isdir(pod_root) else os.path.dirname(pod_root)
   try:
     st = statvfs(probe)
@@ -343,10 +379,13 @@ def disk(pod_root: str, missing: Missing, statvfs=os.statvfs) -> dict:
     limit, free = podlogd.PodLog.limit_and_free(recorder)
   except OSError as e:
     missing.why("disk", str(e))
-    return {"totalBytes": None, "freeBytes": None, "podLimitBytes": None, "podUsedBytes": None, "limitMinutesOnePod": None}
+    return {"totalBytes": None, "freeBytes": None, "podLimitBytes": None, "podUsedBytes": None, "videoKbps": None, "videoPods": None,
+            "videoRateFrom": None, "limitMinutes": None}
+  kbps, count, source = video_rate(pods, pod_root, missing)
   return {"totalBytes": st.f_blocks * st.f_frsize, "freeBytes": free, "podLimitBytes": limit,
           "podUsedBytes": sum(podlogd.dir_bytes(os.path.join(pod_root, n)) for n in podlogd.segment_dirs(pod_root)),
-          "limitMinutesOnePod": round(limit / BYTES_PER_MINUTE)}
+          "videoKbps": kbps, "videoPods": count, "videoRateFrom": source,
+          "limitMinutes": round(limit / (kbps * 1000 / 8 * 60)) if kbps else None}    # None: no video is recorded
 
 
 def temperatures(sys_root: str, missing: Missing) -> dict:
@@ -377,6 +416,7 @@ def snapshot(a) -> dict:
   moment = clocks()
   now = moment["wallNs"] / 1e9
   files = recordings(a.pod_root)
+  pod = pod_report(files, now, missing)
   return {
     "version": 1,
     "when": a.when,
@@ -386,8 +426,8 @@ def snapshot(a) -> dict:
               "running": running_programs(a.proc, missing), "temperaturesC": temperatures(a.sys, missing),
               "calibrationFolder": calibration_files(a.calibration_dir)},
     "recording": recording_state(a.pod_root, a.stock_root, files, a.when, now, missing, a.route),
-    "pod": pod_report(files, now, missing),
-    "disk": disk(a.pod_root, missing),
+    "pod": pod,
+    "disk": disk(a.pod_root, missing, pods=pod["pods"]),
     "sheet": read_sheet(a.sheet, a.when, missing),
     "missing": missing,
   }
@@ -441,10 +481,14 @@ def summary(snap: dict) -> list[str]:
       out.append("!! missing or slow: " + ", ".join(slow) + (" (lanes run only when the pod's side is set)" if "lanes 0" in slow else ""))
     if p.get("faultBits"):
       out.append("!! the pod reports a fault")
-  if d["limitMinutesOnePod"] is None:
+  if d["podLimitBytes"] is None:
     out.append("!! disk space could not be read")
   else:
-    out.append(f"   free {d['freeBytes'] / 1e9:.1f} GB, the recorder keeps the last {d['limitMinutesOnePod']} minutes (older pod data is deleted)")
+    if d["limitMinutes"] is None:
+      out.append(f"   free {d['freeBytes'] / 1e9:.1f} GB, no video is recorded (by {d['videoRateFrom']})")
+    else:
+      out.append(f"   free {d['freeBytes'] / 1e9:.1f} GB, the recorder keeps the last {d['limitMinutes']} minutes (older pod data is deleted): " +
+                 f"{d['videoPods']} pod(s), {d['videoKbps'] / 1000:.0f} Mbit/s of video, by {d['videoRateFrom']}")
     if d["podLimitBytes"] < podlogd.POD_LIMIT_BYTES:
       out.append("!! low disk: keep parked time + drive shorter than that, or free space first")
   hot = [f"{k} {v:.0f} C" for k, v in snap["comma"]["temperaturesC"].items() if v >= 80]

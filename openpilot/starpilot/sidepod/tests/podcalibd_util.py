@@ -56,7 +56,8 @@ def _real(name):
 def link_msg(pods, real=False):
   """pods: [dict(serial, slot=0, connected=True, up=0, applied=None | 0 | 1 | 2 (valid effective side), sync='locked', bound=1000, state='active',
   factory=(factoryState name, factoryRecord bytes, factoryCrc))].  A pod without `factory` carries no factory fields: a plain object lacks the
-  attributes and a capnp message reads the defaults, which is what an old podlinkd's message looks like."""
+  attributes and a capnp message reads the defaults, which is what an old podlinkd's message looks like.
+  cameras=[(cam, "forward" | "rear", width, height)] (absent: the message lists none)."""
   if real:
     m = _real("podLinkState")
     lst = m.podLinkState.init("pods", len(pods))
@@ -67,12 +68,16 @@ def link_msg(pods, real=False):
         o.effectiveConfig.valid, o.effectiveConfig.side = True, p["applied"]
       if p.get("factory") is not None:
         o.factoryState, o.factoryRecord, o.factoryCrc = p["factory"]
+      if p.get("cameras") is not None:
+        for co, (cam, position, width, height) in zip(o.init("cameras", len(p["cameras"])), p["cameras"], strict=True):
+          co.cam, co.position, co.width, co.height = cam, position, width, height
     return m
   lst = []
   for p in pods:
     lst.append(NS(serial=p["serial"], slot=p.get("slot", 0), connected=p.get("connected", True), linkUpCount=p.get("up", 0), state=p.get("state", "active"),
                   sync=NS(state=p.get("sync", "locked"), boundNs=p.get("bound", 1000)),
-                  effectiveConfig=NS(valid=p.get("applied") is not None, side=p.get("applied") or 0)))
+                  effectiveConfig=NS(valid=p.get("applied") is not None, side=p.get("applied") or 0),
+                  cameras=[NS(cam=c, position=pos, width=w, height=h) for c, pos, w, h in p.get("cameras") or ()]))
     if p.get("factory") is not None:
       lst[-1].factoryState, lst[-1].factoryRecord, lst[-1].factoryCrc = p["factory"]
   return NS(podLinkState=NS(pods=lst))
@@ -310,11 +315,12 @@ class RecCal(PodCalibrator):
     return super().step(t)
 
 
-def record(scn, lanes=True, limit_s=None):
-  """run the simulator scenario against recording calibrators -> (log, serials in slot order)"""
+def record(scn, lanes=True, limit_s=None, cal_args=None):
+  """run the simulator scenario against recording calibrators -> (log, serials in slot order).  cal_args: what these calibrators are told
+  about the pods; the simulator's pod runs its lane model only once it is told a side, so a pod that is not as built in needs them."""
   from openpilot.starpilot.sidepod.tests import podcal_sim as ps
   log = []
-  cals = {sp.serial: RecCal(sp.serial, log, i == 0, slot=i) for i, sp in enumerate(scn.pods)}
+  cals = {sp.serial: RecCal(sp.serial, log, i == 0, slot=i, **(cal_args or {})) for i, sp in enumerate(scn.pods)}
   ps.drive(scn, cals, lanes=lanes, limit_s=limit_s)
   return log, [sp.serial for sp in scn.pods]
 
@@ -367,14 +373,19 @@ def replay_direct(log, serials, factory_source="design", factory_crc=0):
   return steps
 
 
-def replay_daemon(log, serials, daemon=None, real=False, on_step=None, factory=None):
+def replay_daemon(log, serials, daemon=None, real=False, on_step=None, factory=None, link_fields=None):
   """the same log as messages into the daemon -> [(t, {serial: Pod})] at every step.  Comma IMU as an accelerometer and a gyroscope message,
-  carState with its gear, modelV2 from the lane offsets, link state with the connected flags and the applied sides."""
+  carState with its gear, modelV2 from the lane offsets, link state with the connected flags and the applied sides.
+  link_fields: {serial: dict(applied=1 | 2, cameras=[...])}, what such a pod also says: the link state then comes at 2 Hz as podlinkd sends it,
+  and the pod's lane messages carry its side."""
   d = daemon or new_daemon(t0=0)
   state = {s: dict(serial=s, slot=i, connected=True, up=0, applied=None) for i, s in enumerate(serials)}
   for s_, f in (factory or {}).items():                 # serial -> (factoryState, factoryRecord, factoryCrc) as podlinkd publishes it
     state[s_]["factory"] = f
+  for s_, f in (link_fields or {}).items():
+    state[s_].update(f)
   steps = []
+  next_link = [0]
 
   def link(n):
     d.ingest(d.on_link_state, link_msg([dict(v) for v in state.values()], real), n)
@@ -382,6 +393,9 @@ def replay_daemon(log, serials, daemon=None, real=False, on_step=None, factory=N
   link(0)
   for ev in log:
     k, now = ev[0], ns_of(ev[-1])
+    if link_fields and now >= next_link[0]:
+      link(now)
+      next_link[0] = now + 500 * MS
     if k == "comma_imu":
       n = ns_of(ev[1])
       d.ingest(d.on_accelerometer, accel_msg(n, ev[2], real), now)
@@ -405,6 +419,8 @@ def replay_daemon(log, serials, daemon=None, real=False, on_step=None, factory=N
       lines = [("lane" if ln.kind == 0 else "roadEdge", ln.score, ln.pts[:, 0].tolist(), ln.pts[:, 1].tolist()) for ln in ev[4]]
       dr, cam = ev[5], ev[3]
       side = "unassigned" if dr is None else ("left" if dr == cam else "right")
+      if ev[1] in (link_fields or {}) and dr is not None:       # a real pod states its own side, whichever slot its camera sits in
+        side = {1: "left", 2: "right"}[state[ev[1]]["applied"]]
       d.ingest(d.on_lanes, lanes_msg(serials.index(ev[1]), cam, n, lines, side, real), now)
     elif k in ("disconnect", "connect"):
       n = ns_of(ev[2])

@@ -149,6 +149,7 @@ class PodLog:
     self.route_fn = route_fn
     self.clock, self.statvfs, self.wall = clock, statvfs, wall
     self.socks = sockets
+    self.stop_fn = lambda: False                   # true once the process was asked to stop: retention ends between two deletions
     self.usb = usb                                 # a UsbEventLog (podlog/usbevents.py): the pods' USB activity, written into the open segment
     self.snapshots = None                          # a DriveSnapshots (podlog/autosnap.py): told which route is recorded
     self.route, self.segment, self.dir = "", -1, ""
@@ -325,7 +326,7 @@ class PodLog:
     total = sum(d[3] for d in dirs)
     deleted = 0
     for _, name, path, size in dirs:
-      if total <= limit:
+      if total <= limit or self.stop_fn():       # a stop request: whole segments only, the rest waits for the next start
         break
       if path == self.dir:
         continue
@@ -470,6 +471,7 @@ def main():
   stopped = []      # the signal only sets this: an exception raised inside a failing capnp read crashes pycapnp 2.1.0
   for sig in (signal.SIGINT, signal.SIGTERM):
     signal.signal(sig, lambda signum, frame: stopped.append(signum))
+  podlog.stop_fn = lambda: bool(stopped)
   try:
     while not stopped:
       podlog.step()

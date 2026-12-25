@@ -2,7 +2,7 @@
 import contextvars
 import os
 import re
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 
 import json
 
@@ -33,8 +33,58 @@ class InspectError(Exception):
     self.code, self.message = code, message
 
 
-def cam_name(side, cam):
-  return ("l" if side == "left" else "r" if side == "right" else "?") + ("f" if cam == 0 else "r")
+def cam_name(side, cam, positions=None):
+  """`lf` / `lr` / `rf` / `rr` of wire camera `cam`: the end is what the pod announced for it (`positions`, of the recording), as
+  podlinkd names the video files; where the recording does not say, camera 0 is the forward one."""
+  end = (positions or {}).get((side, cam)) or ("f" if cam == 0 else "r")
+  return ("l" if side == "left" else "r" if side == "right" else "?") + end
+
+
+def cam_of(name, positions=None):
+  """(side, wire camera) of the camera called `name` (one of CAMS) in a recording with these positions"""
+  side = CAMS[name][0]
+  return next(((side, c) for c in (0, 1) if cam_name(side, c, positions) == name), CAMS[name])
+
+
+def positions_in(rows):
+  """{(side, wire camera): "f" | "r"} from the camera positions in the link-state rows: only pods with a side and both cameras at
+  opposite positions count; where the rows disagree (the pod's side was changed), the majority"""
+  seen = Counter()
+  for r in rows:
+    if r["k"] != "link":
+      continue
+    for p in r.get("pods") or []:
+      cams = {c.get("cam", 0): c.get("position") for c in p.get("cameras") or []}
+      if p.get("side") in ("left", "right") and set(cams) == {0, 1} and sorted(map(str, cams.values())) == ["forward", "rear"]:
+        seen[(p["side"], cams[0] == "rear")] += 1
+  out = {}
+  for side in ("left", "right"):
+    if seen[(side, False)] or seen[(side, True)]:
+      swapped = seen[(side, True)] > seen[(side, False)]
+      out[(side, 0)], out[(side, 1)] = ("r", "f") if swapped else ("f", "r")
+  return out
+
+
+_POSITIONS = OrderedDict()   # selection signature -> positions
+
+
+def positions(sel):
+  """the camera positions of a recording: those of its first selected segment that says any"""
+  signature = getattr(sel, "signature", None)
+  key = signature() if signature else None
+  if key is None or key not in _POSITIONS:
+    out = {}
+    for seg in sel.segs:
+      if sel.log_path(seg):
+        out = positions_in(load_segment(sel, seg).rows)
+      if out:
+        break
+    if key is None:
+      return out
+    _POSITIONS[key] = out
+    while len(_POSITIONS) > 8:
+      _POSITIONS.popitem(last=False)
+  return _POSITIONS[key]
 
 
 def log_root(root=None):
@@ -366,4 +416,4 @@ def route_t0(sel):
 
 def video_path(sel, segnum, side, cam, codec):
   d = sel.dirs.get(segnum)
-  return os.path.join(d, f"pod_{cam_name(side, cam)}.{VIDEO_EXT.get(codec, 'hevc')}") if d else None
+  return os.path.join(d, f"pod_{cam_name(side, cam, positions(sel))}.{VIDEO_EXT.get(codec, 'hevc')}") if d else None

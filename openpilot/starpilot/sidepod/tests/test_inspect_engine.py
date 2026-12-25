@@ -327,3 +327,48 @@ def test_stream_stale_still_found_after_the_grace_and_never_started_is_reported(
   stall = [x for x in f if not x.get("never_started")]
   assert [(x["stream"], x["cam"]) for x in never] == [("lanes", 1)]       # never started: reported once the grace is over
   assert [(x["stream"], x["cam"]) for x in stall] == [("detections", 0)]  # a stall of a running stream: as before
+
+
+def test_a_camera_is_named_by_the_position_the_pod_announced(tmp_path_factory, pod_root_env):
+  """podlinkd names a video file by the announced position: a pod whose camera 0 is the rear one must get its frames, rows and streams
+  under `lr` / `rr`, and the picture found under a name must be that camera's"""
+  r = make_fake_route(tmp_path_factory.mktemp("swapped") / "root", route="0000002a--swapped", n_segments=1, segment_s=6.0, defects=False,
+                      reverse_positions=True)
+  from PIL import Image
+  wire = {"lf": (0, 1), "lr": (0, 0), "rf": (1, 1), "rr": (1, 0)}
+  for name, want in wire.items():
+    doc = C.cmd_frame(r.route, name, 3.0, r.root, overlay=())
+    assert doc["video"] is True, name
+    pod, c, fid = read_barcode(Image.open(io.BytesIO(doc["_image"])))
+    assert (pod, c) == want and fid == doc["frame_id"] and doc["cam"] == name
+    streams = C.cmd_streams(r.route, r.root, cam=name)["streams"]
+    assert streams and {(s["pod"], s["cam"]) for s in streams} == {(want[0], name)}
+  sel = store.select(r.route, r.root)
+  names = {(row["pod"], row["frame_id"], row["cam"]) for row in C.iter_export(sel)}
+  assert {n for _, _, n in names} == set(wire)
+  for seg in sel.segs:
+    for row in store.load_segment(sel, seg).rows:
+      if row["k"] == "frame":
+        name = next(n for n, w in wire.items() if w == (0 if row["side"] == "left" else 1, row["cam"]))
+        assert (row["pod"], row["fid"], name) in names
+
+
+def test_positions_come_from_link_rows_with_a_side_and_two_opposite_cameras():
+  def link(side, first, second=None):
+    cams = [{"cam": 0, "position": first}, {"cam": 1, "position": second or {"forward": "rear", "rear": "forward"}[first]}]
+    return {"k": "link", "pods": [{"side": side, "cameras": cams}]}
+  assert store.positions_in([]) == {}
+  assert store.positions_in([link("left", "forward")]) == {("left", 0): "f", ("left", 1): "r"}
+  assert store.positions_in([link("right", "rear")]) == {("right", 0): "r", ("right", 1): "f"}
+  assert store.positions_in([link("left", "forward"), link("left", "rear"), link("left", "rear")])[("left", 0)] == "r"
+  assert store.positions_in([link("unknown", "rear"), link("left", "rear", "rear"), {"k": "link", "pods": []}, {"k": "frame"}]) == {}
+  assert store.cam_name("left", 0) == "lf" and store.cam_name("left", 0, {("left", 0): "r"}) == "lr"
+
+
+def test_ledcheck_reads_the_video_of_the_camera_it_is_asked_for_by_position(tmp_path_factory, pod_root_env):
+  """the LED pictures are wire camera 0 of pod 0; on a pod that announces camera 0 as the rear one that is `lr`"""
+  r = make_fake_route(tmp_path_factory.mktemp("ledswapped") / "root", route="0000002a--ledswapped", n_segments=1, segment_s=4.0, defects=False,
+                      led_frames={5: 80, 12: 120}, reverse_positions=True)
+  found = {f["frame_id"]: f["step_row"] for f in C.cmd_ledcheck(r.route, r.root, "lr")["frames"]}
+  assert {fid: found.get(fid) for fid in r.led["rows"]} == r.led["rows"]
+  assert not {f["frame_id"] for f in C.cmd_ledcheck(r.route, r.root, "lf")["frames"]} & set(r.led["rows"])
