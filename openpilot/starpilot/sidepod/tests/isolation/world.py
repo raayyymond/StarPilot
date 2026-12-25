@@ -216,6 +216,7 @@ class World:
     self.tombstone_expected = 0
     self.ps_snapshot = ""
     self.t_sigterm_ns = 0
+    self.t_steady_ns = 0
     self.route = ""
     self.t_mark0 = time.monotonic()
 
@@ -398,6 +399,7 @@ class World:
       # a C++ pod process that logs through common/swaglog.cc, the path podlinkd uses (mutant X5): built here, podlinkd is not touched
       self.popen([str(self.cpp_canary), str(self.duration)], env={"SIDEPOD_PROC": "1"}, out=self.tmp / "cpp_canary.out")
     self.mark("pods linked, canaries started" if self.pods else "stimulus started")
+    self.t_steady_ns = time.monotonic_ns()                # every long-running helper is started: procLog rows are counted from here
     self._crashes()
     self.mark("crashers done")
     if self.pods:

@@ -37,6 +37,7 @@ class Result:
   pod_root_files: list = field(default_factory=list)
   route: str = ""                                    # the world's own CurrentRoute (random hex): replaced in the compared texts
   t_sigterm_ns: int = 0                              # CLOCK_MONOTONIC just before the manager got its SIGTERM; procLog messages carry `_t` = logMonoTime
+  t_steady_ns: int = 0                               # CLOCK_MONOTONIC once the helpers were started; start-up speed differs from world to world
   pod_serials: list = field(default_factory=list)    # serials in <pod root>/known_serials: written by podlogd from the podLinkState messages that NAMED a pod (= linked)
   pod_crash_files: list = field(default_factory=list)
   sdk: dict = field(default_factory=dict)
@@ -137,6 +138,7 @@ def summarize(w: World, res: Result):
       pass
   res.tmp = str(w.tmp)
   res.t_sigterm_ns = w.t_sigterm_ns
+  res.t_steady_ns = w.t_steady_ns
   res.route = w.route
   from openpilot.starpilot.sidepod.tests.isolation.scan import tolerant_decode
   res.pod_log_text = b"".join(tolerant_decode(f) if f.suffix in (".zst", ".bz2") else f.read_bytes() for f in sorted(pod.rglob("*")) if f.is_file()) if pod.exists() else b""
@@ -523,16 +525,20 @@ def assert_stock_daemons_in_every_steady_sample(res: Result, file: str = "rlog")
 
 def persistent_rows(res: Result, file: str = "rlog"):
   """Counter of (name, normalised command line) of the procLog rows that are present in nearly every procLog sample of the steady phase of the world
-  (before the manager's SIGTERM). The stock daemons logmessaged and proclogd must be in ALL of them."""
+  (before the manager's SIGTERM). The stock daemons logmessaged and proclogd must be in ALL of them. The share is counted from `t_steady_ns` on (a helper
+  started late in a slow world is otherwise short of it); the state at first sight is taken over all samples."""
   from collections import Counter
   assert_stock_daemons_in_every_steady_sample(res, file)
   msgs = steady_procLog(res, file)
   seen, first = Counter(), {}
   for m in msgs:
     for p in m.get("procs", []):
-      seen[p["pid"]] += 1
       first.setdefault(p["pid"], p)
-  need = max(2, int(len(msgs) * STOCK_ROW_SHARE))
+  counted = [m for m in msgs if m["_t"] >= res.t_steady_ns]
+  for m in counted:
+    for p in m.get("procs", []):
+      seen[p["pid"]] += 1
+  need = max(2, int(len(counted) * STOCK_ROW_SHARE))
   return Counter((p["name"], normalise(" ".join(p.get("cmdline", [])), res)[:120]) for pid, p in first.items()
                  if seen[pid] >= need and chr(p["state"]) != "Z")
 
@@ -682,7 +688,8 @@ def swaglog_texts(res: Result) -> set:
   out = set()
   for rec in res.swaglog_records:
     msg = rec.get("msg", rec.get("msg$s"))
-    if isinstance(msg, str) and msg.startswith(("starting ", "killing ")):
+    # "sending signal " is the same shutdown race as "killing ": whether the line still reaches logmessaged depends on the order of the teardown
+    if isinstance(msg, str) and msg.startswith(("starting ", "killing ", "sending signal ")):
       continue                 # the manager's "starting python <process>" line is logged when the process starts: whether it precedes logmessaged's socket is a startup race
     text = re.sub(r"\d+(\.\d+)?", "#", normalise(msg if isinstance(msg, str) else json.dumps(msg, sort_keys=True, default=repr), res))
     out.add((rec.get("levelnum"), rec.get("filename"), rec.get("funcName"), text))
@@ -702,7 +709,8 @@ def swaglog_ctxs(res: Result) -> set:
   out = set()
   for rec in res.swaglog_records:
     msg = rec.get("msg", rec.get("msg$s"))
-    if isinstance(msg, str) and msg.startswith(("starting ", "killing ")):
+    # "sending signal " is the same shutdown race as "killing ": whether the line still reaches logmessaged depends on the order of the teardown
+    if isinstance(msg, str) and msg.startswith(("starting ", "killing ", "sending signal ")):
       continue
     ctx = rec.get("ctx")
     text = re.sub(r"\d+(\.\d+)?", "#", normalise(json.dumps(ctx, sort_keys=True, default=repr), res))
