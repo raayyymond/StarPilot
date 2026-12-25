@@ -256,3 +256,20 @@ def test_side_rule_accepts_the_mount_variation_and_refuses_the_other_side():
   d = example_document("L")
   d["cameras"][0]["extrinsics"]["position"][1] = 0.05                        # on the centre line: belongs to neither side
   assert calibration.parse(d).side_mismatch("left") is not None and calibration.parse(d).side_mismatch("right") is not None
+
+
+def test_the_other_camera_order_is_accepted_only_with_a_valid_pod_record():
+  from openpilot.starpilot.sidepod.tests.test_podcal_record import odd_document
+  # the file rule wants camera 0 forward on the car on either side; with the pod's body the right pod's camera 0 is forward only when flip is 1
+  for side, other, flip in (("left", "right", 1), ("right", "left", 0)):
+    swapped = calibration.parse(odd_document(side=side, flip=flip))
+    assert swapped.side_mismatch(side) is None
+    assert swapped.side_mismatch(other) is not None                                      # the positions still say which side
+    assert set(swapped.calibs(side)) == {f"{side[0]}0", f"{side[0]}1"}
+    assert calibration.parse(odd_document(side=side, flip=flip, block=False)).side_mismatch(side) is not None
+    refused = odd_document(side=side, flip=flip)
+    refused["podRecord"]["calFieldDeg"] = 20.0
+    assert calibration.parse(refused).side_mismatch(side) is not None
+  half = odd_document(flip=1)
+  half["cameras"][0]["extrinsics"]["yawDeg"] = 100.0                                     # one camera near neither mount
+  assert calibration.parse(half).side_mismatch("left") is not None
