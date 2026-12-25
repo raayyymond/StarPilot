@@ -133,11 +133,32 @@ def test_the_world_enters_through_the_check():
   assert "assert_clean_tree()" in inspect.getsource(world.World.__enter__)
 
 
+WAIT, MARK = "all(shows_itself(p.pid) for p in self.procs)", "self.t_steady_ns = time.monotonic_ns()"
+
+
+def waits_before_the_mark(source: str) -> bool:
+  """The wait is in a line of code (comment lines do not count) before the line that sets the mark."""
+  code = "".join(line for line in source.splitlines(True) if not line.lstrip().startswith("#"))
+  return 0 <= code.find(WAIT) < code.find(MARK)
+
+
 def test_the_world_waits_for_every_helper_to_show_itself_before_it_sets_the_mark():
   import inspect
-  src = inspect.getsource(world.World)
-  wait = src.find("all(shows_itself(p.pid) for p in self.procs)")
-  assert 0 <= wait < src.find("self.t_steady_ns = time.monotonic_ns()")
+  assert waits_before_the_mark(inspect.getsource(world.World))
+
+
+@pytest.mark.parametrize("broken", ["commented out", "removed", "after the mark"])
+def test_the_check_of_that_wait_refuses_a_world_that_no_longer_waits_before_the_mark(broken):
+  import inspect
+  lines = inspect.getsource(world.World).splitlines(True)
+  wait, mark = (next(i for i, line in enumerate(lines) if what in line) for what in (WAIT, MARK))
+  if broken == "commented out":
+    lines[wait] = "    # " + lines[wait].lstrip()
+  elif broken == "removed":
+    del lines[wait]
+  else:
+    lines.insert(mark, lines.pop(wait))                                   # popping the wait moves the mark up one: this puts the wait right after it
+  assert not waits_before_the_mark("".join(lines))
 
 
 # ---------------------------------------------------------------------------------------------------------- the ancestry sampler's classifier
