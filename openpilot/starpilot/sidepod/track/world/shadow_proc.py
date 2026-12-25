@@ -22,6 +22,8 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from openpilot.common.basedir import BASEDIR
+
 QUEUE = 2            # C: cycles waiting to be sent; beyond that the oldest are dropped
 HANG_S = 20.0        # C: a child that owes an answer this long is killed (covers its start, about a second on a PC)
 CLOSE_S = 5.0        # C: at close, how long the child may take to finish and flush its record
@@ -51,9 +53,8 @@ class IsolatedShadow:
     self.lock = threading.Lock()
     self.proc = None
     try:
-      env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in sys.path if p))
-      env.setdefault("OPENBLAS_NUM_THREADS", "1")
-      self.proc = subprocess.Popen(argv or CHILD, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
+      # the child inherits our environment as it is (launch_env.sh gives PYTHONPATH and one BLAS thread); nothing is read or set here
+      self.proc = subprocess.Popen(argv or CHILD, stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=BASEDIR)
     except Exception as e:
       self._off(f"could not be started ({type(e).__name__}: {e})")
       return
