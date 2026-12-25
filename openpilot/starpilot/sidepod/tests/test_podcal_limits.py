@@ -5,14 +5,17 @@ import math
 import numpy as np
 import pytest
 
-from openpilot.starpilot.sidepod import calibration
+from openpilot.starpilot.sidepod import calibration, podcalibd
 from openpilot.starpilot.sidepod.podcal import budget, facade, frames, fusion, limits, mount, record, rot, side
+from openpilot.starpilot.sidepod.podcal import msg as pm
 from openpilot.starpilot.sidepod.podcal.msg import MOUNT_FULL, MOUNT_INVALID, Reason
 from openpilot.starpilot.sidepod.tests import podcal_odd as odd
+from openpilot.starpilot.sidepod.tests import factory_util as fu
 from openpilot.starpilot.sidepod.tests import podcal_sim as ps
+from openpilot.starpilot.sidepod.tests import podcalibd_util as u
 from openpilot.starpilot.sidepod.tests.test_podcal_odd_pod import TRUE
 from openpilot.starpilot.sidepod.tests.test_podcal_record import SIZES, odd_document
-from openpilot.starpilot.sidepod.tests.test_podcalibd_record import World, put
+from openpilot.starpilot.sidepod.tests.test_podcalibd_record import FLIPPED, World, listed, put
 
 D = math.pi / 180.0
 WIDE = (60.0, 60.0)                  # roll limits of the tests that look at something else than the limit
@@ -259,6 +262,141 @@ def test_the_daemon_builds_the_calibrator_with_the_stated_optics(tmp_path):
   put(tmp_path, doc)
   w = World(tmp_path).link(3)
   assert w.cal.fusion.optics_sigma_deg == pytest.approx(0.5)
+
+
+# ---------------------------------------------------------------------------------------------------------------- the file standing in
+NONE = ("none", b"", 0)
+
+
+def stand_in_file(folder, stands_in=True, **more):
+  doc = odd_document()
+  if stands_in is not None:
+    doc["podRecord"]["standsInForFactory"] = stands_in
+  doc["podRecord"].update(more)
+  put(folder, doc)
+
+
+def world(folder, factory=NONE, n=4, **link):
+  w = World(folder)
+  w.d.factory_of = lambda lp: podcalibd.factory_from_link(lp, w.d.factory_held)
+  return w.link(n, factory=factory, **link)
+
+
+def published(w):
+  return w.d.step_pods(w.t).pods[0]
+
+
+def test_the_flag_is_off_unless_the_file_writes_it():
+  assert stated().pod_record.stands_in_for_factory is False and record.Assumptions().stands_in_for_factory is False
+  assert record.from_calibration(stated(standsInForFactory=True), odd.FLIP, SIZES)[0].stands_in_for_factory is True
+  for bad in (1, 0, "true", None):
+    assert stated(standsInForFactory=bad).pod_record_error == "standsInForFactory", bad
+
+
+@pytest.mark.parametrize("flag", [None, False])
+def test_without_the_flag_a_pod_without_a_record_has_none(tmp_path, flag):
+  stand_in_file(tmp_path, flag)
+  out = published(world(tmp_path))
+  assert (out.factorySource, out.factoryCrc) == ("", 0) and pm.Reason.noFactoryRecord in out.reasons
+
+
+def test_with_the_flag_the_file_is_the_factory_record(tmp_path):
+  stand_in_file(tmp_path)
+  w = world(tmp_path)
+  out = published(w)
+  assert (out.factorySource, out.factoryCrc) == ("commaFile", w.d.assumed["P0"].basis()) and out.factoryCrc != 0
+  assert pm.Reason.noFactoryRecord not in out.reasons
+  assert w.cal.factory_source == "design" and w.cal.fusion.design_lens            # it earns no more than the design lens does
+
+
+@pytest.mark.parametrize("what", ["cameraSize", "refusedBlock"])
+def test_a_refused_file_does_not_stand_in(tmp_path, what):
+  stand_in_file(tmp_path, **({"calFieldDeg": 12.5} if what == "refusedBlock" else {}))
+  other = [(0, "rear", 1920, 1080), (1, "forward", 1920, 1080)]
+  out = published(world(tmp_path, **({"cameras": other} if what == "cameraSize" else {})))
+  assert (out.factorySource, out.factoryCrc) == ("", 0) and pm.Reason.noFactoryRecord in out.reasons
+
+
+def record_of_pod():
+  rec = fu.record_for("P0")
+  return ("open", rec, int.from_bytes(rec[284:288], "little"))
+
+
+def test_a_record_of_the_pod_wins_also_when_it_arrives_later(tmp_path):
+  stand_in_file(tmp_path)
+  w = world(tmp_path, factory=record_of_pod())
+  assert published(w).factorySource == "BOOTH-P1-R1" and w.cal.factory_crc == record_of_pod()[2]
+  w = world(tmp_path)
+  assert published(w).factorySource == "commaFile"
+  w.link(2, factory=record_of_pod())
+  assert published(w).factorySource == "BOOTH-P1-R1" and w.cal.factory_crc == record_of_pod()[2]
+
+
+@pytest.mark.parametrize("claim", ["bad", "pending", "neverArrives"])
+def test_a_record_the_pod_claims_is_never_replaced_by_the_file(tmp_path, claim):
+  stand_in_file(tmp_path)
+  factory = ("open", fu.flip(fu.record_for("P0"), 100), 7) if claim == "bad" else ("open", b"", 7)
+  w = world(tmp_path, factory=factory, n=2 if claim == "pending" else 30)      # 30 link states: past the 12 s the bytes are waited for
+  if claim == "pending":
+    assert "P0" not in w.d.pods
+  else:
+    out = published(w)
+    assert (out.factorySource, out.factoryCrc) == ("", 0) and pm.Reason.noFactoryRecord in out.reasons
+
+
+# every state that is not `none`, with what such a message can carry; None = a podlinkd without the factory fields
+NOT_NONE = [("unknown", b"", 0), ("unsupported", b"", 0), ("corrupt", b"", 0), ("rejected", b"", 0), ("wrongSerial", b"", 0),
+            ("open", b"", 0), ("sealed", b"", 0), None]
+
+
+@pytest.mark.parametrize("factory", NOT_NONE, ids=[f[0] if f else "noField" for f in NOT_NONE])
+def test_only_the_state_none_lets_the_file_stand_in(tmp_path, factory):
+  stand_in_file(tmp_path)
+  w = world(tmp_path, factory=factory)
+  out = published(w)
+  assert (out.factorySource, out.factoryCrc) == ("", 0) and pm.Reason.noFactoryRecord in out.reasons
+  assert w.cal.factory_crc == 0
+  w.link(2, factory=NONE)                                                       # the same file does stand in once the pod says `none`
+  assert published(w).factorySource == "commaFile"
+  w.link(2, factory=factory)                                                    # and stops when the pod no longer says it
+  assert (published(w).factorySource, published(w).factoryCrc) == ("", 0)
+
+
+@pytest.mark.parametrize("state", ["unknown", "corrupt"])
+def test_a_pod_with_a_record_is_not_switched_to_the_file(tmp_path, state):
+  stand_in_file(tmp_path)
+  w = world(tmp_path, factory=record_of_pod())
+  assert published(w).factorySource == "BOOTH-P1-R1"
+  for _ in range(4):
+    w.link(1, factory=(state, b"", 0))
+    out = published(w)
+    assert (out.factorySource, out.factoryCrc) == ("", 0) and w.cal.factory_crc == 0 and pm.Reason.noFactoryRecord in out.reasons
+
+
+def test_a_restart_keeps_what_was_learned_with_the_file_standing_in(tmp_path):
+  stand_in_file(tmp_path)
+  log, serials = u.record(scenario(0.0), cal_args=TRUE)
+  params = u.FakeParams()
+
+  def daemon():
+    return u.new_daemon(params=params, factory="link", t0=0, read_prefs=lambda: listed(),
+                        read_record=podcalibd.file_record_reader(str(tmp_path)))
+
+  fields = {"P0": {"applied": 1, "cameras": FLIPPED, "factory": NONE}}
+  first = daemon()
+  steps, _ = u.replay_daemon(log, serials, daemon=first, link_fields=fields)
+  first.shutdown(u.ns_of(steps[-1][0]))
+  assert steps[-1][1]["P0"].status.name == "calibrated" and steps[-1][1]["P0"].factorySource == "commaFile"
+  second = daemon()
+  u.replay_daemon(log[:400], serials, daemon=second, link_fields=fields)
+  assert second.pods["P0"].cal.tilt.ref is not None                             # the stored gravity reference was taken over
+  assert not [k for k in second.stats if k.startswith("storeVoid")]
+
+
+def test_nothing_in_the_repository_switches_the_stand_in_on():
+  import pathlib
+  root = pathlib.Path(__file__).resolve().parents[1]
+  assert not [p for p in root.rglob("*.json") if "standsInForFactory" in p.read_text(errors="ignore")]
 
 
 pytestmark = pytest.mark.montecarlo

@@ -43,7 +43,9 @@ Pod record (optional top-level key `podRecord`): what `podcalibd` may not assume
                                 forward on a left pod, y outward, z up)],
                 "calFieldDeg": 67.0,      # 55..89: how far from the optical axis the calibrator may use the lenses
                 "lensSigmaDeg": 0.3,      # optional, both or neither: 1-sigma ray direction error of the lens model (0.05..5) and of the
-                "cameraAngleSigmaDeg": 0.4}   # angle of a camera in the pod (0.1..5).  Without them the floor of a design lens stays
+                "cameraAngleSigmaDeg": 0.4,   # angle of a camera in the pod (0.1..5).  Without them the floor of a design lens stays
+                "standsInForFactory": false}  # optional, default false.  Prototype only: while the pod holds no factory record, this file is
+                                              # taken for one (podcalibd, `commaFile`)
 
 It is used only when all of this holds: the two first keys and no unknown one; cameras 0 and 1 both present, on one side, one yawed near 45 and one near
 135 degrees (30 degrees); bodyFromImu a proper rotation; both lens curves still rising at calFieldDeg; every camera has `imuToCamera`
@@ -340,6 +342,7 @@ class PodRecordFields:
   flip: int                      # the camera order the file's yaws state: 1 = wire camera 0 is the rear one on a left pod
   lens_sigma_deg: float = None   # both None, or both stated by the file
   camera_angle_sigma_deg: float = None
+  stands_in_for_factory: bool = False
 
 
 @dataclass(frozen=True)
@@ -415,7 +418,8 @@ def _body_slot(model, sign):
 def _pod_record(block, cameras, with_imu):
   """-> PodRecordFields; raises CalibrationError with a short rule name (it is counted and logged: no values in it)"""
   sigma_keys = {"lensSigmaDeg", "cameraAngleSigmaDeg"}
-  if type(block) is not dict or not {"bodyFromImu", "calFieldDeg"} <= set(block) <= {"bodyFromImu", "calFieldDeg"} | sigma_keys \
+  optional = sigma_keys | {"standsInForFactory"}
+  if type(block) is not dict or not {"bodyFromImu", "calFieldDeg"} <= set(block) <= {"bodyFromImu", "calFieldDeg"} | optional \
      or len(sigma_keys & set(block)) == 1:
     raise CalibrationError("keys")
   if set(cameras) != {0, 1}:
@@ -455,7 +459,10 @@ def _pod_record(block, cameras, with_imu):
     cos = (np.trace(design.T @ m.imu_to_camera) - 1.0) / 2.0
     if math.degrees(math.acos(max(-1.0, min(1.0, float(cos))))) > IMU_TO_CAMERA_TOLERANCE_DEG:
       raise CalibrationError("imuToCamera")
-  return PodRecordFields(tuple(float(x) for x in body.ravel()), field_deg, slots[0], *sigmas)
+  stands_in = block.get("standsInForFactory", False)
+  if type(stands_in) is not bool:
+    raise CalibrationError("standsInForFactory")
+  return PodRecordFields(tuple(float(x) for x in body.ravel()), field_deg, slots[0], *sigmas, stands_in)
 
 
 def parse(document):

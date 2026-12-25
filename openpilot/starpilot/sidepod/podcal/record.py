@@ -31,6 +31,8 @@ class Assumptions:
   optics_sigma_deg: float = None     # the file's stated lens and camera-angle uncertainties, root-summed; None: not stated (the floor applies).
   #                                    Not part of `basis`: it changes what is claimed about a result, not what was learned
 
+  stands_in_for_factory: bool = False   # the file asks to be taken for the factory record the pod does not hold; not part of `basis` either
+
   def basis(self):
     body = _IDENTITY if self.body_from_imu is None else tuple(float(x) for x in self.body_from_imu)
     lenses = (Lens(), Lens()) if self.lenses is None else self.lenses
@@ -69,7 +71,7 @@ def from_calibration(cal, flip, sizes):
     return plain, "order"
   lenses = tuple(Lens(m.width, m.height, m.lens.fx, m.lens.fy, m.lens.cx, m.lens.cy, tuple(m.lens.k), rec.cal_field_deg) for m in cams)
   optics = None if rec.lens_sigma_deg is None else math.hypot(rec.lens_sigma_deg, rec.camera_angle_sigma_deg)
-  return Assumptions(tuple(rec.body_from_imu), lenses, int(flip), optics), ""
+  return Assumptions(tuple(rec.body_from_imu), lenses, int(flip), optics, rec.stands_in_for_factory), ""
 
 
 def flip_from_link(lp):

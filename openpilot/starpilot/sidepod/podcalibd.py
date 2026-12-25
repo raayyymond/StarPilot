@@ -132,6 +132,14 @@ def factory_claims_pending(p):
     return False
 
 
+def factory_says_none(p):
+  """True only when the link state says the pod holds no record (`none`): every other state, and a message without the field, does not"""
+  try:
+    return enum_name(p.factoryState) == "none"
+  except Exception:
+    return False
+
+
 def factory_from_link(p, held=None):
   """(source or None, crc) of the factory record of one pod, from its `PodLinkState.Pod` (`factoryState`, `factoryRecord`, `factoryCrc`).
   `held` (the daemon's dict serial -> (crc, label)): podlinkd sends the 288 bytes only when new and every 10 s (`Publisher::kFactoryRepublishNs`), so a message
@@ -163,6 +171,9 @@ def factory_from_link(p, held=None):
   if held is not None:
     held[serial] = (rec.crc, label)
   return label, rec.crc
+
+
+COMMA_FILE_SOURCE = "commaFile"       # factorySource of a pod whose calibration file stands in for its missing factory record (prototype only)
 
 
 def library_source(source):
@@ -456,7 +467,8 @@ class PodCalibDaemon:
     rec = self.records.get(serial)
     if rec is not None and not cal.restore(rec):
       if rec.factory_crc != cal.factory_crc or rec.basis == cal.basis:
-        self.count("storeVoidFactory")
+        if self._order_settled(serial) or not self._file_stands_in(serial):     # a stand-in waits for the camera order: judged again then
+          self.count("storeVoidFactory")
       elif self._order_settled(serial):
         self.count("storeVoidBasis")
     if self.comma_ready:
@@ -491,6 +503,10 @@ class PodCalibDaemon:
     sizes = record_mod.sizes_from_link(lp)
     if sizes:
       self.sizes[serial] = sizes
+
+  def _file_stands_in(self, serial):
+    cal = self.record_files.get(serial, (None, None, ""))[1]
+    return cal is not None and cal.pod_record is not None and cal.pod_record.stands_in_for_factory
 
   def _order_settled(self, serial):
     in_use, said, _ = self.flips.get(serial, (0, None, False))
@@ -815,17 +831,19 @@ class PodCalibDaemon:
       factory = self.factory_of(lp)
       self._note_factory(serial, lp, factory)
       p = self.pods.get(serial)
+      received = factory                                            # what the pod itself says; `factory` is what is in force
       if p is not None or len(self.pods) < MAX_PODS:
         self._note_link(serial, lp)
         assumed, why = self._wanted(serial)
         self._note_refused(serial, slot, why)
+        factory = self._stand_in(lp, received, assumed)
         if p is not None and assumed != self.assumed.get(serial):
           self._rebuild_for_assumptions(p, factory, now_ns)
       if p is None:
         if len(self.pods) >= MAX_PODS:
           self.count("tooManyPods")
           continue
-        if self._factory_pending(serial, lp, factory, now_ns):
+        if self._factory_pending(serial, lp, received, now_ns):
           continue                                                  # no calibrator, no store judgement, no entry in the message: see `_factory_pending`
         self.factory_by_serial[serial] = factory
         p = _Pod(serial, slot, self._make_cal(serial, slot, factory))
@@ -872,6 +890,13 @@ class PodCalibDaemon:
     self.factory_pending_since.pop(serial, None)
     self.count("factoryBytesNeverArrived")
     return False
+
+  def _stand_in(self, lp, factory, assumed):
+    """the factory record in force: what the pod holds, or, when its link state says `none` and its calibration file says so (`standsInForFactory`,
+    off unless written there), the file, with the checksum of what it says as the record's crc.  In every other state the file is not taken"""
+    if factory[0] is None and assumed.stands_in_for_factory and factory_says_none(lp):
+      return COMMA_FILE_SOURCE, assumed.basis()
+    return factory
 
   def _note_factory(self, serial, lp, factory):
     """count (once per episode, not at every 2 Hz message) a pod whose link state claims a record that did not verify here"""
