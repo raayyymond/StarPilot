@@ -9,9 +9,10 @@ using podlinkd::pod_event_name;
 using podlinkd::pod_event_text;
 
 TEST(podevent_names_and_unknown_codes) {
-    CHECK(std::string(pod_event_name(1)) == "state");
-    CHECK(std::string(pod_event_name(4)) == "fault");
-    CHECK(std::string(pod_event_name(11)) == "new_session");
+    // every code of the pod's `enum EventCode`, so that two swapped names cannot pass
+    const char* names[] = {"state", "crc_error", "host_silent", "fault", "link_up", "link_down",
+                           "config_rejected", "watchdog", "blob", "throttle", "new_session"};
+    for (int i = 0; i < 11; i++) CHECK(std::string(pod_event_name(static_cast<uint16_t>(i + 1))) == names[i]);
     CHECK(std::string(pod_event_name(0)) == "unknown");
     CHECK(std::string(pod_event_name(12)) == "unknown");
     CHECK(std::string(pod_event_name(65535)) == "unknown");

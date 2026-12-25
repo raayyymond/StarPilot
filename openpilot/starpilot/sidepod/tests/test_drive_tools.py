@@ -4,7 +4,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import sys
 import time
 from types import SimpleNamespace
 
@@ -546,3 +548,49 @@ def test_the_preset_table_is_the_one_of_podlinkd():
   src = (Path(S.__file__).resolve().parents[1] / "podlinkd" / "prefs.cc").read_text()
   found = {name: int(kbps) for name, kbps in re.findall(r'video == "(\w+)"\) return (\d+);', src)}
   assert found == {k: v for k, v in S.PRESET_KBPS.items() if v}
+
+
+# podlogd's real main(), in its own process. Only two things are replaced: the extras that would start other work (USB record, snapshots), and
+# `_delete`, which sends this process the stop signal during the first deletion.
+MAIN_DRIVER = """
+import os, signal
+from openpilot.starpilot.sidepod.podlog import autosnap, podlogd, usbevents
+
+usbevents.UsbEventLog = autosnap.DriveSnapshots = None
+real = podlogd.PodLog._delete
+
+def delete(path):
+  print("deleting", os.path.basename(path), flush=True)
+  signal.raise_signal(signal.SIGTERM)
+  return real(path)
+
+podlogd.PodLog._delete = staticmethod(delete)
+podlogd.main()
+print("stopped", flush=True)
+"""
+
+
+def test_the_stop_signal_of_podlogd_main_reaches_the_deletion_loop(tmp_path):
+  pod = tmp_path / "pod"
+  _segments(pod, "old", 8, 1000)
+  for i in range(8):                                  # sparse files: far over the 36 GB limit without using the disk
+    os.truncate(pod / f"old--{i}" / "pod_lf.hevc", 10 * 10**9)
+    os.utime(pod / f"old--{i}", (1000 + i, 1000 + i))
+  env = {**os.environ, "SIDEPOD_PROC": "1", "POD_LOG_ROOT": str(pod), "LOG_ROOT": str(tmp_path / "stock"),
+         "PARAMS_ROOT": str(tmp_path / "params"), "OPENPILOT_PREFIX": f"stopmain{os.getpid()}"}
+  shm = Path("/dev/shm") / f"msgq_{env['OPENPILOT_PREFIX']}"     # msgq needs its folder to exist
+  shm.mkdir(exist_ok=True)
+  try:                                                # a main() that never gets to a deletion would loop for ever: the time limit fails it
+    r = subprocess.run([sys.executable, "-c", MAIN_DRIVER], env=env, capture_output=True, text=True, timeout=60)
+  finally:
+    shutil.rmtree(shm, ignore_errors=True)
+  assert r.returncode == 0, r.stderr[-4000:]
+  assert r.stdout.splitlines() == ["deleting old--0", "stopped"]
+  assert [n for n in _left(pod) if n != "log"] == [f"old--{i}" for i in range(1, 8)]     # log/: the pod processes' own log
+
+
+@pytest.mark.parametrize("streams,kbps,minutes", [(1, 4000, 1200), (2, 12000, 400)])      # bit 0: camera 0 sends video, bit 1: camera 1
+def test_a_camera_stream_that_is_off_is_not_counted(tmp_path, streams, kbps, minutes):
+  pods = _pods(1, effectiveConfig={"valid": True, "mode": 1, "streams": streams, "videoKbps": [4000, 12000]})
+  d = _estimate(tmp_path, pods)
+  assert (d["videoKbps"], d["limitMinutes"], d["videoRateFrom"]) == (kbps, minutes, "the running configuration the pods report")

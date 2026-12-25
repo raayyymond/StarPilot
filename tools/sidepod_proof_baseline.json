@@ -101,7 +101,7 @@
    "openpilot/starpilot/ui/tests/test_pod_gateway_faults.py",
    "openpilot/starpilot/ui/tests/test_sidepod_settings.py"
   ],
-  "min_tests": 1854
+  "min_tests": 1868
  },
  "gate": {
   "files": [],
