@@ -133,6 +133,13 @@ def test_the_world_enters_through_the_check():
   assert "assert_clean_tree()" in inspect.getsource(world.World.__enter__)
 
 
+def test_the_world_waits_for_every_helper_to_show_itself_before_it_sets_the_mark():
+  import inspect
+  src = inspect.getsource(world.World)
+  wait = src.find("all(shows_itself(p.pid) for p in self.procs)")
+  assert 0 <= wait < src.find("self.t_steady_ns = time.monotonic_ns()")
+
+
 # ---------------------------------------------------------------------------------------------------------- the ancestry sampler's classifier
 def _supclass():
   import importlib.util
