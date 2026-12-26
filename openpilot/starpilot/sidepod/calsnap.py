@@ -6,6 +6,8 @@ there is one (else from the file), the trusted range, and whether the camera may
 two snapshots to the one core (`set_camera` / `remove_camera`) between two steps.
 
 Rules fixed here (every number is the design's):
+  * a pod whose file carries a `podRecord` block (used or refused) is one `podcalibd` has to vouch for: until a `podCalibration` record of
+    that pod has arrived its file's mounting is NOT usable (without the block the file is used as it is, with no range limit);
   * a pod is USABLE (fed to the core, counted by the zones, allowed to feed the lane-change hook) only when its status is `calibrated`, its
     side is confirmed, the side of the message is the side it is used on, and no camera of it has mountBand `invalid`;
   * an update of a camera in the core is REFINE (all kept, plane filter re-based) unless: it is new, the seat changed (serial, side, or the
@@ -174,12 +176,18 @@ def build(prev, cals, pcal, zone_cfg, msg_ns):
     rect = _zone_rect(zone_cfg, side)
     why = None
     specs = []
+    # The wait for a live record covers RECORD files only (a `podRecord` block, used or refused): those are made for `podcalibd`, which
+    # checks them against the pod. A file without the block is still used as it is with no live message, with no range limit, so its
+    # side can read `free` although nothing has checked the mounting. Left so on purpose: offline replays and tools feed such files
+    # without `podcalibd`; changing it is a separate decision.
+    waits = getattr(cal, "pod_record", None) is not None or bool(getattr(cal, "pod_record_error", ""))
     for cam, model in cal.cameras.items():
       name = camera_name(side, cam)
       file_calib = None
       if rec is None:      # the file as it is: the model builds its own calibration (the replay tests give it another one)
         file_calib = model.calib(name)
-        R, pos, trusted, usable, seat = file_calib.T_cam_to_vehicle[:, :3], tuple(file_calib.T_cam_to_vehicle[:, 3]), None, True, (serial, side, None)
+        R, pos, seat = file_calib.T_cam_to_vehicle[:, :3], tuple(file_calib.T_cam_to_vehicle[:, 3]), (serial, side, None)
+        trusted, usable = (0.0, False) if waits else (None, True)
       else:
         entry = rec.cams.get(cam)
         seat = (serial, side, rec.mount_events)
