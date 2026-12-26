@@ -869,6 +869,8 @@ class PodCalibDaemon:
         self._one(old, now_ns, lambda q: q.cal.disconnect(now_ns / 1e9), "link")
       self.slots[slot], p.slot = serial, slot
       self._one(p, now_ns, lambda q, lp=lp, factory=factory, sync=sync: self._link_pod(q, lp, factory, sync, now_ns), "link")
+    for serial in [s for s in self.factory_pending_since if s not in seen]:
+      del self.factory_pending_since[serial]                      # a pod that left the list starts its wait afresh when it returns
     for serial, p in self.pods.items():
       if serial not in seen and p.connected:
         p.connected = False

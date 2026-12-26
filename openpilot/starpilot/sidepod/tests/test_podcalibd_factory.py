@@ -552,3 +552,69 @@ def test_a_200_ms_link_loss_in_motion_reads_the_same_with_and_without_unknown(mo
   assert down and d.pods["P0"].cal.stats["shortOutage"] >= 1
   assert d.pods["P0"].cal.moved_log == [] and steps[-1][1]["P0"].status == pm.Status.calibrated
   compare(plain, steps)
+
+
+def test_a_pod_that_left_the_list_waits_again_when_it_returns():
+  """`unknown`, the pod gone from the link state for 20 s, `unknown` again: the wait starts afresh, so the stored calibration is still there at the HELLO"""
+  d = u.new_daemon(params=params_with(record_for("P0", crc=MINE[2])), factory="link")
+  not_asked(d, u.T0)
+  d.ingest(d.on_link_state, u.link_msg([], real=True), u.T0 + 500_000_000)
+  back = u.T0 + 20_500_000_000
+  not_asked(d, back)
+  assert "P0" not in d.pods
+  not_asked(d, back + int(podcalibd.FACTORY_PENDING_MAX_S * 1e9) - 100_000_000)
+  assert "P0" not in d.pods
+  hello(d, back + int(podcalibd.FACTORY_PENDING_MAX_S * 1e9) - 50_000_000)
+  cal = d.pods["P0"].cal
+  assert cal.link_pending and cal.tilt.ref is not None and cal.moved_log == []
+  assert d.stats.get("storeVoidFactory", 0) == 0 and "factoryNeverAsked" not in d.stats
+
+
+def test_a_new_pod_that_is_not_connected_but_says_none_is_built_at_once():
+  """only `unknown` means "not asked": any other state of a disconnected pod is what the pod said"""
+  d = u.new_daemon(factory="link")
+  hello(d, u.T0, NONE, connected=False)
+  assert "P0" in d.pods and "P0" not in d.factory_pending_since
+
+
+FILE_SHOWN = dict(applied=1, cameras=[(0, "rear", 1600, 1000), (1, "forward", 1600, 1000)])
+
+
+@pytest.mark.parametrize("after,events", [(NONE, 0), (MINE, 1), (CORRUPT, 1), (UNKNOWN, 1)], ids=["none", "a real record", "corrupt", "unknown while connected"])
+def test_a_replug_while_the_file_stands_in(tmp_path, after, events):
+  """a restored calibration learned with the calibration file standing in; the cable out and in: through the gap the file stays in force and there is no
+  range; the HELLO's `none` changes nothing, everything else is one event"""
+  doc = odd_document()
+  doc["podRecord"]["standsInForFactory"] = True
+  (tmp_path / "P0.json").write_text(json.dumps(doc))
+  basis = podcal_record.from_calibration(calibration.parse(doc), 1, {})[0].basis()
+  stored = dataclasses.replace(record_for("P0", crc=basis), basis=basis)
+  listed = Preferences(enabled=True, pods=(("P0", PodEntry("left", "P0.json")),))
+  d = u.new_daemon(params=params_with(stored), factory="link", read_prefs=lambda: listed, read_record=podcalibd.file_record_reader(str(tmp_path)))
+  t = u.T0
+  for _ in range(3):
+    t += 500_000_000
+    hello(d, t, NONE, **FILE_SHOWN)
+  cal = d.pods["P0"].cal
+  assert cal.factory_crc == basis and cal.tilt.ref is not None and cal.moved_log == []
+  source = d.step_pods(t).pods[0].factorySource
+
+  def shows_the_file():
+    out = d.step_pods(t).pods[0]
+    assert (out.factorySource, out.factoryCrc) == (source, basis) and ranges(out) == [0.0, 0.0] and cal.moved_log == []
+
+  t += 500_000_000
+  hello(d, t, NONE, connected=False)
+  shows_the_file()
+  for _ in range(3):
+    t += 20_000_000
+    not_asked(d, t)
+    shows_the_file()
+  for _ in range(3):
+    t += 500_000_000
+    hello(d, t, after, up=1, **FILE_SHOWN)
+  assert [k for _, k in cal.moved_log] == ["M1factory"] * events
+  out = d.step_pods(t).pods[0]
+  assert ranges(out) == [0.0, 0.0] and (pm.Reason.mountChanged in out.reasons) == bool(events)
+  if not events:
+    assert (out.factorySource, out.factoryCrc) == (source, basis) and cal.tilt.ref is not None
