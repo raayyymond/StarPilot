@@ -45,9 +45,14 @@ HANDLING_MOVED_DEG, HANDLING_WINDOW_S, BIN_S = 5.0, 2.0, 0.1       # M3
 HANDLING_MAX_SPEED = 2.0             # m/s: M3 runs while the car moves at walking pace or less (the SPEED, not the standstill flag)
 S1_OPEN_DEG, S1_QUIET_DPS, S1_QUIET_S, S1_HOLD_S, S1_AFTER_M3_S = 1.0, 0.3, 1.0, 2.5, 10.0   # S1 (design 7.3): never an event, nothing on screen
 S1_REST_SPEED, S1_REST_S, S1_COMMA_DPS, S1_WINDOW_S = 0.3, 1.0, 1.0, 2.0
-# The knock watches (W1, W2) only ever LOWER the range: they correct no angle, raise no event and change no status.
+# Knock watches.  While driving, the exact check (A3, `TiltTracker`) needs a constant speed and a straight road, so a knock could stay unread for half a
+# minute or more, and a turn about the vertical is not in gravity at all.  Three watches only ever LOWER the range: they correct no angle, raise no
+# event and change no status.  W1: the gyros (sees every axis, within a second).  W2: gravity without the constant-speed rule (holds the range down
+# until the exact check has read the knock).  W3: no W2 window for too long, so no claim.  The range may return at once after a W1 / W2 dip, and it
+# may be 0 under W3 (the one exception to "the range never returns to zero").
 W1_OPEN_DEG, W1_BINS, W1_HOLD_S = 2.0, 10, 2.5  # W1: the pod's turn over the comma's in 1 s of gyro, at every speed (ordinary driving: at most 1.2 deg)
 W2_DEG = 1.0                                     # W2: the gravity change against the reference, read while the car also speeds up or brakes
+W3_STALE_S, W3_MOVING_SPEED = 30.0, 1.0          # W3: this long on the move without a W2 window and the range is 0 until the next one
 COARSE_MIN_SPEED, COARSE_CURV, COARSE_CHI_DEG, COARSE_SUBS, VISION_AGREE_DEG = 2.0, 0.005, 5.0, 5, 12.0   # the coarse lane block of 6.4 (b)
 PEER_SAME_DEG = 0.3                  # both pods show the same tilt change: the comma moved
 HEADING_AGREE_DEG = 20.0             # A1 against A2 for sideConfirmed
@@ -324,6 +329,9 @@ class PodCalibrator:
     if not self.connected and (self.standstill or self.v < MOVING_SPEED):
       self.down_standstill = True                     # the car stood still during the outage: the pod could have been re-placed
     self.v_hist.append((t, self.v))
+    if self.connected and self.v > W3_MOVING_SPEED and self.w3_t is not None:
+      self.w3_s += min(max(t - self.w3_t, 0.0), 0.5)  # W3 is counted here, not per bin: it must run when the bins stop coming
+    self.w3_t = t
     if blinker:
       self.blinker_t = t
 
@@ -481,6 +489,7 @@ class PodCalibrator:
     self.w1_win = deque(maxlen=W1_BINS)             # (t, w_rel * 0.1 s) per bin
     self.w1_open, self.w1_cur, self.w1_phi, self.w1_t = False, 0.0, 0.0, -1e9
     self.w2, self.w2_phi = TiltTracker(), 0.0
+    self.w3_s, self.w3_t = 0.0, None                # seconds on the move since the last W2 window
 
   def _watch_apply(self):
     """the sigmas carry what the watches see now"""
@@ -496,6 +505,8 @@ class PodCalibrator:
       self.w2.win = []                              # no window across a data gap
       return
     self.w2.add_bin(hb, True)
+    if self.w2.have_window:
+      self.w3_s = 0.0
     if self.link_pending or self.tilt.ref is None:
       self.w2_phi = 0.0
     else:
@@ -1221,8 +1232,9 @@ class PodCalibrator:
       ceiling = self.limiter[role].update(t, comp_c if has_attitude else None, armed=detected is not None)
       open_ = (status == Status.calibrated and self.side_confirmed and self.connected and self.factory_source is not None
                and not imu_dead and self.synced and not self.comma_moved and band != MOUNT_INVALID)
-      rng = min(ceiling, comp) if open_ else 0.0
-      self.range_noresid[role] = min(ceiling, comp_nr) if open_ else 0.0
+      seen = open_ and self.w3_s < W3_STALE_S      # W3: no evidence for too long.  The ceiling is not touched: the range returns at once
+      rng = min(ceiling, comp) if seen else 0.0
+      self.range_noresid[role] = min(ceiling, comp_nr) if seen else 0.0
       r_vc = (self.r_pub @ frames.body_from_camera(slot)) if self.r_pub is not None else np.eye(3)
       acc = self.acc[role]
       out_cams.append(Camera(role, slot ^ self.flip, tuple(float(x) for x in r_vc.ravel()), tuple(float(sigma_pub[i]) for i in range(3)), float(rng),

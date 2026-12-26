@@ -41,7 +41,7 @@ def test_without_a_pulse_a_knock_is_the_step_it_was():
 
 
 # ---------------------------------------------------------------------------------------- simulated drives
-NO_WATCHES = dict(W1_OPEN_DEG=np.inf, W2_DEG=np.inf)          # the library with every watch out of the way
+NO_WATCHES = dict(W1_OPEN_DEG=np.inf, W2_DEG=np.inf, W3_STALE_S=np.inf)          # the library with every watch out of the way
 ROLL, PITCH, YAW = (4.0, 0.0, 0.0), (0.0, 4.0, 0.0), (0.0, 0.0, 4.0)
 
 
@@ -163,3 +163,28 @@ def test_the_gravity_watch_while_the_car_accelerates_only_raises_the_sigmas():
     cal._on_heading_bin(heading_bin(cal, 0.0), t + 0.5 * (i + 1))
   est = cal._estimate()
   assert np.array_equal(est.sigma, est.sigma_unwatched)
+
+
+def test_thirty_seconds_of_moving_without_a_window_take_the_range():
+  """W3: bins that are never quiet (a car turning all the time).  Standing time does not count; the next window gives the range back"""
+  cal, t = copy.deepcopy(calibrated_cal())
+  cal.w3_s = 0.0
+  feed_t = [t]
+
+  def run(secs, v, turning):
+    """`secs` of carState at 10 Hz, heading bins and messages at 2 Hz -> the range after it"""
+    for i in range(int(round(secs * 10))):
+      feed_t[0] += 0.1
+      cal.feed_car(feed_t[0], v, v == 0.0, True, 0.0, False)
+      if i % 5 == 4:
+        cal._on_heading_bin(heading_bin(cal, 0.0, accel=0.0, turning=turning), feed_t[0])
+        cal.last_pod_imu_t = feed_t[0]                       # the made-up pod IMU is alive
+        cal.step(feed_t[0])                                  # the calibrator's clock moves only here
+    cal.last_pod_imu_t = feed_t[0]
+    return max(c.trustedRangeM for c in cal.step(feed_t[0]).cameras)
+
+  assert run(29.5, 10.0, 0.5) > 0.0
+  assert run(60.0, 0.0, 0.5) > 0.0                           # standing: not counted
+  assert run(1.0, 10.0, 0.5) == 0.0                          # 30 s of moving (the first step after the stop is at most 0.5 s)
+  assert cal.status.name == "calibrated" and cal.moved_log == []
+  assert run(2.0, 10.0, 0.0) > 0.0                           # four quiet bins: a window

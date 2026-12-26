@@ -9,7 +9,7 @@ import functools
 import numpy as np
 import pytest
 
-from openpilot.starpilot.sidepod.podcal.facade import PodCalibrator
+from openpilot.starpilot.sidepod.podcal.facade import W3_STALE_S, PodCalibrator
 from openpilot.starpilot.sidepod.tests import podcal_sim as ps
 
 RUNS = {
@@ -24,25 +24,26 @@ def run(name):
   scn = ps.Scenario(profile=r["profile"], duration_s=r["minutes"] * 60, seed=r["seed"], pods=(ps.PodSpec("P0", r["side"], dev_deg=r["dev"]),))
   cal = PodCalibrator("P0")
   flags = []                                                     # [4.5 F3] per message: is a transient open (sourcesDisagree, a pending tilt, a slew residual)?
-  watch = []                                                     # per message: what the knock watches add to the sigmas (rad)
+  stale, watch = [], []                                          # per message: does the age limit (W3) hold the range at 0?  what do W1 / W2 add (rad)?
 
   def hook(t, out):
     flags.append(_transient(cal, out["P0"]))
+    stale.append(cal.w3_s >= W3_STALE_S)
     watch.append(cal.fusion.watch_phi)
 
   res = ps.drive(scn, {"P0": cal}, step_hook=hook)
-  TRANSIENT[name], WATCH[name] = flags, watch
+  TRANSIENT[name], STALE[name], WATCH[name] = flags, stale, watch
   return res, ps.summary(res, "P0"), ps.trace(res, "P0")
 
 
-TRANSIENT, WATCH = {}, {}
+TRANSIENT, STALE, WATCH = {}, {}, {}
 
 
 def _transient(cal, p):
   from openpilot.starpilot.sidepod.podcal import rot
   est = cal.est
   resid = est is not None and est.r_vb is not None and getattr(cal, "r_pub", None) is not None and rot.angle(est.r_vb @ cal.r_pub.T) > 1e-6
-  dip = cal.fusion.pending_tilt > 0 or cal.fusion.watch_phi > 0      # a knock watch is a short dip like a pending tilt
+  dip = cal.fusion.pending_tilt > 0 or cal.fusion.watch_phi > 0 or cal.w3_s >= W3_STALE_S        # a knock watch is a short dip like a pending tilt
   return any(r.name == "sourcesDisagree" for r in p.reasons) or dip or bool(resid)
 
 
@@ -139,7 +140,7 @@ def test_range_never_exceeds_what_the_error_supports():
 def test_range_follows_the_ceiling_and_never_returns_to_zero():
   """design 2.2: the ceiling starts at 0 and rises at 0.05 m/s from the moment the side is decided; the published range is min(computed,
   ceiling) once calibrated and confirmed (it may open at the ceiling), rises at most that fast afterwards, and never returns to zero.
-  Knock watches: the range may return at once after a W1 / W2 dip.
+  Knock watches (decision W3 = 30 s): the range MAY be 0 after 30 s of moving time without a W2 window, and may return at once after a W1 / W2 dip.
   [4.5 F3] the rise rule: faster than 0.05 m/s only in the first message after a transient (sourcesDisagree, a pending tilt, a slew residual) ends and only up
   to the range published before the transient began plus 0.05 m/s times its duration"""
   for name in RUNS:
@@ -150,14 +151,14 @@ def test_range_follows_the_ceiling_and_never_returns_to_zero():
       assert r == 0.0 if t < t_side else r <= 0.05 * (t - t_side) + 0.5, (name, t, r)
     msgs = [(t, max(c.trustedRangeM for c in out["P0"].cameras), fl) for (t, out), fl in zip(res.steps, TRANSIENT[name])]
     assert len(msgs) == len(TRANSIENT[name])
-    fell = [False] + [b < a for a, b in zip(WATCH[name], WATCH[name][1:])]
+    fell = [False] + [b < a or (was and not now) for a, b, was, now in zip(WATCH[name], WATCH[name][1:], STALE[name], STALE[name][1:])]
     bad = rise_violations(msgs, {t for (t, _, _), f in zip(msgs, fell) if f})
     print(f"\n{name}: rise-rule violations {len(bad)} {bad[:5]}")
     assert not bad, (name, bad[:5])
     above = False
-    for t, r, _ in msgs:
+    for (t, r, _), stale in zip(msgs, STALE[name]):
       above |= r > 0
-      assert not (above and r == 0.0), (name, t)
+      assert not (above and r == 0.0 and not stale), (name, t)     # the one exception, by decision: the age limit W3
 
 
 def test_deterministic():
