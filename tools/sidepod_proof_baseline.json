@@ -145,14 +145,18 @@
    "openpilot/starpilot/sidepod/tests/test_world_tracker.py",
    "openpilot/starpilot/sidepod/tests/test_world_wiring.py",
    "openpilot/starpilot/sidepod/tests/test_world_zone.py",
+   "openpilot/starpilot/sidepod/tests/test_zone_display.py",
    "openpilot/starpilot/sidepod/tests/test_zone_hold.py",
+   "openpilot/starpilot/sidepod/tests/test_zone_wiring.py",
    "openpilot/starpilot/system/starport/tests/test_birds_eye_hud_pods.py",
    "openpilot/starpilot/ui/tests/test_onroad_pod_calibration.py",
    "openpilot/starpilot/ui/tests/test_pod_gateway.py",
    "openpilot/starpilot/ui/tests/test_pod_gateway_faults.py",
+   "openpilot/starpilot/ui/tests/test_pod_identity.py",
+   "openpilot/starpilot/ui/tests/test_pod_identity_base_tree.py",
    "openpilot/starpilot/ui/tests/test_sidepod_settings.py"
   ],
-  "min_tests": 3355
+  "min_tests": 3575
  },
  "gate": {
   "files": [],
@@ -186,16 +190,20 @@
    "openpilot/starpilot/sidepod/tests/test_podlinkd_events.py",
    "openpilot/starpilot/sidepod/tests/test_podlinkd_factory.py",
    "openpilot/starpilot/sidepod/tests/test_podlinkd_grant.py",
+   "openpilot/starpilot/sidepod/tests/test_podlinkd_imuhold.py",
    "openpilot/starpilot/sidepod/tests/test_podlinkd_inspect.py",
    "openpilot/starpilot/sidepod/tests/test_podlinkd_keep.py",
    "openpilot/starpilot/sidepod/tests/test_podlinkd_manifest.py",
    "openpilot/starpilot/sidepod/tests/test_podlinkd_prestart.py",
    "openpilot/starpilot/sidepod/tests/test_podlinkd_recording.py",
    "openpilot/starpilot/sidepod/tests/test_podlinkd_recovery.py",
+   "openpilot/starpilot/sidepod/tests/test_podlinkd_recrace.py",
    "openpilot/starpilot/sidepod/tests/test_podlinkd_soak.py",
+   "openpilot/starpilot/sidepod/tests/test_podlinkd_stopfast.py",
    "openpilot/starpilot/sidepod/tests/test_podlinkd_time.py",
    "openpilot/starpilot/sidepod/tests/test_podlinkd_times.py",
-   "openpilot/starpilot/sidepod/tests/test_podlinkd_truth.py"
+   "openpilot/starpilot/sidepod/tests/test_podlinkd_truth.py",
+   "openpilot/starpilot/sidepod/tests/test_podlinkd_usbevents.py"
   ],
   "min_tests": 144
  },
