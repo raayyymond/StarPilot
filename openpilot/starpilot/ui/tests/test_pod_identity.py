@@ -7,11 +7,14 @@ and the StarPort birds-eye HUD from fixed state with a frozen clock. Run it once
   POD=gray ./dev python <tests>/pod_identity_frames.py large|compact|starport OUT # preference on, no pod connected
   (same command, no POD, in a checkout of the base commit)                        # base
 
-This test renders the three sets itself (a GL window is needed: skipped on the device's headless run, a failure on a PC without a display):
-  base = a scratch copy of the built runtime with the tracked sources put back to the commit BEFORE the pod UI (BASE_REV), this branch = the tree it runs in.
+This test renders the three sets itself on an X server of its own (Xvfb, no desktop display needed: without Xvfb it is skipped on the device and a failure
+on a PC):
+  base = a scratch copy of the built runtime with the tracked sources put back to BASE_REV, the stock side of the last merge of stock UI (so it must move with
+  every later such merge, or stock's own changes read as differences), this branch = the tree it runs in.
 base == off byte for byte, and on differs from off only inside the pod widget's box. POD_IDENTITY_BASE / _OFF / _ON may point at existing
 frame folders instead (then nothing is rendered).
 """
+import contextlib
 import os
 import shutil
 import subprocess
@@ -23,7 +26,7 @@ import pytest
 
 from openpilot.starpilot.sidepod.tests import strict
 
-BASE_REV = "785b5e1960~1"                      # the parent of "U3: side-pod status icon and calibration widget"
+BASE_REV = "4394ae13b6"                       # the stock side of the last merge of stock UI (7c9cc2bb0a): move it with every such merge
 ROOT = Path(__file__).resolve().parents[4]
 FRAMES = Path(__file__).with_name("pod_identity_frames.py")
 KINDS = ("large", "compact", "starport")
@@ -77,15 +80,33 @@ def _base_tree(scratch, root=ROOT, base_rev=BASE_REV):
   return tree
 
 
+@contextlib.contextmanager
+def _display():
+  """an X server of its own (Xvfb picks a free number): the test namespace hides the desktop's socket, and a window on a missing display segfaults"""
+  r, w = os.pipe()
+  server = subprocess.Popen(["Xvfb", "-displayfd", str(w), "-screen", "0", "2400x1400x24", "-nolisten", "tcp"], pass_fds=(w,), stderr=subprocess.DEVNULL)
+  os.close(w)
+  try:
+    with os.fdopen(r) as said, pytest.MonkeyPatch.context() as patch:
+      number = said.readline().strip()
+      assert number, "Xvfb did not start"
+      patch.setenv("DISPLAY", f":{number}")
+      patch.delenv("WAYLAND_DISPLAY", raising=False)
+      yield
+  finally:
+    server.terminate()
+    server.wait(10)
+
+
 @pytest.fixture(scope="module")
 def sets():
   given = [os.environ.get(k) for k in ("POD_IDENTITY_BASE", "POD_IDENTITY_OFF", "POD_IDENTITY_ON")]
   if all(given):
     yield tuple(given)
     return
-  if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-    strict.skip_missing_tool("no display for a GL window (identity frames)")
-  with tempfile.TemporaryDirectory(prefix="pod_identity_") as scratch:
+  if not shutil.which("Xvfb"):
+    strict.skip_missing_tool("no Xvfb (identity frames)")
+  with tempfile.TemporaryDirectory(prefix="pod_identity_") as scratch, _display():
     scratch = Path(scratch)
     tree = _base_tree(scratch)
     script = scratch / "pod_identity_frames.py"

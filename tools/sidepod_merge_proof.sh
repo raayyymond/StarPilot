@@ -30,7 +30,7 @@ PFX="prf$$"
 # world and gate bring their own namespaces and share ~/.cache/sidepod_gate with every other gate of the user, whose stale-run sweep (mutations.clear_stale_runs) deletes the folder of a gate whose pid it cannot see in its own PID namespace: so they run OUTSIDE the wrapper, under the old locks
 LOCKED="flock /tmp/sidepod_link.lock flock /tmp/sidepod_world.lock"
 LINKS="$(ls $T/test_podlinkd_*.py | grep -v test_podlinkd_review_fixes | grep -v test_podlinkd_util | tr '\n' ' ')"
-FULLARGS="$T --ignore=$T/isolation --ignore-glob=*test_podlinkd_* $U/test_pod_gateway.py $U/test_pod_gateway_faults.py $U/test_sidepod_settings.py $U/test_onroad_pod_calibration.py openpilot/starpilot/system/starport/tests/test_birds_eye_hud_pods.py"
+FULLARGS="$T --ignore=$T/isolation --ignore-glob=*test_podlinkd_* $U/test_pod_gateway.py $U/test_pod_gateway_faults.py $U/test_sidepod_settings.py $U/test_onroad_pod_calibration.py $U/test_pod_identity.py $U/test_pod_identity_base_tree.py openpilot/starpilot/system/starport/tests/test_birds_eye_hud_pods.py"
 FORK_BASE="$(git rev-parse origin/dev 2>/dev/null || git rev-parse HEAD~0)"
 T0=$(date +%s)
 # worker counts: ONE place. Default min(6, cores this process may use per nproc), so a CPU pinning is followed and a lifted limit goes back to 6.
