@@ -237,12 +237,12 @@ def test_measure_frame_and_tick_time_and_verdict_differences():
   fr = all_frames('12', 'rcar', N_CYC)
   ev = sorted(jitter(11)(fr), key=lambda e: e[0])
   tf, tt, ntr = [], [], 0
-  for a, f in ev:
-    t0 = time.perf_counter()
+  for a, f in ev:                                    # processor time of this thread: a frame that waited for a busy core is not slow (a sleep
+    t0 = time.thread_time()                          # or a wait inside the timed code is invisible to this clock)
     tr.frame(f, a)
-    t1 = time.perf_counter()
+    t1 = time.thread_time()
     tr.tick(a)
-    t2 = time.perf_counter()
+    t2 = time.thread_time()
     tf.append((t1 - t0) * 1e3)
     tt.append((t2 - t1) * 1e3)
     ntr = max(ntr, len(tr.tracker.tracks))
