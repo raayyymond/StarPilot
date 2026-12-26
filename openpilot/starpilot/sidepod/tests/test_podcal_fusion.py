@@ -1,12 +1,13 @@
 """podcal revision 4, step 5: fusion and "moved" events (design 7.2, 7.3).  F1 disagreement is never an event; F2 a knock is applied, never an
 event; F3 M2 / M3; F4 link outages (M1); F5 roll sigma 1.5 without G and 1.0 with; plus the A1 evidence sigma and the ring rules."""
+import copy
 import math
 
 import numpy as np
 import pytest
 
-from openpilot.starpilot.sidepod.podcal import fusion as fu, rot
-from openpilot.starpilot.sidepod.podcal.facade import PodCalibrator
+from openpilot.starpilot.sidepod.podcal import budget, fusion as fu, rot
+from openpilot.starpilot.sidepod.podcal.facade import PodCalibrator, _generic_car
 from openpilot.starpilot.sidepod.podcal.msg import Reason, Status
 from openpilot.starpilot.sidepod.tests import podcal_sim as ps
 
@@ -186,3 +187,48 @@ def test_F4b_outage_at_a_stop_with_a_4_deg_yaw_slide_is_no_event_and_fresh_A1_re
   r_true = res.world.r_vb(res.specs[0], res.steps[-1][0])
   err = ps.attitude_error_deg(end.rpy, r_true)
   assert end.status == Status.calibrated and all(abs(e) <= 3.0 * math.degrees(sg) for e, sg in zip(err, end.rpyStd, strict=True)), (err, end.rpyStd)
+
+
+def computed_range(est):
+  """the trusted range of an estimate, as the calibrator takes it: the smaller of the published set and the ceiling's set"""
+  car = _generic_car()
+
+  def one(sigma, bias):
+    sig = dict(zip(("roll", "pitch", "yaw"), map(float, sigma), strict=True), height=car.height_std_m, x=car.x_std_m, y=car.y_std_m)
+    return budget.trusted_range(sig, dict(zip(("roll", "pitch", "yaw"), map(float, bias), strict=True)))
+  return min(one(est.sigma_rss, est.bias), one(est.sigma_settled_rss, est.bias_settled))
+
+
+@pytest.mark.parametrize("step,turn,tilt", [(0.2, 3.6, 0.0), (0.35, 5.0, 2.0)], ids=["S1 held", "a pending tilt"])
+def test_a_small_kept_yaw_step_does_not_switch_off_the_allowance_for_a_turn(step, turn, tilt):
+  """the lane pairs disagree by a yaw step of a fraction of a degree (and a pitch step), then S1 closes after a turn of a few degrees.  The step replaces the allowance for the turn only
+  when it is at least as large: keeping it must never give a longer range than erasing it did"""
+  f, ahead = fu.Fusion(), np.array([1.0, 0.0, 0.0])
+  blocks(f, 8)
+  for _ in range(8):
+    f.add_pair(ahead, 0.0, R_VW)
+  turned = rot.rot_z(step * D) @ rot.rot_y(-1.2 * D) @ ahead
+  assert [f.add_pair(turned, 0.0, R_VW) for _ in range(2)][-1] == "disagree"
+  assert 0.8 * step < f.bp_step[0] / D < 1.2 * step
+  erased = copy.deepcopy(f)
+  for ring, keep in ((f, True), (erased, False)):
+    ring.disturb(turn * D, keep_step=keep)
+    ring.s1_phi, ring.pending_tilt = (0.0, tilt * D) if tilt else (turn * D, 0.0)
+  kept, gone = f.estimate(R_VW), erased.estimate(R_VW)
+  assert kept.b_active and kept.bias[2] > 0.0 == gone.bias[2]                    # a measured step is left, and only where it was kept
+  print(f"\nstep {step} turn {turn} tilt {tilt}: range with the step kept {computed_range(kept)} m, erased {computed_range(gone)} m")
+  assert 0.0 < computed_range(kept) <= computed_range(gone)
+
+
+def test_a_yaw_step_as_large_as_the_turn_replaces_its_allowance():
+  """the same turn is not counted twice (design 2.2): a step at least as large as the allowance stands for it"""
+  f, ahead = fu.Fusion(), np.array([1.0, 0.0, 0.0])
+  blocks(f, 8)
+  for _ in range(8):
+    f.add_pair(ahead, 0.0, R_VW)
+  assert [f.add_pair(rot.rot_z(3.0 * D) @ ahead, 0.0, R_VW) for _ in range(2)][-1] == "disagree"
+  without = f.estimate(R_VW).sigma_rss[2]
+  f.kn["b"] = 2.0 * D
+  assert f.estimate(R_VW).sigma_rss[2] == without
+  f.kn["b"] = 4.0 * D
+  assert f.estimate(R_VW).sigma_rss[2] > without + 3.0 * D

@@ -430,9 +430,10 @@ class Fusion:
       rss_kn[2] = math.hypot(rss[2], kn / D)
     settled = np.array([roll, pitch, yaw])                  # without the transient of a tilt that is seen but not applied yet
     # [4.4 E2] the ceiling is judged on the sigmas with the knock allowance and WITHOUT ring steps and the pending tilt; the published range root-sums the tilt-axis
-    # steps, and a measured yaw step REPLACES the knock allowance (the same turn is not counted twice); `est.sigma` keeps both
+    # steps, and a measured yaw step at least as large as the knock allowance REPLACES it
+    # (the same turn is not counted twice; a smaller step does not stand for the turn, which stays root-summed beside it); `est.sigma` keeps both
     settled_rss, bias_settled = np.array(rss_kn), np.zeros(3)
-    rss = [math.hypot(rss[0], step_rss[0]), math.hypot(rss[1], step_rss[1]), rss[2] if bias[2] > 0 else rss_kn[2]]
+    rss = [math.hypot(rss[0], step_rss[0]), math.hypot(rss[1], step_rss[1]), rss[2] if bias[2] > 0 and bias[2] >= kn / D else rss_kn[2]]
     if self.pending_tilt > 0:
       pt = self.pending_tilt / D
       roll, pitch, yaw = math.hypot(roll, pt), math.hypot(pitch, pt), math.hypot(yaw, pt)   # a knock that tilts usually also turns
