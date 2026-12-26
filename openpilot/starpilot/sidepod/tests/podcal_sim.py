@@ -192,6 +192,7 @@ class Inject:
   clock_glitches_per_min: float = 1.0        # future / backward timestamps on carState, comma lane, object feeds
   # ---- not defaults: scenario features
   knocks: tuple = ()                         # ((t_s, (droll, dpitch, dyaw) deg), ...) of serial 0: the pod is knocked mid-drive
+  knock_pulse_s: float = 0.0                 # 0: a knock is a step with no turn rate.  > 0: the pod turns over this time and its gyro carries the turn
   remounts: tuple = ()                       # ((t_s, yaw_deg), ...): yaw-only re-mounts of pod 0 (its yaw changes, then link-up, no outage)
   removals: tuple = ()                       # (Removal, ...) of pod 0
   creeps: tuple = ()                         # (Creep, ...) of pod 0: smooth shifts of the pod while the car drives on (R4d D0)
@@ -263,6 +264,8 @@ def _dynamic_windows(inj):
   out = [_removal_window(r) for r in inj.removals if r.kind == "cable_in"]
   out += [(c.t, c.t + c.dur_s) for c in inj.creeps]
   out += [_wash_window(w) for w in inj.washes]
+  if inj.knock_pulse_s > 0:
+    out += [(tk, tk + inj.knock_pulse_s) for tk, _ in inj.knocks]
   return out
 
 
@@ -573,7 +576,7 @@ class World:
     inj = self.scn.inject
     for (tk, d) in inj.knocks:
       if t >= tk:
-        dev = dev + np.array(d, float)
+        dev = dev + np.array(d, float) * (_smoothstep((t - tk) / inj.knock_pulse_s) if inj.knock_pulse_s > 0 else 1.0)
     for (tr, yaw) in inj.remounts:
       if t >= tr:
         dev = dev + np.array([0.0, 0.0, yaw])
