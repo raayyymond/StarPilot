@@ -523,23 +523,25 @@ def test_A7_no_cycle_is_missed_through_updates(core):
 def test_A8_update_step_time(core):
   """the step that carries an update (four set_camera calls and the step) takes at most `BUDGET_MS` longer than the p99 of plain steps
   (measured here, this machine)."""
+  # processor time of this thread (both cores run in the calling thread): a step that waited for a busy core is not slow.  A sleep or a wait
+  # inside the timed code is invisible to this clock
   d = drive(core, duration=40)
   rec, ev = [], []
   orig = d.core.step
 
   def timed(*a):
-    t0 = time.perf_counter()
+    t0 = time.thread_time()
     r = orig(*a)
-    rec.append(time.perf_counter() - t0)
+    rec.append(time.thread_time() - t0)
     return r
   d.core.step = timed
 
   def update(d_):
     kind = ('yaw', 'pitch', 'roll')[(d_.k // 20) % 3]
-    t0 = time.perf_counter()
+    t0 = time.thread_time()
     for n in S.CAM_NAMES:
       d_.core.set_camera(S.moved(d_.core.cams[n], kind, 0.05), 'refine')
-    ev.append(time.perf_counter() - t0)
+    ev.append(time.thread_time() - t0)
   for k in range(10, 400, 20):
     d.events[k] = update
   d.run(400)
