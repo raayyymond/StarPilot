@@ -4,9 +4,10 @@ Design: ppusb/docs/POD_UI_DESIGN.md 2.2 and 5, amended by the owner's rulings of
 
 `sides` maps (preference, podLinkState, podCalibration, podTracks, now) to one `PodSideStatus` per side: the icon colour,
 the number (calibration progress, only while a pod calibrates), the debug line and whether that side's zone output is
-valid. `present` turns a status into what one screen draws (comma four: icon and number only, never a word; the
+valid; `zone` is what the blind-spot tile shows (zone_display, DESIGN_DISPLAY). `present` turns a status into what one screen draws (comma four: icon and number only, never a word; the
 comma 3X on-road view and StarPort: the line as well). The renderers, the 3X settings rows and the Galaxy card all
-call these functions and keep no state of their own: nothing here remembers the previous frame.
+call these functions and keep no state of their own. The functions remember nothing; only `LiveSource` does (the steadying of
+the zone tile and the timing of its advisory, zone_display.ZoneMemory).
 
 HARD RULES (owner): an icon is never green while that side's zone output is invalid or stale, and never green while the
 pod calibrates or recalibrates (owner, 2026-12-14: calibrating is YELLOW, with its number). Green (row 19) therefore needs a
@@ -16,8 +17,10 @@ Read-only: this module only reads messages. It writes nothing and adds nothing t
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
+
+from openpilot.starpilot.sidepod import zone_display
 
 GRAY, GREEN, YELLOW, RED = "gray", "green", "yellow", "red"
 COLOURS = (GRAY, GREEN, YELLOW, RED)
@@ -29,7 +32,9 @@ LINK_MAX_AGE_NS = 3_000_000_000      # podLinkState is published at 2 Hz
 FRESH_MAX_AGE_NS = 1_500_000_000     # podCalibration (4 Hz) and podTracks (20 Hz): the tracker's own limit
 LINE_MAX = 28                        # characters of a debug line with its prefix
 
-MOVED_TEXT = "Pod moved"             # the one translated string (registered in translation_strings.py)
+MOVED_TEXT = "Pod moved"             # translated, like the zone words below (registered in translation_strings.py)
+ADVISORY_TEXTS = {"left": "Left blind spot unavailable", "right": "Right blind spot unavailable"}
+ADVISORY_SECOND = "Check mirror"
 
 # podLinkState fault bits (starpilot/sidepod/link/podlink.h PL_FAULT_*)
 CAM0, CAM1, ISP, ENCODER, NPU, IMU, OVERTEMP, MEM_LOW, WATCHDOG, CLOCK_ADJ = (1 << n for n in range(10))
@@ -77,6 +82,7 @@ class PodSideStatus:
   zone_valid: bool           # this side's zone output is fresh and not unknown
   serial: str = ""
   pod_known: bool = False    # a pod is connected on this side
+  zone: str = "unavailable"  # zone_display intent of this side ("free" only before LiveSource's memory)
 
   @property
   def mark(self) -> str:
@@ -100,6 +106,8 @@ class Presentation:
   mark: str
   number: int | None
   line: str | None           # None on the comma four, always
+  zone: str = "none"         # the tile: none, unavailable, advisory or occupied
+  notice: tuple[str, ...] = ()   # the advisory's rows, on the larger screens only
 
 
 def _name(value: Any) -> str:
@@ -270,7 +278,15 @@ def _status(pod: _Pod, calibration: Any | None, tracks: Any | None) -> PodSideSt
 
 
 def _gray(side: str) -> PodSideStatus:
-  return PodSideStatus(side, GRAY, 1, None, None, False, False)
+  return PodSideStatus(side, GRAY, 1, None, None, False, False, zone=zone_display.NONE)
+
+
+def _zoned(status: PodSideStatus, tracks: Any | None, fresh: bool) -> PodSideStatus:
+  zone = _zone(tracks, status.side)
+  intent = zone_display.base_intent(pod_known=status.pod_known, number_shown=status.percent is not None, row=status.row,
+                                    state=_name(getattr(zone, "state", "unknown")), measured=bool(getattr(zone, "calibrationMeasured", False)),
+                                    range_covers=bool(getattr(zone, "rangeCoversZone", False)), fresh=fresh and zone is not None)
+  return replace(status, zone=intent)
 
 
 def sides(enabled: bool, link: Observed | None, calibration: Observed | None, tracks: Observed | None,
@@ -283,6 +299,7 @@ def sides(enabled: bool, link: Observed | None, calibration: Observed | None, tr
     return (_gray("left"), _gray("right"))
   cal_msg = _fresh(calibration, now_ns, FRESH_MAX_AGE_NS)
   tracks_msg = _fresh(tracks, now_ns, FRESH_MAX_AGE_NS)
+  zone_fresh = _fresh(tracks, now_ns, zone_display.ZONE_MAX_AGE_NS) is not None
   pods = _join(link_msg, cal_msg)
   connected = [p for p in pods if bool(getattr(p.link, "connected", False)) or (p.link is None and bool(getattr(p.cal, "connected", False)))]
   conflict = cal_msg is not None and any("sideConflict" in _reasons(p.cal) for p in connected)
@@ -291,7 +308,7 @@ def sides(enabled: bool, link: Observed | None, calibration: Observed | None, tr
     on_side = [p for p in connected if p.side == side]
     if conflict and connected:
       pod = next((p for p in on_side), connected[0])
-      result.append(PodSideStatus(side, RED, 7, None, "side conflict", False, False, pod.serial, True))
+      result.append(_zoned(PodSideStatus(side, RED, 7, None, "side conflict", False, False, pod.serial, True), tracks_msg, zone_fresh))
       continue
     if not on_side:
       result.append(_gray(side))
@@ -299,7 +316,7 @@ def sides(enabled: bool, link: Observed | None, calibration: Observed | None, tr
     # Two pods claiming one side without a conflict reason: the worse one speaks (red beats yellow beats green).
     candidates = [_status(p, cal_msg, tracks_msg) for p in on_side]
     order = {RED: 3, YELLOW: 2, GREEN: 1, GRAY: 0}
-    result.append(max(candidates, key=lambda s: order[s.colour]))
+    result.append(_zoned(max(candidates, key=lambda s: order[s.colour]), tracks_msg, zone_fresh))
   return (result[0], result[1])
 
 
@@ -308,7 +325,9 @@ def present(status: PodSideStatus, screen: str) -> Presentation:
   if screen not in SCREENS:
     raise ValueError(f"unknown screen {screen!r}")
   line = None if screen == "compact" else status.identifier
-  return Presentation(status.side, status.colour, status.mark, status.percent, line)
+  zone = zone_display.NONE if status.zone == zone_display.FREE else status.zone
+  notice = (ADVISORY_TEXTS[status.side], ADVISORY_SECOND) if zone == zone_display.ADVISORY and screen != "compact" else ()
+  return Presentation(status.side, status.colour, status.mark, status.percent, line, zone, notice)
 
 
 def present_all(enabled: bool, link: Observed | None, calibration: Observed | None, tracks: Observed | None,
@@ -346,14 +365,27 @@ def sides_from_sm(enabled: bool, sm: Any, now_ns: int) -> tuple[PodSideStatus, P
   return sides(True, link, calibration, tracks, now_ns)
 
 
+def _driving(sm: Any, now_ns: int) -> tuple[tuple[bool, bool], float | None]:
+  """(left, right) turn signals and the speed from a current carState; ((False, False), None) without one."""
+  try:
+    if sm.seen["carState"] and getattr(sm, "alive", {}).get("carState") is not False and getattr(sm, "valid", {}).get("carState") is not False:
+      if 0 <= now_ns - int(sm.logMonoTime["carState"]) <= zone_display.ZONE_MAX_AGE_NS:
+        car = sm["carState"]
+        return (bool(car.leftBlinker), bool(car.rightBlinker)), float(car.vEgo)
+  except (AttributeError, KeyError, TypeError, ValueError):
+    pass
+  return (False, False), None
+
+
 class LiveSource:
-  """What a live surface holds: the saved preference (re-read at most once a second) and the SubMaster. No other state."""
+  """What a live surface holds: the saved preference (re-read at most once a second) and the zone tile's memory."""
   PREFERENCE_TTL_NS = 1_000_000_000
 
   def __init__(self, params: Any):
     self._params = params
     self._enabled = False
     self._read_ns: int | None = None
+    self._memory = zone_display.ZoneMemory()
 
   def enabled(self, now_ns: int) -> bool:
     if self._read_ns is None or not 0 <= now_ns - self._read_ns < self.PREFERENCE_TTL_NS:
@@ -366,7 +398,13 @@ class LiveSource:
     return self._enabled
 
   def sides(self, sm: Any, now_ns: int) -> tuple[PodSideStatus, PodSideStatus] | tuple[()]:
-    return sides_from_sm(self.enabled(now_ns), sm, now_ns)
+    result = sides_from_sm(self.enabled(now_ns), sm, now_ns)
+    if not result:
+      self._memory.reset()
+      return result
+    signal, speed = _driving(sm, now_ns)
+    shown = self._memory.step({s.side: s.zone for s in result}, signal, speed, now_ns)
+    return (replace(result[0], zone=shown["left"]), replace(result[1], zone=shown["right"]))
 
 
 # ----------------------------------------------------------------------------------------------------------------

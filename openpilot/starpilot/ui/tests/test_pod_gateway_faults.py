@@ -2,6 +2,7 @@
 (the on-road widget, the StarPort pod pair, the 3X System page rows) with: no exception, nothing drawn from the pod, reports at most one per second.
 Derived from the reviewer's experiment (rcfix/test_gateway_faults.py)."""
 import sys
+from dataclasses import replace
 from types import SimpleNamespace as NS
 
 import pytest
@@ -110,6 +111,21 @@ def test_a_status_or_presentation_with_a_raising_field_draws_nothing(monkeypatch
   monkeypatch.setattr(api, fn, lambda *a, **k: Hostile() if fn != "ui_sides" else (Hostile(), Hostile()))
   render_onroad(clean.rl)
   assert hud_draw(lambda sm, now: pod_gateway.sides(object(), sm, now)) == 0
+
+
+@pytest.mark.parametrize("bad", [{"zone": "green"}, {"zone": "free"}, {"zone": None}, {"notice": "words"}, {"notice": (1,)}])
+def test_a_presentation_with_a_bad_zone_or_notice_draws_nothing(monkeypatch, clean, bad):
+  real = api.ui_present
+  monkeypatch.setattr(api, "ui_present", lambda status, screen: replace(real(status, screen), **bad))
+  assert render_onroad(clean.rl) == (0, 0)
+  assert hud_draw(lambda sm, now: sides_of("calibrating_done", 3.0)) == 0
+
+
+@pytest.mark.parametrize("zone", ["free", "green", None])
+def test_a_status_with_a_bad_zone_is_no_status(monkeypatch, clean, zone):
+  left, right = sides_of("calibrating_done", 3.0)
+  monkeypatch.setattr(api, "ui_sides", lambda *a: (replace(left, zone=zone), right))
+  assert pod_gateway.sides(object(), None, 0) == ()
 
 
 def test_a_hud_pod_callback_that_raises_draws_nothing(clean):
