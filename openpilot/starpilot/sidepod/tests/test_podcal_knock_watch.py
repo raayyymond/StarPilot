@@ -8,7 +8,7 @@ from types import SimpleNamespace as NS
 import numpy as np
 import pytest
 
-from openpilot.starpilot.sidepod.podcal import facade, frames, rot
+from openpilot.starpilot.sidepod.podcal import facade, frames, fusion, rot
 from openpilot.starpilot.sidepod.tests import podcal_odd as odd
 from openpilot.starpilot.sidepod.tests import podcal_sim as ps
 from openpilot.starpilot.sidepod.tests.test_podcal_odd_pod import TRUE
@@ -45,16 +45,28 @@ NO_WATCHES = dict(W1_OPEN_DEG=np.inf, W2_DEG=np.inf, W3_STALE_S=np.inf)         
 ROLL, PITCH, YAW = (4.0, 0.0, 0.0), (0.0, 4.0, 0.0), (0.0, 0.0, 4.0)
 
 
+ERASING_OR_NOT = fusion.Fusion.disturb
+
+
+def disturb_keeping_the_steps(self, phi, **kw):
+  steps = [ring.disagree for ring in (self.a1, self.a2, self.bp)]
+  ERASING_OR_NOT(self, phi, **kw)
+  for ring, step in zip((self.a1, self.a2, self.bp), steps, strict=True):
+    ring.disagree = step
+
+
 @functools.cache
-def drive(seed, knock=None, pulse=0.15, tk=235.0, duration_s=300.0, limit_s=None, profile="town", bump=1.0, watches=True, creep=None):
+def drive(seed, knock=None, pulse=0.15, tk=235.0, duration_s=300.0, limit_s=None, profile="town", bump=1.0, watches=True, creep=None, stops=(), keep=False):
   """-> ([(t, msg.Pod)], calibrator) of one pod (a side pod with its own lens and IMU axes) on a simulated drive, knocked at `tk`"""
   scn = ps.Scenario(profile=profile, duration_s=duration_s, seed=seed, pods=(odd.spec("left", dev_deg=(0.0, 2.0, 3.0)),),
                     inject=ps.Inject(knocks=((tk, knock),) if knock else (), knock_pulse_s=pulse, bump_scale=bump,
-                                     creeps=(ps.Creep(*creep),) if creep else ()))
+                                     creeps=(ps.Creep(*creep),) if creep else (), stops=stops))
   with pytest.MonkeyPatch.context() as patch:
     if not watches:
       for name, value in NO_WATCHES.items():
         patch.setattr(facade, name, value, raising=False)
+    if keep:                                                                     # no call may erase a measured disagreement
+      patch.setattr(fusion.Fusion, "disturb", disturb_keeping_the_steps)
     cal = facade.PodCalibrator("P0", **TRUE)
     res = ps.drive(scn, {"P0": cal}, limit_s=limit_s)
   return [(t, out["P0"]) for t, out in res.steps], cal
@@ -123,6 +135,24 @@ def test_a_turn_while_the_sources_disagree_never_raises_the_range(turn):
   assert any(r.name == "sourcesDisagree" for t, p in rows if 295.0 < t < 295.9 for r in p.reasons) and cal.w1_log
   above = [(t, claim(p), claim(q)) for (t, p), (_, q) in zip(rows, plain, strict=True) if claim(p) > claim(q) + 1e-9]
   print(f"\nturn {turn}: steps above the range without the watches: {len(above)} {above[:3]}")
+  assert not above
+
+
+@pytest.mark.parametrize("turn", [1.5, -1.5], ids=["left", "right"])
+def test_a_turn_at_rest_while_the_sources_disagree_never_raises_the_range(turn):
+  """S1: a slow yaw creep, a measured yaw step that holds the range down, the car stops, the pod turns a little (too little for W1).  When S1
+  closes the step must still hold the range; status, mount events, the angles, "Pod moved" and the stored record are those of a calibrator that
+  never erases a step"""
+  kw = dict(tk=278.0, duration_s=302.0, limit_s=300.0, creep=(200.0, 8.0, (0.0, 0.0, -4.0)), stops=((262.0, 25.0),))
+  rows, cal = drive(1, (0.0, 0.0, turn), **kw)
+  kept, kept_cal = drive(1, (0.0, 0.0, turn), keep=True, **kw)
+  assert any(r.name == "sourcesDisagree" for t, p in rows if 277.0 < t < 278.0 for r in p.reasons)
+  assert [t for t, _ in cal.disturbance_log if 278.0 < t < 290.0] and cal.w1_log == []       # S1, not W1
+  above = [(t, claim(p), claim(q)) for (t, p), (_, q) in zip(rows, kept, strict=True) if claim(p) > claim(q) + 1e-9]
+  print(f"\nturn {turn}: steps above the range that keeps the step: {len(above)} {above[:3]} {above[-1:]}")
+  for (t, p), (_, q) in zip(rows, kept, strict=True):
+    assert (p.status, p.mountEvents, p.rpy) == (q.status, q.mountEvents, q.rpy), t
+  assert cal.moved_log == kept_cal.moved_log and cal.export() == kept_cal.export()
   assert not above
 
 

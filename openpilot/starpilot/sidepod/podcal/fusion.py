@@ -308,7 +308,7 @@ class Fusion:
   def disturb(self, phi, keep_step=False):
     """S1 (design 7.3, 4.2): the pod turned by `phi` (rad) at rest and nobody knows about what axis or whether the tilt has been seen: every
     ring is stale by phi, as after a knock of 0.5 deg or more (the rings are NOT turned: S1 does not know the rotation).
-    `keep_step` (knock watch W1): a measured disagreement of the sources stays in the sigmas, nothing new has been measured"""
+    `keep_step` (S1 and the knock watch W1): a measured disagreement of the sources stays in the sigmas, nothing new has been measured"""
     for ring in (self.a1, self.a2, self.bp):
       ring.pending, ring.cand, ring.disagree = [], [], ring.disagree if keep_step else 0.0
     for kind in ("a1", "b"):

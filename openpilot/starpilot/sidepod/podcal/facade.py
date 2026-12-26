@@ -49,7 +49,7 @@ S1_REST_SPEED, S1_REST_S, S1_COMMA_DPS, S1_WINDOW_S = 0.3, 1.0, 1.0, 2.0
 # minute or more, and a turn about the vertical is not in gravity at all.  Three watches only ever LOWER the range: they never put it above the
 # unwatched range without a new measurement, correct no angle, raise no event and change no status.  W1: the gyros (sees every axis, within a second).
 # W2: gravity without the constant-speed rule (holds the range down until the exact check has read the knock).  W3: no W2 window for too long, so no
-# claim.  W1 also marks the rings stale once it has closed (as S1 does, but a measured disagreement of the sources stays), so the rings are learned
+# claim.  W1 also marks the rings stale once it has closed (as S1 does; for both a measured disagreement of the sources stays), so the rings are learned
 # again: the published angles and the stored record's rotation CAN differ from those without the watches after W1 opened; status, "Pod moved" and the
 # mount bands do not.  The range may return at once after a W1 / W2 dip, and it may be 0 under W3 (the one exception to "the range never returns to
 # zero").
@@ -482,7 +482,7 @@ class PodCalibrator:
     """the window is emptied (the car moved, the gate closed); an open disturbance ends with its largest angle as phi"""
     if self.s1_open:
       self.disturbance_log.append((t, math.degrees(self.s1_phi)))
-      self.fusion.disturb(self.s1_phi)
+      self.fusion.disturb(self.s1_phi, keep_step=True)
       self.s1_until = t + S1_HOLD_S
       self.est_dirty = True
     self.s1_open, self.s1_sum, self.s1_quiet_t = False, np.zeros(3), None
