@@ -202,3 +202,57 @@ def test_thirty_seconds_of_moving_without_a_window_take_the_range():
   assert run(1.0, 10.0, 0.5) == 0.0                          # 30 s of moving (the first step after the stop is at most 0.5 s)
   assert cal.status.name == "calibrated" and cal.moved_log == []
   assert run(2.0, 10.0, 0.0) > 0.0                           # four quiet bins: a window
+
+
+def test_after_a_yaw_knock_the_range_stays_down_until_a_ring_is_learned_again():
+  """gravity does not see a yaw: once the gyro sum is gone only the stale rings (W1 marks them when it closes) keep the range down"""
+  rows, _ = drive(1, YAW, limit_s=248.0)
+  held = max(claim(p) for t, p in rows if t > 240.0)
+  print(f"\nlargest claim 5 to 13 s after the yaw knock: {held:.2f} m")
+  assert held <= 5.5
+
+
+def test_a_closed_w1_keeps_its_angle_until_the_gravity_watch_has_a_window():
+  cal, t = copy.deepcopy(calibrated_cal())
+  cal.w1_win.clear()
+  cal.w1_open, cal.w1_phi, cal.w1_t, cal.w2.win = False, 4.0 * D, t, []          # W1 has just closed: no window made after the turn yet
+
+  def still(at):
+    return NS(t=at, g_b=cal._rest_bias(cal.bias_p), g_w=cal._rest_bias(cal.bias_c))
+
+  cal._gyro_watch(still(t + 60.0))                                                # long after `W1_HOLD_S`
+  assert cal.w1_phi == cal.fusion.watch_phi == 4.0 * D
+  for i in range(8):
+    cal._on_heading_bin(heading_bin(cal, 0.0), t + 60.0 + 0.5 * (i + 1))
+  cal._gyro_watch(still(t + 65.0))
+  assert cal.w1_phi == cal.fusion.watch_phi == 0.0
+
+
+def watched_step(cal, t, turn_deg):
+  """one message with W1 seeing `turn_deg` -> msg.Pod"""
+  cal.w1_phi = turn_deg * D
+  cal._watch_apply()
+  cal.last_pod_imu_t = t
+  return cal.step(t)
+
+
+def test_the_stored_record_the_mount_bands_and_the_settled_sigmas_do_not_read_a_watch():
+  cal, t = copy.deepcopy(calibrated_cal())
+  before, record, est = watched_step(cal, t, 0.0), cal.export(), cal._estimate()
+  out = watched_step(cal, t, 30.0)
+  for name in ("sigma_settled", "sigma_settled_rss"):                             # nor the settled sigmas (the ceiling's)
+    assert np.array_equal(getattr(cal._estimate(), name), getattr(est, name)), name
+  assert claim(out) < claim(before)                                               # the watch is in the range
+  assert cal.export() == record
+  assert [c.mountBand for c in out.cameras] == [c.mountBand for c in before.cameras]
+
+
+def test_the_ceiling_neither_falls_with_a_watch_nor_is_skipped_after_it():
+  cal, t = copy.deepcopy(calibrated_cal())
+  full = claim(watched_step(cal, t, 0.0))
+  assert claim(watched_step(cal, t + 0.25, 4.0)) < full - 1.0
+  assert claim(watched_step(cal, t + 0.5, 0.0)) == pytest.approx(full, abs=0.1)   # back at once
+  for limiter in cal.limiter.values():
+    limiter.reset(1.0)                                                            # a ceiling far below what the sigmas allow
+  watched_step(cal, t + 0.75, 4.0)
+  assert 0.0 < claim(watched_step(cal, t + 1.0, 0.0)) <= 1.1
