@@ -24,24 +24,32 @@ def run(name):
   scn = ps.Scenario(profile=r["profile"], duration_s=r["minutes"] * 60, seed=r["seed"], pods=(ps.PodSpec("P0", r["side"], dev_deg=r["dev"]),))
   cal = PodCalibrator("P0")
   flags = []                                                     # [4.5 F3] per message: is a transient open (sourcesDisagree, a pending tilt, a slew residual)?
-  res = ps.drive(scn, {"P0": cal}, step_hook=lambda t, out: flags.append(_transient(cal, out["P0"])))
-  TRANSIENT[name] = flags
+  watch = []                                                     # per message: what the knock watches add to the sigmas (rad)
+
+  def hook(t, out):
+    flags.append(_transient(cal, out["P0"]))
+    watch.append(cal.fusion.watch_phi)
+
+  res = ps.drive(scn, {"P0": cal}, step_hook=hook)
+  TRANSIENT[name], WATCH[name] = flags, watch
   return res, ps.summary(res, "P0"), ps.trace(res, "P0")
 
 
-TRANSIENT = {}
+TRANSIENT, WATCH = {}, {}
 
 
 def _transient(cal, p):
   from openpilot.starpilot.sidepod.podcal import rot
   est = cal.est
   resid = est is not None and est.r_vb is not None and getattr(cal, "r_pub", None) is not None and rot.angle(est.r_vb @ cal.r_pub.T) > 1e-6
-  return any(r.name == "sourcesDisagree" for r in p.reasons) or cal.fusion.pending_tilt > 0 or bool(resid)
+  dip = cal.fusion.pending_tilt > 0 or cal.fusion.watch_phi > 0      # a knock watch is a short dip like a pending tilt
+  return any(r.name == "sourcesDisagree" for r in p.reasons) or dip or bool(resid)
 
 
-def rise_violations(msgs):
+def rise_violations(msgs, dips_end=frozenset()):
   """[4.5 F3] the rise rule of the range: msgs = [(t, range m, transient)].  A rise faster than 0.05 m/s is allowed only in the first message after a transient
-  ends and only up to `ref` + 0.05 m/s x the transient's duration, `ref` = the range published in the last message before the transient began"""
+  ends and only up to `ref` + 0.05 m/s x the transient's duration, `ref` = the range published in the last message before the transient began.
+  `dips_end`: times at which what a knock watch adds fell: the range may return at once then, even with another transient still open, up to the same bound"""
   bad, prev, ref, t_start = [], None, None, None
   for t, r, tr in msgs:
     if prev is not None:
@@ -49,7 +57,7 @@ def rise_violations(msgs):
       if tr and not ptr:
         ref, t_start = pr, pt                                    # a transient begins: the range before it
       if pr > 0 and r - pr > 0.05 * (t - pt) + 1e-6:
-        if not (ptr and not tr and ref is not None and r <= ref + 0.05 * (t - t_start) + 1e-6):
+        if not (((ptr and not tr) or t in dips_end) and ref is not None and r <= ref + 0.05 * (t - t_start) + 1e-6):
           bad.append((t, r, pr, ref))
     prev = (t, r, tr)
   return bad
@@ -131,6 +139,7 @@ def test_range_never_exceeds_what_the_error_supports():
 def test_range_follows_the_ceiling_and_never_returns_to_zero():
   """design 2.2: the ceiling starts at 0 and rises at 0.05 m/s from the moment the side is decided; the published range is min(computed,
   ceiling) once calibrated and confirmed (it may open at the ceiling), rises at most that fast afterwards, and never returns to zero.
+  Knock watches: the range may return at once after a W1 / W2 dip.
   [4.5 F3] the rise rule: faster than 0.05 m/s only in the first message after a transient (sourcesDisagree, a pending tilt, a slew residual) ends and only up
   to the range published before the transient began plus 0.05 m/s times its duration"""
   for name in RUNS:
@@ -141,7 +150,8 @@ def test_range_follows_the_ceiling_and_never_returns_to_zero():
       assert r == 0.0 if t < t_side else r <= 0.05 * (t - t_side) + 0.5, (name, t, r)
     msgs = [(t, max(c.trustedRangeM for c in out["P0"].cameras), fl) for (t, out), fl in zip(res.steps, TRANSIENT[name])]
     assert len(msgs) == len(TRANSIENT[name])
-    bad = rise_violations(msgs)
+    fell = [False] + [b < a for a, b in zip(WATCH[name], WATCH[name][1:])]
+    bad = rise_violations(msgs, {t for (t, _, _), f in zip(msgs, fell) if f})
     print(f"\n{name}: rise-rule violations {len(bad)} {bad[:5]}")
     assert not bad, (name, bad[:5])
     above = False

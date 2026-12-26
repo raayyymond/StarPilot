@@ -1,12 +1,14 @@
 """The knock watches of the calibration (design "Problem 1": a knock noticed late, or never).  Simulated drives and made-up bins only.
 
 The watches may only LOWER the trusted range: they never correct an angle, raise an event or change the status."""
+import copy
 import functools
+from types import SimpleNamespace as NS
 
 import numpy as np
 import pytest
 
-from openpilot.starpilot.sidepod.podcal import facade
+from openpilot.starpilot.sidepod.podcal import facade, frames, rot
 from openpilot.starpilot.sidepod.tests import podcal_odd as odd
 from openpilot.starpilot.sidepod.tests import podcal_sim as ps
 from openpilot.starpilot.sidepod.tests.test_podcal_odd_pod import TRUE
@@ -39,7 +41,7 @@ def test_without_a_pulse_a_knock_is_the_step_it_was():
 
 
 # ---------------------------------------------------------------------------------------- simulated drives
-NO_WATCHES = dict(W1_OPEN_DEG=np.inf)          # the library with every watch out of the way
+NO_WATCHES = dict(W1_OPEN_DEG=np.inf, W2_DEG=np.inf)          # the library with every watch out of the way
 ROLL, PITCH, YAW = (4.0, 0.0, 0.0), (0.0, 4.0, 0.0), (0.0, 0.0, 4.0)
 
 
@@ -108,3 +110,56 @@ def test_the_watches_only_lower_the_range(knock):
       assert p.rpy == q.rpy, t
       assert claim(p) <= claim(q) + 1e-9, t
   assert cal.moved_log == plain_cal.moved_log
+
+
+def test_a_knock_with_no_turn_rate_is_seen_by_the_gravity_watch_alone():
+  rows, cal = drive(1, ROLL, pulse=0.0, limit_s=242.0)
+  assert cal.w1_log == []
+  took = seconds_to_fall(rows, 235.0)
+  print(f"\nroll knock without a gyro pulse: range at most 3.5 m after {took} s")
+  assert took is not None and took <= 4.0
+
+
+def test_the_90_s_drive_claims_little_after_the_knock():
+  """the drive of the limits review on which the exact check never gets its quiet stretch: without the watches the claim stays up to 2.6 m"""
+  rows, _ = drive(3, ROLL, tk=60.0, duration_s=90.0)
+  after = max(claim(p) for t, p in rows if t > 61.0)
+  print(f"\nlargest claim from 1 s after the knock: {after:.2f} m")
+  assert after <= 2.0
+
+
+@functools.cache
+def calibrated_cal():
+  """a calibrated pod at 200 s of the town drive; tests work on a copy"""
+  rows, cal = drive(1, None, limit_s=200.0)
+  assert rows[-1][1].status.name == "calibrated" and claim(rows[-1][1]) > 0.0 and cal.tilt.ref is not None
+  return cal, rows[-1][0]
+
+
+def heading_bin(cal, turn_deg, accel=1.0, turning=0.0):
+  """one made-up 0.5 s bin of a car that accelerates at `accel`, the pod turned by `turn_deg` about the car's forward axis since the reference"""
+  r_ref, _, _, e_ref = cal.tilt.ref
+  up = rot.unit(cal.r_vw.T @ np.array([0.0, 0.0, 1.0]))
+  c = up * frames.G + cal.r_vw.T @ np.array([accel, 0.0, 0.0])
+  q = rot.from_rotvec(cal.r_vw.T @ np.array([turn_deg * D, 0.0, 0.0]))
+  a = r_ref.T @ (q.T @ rot.unit(rot.unit(c) - e_ref)) * np.linalg.norm(c)
+  return NS(a_b=a, a_w=c, w_w=np.array([0.0, 0.0, turning]), dw_w=np.zeros(3), v=10.0)
+
+
+def test_the_gravity_watch_while_the_car_accelerates_only_raises_the_sigmas():
+  cal, t = copy.deepcopy(calibrated_cal())
+  cal._steady = lambda *a, **k: False                        # the speed is never constant: the exact check gets no window
+  before = (cal.fusion.counts(), list(cal.moved_log), cal.fusion.mount_events, cal.stats.get("tiltApplied", 0), cal._estimate().r_wb.copy())
+  ref = cal.tilt.ref
+  for i in range(8):
+    cal._on_heading_bin(heading_bin(cal, 4.0), t + 0.5 * (i + 1))
+  est = cal._estimate()
+  added = np.degrees(np.sqrt(np.maximum(est.sigma ** 2 - est.sigma_unwatched ** 2, 0.0)))
+  print(f"\nadded to roll / pitch / yaw sigma: {np.round(added, 2)} deg")
+  assert np.all((added > 3.5) & (added < 4.5))
+  assert (cal.fusion.counts(), list(cal.moved_log), cal.fusion.mount_events, cal.stats.get("tiltApplied", 0)) == before[:4]
+  assert cal.tilt.ref is ref and np.array_equal(est.r_wb, before[4])
+  for i in range(8, 16):                                     # the change is gone: so is the addition
+    cal._on_heading_bin(heading_bin(cal, 0.0), t + 0.5 * (i + 1))
+  est = cal._estimate()
+  assert np.array_equal(est.sigma, est.sigma_unwatched)

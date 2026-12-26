@@ -45,8 +45,9 @@ HANDLING_MOVED_DEG, HANDLING_WINDOW_S, BIN_S = 5.0, 2.0, 0.1       # M3
 HANDLING_MAX_SPEED = 2.0             # m/s: M3 runs while the car moves at walking pace or less (the SPEED, not the standstill flag)
 S1_OPEN_DEG, S1_QUIET_DPS, S1_QUIET_S, S1_HOLD_S, S1_AFTER_M3_S = 1.0, 0.3, 1.0, 2.5, 10.0   # S1 (design 7.3): never an event, nothing on screen
 S1_REST_SPEED, S1_REST_S, S1_COMMA_DPS, S1_WINDOW_S = 0.3, 1.0, 1.0, 2.0
-# The knock watches (W1 here) only ever LOWER the range: they correct no angle, raise no event and change no status.
+# The knock watches (W1, W2) only ever LOWER the range: they correct no angle, raise no event and change no status.
 W1_OPEN_DEG, W1_BINS, W1_HOLD_S = 2.0, 10, 2.5  # W1: the pod's turn over the comma's in 1 s of gyro, at every speed (ordinary driving: at most 1.2 deg)
+W2_DEG = 1.0                                     # W2: the gravity change against the reference, read while the car also speeds up or brakes
 COARSE_MIN_SPEED, COARSE_CURV, COARSE_CHI_DEG, COARSE_SUBS, VISION_AGREE_DEG = 2.0, 0.005, 5.0, 5, 12.0   # the coarse lane block of 6.4 (b)
 PEER_SAME_DEG = 0.3                  # both pods show the same tilt change: the comma moved
 HEADING_AGREE_DEG = 20.0             # A1 against A2 for sideConfirmed
@@ -479,18 +480,37 @@ class PodCalibrator:
   def _watch_reset(self):
     self.w1_win = deque(maxlen=W1_BINS)             # (t, w_rel * 0.1 s) per bin
     self.w1_open, self.w1_cur, self.w1_phi, self.w1_t = False, 0.0, 0.0, -1e9
+    self.w2, self.w2_phi = TiltTracker(), 0.0
 
   def _watch_apply(self):
     """the sigmas carry what the watches see now"""
-    if self.fusion.watch_phi != self.w1_phi:
-      self.fusion.watch_phi = self.w1_phi
+    phi = max(self.w1_phi, self.w2_phi)
+    if self.fusion.watch_phi != phi:
+      self.fusion.watch_phi = phi
       self.est_dirty = True
+
+  def _gravity_watch(self, hb):
+    """W2: the exact check's comparison, against the same reference, without its rule of a constant speed (pod and comma feel the same
+    acceleration).  Noisier, so it corrects nothing: a change above `W2_DEG` is carried by the sigmas while it is seen"""
+    if not self.connected:
+      self.w2.win = []                              # no window across a data gap
+      return
+    self.w2.add_bin(hb, True)
+    if self.link_pending or self.tilt.ref is None:
+      self.w2_phi = 0.0
+    else:
+      self.w2.ref = self.tilt.ref
+      q = self.w2.change()
+      if q is not None:                             # no window (a curve, a bump): what was seen last stands
+        a = rot.angle(q)
+        self.w2_phi = a if a > math.radians(W2_DEG) else 0.0
+    self._watch_apply()
 
   def _gyro_watch(self, b):
     """W1: S1's signal (pod rate - pod rest bias, minus the comma's turned into the pod) summed as a vector over the last 1 s, moving or not.
     Above `W1_OPEN_DEG` the largest sum is carried by every sigma from the next message; when the sum is back below it the rings go stale, as
-    after S1.  The angle stays in the sigmas for at least `W1_HOLD_S` more"""
-    if self.w1_phi > 0 and not self.w1_open and b.t - self.w1_t >= W1_HOLD_S:
+    after S1.  The angle stays in the sigmas for at least `W1_HOLD_S` more and until the gravity watch has a window made after the turn"""
+    if self.w1_phi > 0 and not self.w1_open and b.t - self.w1_t >= W1_HOLD_S and self.w2.have_window:
       self.w1_phi = 0.0
     if self.w1_win and b.t - self.w1_win[-1][0] > 1.5 * BIN_S:
       self.w1_win.clear()                           # a gap: the sum is over 1 s of bins, not over what is left of them
@@ -511,6 +531,7 @@ class PodCalibrator:
       elif self.w1_open:
         self.w1_open, self.w1_t = False, b.t
         self.fusion.disturb(self.w1_cur)
+        self.w2.win = []                              # the gravity watch starts again: only bins after the turn
         self.est_dirty = True
     else:
       self.w1_win.clear()
@@ -616,6 +637,7 @@ class PodCalibrator:
     self.tilt.add_bin(hb, steady)
     self.gravity.add_bin(hb, self.r_vw, steady or (self.standstill and self._steady(t)))
     self._tilt_step(t)
+    self._gravity_watch(hb)
     if self.connected and self.v > G_MIN_SPEED and steady:
       self.gravity_roll.add_bin(hb.a_b, self.v * 0.5)      # steady straight driving only, never at a standstill
     at_rest = self.connected and (self.standstill or self.v < MOVING_SPEED)
