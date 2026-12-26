@@ -157,7 +157,7 @@
    "openpilot/starpilot/ui/tests/test_pod_identity_base_tree.py",
    "openpilot/starpilot/ui/tests/test_sidepod_settings.py"
   ],
-  "min_tests": 3686
+  "min_tests": 3692
  },
  "gate": {
   "files": [],
