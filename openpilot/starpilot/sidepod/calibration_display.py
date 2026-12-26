@@ -20,7 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Any
 
-from openpilot.starpilot.sidepod import zone_display
+from openpilot.starpilot.sidepod import blindspot, zone_display
 
 GRAY, GREEN, YELLOW, RED = "gray", "green", "yellow", "red"
 COLOURS = (GRAY, GREEN, YELLOW, RED)
@@ -281,17 +281,29 @@ def _gray(side: str) -> PodSideStatus:
   return PodSideStatus(side, GRAY, 1, None, None, False, False, zone=zone_display.NONE)
 
 
-def _zoned(status: PodSideStatus, tracks: Any | None, fresh: bool) -> PodSideStatus:
+def _verdict_current(zone: Any, boot_now_ns: int | None) -> bool:
+  """The zone's own verdict time, judged as the lane-change hook judges it (blindspot.verdict_fresh). A stated verdict
+  time that cannot be judged, for want of the boot clock, is not current; 0 = not stated: the message age alone decides."""
+  try:
+    stated = int(getattr(zone, "verdictTimeNs", 0)) > 0
+  except (TypeError, ValueError):
+    return False
+  return not stated or (boot_now_ns is not None and blindspot.verdict_fresh(zone, boot_now_ns))
+
+
+def _zoned(status: PodSideStatus, tracks: Any | None, fresh: bool, boot_now_ns: int | None) -> PodSideStatus:
   zone = _zone(tracks, status.side)
   intent = zone_display.base_intent(pod_known=status.pod_known, number_shown=status.percent is not None, row=status.row,
                                     state=_name(getattr(zone, "state", "unknown")), measured=bool(getattr(zone, "calibrationMeasured", False)),
-                                    range_covers=bool(getattr(zone, "rangeCoversZone", False)), fresh=fresh and zone is not None)
+                                    range_covers=bool(getattr(zone, "rangeCoversZone", False)),
+                                    fresh=fresh and zone is not None and _verdict_current(zone, boot_now_ns))
   return replace(status, zone=intent)
 
 
 def sides(enabled: bool, link: Observed | None, calibration: Observed | None, tracks: Observed | None,
-          now_ns: int) -> tuple[PodSideStatus, PodSideStatus] | tuple[()]:
-  """The status of the left and the right side, or () while the feature is off. A pure function of its arguments."""
+          now_ns: int, boot_now_ns: int | None = None) -> tuple[PodSideStatus, PodSideStatus] | tuple[()]:
+  """The status of the left and the right side, or () while the feature is off. A pure function of its arguments.
+  `boot_now_ns` is the boot clock of the zones' verdict times; without it a zone that states one reads as unavailable."""
   if not enabled:
     return ()
   link_msg = _fresh(link, now_ns, LINK_MAX_AGE_NS)
@@ -308,7 +320,8 @@ def sides(enabled: bool, link: Observed | None, calibration: Observed | None, tr
     on_side = [p for p in connected if p.side == side]
     if conflict and connected:
       pod = next((p for p in on_side), connected[0])
-      result.append(_zoned(PodSideStatus(side, RED, 7, None, "side conflict", False, False, pod.serial, True), tracks_msg, zone_fresh))
+      result.append(_zoned(PodSideStatus(side, RED, 7, None, "side conflict", False, False, pod.serial, True), tracks_msg, zone_fresh,
+                           boot_now_ns))
       continue
     if not on_side:
       result.append(_gray(side))
@@ -316,7 +329,7 @@ def sides(enabled: bool, link: Observed | None, calibration: Observed | None, tr
     # Two pods claiming one side without a conflict reason: the worse one speaks (red beats yellow beats green).
     candidates = [_status(p, cal_msg, tracks_msg) for p in on_side]
     order = {RED: 3, YELLOW: 2, GREEN: 1, GRAY: 0}
-    result.append(_zoned(max(candidates, key=lambda s: order[s.colour]), tracks_msg, zone_fresh))
+    result.append(_zoned(max(candidates, key=lambda s: order[s.colour]), tracks_msg, zone_fresh, boot_now_ns))
   return (result[0], result[1])
 
 
@@ -358,11 +371,12 @@ def read_sm(sm: Any, now_ns: int) -> tuple[Observed | None, Observed | None, Obs
   return out[0], out[1], out[2]
 
 
-def sides_from_sm(enabled: bool, sm: Any, now_ns: int) -> tuple[PodSideStatus, PodSideStatus] | tuple[()]:
+def sides_from_sm(enabled: bool, sm: Any, now_ns: int,
+                  boot_now_ns: int | None = None) -> tuple[PodSideStatus, PodSideStatus] | tuple[()]:
   if not enabled:
     return ()
   link, calibration, tracks = read_sm(sm, now_ns)
-  return sides(True, link, calibration, tracks, now_ns)
+  return sides(True, link, calibration, tracks, now_ns, boot_now_ns)
 
 
 def _driving(sm: Any, now_ns: int) -> tuple[tuple[bool, bool], float | None]:
@@ -381,8 +395,9 @@ class LiveSource:
   """What a live surface holds: the saved preference (re-read at most once a second) and the zone tile's memory."""
   PREFERENCE_TTL_NS = 1_000_000_000
 
-  def __init__(self, params: Any):
+  def __init__(self, params: Any, boot_clock=blindspot.boot_ns):
     self._params = params
+    self._boot_clock = boot_clock
     self._enabled = False
     self._read_ns: int | None = None
     self._memory = zone_display.ZoneMemory()
@@ -398,7 +413,7 @@ class LiveSource:
     return self._enabled
 
   def sides(self, sm: Any, now_ns: int) -> tuple[PodSideStatus, PodSideStatus] | tuple[()]:
-    result = sides_from_sm(self.enabled(now_ns), sm, now_ns)
+    result = sides_from_sm(self.enabled(now_ns), sm, now_ns, self._boot_clock())
     if not result:
       self._memory.reset()
       return result

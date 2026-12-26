@@ -5,7 +5,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from openpilot.starpilot.sidepod import calibration_display as D
+from openpilot.starpilot.sidepod import blindspot, calibration_display as D
 from openpilot.starpilot.ui import onroad_pod_calibration as widget
 from openpilot.starpilot.ui import pod_icon
 from openpilot.starpilot.ui.onroad_customization import (DEFAULT_WIDGET_ORDER, OPTIONAL_WIDGETS, PROFILES, default_document, placement,
@@ -22,7 +22,7 @@ def sides_of(name, t):
   messages = pods.messages_at(name, t)
   stamp = max((m.logMonoTime for m in messages.values()), default=1)
   observed = {k: D.Observed(getattr(m, k), m.logMonoTime) for k, m in messages.items()}
-  return D.sides(scene.enabled, observed.get("podLinkState"), observed.get("podCalibration"), observed.get("podTracks"), stamp)
+  return D.sides(scene.enabled, observed.get("podLinkState"), observed.get("podCalibration"), observed.get("podTracks"), stamp, blindspot.boot_ns())
 
 
 class Rl:

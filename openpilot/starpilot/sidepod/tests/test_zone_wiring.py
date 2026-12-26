@@ -4,8 +4,8 @@ from types import SimpleNamespace as NS
 
 import pytest
 
+from openpilot.starpilot.sidepod import blindspot, preferences
 from openpilot.starpilot.sidepod import calibration_display as D
-from openpilot.starpilot.sidepod import preferences
 from openpilot.starpilot.sidepod.tests.test_calibration_display import (NOW, ROWS, cal_message, cal_pod, left_case, link_message, link_pod, run,
                                                                         tracks_message)
 
@@ -129,3 +129,42 @@ def test_feature_off_forgets(live):
   assert live.step(dt=1_100 * MS) == []                                   # past the preference's one-second re-read
   live.state["enabled"] = True
   assert live.step(blinkers=(True, False), dt=1_100 * MS)[0] == "advisory"       # no 20 s spacing left over
+
+
+# ---- the zone's own verdict time (the boot clock), judged as the lane-change hook judges it ------------------------------------------
+
+BOOT = 9_000 * 1_000_000_000
+
+
+def stamped(age_ns, left="free", right="free"):
+  tracks = tracks_message(left=left, right=right)
+  tracks.left.verdictTimeNs = tracks.right.verdictTimeNs = BOOT - age_ns
+  return tracks
+
+
+def pair_of(tracks, boot=BOOT):
+  return D.sides(True, D.Observed(link_message([link_pod(), link_pod("right", 1)]), NOW),
+                 D.Observed(cal_message([cal_pod(), cal_pod("right", 1)]), NOW), D.Observed(tracks, NOW), NOW, boot)
+
+
+@pytest.mark.parametrize("state,believed", [("free", "free"), ("occupied", "occupied")])
+def test_a_fresh_message_with_an_old_verdict_is_not_believed(state, believed):
+  assert zones(pair_of(stamped(0, state, state))) == [believed] * 2
+  assert zones(pair_of(stamped(blindspot.VERDICT_MAX_NS, state, state))) == [believed] * 2
+  assert zones(pair_of(stamped(blindspot.VERDICT_MAX_NS + 1, state, state))) == ["unavailable"] * 2
+  assert zones(pair_of(stamped(-blindspot.STALE_NS - 1, state, state))) == ["unavailable"] * 2       # from the future
+
+
+def test_without_the_boot_clock_a_stated_verdict_is_not_believed_and_an_unstated_one_goes_by_the_message():
+  assert zones(pair_of(stamped(0), boot=None)) == ["unavailable"] * 2
+  assert zones(pair_of(tracks_message(), boot=None)) == ["free"] * 2
+
+
+@pytest.mark.parametrize("age,expected", [(0, "none"), (2 * 1_000_000_000, "unavailable")])
+def test_live_source_judges_the_verdict_on_its_own_boot_clock(monkeypatch, age, expected):
+  monkeypatch.setattr(preferences, "enabled", lambda params: True)
+  source, sm = D.LiveSource(None, boot_clock=lambda: BOOT), SM()
+  sm.put("podLinkState", link_message([link_pod(), link_pod("right", 1)]), NOW)
+  sm.put("podCalibration", cal_message([cal_pod(), cal_pod("right", 1)]), NOW)
+  sm.put("podTracks", stamped(age), NOW)
+  assert zones(source.sides(sm, NOW)) == [expected] * 2

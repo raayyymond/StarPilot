@@ -98,9 +98,10 @@ class ZoneMemory:
   def _one(self, side: str, other: str, base: str, speed_mps: float | None, now_ns: int) -> str:
     one = self._sides[side]
     shown = one.level(base, now_ns)
-    if one.running and (shown != UNAVAILABLE or not one.signal or speed_mps is None or now_ns - one.started_ns >= ADVISORY_NS):
+    signalled = one.signal and not self._sides[other].signal                 # this side's signal on and no hazards
+    if one.running and (shown != UNAVAILABLE or not signalled or speed_mps is None or now_ns - one.started_ns >= ADVISORY_NS):
       one.running = False
-    if (not one.running and not one.used and shown == UNAVAILABLE and one.signal and not self._sides[other].signal
+    if (not one.running and not one.used and shown == UNAVAILABLE and signalled
         and speed_mps is not None and speed_mps >= ADVISORY_MIN_SPEED_MPS):
       one.used = True
       if one.started_ns is None or now_ns - one.started_ns >= ADVISORY_SPACING_NS:

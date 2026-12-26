@@ -5,7 +5,7 @@ import pytest
 
 from openpilot.starpilot.ui import pod_icon
 
-from openpilot.starpilot.sidepod import calibration_display as D
+from openpilot.starpilot.sidepod import blindspot, calibration_display as D
 from openpilot.starpilot.system.starport import birds_eye_hud as hud_module
 from openpilot.starpilot.system.starport.birds_eye_hud import BirdsEyeHud, pod_geometry, torque_geometry
 from openpilot.starpilot.ui.torque_feedback import TorqueFeedback
@@ -56,7 +56,7 @@ def sides_of(name, t):
   messages = pods.messages_at(name, t)
   stamp = max((m.logMonoTime for m in messages.values()), default=1)
   observed = {k: D.Observed(getattr(m, k), m.logMonoTime) for k, m in messages.items()}
-  return D.sides(scene.enabled, observed.get("podLinkState"), observed.get("podCalibration"), observed.get("podTracks"), stamp)
+  return D.sides(scene.enabled, observed.get("podLinkState"), observed.get("podCalibration"), observed.get("podTracks"), stamp, blindspot.boot_ns())
 
 
 def make(sides, with_pods=True):

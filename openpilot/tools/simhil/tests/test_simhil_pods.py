@@ -4,7 +4,7 @@ import json
 import pytest
 
 from openpilot.cereal import log
-from openpilot.starpilot.sidepod import calibration_display as D
+from openpilot.starpilot.sidepod import blindspot, calibration_display as D
 from openpilot.starpilot.sidepod import preferences as P
 from openpilot.tools.simhil import pods
 from openpilot.tools.simhil import publisher as pub
@@ -19,7 +19,7 @@ def status_at(name, t):
   messages = pods.messages_at(name, t)
   stamp = max((m.logMonoTime for m in messages.values()), default=1)
   observed = {k: D.Observed(getattr(m, k), m.logMonoTime) for k, m in messages.items()}
-  return D.sides(scene.enabled, observed.get("podLinkState"), observed.get("podCalibration"), observed.get("podTracks"), stamp)
+  return D.sides(scene.enabled, observed.get("podLinkState"), observed.get("podCalibration"), observed.get("podTracks"), stamp, blindspot.boot_ns())
 
 
 def summary(pair):

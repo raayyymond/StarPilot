@@ -8,6 +8,7 @@ pod preference.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import time
 from typing import Callable
 
 from openpilot.cereal import messaging
@@ -252,6 +253,11 @@ def calibration_message(scene: PodScene):
   return msg
 
 
+def _boot_ns() -> int:
+  """The boot clock, on which podtrackd states a zone's verdict time (no pod import: messages are built without the pod code)."""
+  return time.clock_gettime_ns(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC))
+
+
 def tracks_message(scene: PodScene):
   msg = messaging.new_message("podTracks", valid=True)
   state = msg.podTracks
@@ -263,7 +269,7 @@ def tracks_message(scene: PodScene):
     zone = getattr(state, name)
     zone.state, zone.reason, zone.calibrationMeasured = zone_state, reason, scene.measured
     zone.sinceNs = max(1, msg.logMonoTime - int(lasted * 1e9))
-    zone.verdictTimeNs = msg.logMonoTime
+    zone.verdictTimeNs = 0 if zone_state == "unknown" else _boot_ns()     # as podtrackd states it
     zone.rangeCoversZone = bool(getattr(scene, "range_covers", True))
   return msg
 

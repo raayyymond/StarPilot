@@ -195,3 +195,11 @@ def test_reset_forgets_everything():
   run.memory.reset()
   assert run.step(left=FREE)[0] == NONE
   assert run.step(signal=(True, False))[0] == ADVISORY                            # no 20 s spacing left over
+
+
+def test_hazards_coming_on_end_a_running_advisory_and_it_does_not_return():
+  run = Run()
+  assert run.step(signal=(True, False))[0] == ADVISORY
+  assert run.step(signal=(True, True)) == (UNAVAILABLE, UNAVAILABLE)
+  assert set(run.seconds(2, signal=(True, True))) == {(UNAVAILABLE, UNAVAILABLE)}
+  assert set(lefts(run.seconds(2, signal=(True, False)))) == {UNAVAILABLE}
