@@ -113,7 +113,7 @@ def blindspot_sample(sm, now_ns):
 # ---- the stock UI processes (ui, StarPort render, 3X settings): reached through ui/pod_gateway.py only, which calls these by name
 def ui_live_source(params):
   from openpilot.starpilot.sidepod.calibration_display import LiveSource
-  return LiveSource(params)
+  return LiveSource(params, saved_pods=lambda: ui_saved_pods(params))
 
 
 def ui_sides(source, sm, now_ns):

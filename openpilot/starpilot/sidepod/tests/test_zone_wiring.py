@@ -5,7 +5,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from openpilot.starpilot.sidepod import blindspot, preferences
+from openpilot.starpilot.sidepod import blindspot, preferences, stock_api
 from openpilot.starpilot.sidepod import calibration_display as D
 from openpilot.starpilot.sidepod.tests.test_calibration_display import (NOW, ROWS, cal_message, cal_pod, left_case, link_message, link_pod, run,
                                                                         tracks_message)
@@ -288,3 +288,123 @@ def test_the_slot_of_each_status():
   calibrating = left_case(status="calibrating", progress=40, tracks=tracks_message(left="occupied"))[0]
   assert calibrating.zone == "none" and D.present(calibrating, "compact").slot == "unavailable"
   assert D.present(run([], [])[0], "compact").slot == "none"
+
+
+# ---- pods saved from earlier (a pod already dead when the UI starts) ------------------------------------------------------------------
+
+def feed(source, at_ms, pods=(), cal_sides=None, link_sides=None, reasons=()):
+  """One step with the pods of the given slots; a side None / absent = not decided yet (the message says nothing)."""
+  now, sm = NOW + at_ms * MS, SM()
+  cal_sides, link_sides = cal_sides or {}, link_sides or {}
+  sm.put("podLinkState", link_message([link_pod(link_sides.get(i, "unassigned"), i) for i in pods]), now)
+  sm.put("podCalibration", cal_message([cal_pod(cal_sides.get(i, "unassigned"), i, reasons=list(reasons)) for i in pods]), now)
+  sm.put("podTracks", tracks_message(), now)
+  return source.sides(sm, now)
+
+
+def slots(pair):
+  return [D.present(status, "compact").slot for status in pair]
+
+
+@pytest.fixture
+def switch(monkeypatch):
+  state = {"enabled": True}
+  monkeypatch.setattr(preferences, "enabled", lambda params: state["enabled"])
+  return state
+
+
+@pytest.mark.parametrize("saved,expected", [
+  ((("PODA", "left"),), ["unavailable", "none"]),
+  ((("PODA", "right"),), ["none", "unavailable"]),
+  ((("PODA", "left"), ("PODB", "right")), ["unavailable", "unavailable"]),
+  ((("PODA", ""),), ["none", "none"]),                       # the saved side is not known: no side is claimed
+  ((), ["none", "none"])])
+def test_a_pod_already_dead_at_start_is_known_from_the_saved_list(switch, saved, expected):
+  source = D.LiveSource(None, saved_pods=lambda: saved)
+  for at in (0, 100, 5_000, 60_000):
+    pair = feed(source, at)
+    assert zones(pair) == expected and slots(pair) == expected, at
+    assert [status.colour for status in pair] == [D.GRAY, D.GRAY]
+
+
+def test_the_saved_list_is_read_once_until_the_feature_goes_off(switch):
+  reads = []
+  source = D.LiveSource(None, saved_pods=lambda: reads.append(1) or (("PODA", "left"),))
+  for at in range(0, 3_000, 100):
+    feed(source, at)
+  assert len(reads) == 1
+  switch["enabled"] = False
+  assert feed(source, 4_100) == ()
+  switch["enabled"] = True
+  assert zones(feed(source, 5_200)) == ["unavailable", "none"] and len(reads) == 2
+
+
+def test_a_saved_list_that_cannot_be_read_costs_only_the_seeding(switch):
+  source = D.LiveSource(None, saved_pods=lambda: 1 / 0)
+  assert zones(feed(source, 0)) == ["none", "none"]
+  assert zones(feed(source, 100, pods=(0,), cal_sides={0: "left"}))[0] != "unavailable"
+  assert zones(feed(source, 200))[0] == "unavailable"
+
+
+def test_the_surfaces_source_is_given_the_saved_list(switch, monkeypatch):
+  monkeypatch.setattr(stock_api, "ui_saved_pods", lambda params: (("PODA", "right"),))
+  assert zones(feed(stock_api.ui_live_source(None), 0)) == ["none", "unavailable"]
+
+
+# ---- the memory follows the pod's serial -------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("says", ["cal_sides", "link_sides"])
+def test_a_single_right_pod_first_seen_in_slot_0_frees_the_left_side_once_decided(switch, says):
+  source = D.LiveSource(None)
+  first = feed(source, 0, pods=(0,))
+  assert [status.pod_known for status in first] == [True, False]        # by its slot it is the left one so far
+  pair = feed(source, 100, pods=(0,), **{says: {0: "right"}})
+  assert pair[0].zone == "none" and slots(pair)[0] == "none"
+  gone = feed(source, 200)
+  assert zones(gone) == ["none", "unavailable"]
+
+
+def test_a_single_pod_lost_before_its_side_is_decided_leaves_the_slot_side_amber(switch):
+  source = D.LiveSource(None)
+  feed(source, 0, pods=(0,))
+  assert zones(feed(source, 100)) == ["unavailable", "none"]
+
+
+@pytest.mark.parametrize("says", ["cal_sides", "link_sides"])
+def test_the_slot_guess_after_a_decided_side_moves_nothing(switch, says):
+  """the side is decided again at every link-up: until then the slot's side shows, which must not blank the decided one"""
+  source = D.LiveSource(None)
+  feed(source, 0, pods=(0,), **{says: {0: "right"}})
+  again = feed(source, 100, pods=(0,))                                   # slot 0 again, side not yet decided
+  assert again[1].zone == "unavailable" and not again[1].pod_known
+  assert zones(feed(source, 200)) == ["none", "unavailable"]
+
+
+def test_a_pod_that_changes_sides_leaves_its_old_side_unless_another_pod_was_there(switch):
+  source = D.LiveSource(None)
+  feed(source, 0, pods=(0,), cal_sides={0: "left"})
+  feed(source, 100, pods=(0,), cal_sides={0: "right"})
+  assert zones(feed(source, 200)) == ["none", "unavailable"]
+  source = D.LiveSource(None, saved_pods=lambda: (("OTHER", "left"),))
+  feed(source, 0, pods=(0,), cal_sides={0: "left"})
+  feed(source, 100, pods=(0,), cal_sides={0: "right"})
+  assert zones(feed(source, 200)) == ["unavailable", "unavailable"]
+
+
+def test_two_pods_are_unaffected_by_the_serials(switch):
+  source = D.LiveSource(None)
+  feed(source, 0, pods=(0, 1))
+  feed(source, 100, pods=(0, 1), cal_sides={0: "left", 1: "right"})
+  assert zones(feed(source, 200)) == ["unavailable", "unavailable"]
+  source = D.LiveSource(None)                                             # fitted the other way round than their slots
+  feed(source, 0, pods=(0, 1))
+  feed(source, 100, pods=(0, 1), cal_sides={0: "right", 1: "left"})
+  assert zones(feed(source, 200)) == ["unavailable", "unavailable"]
+
+
+def test_a_side_conflict_still_errs_to_amber(switch):
+  source = D.LiveSource(None)
+  conflict = feed(source, 0, pods=(0,), cal_sides={0: "left"}, reasons=["sideConflict"])
+  assert zones(conflict) == ["unavailable", "unavailable"]
+  feed(source, 100, pods=(0,), cal_sides={0: "left"})
+  assert zones(feed(source, 200)) == ["unavailable", "unavailable"]

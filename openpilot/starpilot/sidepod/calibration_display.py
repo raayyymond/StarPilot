@@ -32,6 +32,7 @@ LINK_MAX_AGE_NS = 3_000_000_000      # podLinkState is published at 2 Hz
 FRESH_MAX_AGE_NS = 1_500_000_000     # podCalibration (4 Hz) and podTracks (20 Hz): the tracker's own limit
 LINE_MAX = 28                        # characters of a debug line with its prefix
 
+CONFLICT_TEXT = "side conflict"
 MOVED_TEXT = "Pod moved"             # translated, like the zone words below (registered in translation_strings.py)
 ADVISORY_TEXTS = {"left": "Left blind spot unavailable", "right": "Right blind spot unavailable"}
 ADVISORY_SECOND = "Check mirror"
@@ -83,6 +84,7 @@ class PodSideStatus:
   serial: str = ""
   pod_known: bool = False    # a pod is connected on this side
   zone: str = "unavailable"  # zone_display intent of this side ("free" only before LiveSource's memory)
+  side_decided: bool = False  # `side` is stated by L or C; False = only the pod's slot says so, until the side is decided
 
   @property
   def mark(self) -> str:
@@ -144,6 +146,10 @@ class _Pod:
   cal: Any | None
   side: str
   serial: str
+
+  @property
+  def side_decided(self) -> bool:
+    return any(_name(getattr(pod, "side", "")) in SIDES for pod in (self.cal, self.link) if pod is not None)
 
 
 def _join(link: Any | None, calibration: Any | None) -> list[_Pod]:
@@ -321,14 +327,14 @@ def sides(enabled: bool, link: Observed | None, calibration: Observed | None, tr
     on_side = [p for p in connected if p.side == side]
     if conflict and connected:
       pod = next((p for p in on_side), connected[0])
-      result.append(_zoned(PodSideStatus(side, RED, 7, None, "side conflict", False, False, pod.serial, True), tracks_msg, zone_fresh,
+      result.append(_zoned(PodSideStatus(side, RED, 7, None, CONFLICT_TEXT, False, False, pod.serial, True), tracks_msg, zone_fresh,
                            boot_now_ns))
       continue
     if not on_side:
       result.append(_gray(side))
       continue
     # Two pods claiming one side without a conflict reason: the worse one speaks (red beats yellow beats green).
-    candidates = [_status(p, cal_msg, tracks_msg) for p in on_side]
+    candidates = [replace(_status(p, cal_msg, tracks_msg), side_decided=p.side_decided) for p in on_side]
     order = {RED: 3, YELLOW: 2, GREEN: 1, GRAY: 0}
     result.append(_zoned(max(candidates, key=lambda s: order[s.colour]), tracks_msg, zone_fresh, boot_now_ns))
   return (result[0], result[1])
@@ -400,13 +406,43 @@ class LiveSource:
   """What a live surface holds: the saved preference (re-read at most once a second) and the zone tile's memory."""
   PREFERENCE_TTL_NS = 1_000_000_000
 
-  def __init__(self, params: Any, boot_clock=blindspot.boot_ns):
+  def __init__(self, params: Any, boot_clock=blindspot.boot_ns, saved_pods=None):
+    """`saved_pods()` -> ((serial, side), ...) of the pods with a stored calibration (stock_api.ui_saved_pods), side "" = not known."""
     self._params = params
     self._boot_clock = boot_clock
     self._enabled = False
     self._read_ns: int | None = None
     self._memory = zone_display.ZoneMemory()
-    self._known: set[str] = set()     # the sides that had a pod since the feature went on
+    self._saved_pods = saved_pods
+    self._forget_pods()
+
+  def _forget_pods(self) -> None:
+    # Serials stay in this object only: never drawn, logged or written.
+    self._had: dict[str, tuple[str, bool]] = {}      # pod -> (the side it was last on, that side was stated and not the slot's)
+    self._conflicted: set[str] = set()               # sides named by a side conflict: which pod is where is not known
+    self._seeded = False
+
+  def _sides_that_had_a_pod(self, result: tuple[PodSideStatus, PodSideStatus]) -> set[str]:
+    """From the saved pods (once, so that a pod already dead at start is not taken for one never fitted) and everything seen
+    since. A pod is on one side: when it is decided or changes, its old side is dropped unless another pod was there."""
+    if not self._seeded:
+      self._seeded = True
+      try:
+        for serial, side in (self._saved_pods() if self._saved_pods is not None else ()):
+          if side in SIDES:                          # a saved pod without a side cannot be attributed to one
+            self._had[serial] = (side, True)
+      except Exception:                              # a bad saved document only costs the seeding
+        pass
+    for status in result:
+      if not status.pod_known:
+        continue
+      if status.text == CONFLICT_TEXT:
+        self._conflicted.add(status.side)
+        continue
+      pod = status.serial or f"?{status.side}"
+      if status.side_decided or not self._had.get(pod, ("", False))[1]:     # the slot's guess never moves a stated side
+        self._had[pod] = (status.side, status.side_decided)
+    return self._conflicted | {side for side, _ in self._had.values()}
 
   def enabled(self, now_ns: int) -> bool:
     if self._read_ns is None or not 0 <= now_ns - self._read_ns < self.PREFERENCE_TTL_NS:
@@ -422,12 +458,12 @@ class LiveSource:
     result = sides_from_sm(self.enabled(now_ns), sm, now_ns, self._boot_clock())
     if not result:
       self._memory.reset()
-      self._known.clear()
+      self._forget_pods()
       return result
     # A side that had a pod and lost it (unplugged, messages gone or invalid, link daemon dead) is unavailable from then
     # on, never blank; its icon stays the gray one. A side that never had a pod stays blank.
-    self._known.update(s.side for s in result if s.pod_known)
-    base = {s.side: zone_display.UNAVAILABLE if s.side in self._known and not s.pod_known else s.zone for s in result}
+    known = self._sides_that_had_a_pod(result)
+    base = {s.side: zone_display.UNAVAILABLE if s.side in known and not s.pod_known else s.zone for s in result}
     signal, speed = _driving(sm, now_ns)
     shown = self._memory.step(base, signal, speed, now_ns)
     return (replace(result[0], zone=shown["left"]), replace(result[1], zone=shown["right"]))

@@ -120,7 +120,11 @@ icon colour, the number and the short text of each pod. Nothing else words or co
   signalled side's tile is drawn above the arrow (under the car picture when blocked): red while occupied, amber while the side cannot be vouched for (calibrating,
   pod moved, lost, anything else), nothing while it is free or if it never had a pod. Stock alert words are never replaced.
 - A side that had a pod and lost it (unplugged, no or invalid messages) reads unavailable on every screen, next to the gray
-  icon, until the feature is switched off and on again; a side that never had a pod stays blank.
+  icon, until the feature is switched off and on again; a side that never had a pod stays blank. A pod is followed by its
+  serial: once its side is decided or changes, the side it was on before is blank again.
+- At start (and when the feature is switched on) a pod with a stored calibration and a side set in `SidePodPreferences`
+  counts as having been there. A stored pod without a set side cannot be placed and is not counted. Only a calibration redo of
+  that pod, or of all, deletes its stored entry; the Galaxy page does not offer one for a pod that is not connected.
 - comma 4 and the StarPort stream: an icon and a percentage only (no words). The StarPort stream adds the short debug line and
   "Pod moved". comma 3X on-road: the icon, the percentage and a debug line for a yellow or red icon.
 - comma 3X System page: read-only "Side pods" rows (`sidepod_owner.py`). Galaxy: the Side pods page has the calibration card and
