@@ -262,3 +262,112 @@ def test_update_pod_sides_reads_the_preference_and_the_services(tmp_path):
   ui.sm.logMonoTime["podTracks"] = NOW - 2_000_000_000
   stale = widget.update_pod_sides(session, snapshot, onroad=True, now_ns=NOW)
   assert [s.colour for s in stale.onroad.pod_sides] == ["yellow", "yellow"]
+
+
+# ---- the zone tile beside each half of the pair (DESIGN_DISPLAY 3.5) ----------------------------------------------------------------
+
+OPAQUE_RED = (201, 34, 49, 255)
+
+
+@pytest.fixture
+def tiles(monkeypatch):
+  """Every draw_zone call of the widget with what it drew."""
+  seen, real = [], pod_icon.draw_zone
+
+  def spy(recorder, x, y, width, height, side, zone):
+    before = len(recorder.calls)
+    real(recorder, x, y, width, height, side, zone)
+    seen.append(NS(x=x, y=y, w=width, h=height, side=side, zone=zone, calls=recorder.calls[before:]))
+  monkeypatch.setattr(pod_icon, "draw_zone", spy)
+  return seen
+
+
+def tile(zone, side="right", w=64, h=72):
+  recorder = Rl()
+  pod_icon.draw_zone(recorder, 0, 0, w, h, side, zone)
+  return recorder.calls
+
+
+def shape(calls):
+  """The calls with every colour dropped."""
+  return [(call, args[:1] if call == "draw_rectangle_rec" else tuple(a for a in args if not (isinstance(a, tuple) and len(a) == 4)))
+          for call, args in calls]
+
+
+@pytest.mark.parametrize("zone", ["none", "free", "something else"])
+def test_a_free_zone_makes_no_draw_call_at_all(zone):
+  assert tile(zone) == []
+
+
+def test_a_free_side_adds_nothing_to_the_icon_pair_and_nothing_green(rl, tiles):
+  for profile in ("large", "compact"):
+    tiles.clear()
+    draw(rl, "working", 3.0, profile)
+    assert [(one.zone, one.calls) for one in tiles] == [("none", []), ("none", [])]
+    position = placement(default_document(), profile, widget.POD_WIDGET)
+    width, height = pod_icon.widget_size(profile)
+    size = pod_icon.ICON_SIZES[profile]
+    pair = Rl()
+    pod_icon.draw_pair(pair, position["x"] + (width - pod_icon.pair_width(size)) / 2,
+                       position["y"] + (0 if profile == "large" else (height - size) / 2), size, ("green", ""), ("green", ""), pod_icon.ROAD_PALETTE)
+    assert rl.calls == pair.calls
+
+
+def test_the_pictures_are_told_apart_by_shape_alone():
+  doubt, advisory, car = tile("unavailable"), tile("advisory"), tile("occupied")
+  assert doubt and car and shape(doubt) != shape(car)
+  assert [call for call, _ in doubt].count("draw_line_ex") > 30          # dashes, hatching and the struck ring
+  assert doubt != advisory
+  assert not any(OPAQUE_RED in args for _, args in doubt + advisory)
+  assert not any(call == "draw_rectangle_rec" and args[1][3] == 255 for call, args in doubt + advisory)     # no solid fill
+  assert car[0][0] == "draw_rectangle_rec" and car[0][1] == ((0, 0, 64, 72), OPAQUE_RED)
+  assert not any(call in ("draw_rectangle_rounded", "draw_circle_v") for call, _ in doubt + advisory + car)
+
+
+def test_left_and_right_tiles_mirror_the_hatching():
+  def hatch(side):
+    return sorted((args[0], args[1]) for call, args in tile("unavailable", side) if call == "draw_line_ex" and args[3] == (204, 150, 56, 110))
+  right, left = hatch("right"), hatch("left")
+  assert len(right) == 3 and sorted(((64 - a[0], a[1]), (64 - b[0], b[1])) for a, b in right) == left
+
+
+@pytest.mark.parametrize("name,zones", [("occupied", ["occupied", "none"]), ("no_evidence", ["unavailable", "none"]),
+                                        ("fault", ["unavailable", "unavailable"]), ("gray", ["none", "none"]), ("moved", ["none", "none"])])
+def test_each_scene_draws_its_tiles(rl, tiles, name, zones):
+  draw(rl, name, 8.0 if name == "moved" else 3.0, "large")
+  assert [(one.side, one.zone) for one in tiles] == [("left", zones[0]), ("right", zones[1])]
+  assert [bool(one.calls) for one in tiles] == [zone != "none" for zone in zones]
+
+
+@pytest.mark.parametrize("profile", ["large", "compact"])
+def test_tiles_sit_outward_of_the_pair_inside_the_widget_box(rl, tiles, profile):
+  draw(rl, "fault", 3.0, profile)
+  position = placement(default_document(), profile, widget.POD_WIDGET)
+  width, height = pod_icon.widget_size(profile)
+  size = pod_icon.ICON_SIZES[profile]
+  pair_x = position["x"] + (width - pod_icon.pair_width(size)) / 2
+  left, right = tiles
+  assert (left.w, left.h) == pod_icon.ZONE_SIZES[profile] == ((64, 72) if profile == "large" else (30, 40))
+  assert left.x + left.w < pair_x and right.x > pair_x + pod_icon.pair_width(size)
+  for one in tiles:
+    assert position["x"] <= one.x and one.x + one.w <= position["x"] + width
+    assert position["y"] <= one.y and one.y + one.h <= position["y"] + height
+    for call, args in one.calls:
+      if call == "draw_line_ex":
+        assert all(one.x <= px <= one.x + one.w and one.y <= py <= one.y + one.h for px, py in args[:2])
+
+
+def test_comma_four_tiles_stay_clear_of_the_set_speed_and_the_speed_limit_sign(rl, tiles):
+  draw(rl, "fault", 3.0, "compact")
+  boxes = default_document()["layouts"]["compact"]
+  left, right = tiles
+  assert left.x >= boxes["max_speed"]["x"] + PROFILES["compact"]["widgets"]["max_speed"]["width"]
+  assert right.x + right.w <= boxes["speed_limit"]["x"]
+
+
+@pytest.mark.parametrize("zone", ["unavailable", "advisory", "occupied"])
+def test_compact_draws_no_word_with_any_tile(rl, tiles, zone):
+  sides = tuple(replace(s, zone=zone) for s in sides_of("working", 3.0))
+  fonts = Fonts()
+  widget.render_pod_calibration(fonts, replace(state_for("working", 3.0, "compact"), pod_sides=sides), "compact")
+  assert fonts.drawn == [] and [one.zone for one in tiles] == [zone, zone]

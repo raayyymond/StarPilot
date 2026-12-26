@@ -1,7 +1,8 @@
 """Side-pod status widget for the comma four and the comma 3X on-road views (design 2).
 
 Per side: the status icon (always while the feature is enabled), the calibration percentage beside it (only while that pod
-calibrates) and, on the large view only, one debug line above the box for a yellow or red icon. Everything shown comes from
+calibrates), the blind-spot zone tile on its outward side and, on the large view only, one debug line under the pair for a
+yellow or red icon. Everything shown comes from
 the pod display code, reached only through `ui/pod_gateway.py`; this module draws and keeps no state of its own. The comma four draws no word.
 """
 from dataclasses import replace
@@ -79,8 +80,11 @@ def render_pod_calibration(fonts, state, profile) -> None:
   pair_x = left + (width - pod_icon.pair_width(size)) / 2
   icon_y = top if profile == "large" else top + (height - size) / 2
   pod_icon.draw_pair(rl, pair_x, icon_y, size, *((shown[side].colour, shown[side].mark) for side in ("left", "right")), pod_icon.ROAD_PALETTE)
+  zone_width, zone_height = pod_icon.ZONE_SIZES[profile]
   for side in ("left", "right"):
     one = shown[side]
+    zone_x = pair_x - gap - zone_width if side == "left" else pair_x + pod_icon.pair_width(size) + gap
+    pod_icon.draw_zone(rl, zone_x, icon_y + (size - zone_height) / 2, zone_width, zone_height, side, one.zone)
     if one.number is not None:
       text = f"{one.number}%"
       measured = fonts.measure(text, FontRole.BOLD, number_size)

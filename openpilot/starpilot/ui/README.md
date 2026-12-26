@@ -111,6 +111,9 @@ icon colour, the number and the short text of each pod. Nothing else words or co
   comma 4 50 px per half, 3X 72 px, StarPort 56 px. Each pod's percentage sits beside the pair (left pod's to its left, right pod's
   to its right). Colours: gray = enabled but not detected, yellow = calibrating / recalibrating / degraded, green = calibrated with a
   valid zone, red = unavailable until someone acts.
+- Beside each half, on its outward side, a zone tile (`pod_icon.draw_zone`): nothing while the side is free, a dashed, hatched
+  muted-amber plate while it cannot be vouched for ("unavailable"), a solid red tile with a car while something is there. The free
+  side shows nothing; green belongs to the status icon alone. The rules and timing are in `starpilot/sidepod/zone_display.py`.
 - comma 4 and the StarPort stream: an icon and a percentage only (no words). The StarPort stream adds the short debug line and
   "Pod moved". comma 3X on-road: the icon, the percentage and a debug line for a yellow or red icon.
 - comma 3X System page: read-only "Side pods" rows (`sidepod_owner.py`). Galaxy: the Side pods page has the calibration card and

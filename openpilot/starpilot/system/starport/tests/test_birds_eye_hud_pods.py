@@ -178,3 +178,25 @@ def test_the_render_sim_preset_keeps_the_side_pod_pair_over_the_full_view():
     render = next(p for p in layout_presets_for_viewport(viewport) if p['id'] == 'render_sim')
     assert render['widgets'][BIRDS_EYE]['display'] == 'full' and render['widgets'][POD_WIDGET]['enabled'] is True
     assert render['widgetOrder'].index(POD_WIDGET) > render['widgetOrder'].index(BIRDS_EYE)
+
+
+@pytest.mark.parametrize("canvas", CANVASES)
+def test_zone_tiles_sit_outward_of_the_pair_and_a_free_side_draws_none(monkeypatch, canvas):
+  seen, real = [], pod_icon.draw_zone
+
+  def spy(rl, x, y, w, h, side, zone):
+    before = len(rl.calls)
+    real(rl, x, y, w, h, side, zone)
+    seen.append((side, zone, x, y, w, h, len(rl.calls) - before))
+  monkeypatch.setattr(pod_icon, "draw_zone", spy)
+  render(sides_of("occupied", 3.0), canvas)
+  g = pod_geometry(*canvas)
+  pair = pod_icon.pair_width(g.icon)
+  k = canvas[1] / 1080
+  left, right = seen
+  assert left[:2] == ("left", "occupied") and left[6] > 0 and right[:2] == ("right", "none") and right[6] == 0
+  assert left[4:6] == pytest.approx((50 * k, 56 * k))
+  assert left[2] + left[4] == pytest.approx(g.centre - pair / 2 - 8 * k) and right[2] == pytest.approx(g.centre + pair / 2 + 8 * k)
+  assert left[3] == pytest.approx(g.top + (g.icon - left[5]) / 2)
+  view_x, _, view_w, _ = BirdsEyeHud.view_rect(*canvas)
+  assert view_x <= left[2] and right[2] + right[4] <= view_x + view_w

@@ -145,6 +145,16 @@ def zone_unknown(t: float) -> PodScene:
   return PodScene(True, [link_pod(0), link_pod(1)], [cal_pod(0), cal_pod(1)], tracks(left, ("free", "none", 10.0)))
 
 
+def occupied(t: float) -> PodScene:
+  """Something in the left zone, the right one free."""
+  return PodScene(True, [link_pod(0), link_pod(1)], [cal_pod(0), cal_pod(1)], tracks(("occupied", "none", t), ("free", "none", 10.0)))
+
+
+def no_evidence(t: float) -> PodScene:
+  """Everything works, but the left zone was not yet seen empty."""
+  return PodScene(True, [link_pod(0), link_pod(1)], [cal_pod(0), cal_pod(1)], tracks(("unknown", "noEvidence", t), ("free", "none", 10.0)))
+
+
 def stale(t: float) -> PodScene:
   """Working; podCalibration stops at 5 s and podLinkState at 10 s."""
   scene = _both()
@@ -172,7 +182,7 @@ def mixed(t: float) -> PodScene:
 SCENES: dict[str, Callable[[float], PodScene]] = {
   "off": off, "gray": gray, "one_calibrating": one_calibrating, "calibrating_done": calibrating_done, "working": working, "moved": moved,
   "redo": redo, "degraded": degraded, "fault": fault, "zone_unknown": zone_unknown, "stale": stale, "stale_tracker": stale_tracker,
-  "link_lost": link_lost, "mixed": mixed,
+  "link_lost": link_lost, "mixed": mixed, "occupied": occupied, "no_evidence": no_evidence,
 }
 
 # The times a picture is taken at (scene time, seconds): (label, t, live). `live` runs the scene in real time up to t so that a
@@ -183,7 +193,7 @@ PICTURES: dict[str, tuple[tuple[str, float, bool], ...]] = {
   "moved": (("3s", 3.0, False), ("8s", 8.0, False), ("16s", 16.0, False)), "redo": (("", 3.0, False),), "degraded": (("", 3.0, False),),
   "fault": (("", 3.0, False),), "zone_unknown": (("3s", 3.0, False), ("9s", 9.0, False)),
   "stale": (("3s", 3.0, False), ("13s", 13.0, True)), "stale_tracker": (("8s", 8.0, True),), "link_lost": (("8s", 8.0, True),),
-  "mixed": (("", 3.0, False),),
+  "mixed": (("", 3.0, False),), "occupied": (("", 3.0, False),), "no_evidence": (("", 3.0, False),),
 }
 
 

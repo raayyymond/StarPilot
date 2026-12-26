@@ -1006,8 +1006,11 @@ class BirdsEyeHud:
     pair = pod_icon.pair_width(g.icon)
     x = g.centre - pair / 2
     pod_icon.draw_pair(rl, x, g.top, g.icon, *((shown[side].colour, shown[side].mark) for side in ('left', 'right')), POD_PALETTE)
+    zone_w, zone_h = (v * g.icon / pod_icon.ICON_SIZES['starport'] for v in pod_icon.ZONE_SIZES['starport'])
     for side in ('left', 'right'):
       one = shown[side]
+      zone_x = x - g.gap - zone_w if side == 'left' else x + pair + g.gap
+      pod_icon.draw_zone(rl, zone_x, g.top + (g.icon - zone_h) / 2, zone_w, zone_h, side, one.zone)
       if one.number is not None:
         text = f'{one.number}%'
         w, h = self.text.measure(text, g.text)
