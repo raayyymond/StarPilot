@@ -46,10 +46,13 @@ HANDLING_MAX_SPEED = 2.0             # m/s: M3 runs while the car moves at walki
 S1_OPEN_DEG, S1_QUIET_DPS, S1_QUIET_S, S1_HOLD_S, S1_AFTER_M3_S = 1.0, 0.3, 1.0, 2.5, 10.0   # S1 (design 7.3): never an event, nothing on screen
 S1_REST_SPEED, S1_REST_S, S1_COMMA_DPS, S1_WINDOW_S = 0.3, 1.0, 1.0, 2.0
 # Knock watches.  While driving, the exact check (A3, `TiltTracker`) needs a constant speed and a straight road, so a knock could stay unread for half a
-# minute or more, and a turn about the vertical is not in gravity at all.  Three watches only ever LOWER the range: they correct no angle, raise no
-# event and change no status.  W1: the gyros (sees every axis, within a second).  W2: gravity without the constant-speed rule (holds the range down
-# until the exact check has read the knock).  W3: no W2 window for too long, so no claim.  The range may return at once after a W1 / W2 dip, and it
-# may be 0 under W3 (the one exception to "the range never returns to zero").
+# minute or more, and a turn about the vertical is not in gravity at all.  Three watches only ever LOWER the range: they never put it above the
+# unwatched range without a new measurement, correct no angle, raise no event and change no status.  W1: the gyros (sees every axis, within a second).
+# W2: gravity without the constant-speed rule (holds the range down until the exact check has read the knock).  W3: no W2 window for too long, so no
+# claim.  W1 also marks the rings stale once it has closed (as S1 does, but a measured disagreement of the sources stays), so the rings are learned
+# again: the published angles and the stored record's rotation CAN differ from those without the watches after W1 opened; status, "Pod moved" and the
+# mount bands do not.  The range may return at once after a W1 / W2 dip, and it may be 0 under W3 (the one exception to "the range never returns to
+# zero").
 W1_OPEN_DEG, W1_BINS, W1_HOLD_S = 2.0, 10, 2.5  # W1: the pod's turn over the comma's in 1 s of gyro, at every speed (ordinary driving: at most 1.2 deg)
 W2_DEG = 1.0                                     # W2: the gravity change against the reference, read while the car also speeds up or brakes
 W3_STALE_S, W3_MOVING_SPEED = 30.0, 1.0          # W3: this long on the move without a W2 window and the range is 0 until the next one
@@ -541,7 +544,7 @@ class PodCalibrator:
         self.w1_phi, self.w1_t = max(self.w1_phi, self.w1_cur), b.t
       elif self.w1_open:
         self.w1_open, self.w1_t = False, b.t
-        self.fusion.disturb(self.w1_cur)
+        self.fusion.disturb(self.w1_cur, keep_step=True)
         self.w2.win = []                              # the gravity watch starts again: only bins after the turn
         self.est_dirty = True
     else:

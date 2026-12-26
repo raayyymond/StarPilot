@@ -150,7 +150,7 @@ class Estimate:
   sigma_rss: np.ndarray = None       # [4.3 D2] sigma WITHOUT the measured steps: what the range root-sums (rad)
   bias: np.ndarray = None            # [4.3 D2] the measured, uncorrected steps per axis (roll, pitch, yaw, rad): ring-disagreement steps and the pending tilt
   sigma_settled_rss: np.ndarray = None
-  sigma_unwatched: np.ndarray = None  # sigma without the knock watches (None: no watch added anything)
+  sigma_unwatched: np.ndarray = None  # sigma without the knock watches' addition; `estimate` always sets it (None: an Estimate built elsewhere)
 
   @property
   def bare_sigma(self):
@@ -305,11 +305,12 @@ class Fusion:
       self.kn_count[kind] = 0
       self.knock_fresh[kind] = []
 
-  def disturb(self, phi):
+  def disturb(self, phi, keep_step=False):
     """S1 (design 7.3, 4.2): the pod turned by `phi` (rad) at rest and nobody knows about what axis or whether the tilt has been seen: every
-    ring is stale by phi, as after a knock of 0.5 deg or more (the rings are NOT turned: S1 does not know the rotation)"""
+    ring is stale by phi, as after a knock of 0.5 deg or more (the rings are NOT turned: S1 does not know the rotation).
+    `keep_step` (knock watch W1): a measured disagreement of the sources stays in the sigmas, nothing new has been measured"""
     for ring in (self.a1, self.a2, self.bp):
-      ring.pending, ring.cand, ring.disagree = [], [], 0.0
+      ring.pending, ring.cand, ring.disagree = [], [], ring.disagree if keep_step else 0.0
     for kind in ("a1", "b"):
       if kind == "b" and not self.bp.count:
         continue

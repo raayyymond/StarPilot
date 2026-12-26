@@ -46,10 +46,11 @@ ROLL, PITCH, YAW = (4.0, 0.0, 0.0), (0.0, 4.0, 0.0), (0.0, 0.0, 4.0)
 
 
 @functools.cache
-def drive(seed, knock=None, pulse=0.15, tk=235.0, duration_s=300.0, limit_s=None, profile="town", bump=1.0, watches=True):
+def drive(seed, knock=None, pulse=0.15, tk=235.0, duration_s=300.0, limit_s=None, profile="town", bump=1.0, watches=True, creep=None):
   """-> ([(t, msg.Pod)], calibrator) of one pod (a side pod with its own lens and IMU axes) on a simulated drive, knocked at `tk`"""
   scn = ps.Scenario(profile=profile, duration_s=duration_s, seed=seed, pods=(odd.spec("left", dev_deg=(0.0, 2.0, 3.0)),),
-                    inject=ps.Inject(knocks=((tk, knock),) if knock else (), knock_pulse_s=pulse, bump_scale=bump))
+                    inject=ps.Inject(knocks=((tk, knock),) if knock else (), knock_pulse_s=pulse, bump_scale=bump,
+                                     creeps=(ps.Creep(*creep),) if creep else ()))
   with pytest.MonkeyPatch.context() as patch:
     if not watches:
       for name, value in NO_WATCHES.items():
@@ -110,6 +111,19 @@ def test_the_watches_only_lower_the_range(knock):
       assert p.rpy == q.rpy, t
       assert claim(p) <= claim(q) + 1e-9, t
   assert cal.moved_log == plain_cal.moved_log
+
+
+@pytest.mark.parametrize("turn", [2.5, -2.5], ids=["left", "right"])
+def test_a_turn_while_the_sources_disagree_never_raises_the_range(turn):
+  """a slow yaw creep no watch sees, until a measured yaw step holds the range down; then a quick turn that opens W1.  When W1 closes, the step
+  must still hold the range: no new heading has been measured"""
+  kw = dict(tk=295.95, duration_s=340.95, limit_s=320.0, creep=(200.0, 8.0, (0.0, 0.0, -4.0)))
+  rows, cal = drive(4, (0.0, 0.0, turn), **kw)
+  plain, _ = drive(4, (0.0, 0.0, turn), watches=False, **kw)
+  assert any(r.name == "sourcesDisagree" for t, p in rows if 295.0 < t < 295.9 for r in p.reasons) and cal.w1_log
+  above = [(t, claim(p), claim(q)) for (t, p), (_, q) in zip(rows, plain, strict=True) if claim(p) > claim(q) + 1e-9]
+  print(f"\nturn {turn}: steps above the range without the watches: {len(above)} {above[:3]}")
+  assert not above
 
 
 def test_a_knock_with_no_turn_rate_is_seen_by_the_gravity_watch_alone():
