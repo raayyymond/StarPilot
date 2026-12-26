@@ -1,10 +1,15 @@
 """The knock watches of the calibration (design "Problem 1": a knock noticed late, or never).  Simulated drives and made-up bins only.
 
 The watches may only LOWER the trusted range: they never correct an angle, raise an event or change the status."""
+import functools
+
 import numpy as np
 import pytest
 
+from openpilot.starpilot.sidepod.podcal import facade
+from openpilot.starpilot.sidepod.tests import podcal_odd as odd
 from openpilot.starpilot.sidepod.tests import podcal_sim as ps
+from openpilot.starpilot.sidepod.tests.test_podcal_odd_pod import TRUE
 
 D = np.pi / 180.0
 
@@ -31,3 +36,75 @@ def test_a_knock_pulse_carries_the_knock_angle_on_the_pod_gyro(axis):
 def test_without_a_pulse_a_knock_is_the_step_it_was():
   scn = one_pod(ps.Inject(knocks=((10.0, (4.0, 0.0, 0.0)),)))
   assert ps._dynamic_windows(scn.inject) == []
+
+
+# ---------------------------------------------------------------------------------------- simulated drives
+NO_WATCHES = dict(W1_OPEN_DEG=np.inf)          # the library with every watch out of the way
+ROLL, PITCH, YAW = (4.0, 0.0, 0.0), (0.0, 4.0, 0.0), (0.0, 0.0, 4.0)
+
+
+@functools.cache
+def drive(seed, knock=None, pulse=0.15, tk=235.0, duration_s=300.0, limit_s=None, profile="town", bump=1.0, watches=True):
+  """-> ([(t, msg.Pod)], calibrator) of one pod (a side pod with its own lens and IMU axes) on a simulated drive, knocked at `tk`"""
+  scn = ps.Scenario(profile=profile, duration_s=duration_s, seed=seed, pods=(odd.spec("left", dev_deg=(0.0, 2.0, 3.0)),),
+                    inject=ps.Inject(knocks=((tk, knock),) if knock else (), knock_pulse_s=pulse, bump_scale=bump))
+  with pytest.MonkeyPatch.context() as patch:
+    if not watches:
+      for name, value in NO_WATCHES.items():
+        patch.setattr(facade, name, value, raising=False)
+    cal = facade.PodCalibrator("P0", **TRUE)
+    res = ps.drive(scn, {"P0": cal}, limit_s=limit_s)
+  return [(t, out["P0"]) for t, out in res.steps], cal
+
+
+def claim(p):
+  return max(c.trustedRangeM for c in p.cameras)
+
+
+def seconds_to_fall(rows, tk, to_m=3.5):
+  """seconds after the knock until the published range is at most `to_m` (None: never)"""
+  return next((round(t - tk, 2) for t, p in rows if t >= tk and claim(p) <= to_m), None)
+
+
+# seed 4: the car moves at 0.15 m/s at the knock (the standstill flag is off, so S1 does not run): W1 has no lower speed limit
+@pytest.mark.parametrize("seed", [1, 4])
+@pytest.mark.parametrize("knock", [ROLL, PITCH, YAW], ids=["roll", "pitch", "yaw"])
+def test_a_knock_lowers_the_range_within_a_second(seed, knock):
+  rows, cal = drive(seed, knock, limit_s=237.0)
+  assert max(claim(p) for t, p in rows if 234.0 < t < 235.0) > 5.0
+  took = seconds_to_fall(rows, 235.0)
+  print(f"\nseed {seed} knock {knock}: range at most 3.5 m after {took} s; opened {getattr(cal, 'w1_log', None)}")
+  assert took is not None and took <= 1.0
+
+
+@pytest.mark.parametrize("profile,bump", [("town", 1.0), ("stopgo", 1.0), ("town", 3.0)], ids=["town", "stop-and-go", "rough road"])
+def test_without_a_knock_the_watches_stay_shut(profile, bump):
+  """no W1 opening (the simulator makes a false turn in its last 0.4 s: not counted), no moved event, and the range costs nothing"""
+  rows, cal = drive(11, profile=profile, bump=bump)
+  plain, plain_cal = drive(11, profile=profile, bump=bump, watches=False)
+  assert [x for x in cal.w1_log if x[0] < 299.0] == []
+  assert cal.moved_log == plain_cal.moved_log == []
+
+  def mean_range(rr):
+    return float(np.mean([claim(p) for t, p in rr if p.status.name == "calibrated" and t < 299.0]))
+
+  with_, without = mean_range(rows), mean_range(plain)
+  print(f"\n{profile} bump {bump}: mean range with the watches {with_:.3f} m, without {without:.3f} m")
+  assert with_ <= without + 1e-9
+  if bump == 1.0:
+    assert without - with_ <= 0.1
+
+
+@pytest.mark.parametrize("knock", [ROLL, YAW], ids=["roll", "yaw"])
+def test_the_watches_only_lower_the_range(knock):
+  """the same drive with and without them: the same status, mount events and moved events in every message, the same attitude for 2.5 s after the
+  knock, and a range that is never above"""
+  rows, cal = drive(1, knock, limit_s=280.0)
+  plain, plain_cal = drive(1, knock, limit_s=280.0, watches=False)
+  assert len(rows) == len(plain)
+  for (t, p), (_, q) in zip(rows, plain):
+    assert (p.status, p.mountEvents) == (q.status, q.mountEvents), t
+    if t < 237.5:
+      assert p.rpy == q.rpy, t
+      assert claim(p) <= claim(q) + 1e-9, t
+  assert cal.moved_log == plain_cal.moved_log

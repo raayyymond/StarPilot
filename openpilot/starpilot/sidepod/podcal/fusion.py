@@ -150,6 +150,12 @@ class Estimate:
   sigma_rss: np.ndarray = None       # [4.3 D2] sigma WITHOUT the measured steps: what the range root-sums (rad)
   bias: np.ndarray = None            # [4.3 D2] the measured, uncorrected steps per axis (roll, pitch, yaw, rad): ring-disagreement steps and the pending tilt
   sigma_settled_rss: np.ndarray = None
+  sigma_unwatched: np.ndarray = None  # sigma without the knock watches (None: no watch added anything)
+
+  @property
+  def bare_sigma(self):
+    """what the mount bands and the stored record read: a knock watch only lowers the range"""
+    return self.sigma if self.sigma_unwatched is None else self.sigma_unwatched
   bias_settled: np.ndarray = None    # the same without the pending tilt (the ceiling)
   a1_scatter_deg: float = 0.0
   b_scatter_deg: float = 0.0
@@ -172,6 +178,7 @@ class Fusion:
     self.kn_count = {"a1": 0, "b": 0}
     self.knock_fresh = {"a1": [], "b": []}
     self.pending_tilt = 0.0                         # DP4 F4: rad, a tilt change seen by A3 and not applied yet
+    self.watch_phi = 0.0                            # rad, the largest turn a knock watch (W1, W2) sees now
     self.a1_step_w, self.bp_step = np.zeros(3), np.zeros(2)     # DPR4B: the last ring step per axis (A1: W rotation vector; B: azimuth, elevation)
     self.s1_phi = 0.0                              # rad: S1 (design 7.3): the pod turned at rest by this much; every sigma carries it while it is set
 
@@ -334,7 +341,7 @@ class Fusion:
       if prelim is not None:
         r_wb0, src = prelim, "prelim"
     if r_wb0 is None:
-      est.sigma = np.full(3, FLOOR["prelim"] * D)
+      est.sigma = est.sigma_unwatched = np.full(3, FLOOR["prelim"] * D)
       return est
     est.r_wb, est.source = r_wb0, src
     # ---- sigmas of the pre-B rotation
@@ -435,17 +442,26 @@ class Fusion:
       sp = self.s1_phi / D
       roll, pitch, yaw = math.hypot(roll, sp), math.hypot(pitch, sp), math.hypot(yaw, sp)
       rss = [math.hypot(x, sp) for x in rss]
+    bare = np.array([roll, pitch, yaw])                      # without the knock watches
+    if self.watch_phi > 0:                                   # in the published sigmas only, never in the settled ones: gone with the watch
+      wp = self.watch_phi / D
+      roll, pitch, yaw = math.hypot(roll, wp), math.hypot(pitch, wp), math.hypot(yaw, wp)
+      rss = [math.hypot(x, wp) for x in rss]
     floor = self.design_lens and self.optics_sigma_deg is None
     if self.optics_sigma_deg is not None:                    # stated optics: root-summed into every axis of every published set, no floor
       o = self.optics_sigma_deg
       roll, pitch, yaw = math.hypot(roll, o), math.hypot(pitch, o), math.hypot(yaw, o)
       rss = [math.hypot(x, o) for x in rss]
       settled, settled_rss = np.hypot(settled, o), np.hypot(settled_rss, o)
+      bare = np.hypot(bare, o)
     if floor:
       pitch, yaw = max(pitch, FLOOR["design_lens"]), max(yaw, FLOOR["design_lens"])
       rss[1], rss[2] = max(rss[1], FLOOR["design_lens"]), max(rss[2], FLOOR["design_lens"])
       settled_rss[1], settled_rss[2] = max(settled_rss[1], FLOOR["design_lens"]), max(settled_rss[2], FLOOR["design_lens"])
+    if floor:
+      bare[1], bare[2] = max(bare[1], FLOOR["design_lens"]), max(bare[2], FLOOR["design_lens"])
     est.r_vb, est.sigma = r_vb, np.array([roll, pitch, yaw]) * D
+    est.sigma_unwatched = bare * D
     est.sigma_settled = settled * D if not floor else np.maximum(settled * D, FLOOR["design_lens"] * D)
     est.sigma_rss, est.bias = np.array(rss) * D, bias * D
     est.sigma_settled_rss, est.bias_settled = settled_rss * D, bias_settled * D

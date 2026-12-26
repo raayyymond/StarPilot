@@ -45,6 +45,8 @@ HANDLING_MOVED_DEG, HANDLING_WINDOW_S, BIN_S = 5.0, 2.0, 0.1       # M3
 HANDLING_MAX_SPEED = 2.0             # m/s: M3 runs while the car moves at walking pace or less (the SPEED, not the standstill flag)
 S1_OPEN_DEG, S1_QUIET_DPS, S1_QUIET_S, S1_HOLD_S, S1_AFTER_M3_S = 1.0, 0.3, 1.0, 2.5, 10.0   # S1 (design 7.3): never an event, nothing on screen
 S1_REST_SPEED, S1_REST_S, S1_COMMA_DPS, S1_WINDOW_S = 0.3, 1.0, 1.0, 2.0
+# The knock watches (W1 here) only ever LOWER the range: they correct no angle, raise no event and change no status.
+W1_OPEN_DEG, W1_BINS, W1_HOLD_S = 2.0, 10, 2.5  # W1: the pod's turn over the comma's in 1 s of gyro, at every speed (ordinary driving: at most 1.2 deg)
 COARSE_MIN_SPEED, COARSE_CURV, COARSE_CHI_DEG, COARSE_SUBS, VISION_AGREE_DEG = 2.0, 0.005, 5.0, 5, 12.0   # the coarse lane block of 6.4 (b)
 PEER_SAME_DEG = 0.3                  # both pods show the same tilt change: the comma moved
 HEADING_AGREE_DEG = 20.0             # A1 against A2 for sideConfirmed
@@ -99,6 +101,7 @@ class PodCalibrator:
     self.moved_log = []                            # (t, trigger) of every "moved" event: M1 / M2 / M3 only (kept across resets)
     self.tilt_log_max = 0.0                        # largest A3 tilt change seen (published as tiltMaxDeg)
     self.disturbance_log = []                      # S1: [(t, phi_deg)] of the closed disturbances (published as `disturbances` = len)
+    self.w1_log = []                               # W1: [(t, deg)] of the openings (each also counts in `disturbances`)
     self.s1_win = deque(maxlen=40)                 # (t, w_rel * 0.1 s) per bin while the car is at rest
     self.s1_open, self.s1_sum, self.s1_phi, self.s1_quiet_t, self.s1_until = False, np.zeros(3), 0.0, None, -1e9
     self.s1_max_deg = 0.0                          # the largest 2 s window sum seen at rest
@@ -156,6 +159,7 @@ class PodCalibrator:
     self.handling = deque(maxlen=40)                # (t, excess rotation of the pod over the comma, rad) per 0.1 s bin at standstill
     self.rest_bins = 0                              # consecutive 0.5 s heading bins with the car at rest (M1 reads its window only from rest)
     self.link_pending, self.prev_side, self.prev_side_event = False, None, False
+    self._watch_reset()
     self.apply_tilt_now = False
     self.comma_moved = False
     self.recal, self.mount_changed, self.not_mounted = False, False, False
@@ -223,6 +227,7 @@ class PodCalibrator:
     self.fusion.mount_events = mevents
     self.apply_tilt_now, self.tilt_since, self.tilt_big_since = False, None, None
     self.fusion.pending_tilt = 0.0
+    self._watch_reset()
     for lim in self.limiter.values():
       lim.restart()                                   # a link-up that counts restarts the range ceiling (design 2.2)
     self.fresh_blocks, self.lines_seen_since_link = 0, False
@@ -471,10 +476,51 @@ class PodCalibrator:
     self.s1_open, self.s1_sum, self.s1_quiet_t = False, np.zeros(3), None
     self.s1_win.clear()
 
+  def _watch_reset(self):
+    self.w1_win = deque(maxlen=W1_BINS)             # (t, w_rel * 0.1 s) per bin
+    self.w1_open, self.w1_cur, self.w1_phi, self.w1_t = False, 0.0, 0.0, -1e9
+
+  def _watch_apply(self):
+    """the sigmas carry what the watches see now"""
+    if self.fusion.watch_phi != self.w1_phi:
+      self.fusion.watch_phi = self.w1_phi
+      self.est_dirty = True
+
+  def _gyro_watch(self, b):
+    """W1: S1's signal (pod rate - pod rest bias, minus the comma's turned into the pod) summed as a vector over the last 1 s, moving or not.
+    Above `W1_OPEN_DEG` the largest sum is carried by every sigma from the next message; when the sum is back below it the rings go stale, as
+    after S1.  The angle stays in the sigmas for at least `W1_HOLD_S` more"""
+    if self.w1_phi > 0 and not self.w1_open and b.t - self.w1_t >= W1_HOLD_S:
+      self.w1_phi = 0.0
+    if self.w1_win and b.t - self.w1_win[-1][0] > 1.5 * BIN_S:
+      self.w1_win.clear()                           # a gap: the sum is over 1 s of bins, not over what is left of them
+    ready = self.connected and len(self.bias_p) >= BIAS_MIN_BINS and len(self.bias_c) >= BIAS_MIN_BINS and self.fusion.a1.count >= NEED["a1"]
+    est = self._estimate() if ready else None
+    if ready and est.r_wb is not None and est.source == "a1":
+      w_rel = (b.g_b - self._rest_bias(self.bias_p)) - est.r_wb.T @ (b.g_w - self._rest_bias(self.bias_c))
+      self.w1_win.append((b.t, w_rel * BIN_S))
+      turn = float(np.linalg.norm(np.sum([x for _, x in self.w1_win], axis=0)))
+      if turn > math.radians(W1_OPEN_DEG):
+        if not self.w1_open:
+          self.w1_open, self.w1_cur = True, 0.0
+          self.w1_log.append((b.t, math.degrees(turn)))
+          if not self.s1_open:
+            self._count("disturbances")
+        self.w1_cur = max(self.w1_cur, turn)
+        self.w1_phi, self.w1_t = max(self.w1_phi, self.w1_cur), b.t
+      elif self.w1_open:
+        self.w1_open, self.w1_t = False, b.t
+        self.fusion.disturb(self.w1_cur)
+        self.est_dirty = True
+    else:
+      self.w1_win.clear()
+    self._watch_apply()
+
   def _disturbance(self, b):
     """S1 (design 7.3, 4.2): the pod turned by itself while the car stands.  Never an event, nothing on screen: every sigma carries the angle
     and the rings go stale.  Signal = (pod rate - pod bias) - R_BW (comma rate - comma bias), summed as a VECTOR over 2 s; the car must have
     been at rest for 1 s (the stop jerk is not read) and the comma's own rate must be under 1 deg/s"""
+    self._gyro_watch(b)
     if self.s1_until > -1e8 and b.t >= self.s1_until and self.fusion.s1_phi > 0 and not self.s1_open:
       self.fusion.s1_phi, self.s1_phi = 0.0, 0.0
       self.est_dirty = True
@@ -1009,7 +1055,7 @@ class PodCalibrator:
     # a preliminary estimate (no A1 rotation yet, or one block of it: sigma 5 deg) is judged by its roll alone, else a lean well inside the
     # limit reads "rolled" at every start; the range is 0 in that phase
     measured = est.source == "a1" and counts["a1"] >= NEED["a1"]
-    roll_sigma = math.degrees(float(est.sigma[0])) if measured else 0.0
+    roll_sigma = math.degrees(float(est.bare_sigma[0])) if measured else 0.0
     for role in (frames.ROLE_FORWARD, frames.ROLE_REAR):
       slot = frames.physical_of_role(side, role) if side else role
       r_bc = frames.body_from_camera(slot)
@@ -1205,7 +1251,7 @@ class PodCalibrator:
     r_ref, g_ref, _, e_ref = self.tilt.ref
     c = self.fusion.counts()
     return PodRecord(self.serial, int(self.factory_crc), tuple(float(x) for x in g_ref), tuple(float(x) for x in e_ref),
-                     tuple(float(x) for x in est.r_wb.ravel()), tuple(float(x) for x in est.sigma), c["a1"], c["a2"], self.basis)
+                     tuple(float(x) for x in est.r_wb.ravel()), tuple(float(x) for x in est.bare_sigma), c["a1"], c["a2"], self.basis)
 
   def restore(self, rec):
     """a stored record at start-up: voided (False) when the factory record it was learned with is not the one in use, or when it was
