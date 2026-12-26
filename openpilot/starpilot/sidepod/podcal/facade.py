@@ -257,7 +257,8 @@ class PodCalibrator:
     return self.lens if self.lenses is None else self.lenses[slot ^ self.flip]
 
   def set_factory(self, source, crc=0):
-    changed = self.factory_crc != crc and self._estimate().r_wb is not None
+    # something learned: an estimate, or a gravity reference still to be compared (a restored calibration, a link-up with no fit yet)
+    changed = self.factory_crc != crc and (self._estimate().r_wb is not None or self.tilt.ref is not None)
     self.factory_source, self.factory_crc = source, crc
     self.fusion.design_lens = source == "design"
     if changed:                                         # another factory record: what was learned with the old one is void (M1)

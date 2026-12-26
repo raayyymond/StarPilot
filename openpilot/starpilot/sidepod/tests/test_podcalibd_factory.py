@@ -2,7 +2,9 @@
 `factorySource` / `factoryCrc` and the reason `noFactoryRecord`.  A record that verified is reported (the jig id is the source) but, until the library
 reads its lens, it earns NO range over the stub (interim, review of link-factory); every other case is `noFactoryRecord`, range 0 and `factorySource` "" (no fallback to the design lens: it exists only as an explicit stub record,
 source 2, which reads "design" and keeps its floor).  The standard simulated drive gives the trusted range with a record and with the stub."""
+import copy
 import dataclasses
+import functools
 from types import SimpleNamespace as NS
 
 import pytest
@@ -273,3 +275,128 @@ def test_a_pod_with_no_record_at_all_is_not_made_to_wait():
   f.link()
   f.run(0.6)
   assert "P0" in d.pods
+
+
+# ---------------------------------------------------------------------------------------------------- a re-plug of a calibrated pod
+def record_state(rec):
+  """(factoryState, factoryRecord, factoryCrc) of a pod that serves the record `rec`"""
+  return ("open", rec, int.from_bytes(rec[284:288], "little"))
+
+
+MINE = record_state(fu.record_for("P0"))
+OTHER = record_state(fu.refresh_crc(fu.lens_changed(fu.record_for("P0"))))   # valid, this serial, another content
+NONE = ("none", b"", 0)
+CORRUPT = ("corrupt", b"", 0)
+
+
+@functools.cache
+def calibrated_daemon():
+  """(daemon, its last time in ns) after the standard drive with the record MINE; `Replug` works on a copy"""
+  log, serials = drive()
+  steps, d = u.replay_daemon(log, serials, daemon=u.new_daemon(t0=0, factory="link"), factory={"P0": MINE})
+  assert steps[-1][1]["P0"].status == pm.Status.calibrated and final_range(steps[-1:]) > 0.0
+  return d, u.ns_of(steps[-1][0])
+
+
+class Replug:
+  """the calibrated pod, and what the car and the link do next (real capnp messages)"""
+
+  def __init__(self):
+    d, self.t = calibrated_daemon()
+    self.d = copy.deepcopy(d)
+    self.d.factory_of = lambda lp: podcalibd.factory_from_link(lp, self.d.factory_held)
+    self.up = self.pod.link_up_count
+
+  @property
+  def pod(self):
+    return self.d.pods["P0"]
+
+  @property
+  def cal(self):
+    return self.pod.cal
+
+  def car(self, v):
+    self.d.ingest(self.d.on_car_state, u.car_msg(self.t, v, v == 0.0, real=True), self.t)
+
+  def link(self, factory, connected=True, secs=0.1, serial="P0"):
+    self.t += int(secs * 1e9)
+    applied = {"left": 1, "right": 2}.get(self.cal.applied_side) if connected else None
+    pod = dict(serial=serial, slot=0, connected=connected, up=self.up, applied=applied, factory=factory)
+    self.d.ingest(self.d.on_link_state, u.link_msg([pod], real=True), self.t)
+
+  def replug(self, after, stopped, gap=0):
+    """the cable out and in: at a stop for 5 s, or for a moment while moving.  gap: that many messages of a new USB session before the HELLO
+    (`unknown`, not connected); then the link state of the pod's HELLO with the record `after`"""
+    self.car(0.0 if stopped else 10.0)
+    self.link(MINE, connected=False)
+    self.up += 1
+    for _ in range(gap):
+      self.link(UNKNOWN, connected=False, secs=0.02)
+    self.link(after, secs=5.0 if stopped else 0.1)
+
+  def events(self):
+    return [kind for _, kind in self.cal.moved_log]
+
+  def out(self):
+    return self.d.step_pods(self.t).pods[0]
+
+
+UNKNOWN = ("unknown", b"", 0)
+
+
+def ranges(pod):
+  return [c.trustedRangeM for c in pod.cameras]
+
+
+@pytest.mark.parametrize("after", [OTHER, NONE, CORRUPT], ids=["other", "none", "corrupt"])
+def test_another_record_at_a_replug_at_a_stop_counts_as_moved(after):
+  w = Replug()
+  w.replug(after, stopped=True)
+  assert w.events() == ["M1factory"]
+  out = w.out()
+  assert pm.Reason.mountChanged in out.reasons and ranges(out) == [0.0, 0.0]
+
+
+def test_the_same_record_at_a_replug_at_a_stop_is_not_moved():
+  w = Replug()
+  w.replug(MINE, stopped=True)
+  assert w.events() == [] and w.cal.tilt.ref is not None and w.cal.link_pending
+  out = w.out()
+  assert out.status == pm.Status.recalibrating and pm.Reason.mountChanged not in out.reasons and ranges(out) == [0.0, 0.0]
+
+
+def restored_pod():
+  """a daemon that has just started with a stored calibration of MINE: it holds the gravity reference and no estimate yet -> (daemon, feeder)"""
+  d = u.new_daemon(params=params_with(record_for("P0", crc=MINE[2])), factory="link")
+  f = u.Feeder(d, real=True, factory={"P0": MINE})
+  f.run(0.6)
+  cal = d.pods["P0"].cal
+  assert cal.link_pending and cal.tilt.ref is not None and cal._estimate().r_wb is None
+  return d, f
+
+
+def replug_feeder(f, after):
+  """at a stop: the cable out for 5 s, then the pod's HELLO with the record `after`"""
+  f.connected["P0"] = False
+  f.link()
+  f.run(5.0)
+  f.connected["P0"], f.up["P0"], f.factory["P0"] = True, 1, after
+  f.link()
+
+
+@pytest.mark.parametrize("after", [OTHER, NONE, CORRUPT], ids=["other", "none", "corrupt"])
+def test_another_record_voids_a_held_gravity_reference_without_an_estimate(after):
+  """the link-up has no estimate to compare: the held reference alone is what was learned with the old record"""
+  d, f = restored_pod()
+  replug_feeder(f, after)
+  cal = d.pods["P0"].cal
+  assert [k for _, k in cal.moved_log] == ["M1factory"] and cal.tilt.ref is None and not cal.link_pending
+  out = d.step_pods(f.t).pods[0]
+  assert pm.Reason.mountChanged in out.reasons and ranges(out) == [0.0, 0.0]
+
+
+def test_the_same_record_keeps_a_held_gravity_reference_without_an_estimate():
+  d, f = restored_pod()
+  replug_feeder(f, MINE)
+  cal = d.pods["P0"].cal
+  assert cal.moved_log == [] and cal.tilt.ref is not None
