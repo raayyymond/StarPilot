@@ -3,8 +3,9 @@
 Per side: the status icon (always while the feature is enabled), the calibration percentage beside it (only while that pod
 calibrates), the blind-spot zone tile on its outward side and, on the large view only, one debug line under the pair for a
 yellow or red icon; an advisory's two rows take the place of those lines. Everything shown comes from the pod display code, reached
-only through `ui/pod_gateway.py`; this module draws and keeps no state of its own. The comma four's widget draws no word: it is
-hidden under any alert, so there the words go into the on-screen copy of the lane-change notice (`update_pod_sides`).
+only through `ui/pod_gateway.py`; this module draws and keeps no state of its own. The comma four's widget draws no word and is
+hidden under any alert: during a lane-change alert the signalled side's tile is drawn by the arrow instead
+(`render_lane_change_tile`). No stock alert word is ever replaced.
 """
 from dataclasses import replace
 import time
@@ -21,29 +22,24 @@ SHADOW_COLOR = (0, 0, 0, 170)
 TEXT_COLOR = (255, 255, 255, 255)
 ICON_GAP = 6                       # between an icon and its number, logical px at the large size (scaled for the small one)
 LINE_GAP = 6
-LANE_CHANGE_NOTICES = {"preLaneChangeLeft/warning": "left", "preLaneChangeRight/warning": "right"}
-
-
-def _notice_with_zone(alert, sides):
-  """The lane-change notice as the comma four shows it when that side's zone is not clear; None to leave the alert as it is.
-  Only the screen's copy changes: no event, sound or message."""
-  side = LANE_CHANGE_NOTICES.get(alert.alert_type)
-  if side is None:
-    return None
-  zone = next((status.zone for status in sides if status.side == side), None)
-  words = pod_gateway.texts()
-  if zone in ("unavailable", "advisory") and words.get("notice_unavailable"):
-    return replace(alert, text2=words["notice_unavailable"])
-  if zone == "occupied" and words.get("notice_occupied"):
-    return replace(alert, text1=words["notice_occupied"], text2="")
-  return None
+LANE_CHANGE_EVENTS = ("preLaneChangeLeft", "preLaneChangeRight", "laneChange", "laneChangeBlocked")
+# comma four (536x240), per side the (centre x, top) of the tile, clear of the alert's words and picture in every language:
+ARROW_SLOTS = {"left": (136, 8), "right": (411, 8)}         # above the turn arrow
+BLOCKED_SLOTS = {"left": (78, 160), "right": (398, 160)}    # "blocked" draws a tall car picture and long words: under the picture
 
 
 def update_pod_sides(session, snapshot, *, onroad, now_ns=None):
   """Fill `pod_sides` of the on-road state from the three pod services; nothing at all while the feature is off."""
-  if not onroad:
-    return snapshot
   ui = session.adapter.ui_state
+  if not onroad:
+    # A source that already exists is still asked (the answer is not used), so that switching the feature off while parked
+    # is seen and its memory of the pods forgotten.
+    if (source := getattr(session, "pod_source", None)) is not None and getattr(ui, "sm", None) is not None:
+      try:
+        pod_gateway.sides(source, ui.sm, time.monotonic_ns() if now_ns is None else now_ns)
+      except Exception as e:
+        pod_gateway.fault("update_pod_sides", e)
+    return snapshot
   if getattr(ui, "replay_clock", None) is not None or getattr(ui, "params", None) is None or getattr(ui, "sm", None) is None:
     return snapshot
   try:
@@ -51,16 +47,12 @@ def update_pod_sides(session, snapshot, *, onroad, now_ns=None):
     if source is None:
       source = session.pod_source = pod_gateway.live_source(ui.params)
     sides = pod_gateway.sides(source, ui.sm, time.monotonic_ns() if now_ns is None else now_ns)
-    changes = {}
-    if str(getattr(session, "profile", "")) == "compact" and sides:
-      if (alert := _notice_with_zone(snapshot.onroad.alert, sides)) is not None:
-        changes["alert"] = alert
-    if sides == snapshot.onroad.pod_sides and not changes:
+    if sides == snapshot.onroad.pod_sides:
       return snapshot
   except Exception as e:      # a pod fault never raises into the render loop: the snapshot stays as stock built it
     pod_gateway.fault("update_pod_sides", e)
     return snapshot
-  return replace(snapshot, onroad=replace(snapshot.onroad, pod_sides=sides, **changes))
+  return replace(snapshot, onroad=replace(snapshot.onroad, pod_sides=sides))
 
 
 def _fit(fonts, text, role, size, room):
@@ -119,3 +111,22 @@ def render_pod_calibration(fonts, state, profile) -> None:
     measured = fonts.measure(line, FontRole.BOLD, line_size)
     _text(fonts, line, FontRole.BOLD, line_size, pair_x + pod_icon.pair_width(size) / 2 - measured.width / 2, y)
     y += measured.height + LINE_GAP
+
+
+def render_lane_change_tile(state, side) -> None:
+  """comma four: during a lane-change alert, the signalled side's tile by the arrow (above it; under the blocked picture). `side` is the side of the arrow the
+  alert drew ("left", "right" or None). Occupied is red, anything not vouched for is amber, a believed free side and a side
+  that never had a pod are nothing. Independent of where (or whether) the pod widget is placed."""
+  event = state.alert.alert_type.split("/", 1)[0]
+  if not state.pod_sides or side not in ARROW_SLOTS or event not in LANE_CHANGE_EVENTS:
+    return
+  try:
+    one = next((pod_gateway.present(status, "compact") for status in state.pod_sides if status.side == side), None)
+  except Exception as e:
+    pod_gateway.fault("render_lane_change_tile", e)
+    return
+  if one is None:
+    return
+  width, height = pod_icon.ZONE_SIZES["compact"]
+  centre, top = (BLOCKED_SLOTS if event == "laneChangeBlocked" else ARROW_SLOTS)[side]
+  pod_icon.draw_zone(rl, centre - width / 2, top, width, height, side, one.slot)

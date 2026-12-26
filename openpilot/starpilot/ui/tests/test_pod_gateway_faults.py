@@ -113,7 +113,7 @@ def test_a_status_or_presentation_with_a_raising_field_draws_nothing(monkeypatch
   assert hud_draw(lambda sm, now: pod_gateway.sides(object(), sm, now)) == 0
 
 
-@pytest.mark.parametrize("bad", [{"zone": "green"}, {"zone": "free"}, {"zone": None}, {"notice": "words"}, {"notice": (1,)}])
+@pytest.mark.parametrize("bad", [{"zone": "green"}, {"zone": "free"}, {"zone": None}, {"notice": "words"}, {"notice": (1,)}, {"slot": "green"}, {"slot": None}])
 def test_a_presentation_with_a_bad_zone_or_notice_draws_nothing(monkeypatch, clean, bad):
   real = api.ui_present
   monkeypatch.setattr(api, "ui_present", lambda status, screen: replace(real(status, screen), **bad))

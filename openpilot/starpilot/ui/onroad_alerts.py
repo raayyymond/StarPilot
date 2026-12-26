@@ -45,6 +45,11 @@ class AlertRenderer:
     self.text_only_alert_names: frozenset[str] = frozenset()
 
   @property
+  def arrow_side(self) -> str | None:
+    """The side of the lane-change arrow on screen (comma four), None without one."""
+    return self._lane_renderer._last_icon_side if self._lane_visible and self._lane_renderer is not None else None
+
+  @property
   def fading(self) -> bool:
     return self._lane_visible or self._previous is not None
 

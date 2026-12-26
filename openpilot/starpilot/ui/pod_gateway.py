@@ -91,7 +91,8 @@ def _is_presentation(p) -> bool:
   notice = getattr(p, "notice", None)
   return (getattr(p, "side", None) in SIDES and getattr(p, "colour", None) in COLOURS and isinstance(getattr(p, "mark", None), str)
           and (number is None or (isinstance(number, int) and not isinstance(number, bool))) and (line is None or isinstance(line, str))
-          and getattr(p, "zone", None) in ZONES and isinstance(notice, tuple) and all(isinstance(x, str) for x in notice))
+          and getattr(p, "zone", None) in ZONES and getattr(p, "slot", None) in ZONES
+          and isinstance(notice, tuple) and all(isinstance(x, str) for x in notice))
 
 
 def live_source(params):

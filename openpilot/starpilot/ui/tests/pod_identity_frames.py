@@ -20,7 +20,8 @@ def sides():
   messages = pods.messages_at(pod, 3.0)
   stamp = max((m.logMonoTime for m in messages.values()), default=1)
   observed = {k: D.Observed(getattr(m, k), m.logMonoTime) for k, m in messages.items()}
-  return D.sides(pods.SCENES[pod](3.0).enabled, observed.get("podLinkState"), observed.get("podCalibration"), observed.get("podTracks"), stamp)
+  return D.sides(pods.SCENES[pod](3.0).enabled, observed.get("podLinkState"), observed.get("podCalibration"), observed.get("podTracks"), stamp,
+                 *([D.blindspot.boot_ns()] if pod != "gray" else []))
 
 
 def grab(name, width, height):
@@ -29,6 +30,35 @@ def grab(name, width, height):
   rl.export_image(image, str(out / f"{name}.png"))
   report[name] = hashlib.sha256(bytes(image.data[:width * height * 4])).hexdigest()
   rl.unload_image(image)
+
+
+def lane_change_frames(P, views_of):
+  """the comma four's lane-change alerts, on a clock of their own (the arrow blinks and the alert fades in by time)"""
+  from types import SimpleNamespace
+  from openpilot.selfdrive.ui.mici.onroad import alert_renderer
+  from openpilot.system.ui.lib.application import gui_app
+  gui_app._load_fonts()                      # the lane-change alert takes its fonts and text scale from the app, as on the device
+  gui_app._patch_text_functions()
+  from openpilot.starpilot.ui.onroad_state import AlertSize, BorderSignals, OnroadAlert
+  clock = [100.0]
+  alert_renderer.time = SimpleNamespace(monotonic=lambda: clock[0])
+  shown = P.reference_onroad
+  for name, event, side, text1, text2 in (("left", "preLaneChangeLeft", "left", "Steer Left", "Confirm Lane Change"),
+                                          ("right", "preLaneChangeRight", "right", "Steer Right", "Confirm Lane Change"),
+                                          ("blocked", "laneChangeBlocked", "left", "Car Detected in Blindspot", "")):
+    alert = OnroadAlert(AlertSize.MID, text1, text2, alert_type=f"{event}/warning")
+    signals = BorderSignals(side == "left", side == "right", False, False)
+    P.reference_onroad = lambda scene, a=alert, s=signals: replace(shown(scene), alert=a, border_signals=s, observed_ns=1_000_000_000)
+    clock[0] = 100.0
+    views = views_of()
+    for _ in range(30):
+      clock[0] += 1 / 60
+      rl.begin_drawing()
+      rl.clear_background(rl.BLACK)
+      views.render("onroad_engaged_no_camera")
+      rl.end_drawing()
+    grab(f"compact_lane_{name}", W, H)
+    views.close()
 
 
 if kind == "starport":
@@ -89,6 +119,8 @@ else:
         rl.end_drawing()
       grab(f"{kind}_{scene}", W, H)
     views.close()
+    if kind == "compact":
+      lane_change_frames(P, views_of=lambda: P.ShellViews(profile, fonts, assets))
 (out / "report.json").write_text(json.dumps(report, indent=1))
 print("done", kind, json.dumps(report), flush=True)
 os._exit(0)

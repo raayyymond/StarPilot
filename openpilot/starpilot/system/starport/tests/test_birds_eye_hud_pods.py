@@ -210,3 +210,21 @@ def test_an_advisory_takes_the_place_of_the_debug_lines():
   assert "Right blind spot unavailable" in drawn and "Check mirror" in drawn and not [w for w in drawn if w.startswith("POD ")]
   _, text = render((left, right))
   assert [w for w in words(text) if w.startswith("POD ")] and "Check mirror" not in words(text)
+
+
+def test_an_unavailable_side_and_a_lost_one_draw_the_amber_tile(monkeypatch):
+  from dataclasses import replace
+  drawn, real = [], pod_icon.draw_zone
+
+  def spy(rl, x, y, w, h, side, zone):
+    before = len(rl.calls)
+    real(rl, x, y, w, h, side, zone)
+    drawn.append((side, zone, rl.calls[before:]))
+  monkeypatch.setattr(pod_icon, "draw_zone", spy)
+  left, right = sides_of("working", 3.0)
+  lost = replace(right, colour="gray", pod_known=False, zone="unavailable")       # what LiveSource hands out for a lost pod
+  render((replace(left, zone="unavailable"), lost))
+  assert [(side, zone) for side, zone, _ in drawn] == [("left", "unavailable"), ("right", "unavailable")]
+  for _, _, calls in drawn:
+    colours = {tuple(a[:3]) for call in calls for a in call[1:] if isinstance(a, tuple) and len(a) == 4}
+    assert calls and pod_icon.ZONE_DOUBT in colours, calls

@@ -19,7 +19,7 @@ from typing import Protocol
 from openpilot.starpilot.ui.raylib import rl
 
 from openpilot.starpilot.ui.onroad_rear_fog import render_rear_fog
-from openpilot.starpilot.ui.onroad_pod_calibration import POD_WIDGET, render_pod_calibration
+from openpilot.starpilot.ui.onroad_pod_calibration import POD_WIDGET, render_lane_change_tile, render_pod_calibration
 from openpilot.starpilot.ui import clip, drive_render
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.starpilot.ui.onroad_customization import (CLOCK_WIDGET, MODE_WIDGET, NAV_CHIP_WIDGET, RAIL_WIDGETS, STOPPED_TIMER_WIDGET, placement, rgba,
@@ -775,6 +775,8 @@ class OnroadView:
          (pip_layer := self._legacy_pip_layer(state)) is not None:
         pip_layer(hud, state)
       self.alert.render(frame if state.alert.critical or state.alert.size == AlertSize.FULL else hud, state.alert, signal_direction=direction)
+      if state.pod_sides:
+        render_lane_change_tile(state, self.alert.arrow_side)
       if late_rail:
         self.compact_sidebar.background(state)
         for draw in late_rail:

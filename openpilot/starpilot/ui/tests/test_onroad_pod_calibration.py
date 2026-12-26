@@ -373,7 +373,7 @@ def test_compact_draws_no_word_with_any_tile(rl, tiles, zone):
   assert fonts.drawn == [] and [one.zone for one in tiles] == [zone, zone]
 
 
-# ---- the advisory's words (the large view) and the comma four's lane-change notice (DESIGN_DISPLAY 3.5, 3.6) ------------------------
+# ---- the advisory's words (the large view) and the comma four's tile above a lane-change arrow ----------------------------------------
 
 def zoned_sides(scene, left=None, right=None):
   return tuple(replace(s, zone=z or s.zone) for s, z in zip(sides_of(scene, 3.0), (left, right), strict=True))
@@ -401,7 +401,7 @@ def test_an_advisory_takes_the_place_of_the_debug_lines_under_the_pair(rl, monke
 
 def test_the_zone_words_are_registered_for_translation():
   from openpilot.starpilot.ui.translation_strings import MESSAGES
-  assert {*D.ADVISORY_TEXTS.values(), D.ADVISORY_SECOND, D.NOTICE_UNAVAILABLE} <= set(MESSAGES)
+  assert {*D.ADVISORY_TEXTS.values(), D.ADVISORY_SECOND} <= set(MESSAGES)
 
 
 NOTICE = OnroadAlert(AlertSize.SMALL, "Steer Left to Start Lane Change Once Safe", "", alert_type="preLaneChangeLeft/warning")
@@ -420,44 +420,67 @@ def updated(monkeypatch, alert, sides, profile="compact"):
   return snapshot, widget.update_pod_sides(session, snapshot, onroad=True, now_ns=NOW)
 
 
-@pytest.mark.parametrize("side", ["left", "right"])
-@pytest.mark.parametrize("zone,text1,text2", [("unavailable", None, "Check mirror"), ("advisory", None, "Check mirror"),
-                                              ("occupied", "Car Detected in Blindspot", "")])
-def test_the_comma_four_lane_change_notice_speaks_for_its_own_side(monkeypatch, side, zone, text1, text2):
-  alert = replace(NOTICE, alert_type=f"preLaneChange{side.capitalize()}/warning")
-  zones = {"left": "none", "right": "none", side: zone}
-  before, after = updated(monkeypatch, alert, zoned_sides("working", zones["left"], zones["right"]))
-  assert after.onroad.alert == replace(alert, text1=text1 or alert.text1, text2=text2)
-  assert before.onroad.alert == alert                                                   # the original is not edited
-  other = {"left": zone if side == "right" else "none", "right": zone if side == "left" else "none"}
-  _, untouched = updated(monkeypatch, alert, zoned_sides("working", other["left"], other["right"]))
-  assert untouched.onroad.alert == alert
+LANE_ALERTS = ("preLaneChangeLeft", "preLaneChangeRight", "laneChange", "laneChangeBlocked")
 
 
-@pytest.mark.parametrize("kind", ["laneChange/warning", "laneChangeBlocked/warning", "turnLeft/info", "steerSaturated/warning", ""])
-def test_no_other_alert_is_touched(monkeypatch, kind):
-  alert = replace(NOTICE, alert_type=kind)
-  _, after = updated(monkeypatch, alert, zoned_sides("working", "occupied", "unavailable"))
-  assert after.onroad.alert == alert
+@pytest.mark.parametrize("event", LANE_ALERTS)
+@pytest.mark.parametrize("zone", ["none", "unavailable", "advisory", "occupied"])
+def test_no_zone_changes_a_word_of_a_lane_change_alert(monkeypatch, event, zone):
+  alert = replace(NOTICE, alert_type=f"{event}/warning")
+  for profile in ("compact", "large"):
+    before, after = updated(monkeypatch, alert, zoned_sides("working", zone, zone), profile)
+    assert after.onroad.alert == alert == before.onroad.alert
 
 
-def test_a_free_side_a_large_screen_and_no_pod_code_leave_the_notice_alone(monkeypatch):
-  for sides, profile in ((zoned_sides("working", "none", "none"), "compact"), (zoned_sides("working", "unavailable"), "large"), ((), "compact")):
-    _, after = updated(monkeypatch, NOTICE, sides, profile)
-    assert after.onroad.alert == NOTICE
-  monkeypatch.setattr(widget.pod_gateway, "texts", dict)
-  _, after = updated(monkeypatch, NOTICE, zoned_sides("working", "unavailable"))
-  assert after.onroad.alert == NOTICE
+def slot(rl, tiles, sides, side, event="preLaneChangeLeft"):
+  state = replace(state_for("working", 3.0, "compact"), pod_sides=sides, alert=replace(NOTICE, alert_type=f"{event}/warning"))
+  rl.calls.clear()
+  tiles.clear()
+  widget.render_lane_change_tile(state, side)
+  return tiles
 
 
-def test_the_notice_still_follows_the_zone_when_the_statuses_are_unchanged(monkeypatch):
-  from openpilot.starpilot.ui.runtime_snapshot import RuntimeSnapshotAdapter
-  from openpilot.starpilot.ui.shell import ShellMode
-  from openpilot.starpilot.ui.tests.test_runtime_snapshot import NOW, ui_fake
-  sides = zoned_sides("working", "unavailable")
-  adapter = RuntimeSnapshotAdapter(ui_fake())
-  snapshot = adapter.build(ShellMode.ONROAD, now_ns=NOW)
-  snapshot = replace(snapshot, onroad=replace(snapshot.onroad, alert=NOTICE, pod_sides=sides))
-  monkeypatch.setattr(widget.pod_gateway, "sides", lambda *a: sides)
-  after = widget.update_pod_sides(NS(adapter=adapter, pod_source=object(), profile="compact"), snapshot, onroad=True, now_ns=NOW)
-  assert after.onroad.alert.text2 == "Check mirror"
+@pytest.mark.parametrize("event,side,centre,top", [
+  ("preLaneChangeLeft", "left", 136, 8), ("preLaneChangeRight", "right", 411, 8), ("laneChange", "left", 136, 8),
+  ("laneChange", "right", 411, 8), ("laneChangeBlocked", "left", 78, 160), ("laneChangeBlocked", "right", 398, 160)])
+def test_the_lane_change_tile_is_the_signalled_side_at_its_slot(rl, tiles, event, side, centre, top):
+  for zone, drawn in (("unavailable", "unavailable"), ("advisory", "unavailable"), ("occupied", "occupied")):
+    zones = {"left": "none", "right": "none", side: zone}
+    [one] = slot(rl, tiles, zoned_sides("working", zones["left"], zones["right"]), side, event)
+    assert (one.side, one.zone, one.x, one.y, one.w, one.h) == (side, drawn, centre - 15, top, 30, 40) and one.calls
+  other = {"left": "occupied" if side == "right" else "none", "right": "occupied" if side == "left" else "none"}
+  assert [(one.zone, one.calls) for one in slot(rl, tiles, zoned_sides("working", other["left"], other["right"]), side, event)] == [("none", [])]
+  assert rl.calls == []
+
+
+def test_the_lane_change_tile_for_a_calibrating_side_is_amber_even_if_occupied_was_measured(rl, tiles):
+  left, right = sides_of("working", 3.0)
+  [one] = slot(rl, tiles, (replace(left, percent=40, zone="none"), right), "left")
+  assert one.zone == "unavailable" and one.calls
+
+
+def test_the_lane_change_tile_draws_nothing_without_pods_an_arrow_or_a_lane_change_alert(rl, tiles):
+  sides = zoned_sides("working", "occupied", "occupied")
+  assert slot(rl, tiles, (), "left") == [] and slot(rl, tiles, sides, None) == []
+  for event in ("turnLeft", "steerSaturated", ""):
+    assert slot(rl, tiles, sides, "left", event) == []
+  assert rl.calls == []
+
+
+def test_the_lane_change_tile_never_raises_and_draws_nothing_when_the_pod_code_fails(rl, tiles, monkeypatch):
+  monkeypatch.setattr(widget.pod_gateway, "present", lambda *a: None)
+  assert slot(rl, tiles, zoned_sides("working", "occupied"), "left") == []
+  monkeypatch.setattr(widget.pod_gateway, "present", lambda *a: 1 / 0)
+  assert slot(rl, tiles, zoned_sides("working", "occupied"), "left") == [] and rl.calls == []
+
+
+def test_parked_the_existing_source_is_still_asked_and_the_snapshot_kept(monkeypatch):
+  asked = []
+  monkeypatch.setattr(widget.pod_gateway, "sides", lambda source, sm, now_ns: asked.append(source) or ())
+  ui = NS(sm=object(), params=object(), replay_clock=None)
+  snapshot, source = object(), object()
+  session = NS(adapter=NS(ui_state=ui), pod_source=source)
+  assert widget.update_pod_sides(session, snapshot, onroad=False, now_ns=1) is snapshot and asked == [source]
+  assert widget.update_pod_sides(NS(adapter=NS(ui_state=ui)), snapshot, onroad=False, now_ns=1) is snapshot and len(asked) == 1
+  monkeypatch.setattr(widget.pod_gateway, "sides", lambda *a: 1 / 0)
+  assert widget.update_pod_sides(session, snapshot, onroad=False, now_ns=1) is snapshot

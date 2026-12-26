@@ -129,7 +129,7 @@ def ui_texts() -> dict:
   """the words and keys the stock settings rows share with the Galaxy card (calibration_display is the only place they are written)"""
   from openpilot.starpilot.sidepod import calibration_display as d
   return {"moved_text": d.MOVED_TEXT, "moved_sentence": d.REASON_TEXTS["mountChanged"], "red": d.RED, "gray": d.GRAY, "calibrating": tuple(d.CALIBRATING),
-          "link_wording": d.LINK_WORDING, "notice_unavailable": d.NOTICE_UNAVAILABLE, "notice_occupied": d.NOTICE_OCCUPIED}
+          "link_wording": d.LINK_WORDING}
 
 
 def ui_saved_pods(params):

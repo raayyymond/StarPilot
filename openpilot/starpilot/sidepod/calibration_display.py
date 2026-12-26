@@ -35,10 +35,6 @@ LINE_MAX = 28                        # characters of a debug line with its prefi
 MOVED_TEXT = "Pod moved"             # translated, like the zone words below (registered in translation_strings.py)
 ADVISORY_TEXTS = {"left": "Left blind spot unavailable", "right": "Right blind spot unavailable"}
 ADVISORY_SECOND = "Check mirror"
-# The comma four has no words of its own: these go into the lane-change notice while it is up (ui/onroad_pod_calibration.py).
-# Under the stock notice's four lines its 240 px screen holds one short line; a longer one is cut off with "...".
-NOTICE_UNAVAILABLE = ADVISORY_SECOND
-NOTICE_OCCUPIED = "Car Detected in Blindspot"         # the stock wording of the car's own warning
 
 # podLinkState fault bits (starpilot/sidepod/link/podlink.h PL_FAULT_*)
 CAM0, CAM1, ISP, ENCODER, NPU, IMU, OVERTEMP, MEM_LOW, WATCHDOG, CLOCK_ADJ = (1 << n for n in range(10))
@@ -112,6 +108,7 @@ class Presentation:
   line: str | None           # None on the comma four, always
   zone: str = "none"         # the tile: none, unavailable, advisory or occupied
   notice: tuple[str, ...] = ()   # the advisory's rows, on the larger screens only
+  slot: str = "none"         # the comma four's tile above a lane-change arrow: none, unavailable or occupied
 
 
 def _name(value: Any) -> str:
@@ -344,7 +341,11 @@ def present(status: PodSideStatus, screen: str) -> Presentation:
   line = None if screen == "compact" else status.identifier
   zone = zone_display.NONE if status.zone == zone_display.FREE else status.zone
   notice = (ADVISORY_TEXTS[status.side], ADVISORY_SECOND) if zone == zone_display.ADVISORY and screen != "compact" else ()
-  return Presentation(status.side, status.colour, status.mark, status.percent, line, zone, notice)
+  # Above the arrow only a believed free (or a side that never had a pod) is blank: a calibrating side has no tile beside its
+  # icon, and is unavailable here.
+  slot = (zone_display.OCCUPIED if zone == zone_display.OCCUPIED else
+          zone_display.UNAVAILABLE if zone != zone_display.NONE or status.percent is not None else zone_display.NONE)
+  return Presentation(status.side, status.colour, status.mark, status.percent, line, zone, notice, slot)
 
 
 def present_all(enabled: bool, link: Observed | None, calibration: Observed | None, tracks: Observed | None,
@@ -405,6 +406,7 @@ class LiveSource:
     self._enabled = False
     self._read_ns: int | None = None
     self._memory = zone_display.ZoneMemory()
+    self._known: set[str] = set()     # the sides that had a pod since the feature went on
 
   def enabled(self, now_ns: int) -> bool:
     if self._read_ns is None or not 0 <= now_ns - self._read_ns < self.PREFERENCE_TTL_NS:
@@ -420,9 +422,14 @@ class LiveSource:
     result = sides_from_sm(self.enabled(now_ns), sm, now_ns, self._boot_clock())
     if not result:
       self._memory.reset()
+      self._known.clear()
       return result
+    # A side that had a pod and lost it (unplugged, messages gone or invalid, link daemon dead) is unavailable from then
+    # on, never blank; its icon stays the gray one. A side that never had a pod stays blank.
+    self._known.update(s.side for s in result if s.pod_known)
+    base = {s.side: zone_display.UNAVAILABLE if s.side in self._known and not s.pod_known else s.zone for s in result}
     signal, speed = _driving(sm, now_ns)
-    shown = self._memory.step({s.side: s.zone for s in result}, signal, speed, now_ns)
+    shown = self._memory.step(base, signal, speed, now_ns)
     return (replace(result[0], zone=shown["left"]), replace(result[1], zone=shown["right"]))
 
 

@@ -1,4 +1,5 @@
 """The zone tile's way from the messages to a screen: status, presentation and the live source's memory. All values made up."""
+import inspect
 from dataclasses import replace
 from types import SimpleNamespace as NS
 
@@ -170,3 +171,120 @@ def test_live_source_judges_the_verdict_on_its_own_boot_clock(monkeypatch, age, 
   sm.put("podCalibration", cal_message([cal_pod(), cal_pod("right", 1)]), NOW)
   sm.put("podTracks", stamped(age), NOW)
   assert zones(source.sides(sm, NOW)) == [expected] * 2
+
+
+def test_live_source_by_default_reads_the_boot_clock(monkeypatch):
+  assert inspect.signature(D.LiveSource).parameters["boot_clock"].default is blindspot.boot_ns
+  monkeypatch.setattr(preferences, "enabled", lambda params: True)
+  for age, expected in ((0, "none"), (2 * 1_000_000_000, "unavailable")):
+    sm, now_boot = SM(), blindspot.boot_ns()
+    tracks = tracks_message()
+    tracks.left.verdictTimeNs = tracks.right.verdictTimeNs = now_boot - age
+    sm.put("podLinkState", link_message([link_pod(), link_pod("right", 1)]), NOW)
+    sm.put("podCalibration", cal_message([cal_pod(), cal_pod("right", 1)]), NOW)
+    sm.put("podTracks", tracks, NOW)
+    assert zones(D.LiveSource(None).sides(sm, NOW)) == [expected] * 2
+
+
+@pytest.mark.parametrize("name", ["podLinkState", "podCalibration", "podTracks"])
+def test_an_invalid_message_is_not_read(name):
+  sm = SM()
+  sm.put("podLinkState", link_message([link_pod(), link_pod("right", 1)]), NOW)
+  sm.put("podCalibration", cal_message([cal_pod(), cal_pod("right", 1)]), NOW)
+  sm.put("podTracks", tracks_message(), NOW)
+  assert zones(D.sides_from_sm(True, sm, NOW)) == ["free", "free"]
+  sm.valid[name] = False
+  assert D.read_sm(sm, NOW)[["podLinkState", "podCalibration", "podTracks"].index(name)] is None
+  if name == "podLinkState":
+    assert zones(D.sides_from_sm(True, sm, NOW)) == ["none", "none"]
+  if name == "podTracks":
+    assert zones(D.sides_from_sm(True, sm, NOW)) == ["unavailable", "unavailable"]
+
+
+# ---- a pod known since the feature went on and lost ----------------------------------------------------------------------------------
+
+LOST_AT = (100, 400, 500, 600, 1_000, 1_500, 2_900, 3_000, 3_100, 6_000, 60_000)          # ms after the pod or its messages went
+
+
+@pytest.fixture
+def drive(monkeypatch):
+  """A live source fed like a car: `how` says what became of the left (or every) pod."""
+  state = {"enabled": True}
+  monkeypatch.setattr(preferences, "enabled", lambda params: state["enabled"])
+  source, sm = D.LiveSource(None), SM()
+
+  def step(at_ms, how="ok", pods=("left", "right"), blinkers=(False, False)):
+    now = NOW + at_ms * MS
+    linked = [link_pod(side, i) for i, side in enumerate(("left", "right")) if side in pods and not (how == "unplugged" and side == "left")]
+    calibrated = [cal_pod(side, i) for i, side in enumerate(("left", "right")) if side in pods and not (how == "unplugged" and side == "left")]
+    if how != "everything dead":
+      if how != "link daemon dead":
+        sm.put("podLinkState", link_message(linked), now, valid=how != "invalid")
+      sm.put("podCalibration", cal_message(calibrated), now, valid=how != "invalid")
+      sm.put("podTracks", tracks_message(), now, valid=how != "invalid")
+    sm.put("carState", NS(leftBlinker=blinkers[0], rightBlinker=blinkers[1], vEgo=20.0), now)
+    return source.sides(sm, now)
+
+  def healthy(until_ms=2_000, pods=("left", "right")):
+    for at in range(0, until_ms + 1, 100):
+      pair = step(at, pods=pods)
+    return pair
+  return NS(step=step, healthy=healthy, state=state, source=source)
+
+
+@pytest.mark.parametrize("how", ["unplugged", "invalid", "link daemon dead", "everything dead"])
+def test_a_lost_pod_reads_unavailable_and_never_blank_again(drive, how):
+  assert zones(drive.healthy()) == ["none", "none"]
+  # messages that stop keep their last content until they are too old: the zone for 0.5 s
+  fresh_until = 500 if how in ("link daemon dead", "everything dead") else 0
+  for after in LOST_AT:
+    at = 2_000 + after
+    for t in range(at - 100, at + 1, 100):
+      pair = drive.step(t, how)
+    if how == "link daemon dead" and after <= 3_000:
+      continue                                    # the other two daemons still speak of a connected pod; the link is not yet stale
+    if after > fresh_until:
+      assert pair[0].zone == "unavailable", (how, after)
+      assert D.present(pair[0], "compact").slot == "unavailable"
+  left = pair[0]
+  assert left.colour == D.GRAY and left.percent is None and not left.pod_known             # the icon is unchanged
+  assert D.present(left, "large").zone == D.present(left, "starport").zone == "unavailable"
+
+
+@pytest.mark.parametrize("how", ["unplugged", "invalid", "link daemon dead", "everything dead"])
+def test_a_side_that_never_had_a_pod_stays_blank(drive, how):
+  pair = drive.healthy(pods=("left",))
+  assert pair[1].zone == "none"
+  for after in LOST_AT:
+    pair = drive.step(2_000 + after, how, pods=("left",))
+    assert pair[1].zone == "none" and D.present(pair[1], "compact").slot == "none", (how, after)
+
+
+def test_a_lost_side_gets_the_advisory_like_any_unavailable_one(drive):
+  drive.healthy()
+  assert zones(drive.step(2_100, "unplugged", blinkers=(True, False))) == ["advisory", "none"]
+
+
+def test_a_pod_that_comes_back_is_believed_again(drive):
+  drive.healthy()
+  assert drive.step(2_100, "unplugged")[0].zone == "unavailable"
+  for at in range(2_200, 4_000, 100):
+    pair = drive.step(at)
+  assert zones(pair) == ["none", "none"]
+
+
+def test_switching_the_feature_off_forgets_the_lost_pod(drive):
+  drive.healthy()
+  assert drive.step(2_100, "unplugged")[0].zone == "unavailable"
+  drive.state["enabled"] = False
+  assert drive.step(3_200, "unplugged") == ()
+  drive.state["enabled"] = True
+  assert zones(drive.step(4_300, "unplugged")) == ["none", "none"]
+
+
+def test_the_slot_of_each_status():
+  free, occupied = both()[0], both(tracks_message(left="occupied"))[0]
+  assert [D.present(s, "compact").slot for s in (free, occupied)] == ["none", "occupied"]
+  calibrating = left_case(status="calibrating", progress=40, tracks=tracks_message(left="occupied"))[0]
+  assert calibrating.zone == "none" and D.present(calibrating, "compact").slot == "unavailable"
+  assert D.present(run([], [])[0], "compact").slot == "none"

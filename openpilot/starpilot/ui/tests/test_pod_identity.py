@@ -11,7 +11,8 @@ This test renders the three sets itself on an X server of its own (Xvfb, no desk
 on a PC):
   base = a scratch copy of the built runtime with the tracked sources put back to BASE_REV, the stock side of the last merge of stock UI (so it must move with
   every later such merge, or stock's own changes read as differences), this branch = the tree it runs in.
-base == off byte for byte, and on differs from off only inside the pod widget's box. POD_IDENTITY_BASE / _OFF / _ON may point at existing
+base == off byte for byte, and on differs from off only inside the pod widget's box; with a car beside, a lane-change alert differs only
+by the tile in its slot. POD_IDENTITY_BASE / _OFF / _ON / _SLOT may point at existing
 frame folders instead (then nothing is rendered).
 """
 import contextlib
@@ -41,8 +42,8 @@ def _env_for(tree, pod):
   return env
 
 
-def _render(tree, script, out, pod=None):
-  for kind in KINDS:
+def _render(tree, script, out, pod=None, kinds=KINDS):
+  for kind in kinds:
     done = subprocess.run([sys.executable, str(script), kind, str(out / kind)], cwd=tree, env=_env_for(tree, pod), capture_output=True, text=True, timeout=300)
     assert done.returncode == 0 and "done" in done.stdout, (kind, done.stdout[-500:], done.stderr[-1500:])
 
@@ -100,7 +101,7 @@ def _display():
 
 @pytest.fixture(scope="module")
 def sets():
-  given = [os.environ.get(k) for k in ("POD_IDENTITY_BASE", "POD_IDENTITY_OFF", "POD_IDENTITY_ON")]
+  given = [os.environ.get(k) for k in ("POD_IDENTITY_BASE", "POD_IDENTITY_OFF", "POD_IDENTITY_ON", "POD_IDENTITY_SLOT")]
   if all(given):
     yield tuple(given)
     return
@@ -114,7 +115,8 @@ def sets():
     _render(tree, script, scratch / "base_frames")
     _render(ROOT, script, scratch / "off")
     _render(ROOT, script, scratch / "on", pod="gray")
-    yield scratch / "base_frames", scratch / "off", scratch / "on"
+    _render(ROOT, script, scratch / "slot", pod="occupied", kinds=("compact",))    # a car on the left, the right side free
+    yield scratch / "base_frames", scratch / "off", scratch / "on", scratch / "slot"
 
 
 def _frames(root):
@@ -144,8 +146,8 @@ def test_preference_on_without_a_pod_differs_only_inside_the_widget_box(sets):
     if name.startswith("starport"):
       assert box is not None, name    # the HUD draws the corners; checked by test_birds_eye_hud_pods
       continue
-    if name == "compact_onroad_alert_small.png":
-      assert box is None, name        # the comma 4 hides the pair under any alert, by design
+    if name == "compact_onroad_alert_small.png" or name.startswith("compact_lane_"):
+      assert box is None, name        # the comma 4 hides the pair under any alert, and a side that never had a pod has no tile
       continue
     assert box is not None, f"{name}: the enabled widget drew nothing"
     place = customization.PROFILES[profile]["widgets"][customization.POD_WIDGET]["default"]
@@ -153,3 +155,14 @@ def test_preference_on_without_a_pod_differs_only_inside_the_widget_box(sets):
     margin = 4
     left, top, right, bottom = place["x"] - margin, place["y"] - margin, place["x"] + width + margin, place["y"] + height + margin
     assert left <= box[0] and top <= box[1] and box[2] <= right and box[3] <= bottom, (name, box, (left, top, right, bottom))
+
+
+def test_a_lane_change_alert_gains_only_the_signalled_side_tile(sets):
+  """the comma four's real view, pods off against a car on the left: the tile in its slot and not one pixel of stock elsewhere"""
+  from PIL import Image, ImageChops
+  off, slot = _frames(sets[1]), _frames(sets[3])
+  # per frame: the box (left, top, right, bottom) the difference must fill, None = no difference (the right side is free)
+  for name, expected in (("lane_left", (121, 8, 151, 48)), ("lane_right", None), ("lane_blocked", (63, 160, 93, 200))):
+    key = f"compact/compact_{name}.png"
+    box = ImageChops.difference(Image.open(off[key]).convert("RGB"), Image.open(slot[key]).convert("RGB")).getbbox()
+    assert box == expected, (name, box)
