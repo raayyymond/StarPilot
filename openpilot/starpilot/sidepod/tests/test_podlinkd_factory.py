@@ -89,6 +89,25 @@ def test_the_record_follows_the_pod_through_a_replug_and_a_swap_of_the_store(mak
   b.wait_for(lambda: str(b.pod_state("PF3").factoryState) == "open", 20, "open after a pod restart")
 
 
+def test_unknown_comes_only_from_a_pod_that_is_not_connected(make_bench):
+  """what a reader relies on (`podcalibd.factory_not_asked`): `unknown` is published only before the pod's HELLO of a session, with `connected` false.  The
+  pod's messages are delayed by 30 ms so that the publisher looks between the new session and the HELLO"""
+  b = make_bench()
+  pod = up(b, "PF7", factory="valid")
+  b.wait_for(lambda: str(b.pod_state("PF7").factoryState) == "open", 10, "open")
+  pod.cmd("delay 30000")
+  seen, start = [], b.collector.count("podLinkState")
+  for i in range(10):
+    time.sleep(0.9 + 0.037 * (i % 9))                       # apart, and not in step with the 2 Hz publication
+    ups = b.pod_state("PF7").linkUpCount                      # waited on: the old session's messages still read open and connected
+    pod.cmd("disconnect")
+    b.wait_for(lambda ups=ups: (q := b.pod_state("PF7")).linkUpCount > ups and q.connected and str(q.factoryState) == "open", 20, "open after the re-plug")
+  for _, e in b.collector.events("podLinkState", start):
+    seen += [(str(p.factoryState), bool(p.connected)) for p in e.podLinkState.pods]   # one pod; over this transport its serial is "" before the HELLO
+  assert [c for s, c in seen if s == "unknown"], "no `unknown` was published in ten re-plugs: the test saw nothing"
+  assert not [c for s, c in seen if s == "unknown" and c]
+
+
 def test_two_pods_each_hold_their_own_record(make_bench):
   b = make_bench()
   p1 = b.add_pod("PF4", factory="valid")

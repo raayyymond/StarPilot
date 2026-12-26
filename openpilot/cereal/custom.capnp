@@ -1701,6 +1701,7 @@ struct PodLinkState @0x84af66a5a77e60f1 {
     # What the comma knows about the factory record of this pod; only `open` and `sealed` carry a record.
     enum FactoryState {
       unknown @0;                        # no HELLO of this session seen yet, or a podlinkd that does not know the field
+                                         # (`unknown` with `connected` false: the pod has not announced itself in this session)
       unsupported @1;                    # the pod's HELLO has no factory state TLV: an older pod build
       none @2;                           # the pod holds no record
       open @3;                           # a valid record, not sealed
