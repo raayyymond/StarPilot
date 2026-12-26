@@ -2,8 +2,9 @@
 
 Per side: the status icon (always while the feature is enabled), the calibration percentage beside it (only while that pod
 calibrates), the blind-spot zone tile on its outward side and, on the large view only, one debug line under the pair for a
-yellow or red icon. Everything shown comes from
-the pod display code, reached only through `ui/pod_gateway.py`; this module draws and keeps no state of its own. The comma four draws no word.
+yellow or red icon; an advisory's two rows take the place of those lines. Everything shown comes from the pod display code, reached
+only through `ui/pod_gateway.py`; this module draws and keeps no state of its own. The comma four's widget draws no word: it is
+hidden under any alert, so there the words go into the on-screen copy of the lane-change notice (`update_pod_sides`).
 """
 from dataclasses import replace
 import time
@@ -20,6 +21,22 @@ SHADOW_COLOR = (0, 0, 0, 170)
 TEXT_COLOR = (255, 255, 255, 255)
 ICON_GAP = 6                       # between an icon and its number, logical px at the large size (scaled for the small one)
 LINE_GAP = 6
+LANE_CHANGE_NOTICES = {"preLaneChangeLeft/warning": "left", "preLaneChangeRight/warning": "right"}
+
+
+def _notice_with_zone(alert, sides):
+  """The lane-change notice as the comma four shows it when that side's zone is not clear; None to leave the alert as it is.
+  Only the screen's copy changes: no event, sound or message."""
+  side = LANE_CHANGE_NOTICES.get(alert.alert_type)
+  if side is None:
+    return None
+  zone = next((status.zone for status in sides if status.side == side), None)
+  words = pod_gateway.texts()
+  if zone in ("unavailable", "advisory") and words.get("notice_unavailable"):
+    return replace(alert, text2=words["notice_unavailable"])
+  if zone == "occupied" and words.get("notice_occupied"):
+    return replace(alert, text1=words["notice_occupied"], text2="")
+  return None
 
 
 def update_pod_sides(session, snapshot, *, onroad, now_ns=None):
@@ -34,12 +51,16 @@ def update_pod_sides(session, snapshot, *, onroad, now_ns=None):
     if source is None:
       source = session.pod_source = pod_gateway.live_source(ui.params)
     sides = pod_gateway.sides(source, ui.sm, time.monotonic_ns() if now_ns is None else now_ns)
-    if sides == snapshot.onroad.pod_sides:
+    changes = {}
+    if str(getattr(session, "profile", "")) == "compact" and sides:
+      if (alert := _notice_with_zone(snapshot.onroad.alert, sides)) is not None:
+        changes["alert"] = alert
+    if sides == snapshot.onroad.pod_sides and not changes:
       return snapshot
   except Exception as e:      # a pod fault never raises into the render loop: the snapshot stays as stock built it
     pod_gateway.fault("update_pod_sides", e)
     return snapshot
-  return replace(snapshot, onroad=replace(snapshot.onroad, pod_sides=sides))
+  return replace(snapshot, onroad=replace(snapshot.onroad, pod_sides=sides, **changes))
 
 
 def _fit(fonts, text, role, size, room):
@@ -91,11 +112,9 @@ def render_pod_calibration(fonts, state, profile) -> None:
       x = pair_x - gap - measured.width if side == "left" else pair_x + pod_icon.pair_width(size) + gap
       _text(fonts, text, FontRole.BOLD, number_size, x, icon_y + (size - measured.height) / 2)
   y = icon_y + size + LINE_GAP
-  for side in ("left", "right"):
-    line = shown[side].line
-    if line is None:
-      continue
-    line = tr(line) if line == moved_text else line
+  notice = [tr(row) for side in ("left", "right") for row in shown[side].notice]
+  lines = [tr(line) if line == moved_text else line for side in ("left", "right") if (line := shown[side].line) is not None]
+  for line in notice or lines:
     line_size = _fit(fonts, line, FontRole.BOLD, pod_icon.LINE_SIZE["large"], width)
     measured = fonts.measure(line, FontRole.BOLD, line_size)
     _text(fonts, line, FontRole.BOLD, line_size, pair_x + pod_icon.pair_width(size) / 2 - measured.width / 2, y)

@@ -114,6 +114,10 @@ icon colour, the number and the short text of each pod. Nothing else words or co
 - Beside each half, on its outward side, a zone tile (`pod_icon.draw_zone`): nothing while the side is free, a dashed, hatched
   muted-amber plate while it cannot be vouched for ("unavailable"), a solid red tile with a car while something is there. The free
   side shows nothing; green belongs to the status icon alone. The rules and timing are in `starpilot/sidepod/zone_display.py`.
+- Advisory, only with the turn signal (hazards off) at 20 mph or more while the side is unavailable: the tile brightens for 3 s
+  and the 3X and StarPort show "Left/Right blind spot unavailable" / "Check mirror". No sound.
+- comma 4: the widget is hidden under any alert, so only the lane-change notice carries words: its second line reads "Check
+  mirror" while that side is unavailable, and it reads "Car Detected in Blindspot" while the side is occupied.
 - comma 4 and the StarPort stream: an icon and a percentage only (no words). The StarPort stream adds the short debug line and
   "Pod moved". comma 3X on-road: the icon, the percentage and a debug line for a yellow or red icon.
 - comma 3X System page: read-only "Side pods" rows (`sidepod_owner.py`). Galaxy: the Side pods page has the calibration card and

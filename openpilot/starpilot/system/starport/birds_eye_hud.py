@@ -1017,11 +1017,9 @@ class BirdsEyeHud:
         self.text.draw(text, g.text, round(x - g.gap - w if side == 'left' else x + pair + g.gap), round(g.top + (g.icon - h) / 2),
                        rl.Color(*ACTUAL, 255))
     y = g.top + g.icon + g.gap
-    for side in ('left', 'right'):
-      line = shown[side].line
-      if line is None:
-        continue
-      line = tr(line) if line == moved_text else line
+    notice = [tr(row) for side in ('left', 'right') for row in shown[side].notice]     # an advisory takes the debug lines' place
+    lines = [tr(line) if line == moved_text else line for side in ('left', 'right') if (line := shown[side].line) is not None]
+    for line in notice or lines:
       size, w, h = self._fitted(line, g.line, g.room)
       self.text.draw(line, size, round(g.centre - w / 2), round(y), rl.Color(*ACTUAL, 255))
       y += h + g.gap

@@ -200,3 +200,13 @@ def test_zone_tiles_sit_outward_of_the_pair_and_a_free_side_draws_none(monkeypat
   assert left[3] == pytest.approx(g.top + (g.icon - left[5]) / 2)
   view_x, _, view_w, _ = BirdsEyeHud.view_rect(*canvas)
   assert view_x <= left[2] and right[2] + right[4] <= view_x + view_w
+
+
+def test_an_advisory_takes_the_place_of_the_debug_lines():
+  from dataclasses import replace
+  left, right = sides_of("degraded", 3.0)
+  _, text = render((left, replace(right, zone="advisory")))
+  drawn = words(text)
+  assert "Right blind spot unavailable" in drawn and "Check mirror" in drawn and not [w for w in drawn if w.startswith("POD ")]
+  _, text = render((left, right))
+  assert [w for w in words(text) if w.startswith("POD ")] and "Check mirror" not in words(text)

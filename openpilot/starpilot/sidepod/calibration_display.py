@@ -35,6 +35,10 @@ LINE_MAX = 28                        # characters of a debug line with its prefi
 MOVED_TEXT = "Pod moved"             # translated, like the zone words below (registered in translation_strings.py)
 ADVISORY_TEXTS = {"left": "Left blind spot unavailable", "right": "Right blind spot unavailable"}
 ADVISORY_SECOND = "Check mirror"
+# The comma four has no words of its own: these go into the lane-change notice while it is up (ui/onroad_pod_calibration.py).
+# Under the stock notice's four lines its 240 px screen holds one short line; a longer one is cut off with "...".
+NOTICE_UNAVAILABLE = ADVISORY_SECOND
+NOTICE_OCCUPIED = "Car Detected in Blindspot"         # the stock wording of the car's own warning
 
 # podLinkState fault bits (starpilot/sidepod/link/podlink.h PL_FAULT_*)
 CAM0, CAM1, ISP, ENCODER, NPU, IMU, OVERTEMP, MEM_LOW, WATCHDOG, CLOCK_ADJ = (1 << n for n in range(10))

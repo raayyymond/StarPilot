@@ -10,7 +10,7 @@ from openpilot.starpilot.ui import onroad_pod_calibration as widget
 from openpilot.starpilot.ui import pod_icon
 from openpilot.starpilot.ui.onroad_customization import (DEFAULT_WIDGET_ORDER, OPTIONAL_WIDGETS, PROFILES, default_document, placement,
                                                          validate_document)
-from openpilot.starpilot.ui.onroad_state import OnroadState, SpeedLimitObservation
+from openpilot.starpilot.ui.onroad_state import AlertSize, OnroadAlert, OnroadState, SpeedLimitObservation
 from openpilot.tools.simhil import pods
 
 SCENES = sorted(pods.SCENES)
@@ -371,3 +371,93 @@ def test_compact_draws_no_word_with_any_tile(rl, tiles, zone):
   fonts = Fonts()
   widget.render_pod_calibration(fonts, replace(state_for("working", 3.0, "compact"), pod_sides=sides), "compact")
   assert fonts.drawn == [] and [one.zone for one in tiles] == [zone, zone]
+
+
+# ---- the advisory's words (the large view) and the comma four's lane-change notice (DESIGN_DISPLAY 3.5, 3.6) ------------------------
+
+def zoned_sides(scene, left=None, right=None):
+  return tuple(replace(s, zone=z or s.zone) for s, z in zip(sides_of(scene, 3.0), (left, right), strict=True))
+
+
+@pytest.mark.parametrize("zones,first", [(("advisory", None), "Left blind spot unavailable"), ((None, "advisory"), "Right blind spot unavailable")])
+def test_an_advisory_takes_the_place_of_the_debug_lines_under_the_pair(rl, monkeypatch, zones, first):
+  state = replace(state_for("degraded", 3.0, "large"), pod_sides=zoned_sides("degraded", *zones))
+  fonts = Fonts()
+  widget.render_pod_calibration(fonts, state, "large")
+  assert words(fonts) == [first, "Check mirror"]
+  width, height = pod_icon.widget_size("large")
+  position = placement(state.customization, "large", widget.POD_WIDGET)
+  for text, size, x, y, _ in fonts.drawn:
+    assert size == 32 and position["x"] <= x and x + 0.55 * size * len(text) <= position["x"] + width
+    assert position["y"] + pod_icon.ICON_SIZES["large"] < y and y + size <= position["y"] + height
+  monkeypatch.setattr(widget, "tr", lambda text: f"[{text}]")
+  fonts = Fonts()
+  widget.render_pod_calibration(fonts, state, "large")
+  assert words(fonts) == [f"[{first}]", "[Check mirror]"]
+  fonts = Fonts()
+  widget.render_pod_calibration(fonts, state, "compact")
+  assert fonts.drawn == []
+
+
+def test_the_zone_words_are_registered_for_translation():
+  from openpilot.starpilot.ui.translation_strings import MESSAGES
+  assert {*D.ADVISORY_TEXTS.values(), D.ADVISORY_SECOND, D.NOTICE_UNAVAILABLE} <= set(MESSAGES)
+
+
+NOTICE = OnroadAlert(AlertSize.SMALL, "Steer Left to Start Lane Change Once Safe", "", alert_type="preLaneChangeLeft/warning")
+
+
+def updated(monkeypatch, alert, sides, profile="compact"):
+  """update_pod_sides over `alert` with the pod code answering `sides`: (before, after)."""
+  from openpilot.starpilot.ui.runtime_snapshot import RuntimeSnapshotAdapter
+  from openpilot.starpilot.ui.shell import ShellMode
+  from openpilot.starpilot.ui.tests.test_runtime_snapshot import NOW, ui_fake
+  adapter = RuntimeSnapshotAdapter(ui_fake())
+  snapshot = adapter.build(ShellMode.ONROAD, now_ns=NOW)
+  snapshot = replace(snapshot, onroad=replace(snapshot.onroad, alert=alert))
+  monkeypatch.setattr(widget.pod_gateway, "sides", lambda *a: sides)
+  session = NS(adapter=adapter, pod_source=object(), profile=profile)
+  return snapshot, widget.update_pod_sides(session, snapshot, onroad=True, now_ns=NOW)
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize("zone,text1,text2", [("unavailable", None, "Check mirror"), ("advisory", None, "Check mirror"),
+                                              ("occupied", "Car Detected in Blindspot", "")])
+def test_the_comma_four_lane_change_notice_speaks_for_its_own_side(monkeypatch, side, zone, text1, text2):
+  alert = replace(NOTICE, alert_type=f"preLaneChange{side.capitalize()}/warning")
+  zones = {"left": "none", "right": "none", side: zone}
+  before, after = updated(monkeypatch, alert, zoned_sides("working", zones["left"], zones["right"]))
+  assert after.onroad.alert == replace(alert, text1=text1 or alert.text1, text2=text2)
+  assert before.onroad.alert == alert                                                   # the original is not edited
+  other = {"left": zone if side == "right" else "none", "right": zone if side == "left" else "none"}
+  _, untouched = updated(monkeypatch, alert, zoned_sides("working", other["left"], other["right"]))
+  assert untouched.onroad.alert == alert
+
+
+@pytest.mark.parametrize("kind", ["laneChange/warning", "laneChangeBlocked/warning", "turnLeft/info", "steerSaturated/warning", ""])
+def test_no_other_alert_is_touched(monkeypatch, kind):
+  alert = replace(NOTICE, alert_type=kind)
+  _, after = updated(monkeypatch, alert, zoned_sides("working", "occupied", "unavailable"))
+  assert after.onroad.alert == alert
+
+
+def test_a_free_side_a_large_screen_and_no_pod_code_leave_the_notice_alone(monkeypatch):
+  for sides, profile in ((zoned_sides("working", "none", "none"), "compact"), (zoned_sides("working", "unavailable"), "large"), ((), "compact")):
+    _, after = updated(monkeypatch, NOTICE, sides, profile)
+    assert after.onroad.alert == NOTICE
+  monkeypatch.setattr(widget.pod_gateway, "texts", dict)
+  _, after = updated(monkeypatch, NOTICE, zoned_sides("working", "unavailable"))
+  assert after.onroad.alert == NOTICE
+
+
+def test_the_notice_still_follows_the_zone_when_the_statuses_are_unchanged(monkeypatch):
+  from openpilot.starpilot.ui.runtime_snapshot import RuntimeSnapshotAdapter
+  from openpilot.starpilot.ui.shell import ShellMode
+  from openpilot.starpilot.ui.tests.test_runtime_snapshot import NOW, ui_fake
+  sides = zoned_sides("working", "unavailable")
+  adapter = RuntimeSnapshotAdapter(ui_fake())
+  snapshot = adapter.build(ShellMode.ONROAD, now_ns=NOW)
+  snapshot = replace(snapshot, onroad=replace(snapshot.onroad, alert=NOTICE, pod_sides=sides))
+  monkeypatch.setattr(widget.pod_gateway, "sides", lambda *a: sides)
+  after = widget.update_pod_sides(NS(adapter=adapter, pod_source=object(), profile="compact"), snapshot, onroad=True, now_ns=NOW)
+  assert after.onroad.alert.text2 == "Check mirror"
