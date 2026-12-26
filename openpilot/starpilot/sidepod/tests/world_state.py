@@ -676,7 +676,7 @@ class NativeWorld:
                             ("get", C.c_int, [vp, dp, C.c_int]), ("dump", C.c_int, [vp, C.c_char_p, C.c_int]),
                             ("lens", C.c_int, [vp, C.c_int, vp, dp, dp]), ("pic", C.c_int, [vp, dp, C.c_int]),
                             ("set_work", C.c_int, [vp, dp, C.c_int]), ("get_work", C.c_int, [vp, dp, C.c_int]),
-                            ("stage", C.c_int, [vp, C.c_int, C.c_double]), ("part", C.c_int, [vp, C.c_int, dp, C.c_int]), ("set_zone", None, [vp, vp]),
+                            ("stage", C.c_int, [vp, C.c_int, C.c_double]), ("part", C.c_int, [vp, C.c_int, dp, C.c_int]), ("set_zone", None, [vp, vp]), ("rules", C.c_int, [vp, dp, C.c_int]),
                             ("publish", C.c_int, [vp, C.c_double, dp, C.POINTER(C.c_int), dp, C.c_int])):
       self.fn[name] = fn = getattr(L, "pt_test_world_state_" + name)
       fn.restype, fn.argtypes = res, args
@@ -693,10 +693,8 @@ class NativeWorld:
 
   def set_rules(self, rules):
     """every field, also the two the C interface refuses (the test interface ignores them)."""
-    fn = self.lib.pt_test_world_state_rules
-    fn.restype, fn.argtypes = C.c_int, [C.c_void_p, C.POINTER(C.c_double), C.c_int]
     values = np.array([math.nan if getattr(rules, f.name) is None else float(getattr(rules, f.name)) for f in dataclasses.fields(rules)])
-    if fn(self.h, self._ptr(values), len(values)) != 0:
+    if self.fn["rules"](self.h, self._ptr(values), len(values)) != 0:
       raise ValueError("the native side does not take these rules")
 
   def __del__(self):
