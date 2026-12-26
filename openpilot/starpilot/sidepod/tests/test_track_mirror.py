@@ -54,8 +54,8 @@ def test_two_pieces_close_across_the_centre_line_are_one_candidate(sd):
     assert y == pytest.approx(sd * 0.15) and s == frame([(2.0, 1.0)])[0][1]
 
 
-def over_the_centre_line(cls, sd):
-  """a camera 3 m above the centre line, looking down and 20 deg forward, sees painted lines 0.5 m on side `sd` and 0.2 m on the other."""
+def over_the_centre_line(cls, sd, this=0.5, other=0.2):
+  """a camera 3 m above the centre line, looking down and 20 deg forward, sees painted lines `this` m out on side `sd` and `other` m out on the other."""
   tilt = math.radians(20.0)
   ahead = np.array([math.sin(tilt), 0.0, -math.cos(tilt)])
   right = np.array([0.0, -1.0, 0.0])
@@ -69,7 +69,7 @@ def over_the_centre_line(cls, sd):
   for i in range(12):
     t = 100.0 + 0.1 * i
     lines = []
-    for y in (sd * 0.5, sd * -0.2):
+    for y in (sd * this, sd * -other):
       q = (np.c_[x, np.full(len(x), y), np.zeros(len(x))] - p) @ R
       lines.append(LaneLine(0, 0.9, (q / q[:, 2:]) @ K[:2].T))
     out = tr.step(t, Measurements([CameraFrame('c', t - 0.02, [], lines)], None, {}), [EgoSample(t - 0.05, 0.0, 0.0), EgoSample(t, 0.0, 0.0)])
@@ -95,6 +95,17 @@ def test_the_two_cores_agree_on_the_join_across_the_centre_line(sd):
     np.testing.assert_array_equal(a[key].known, b[key].known, err_msg=key)
     np.testing.assert_allclose(a[key].y, b[key].y, atol=1e-9, err_msg=key)
     np.testing.assert_allclose(a[key].var, b[key].var, rtol=1e-9, atol=0, err_msg=key)
+
+
+@pytest.mark.parametrize('cls', CORES)
+def test_two_lines_further_apart_across_the_centre_line_stay_two(cls):
+  """0.85 m apart, just over the join limit of 0.8 m: each side keeps its own line (with a limit of 0.9 m they would be one)."""
+  for sd in (1, -1):
+    lanes = over_the_centre_line(cls, sd, 0.45, 0.4)
+    here, there = (lanes['L1'], lanes['R1']) if sd > 0 else (lanes['R1'], lanes['L1'])
+    i = list(here.x).index(0.0)
+    assert here.known[i] and there.known[i], sd
+    assert (here.y[i], there.y[i]) == pytest.approx((sd * 0.45, sd * -0.4), abs=0.005), sd
 
 
 def line(cam, y, kind):
