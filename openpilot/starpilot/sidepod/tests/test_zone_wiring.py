@@ -61,6 +61,8 @@ def test_calibrating_shows_no_tile_and_a_side_conflict_does():
 @pytest.mark.parametrize("name,build", [(row[0], row[1]) for row in ROWS])
 def test_no_row_of_the_table_leaves_a_known_pod_blank_without_a_believed_free_or_a_number(name, build):
   for status in build():
+    if not status.pod_known:
+      assert status.zone == "none", (name, status)
     if status.pod_known and status.percent is None and status.zone in ("none", "free"):
       assert status.zone == "free" and status.row in (14, 15, 16, 17, 19), (name, status)
 
@@ -126,9 +128,9 @@ def test_live_source_gives_no_advisory_without_a_current_car_state_or_speed(live
 def test_feature_off_forgets(live):
   assert live.step(blinkers=(True, False))[0] == "advisory"
   live.state["enabled"] = False
-  assert live.step(dt=1_100 * MS) == []                                   # past the preference's one-second re-read
+  assert live.step(dt=1_000 * MS) == []                                   # the preference is re-read after a second
   live.state["enabled"] = True
-  assert live.step(blinkers=(True, False), dt=1_100 * MS)[0] == "advisory"       # no 20 s spacing left over
+  assert live.step(tracks_message(), dt=1_000 * MS) == ["none", "none"]   # within the memory's gap limit: only the reset clears the hold
 
 
 # ---- the zone's own verdict time (the boot clock), judged as the lane-change hook judges it ------------------------------------------
