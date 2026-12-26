@@ -544,6 +544,20 @@ def test_hold_until_seen_empty(side):
   assert z.step(5.0).state == "free"
 
 
+@pytest.mark.parametrize("side", [1, -1])
+def test_a_changed_zone_reads_free_only_after_the_dwell_again(side):
+  """our zone changes while it reads free: the next answer is the reference's, unknown until the dwell has passed again."""
+  z = Pair(side, rules=ZoneRules())
+  for t in np.arange(0.0, 2.0, 0.1):
+    z.see_all(float(t))
+    a = z.step(float(t))
+  assert a.state == "free", a
+  z.set_zone(ZoneConfig(ego_front=ZCFG.ego_front, ego_rear=ZCFG.ego_rear, ego_half_width=ZCFG.ego_half_width + 0.05, bsz_behind=ZCFG.bsz_behind))
+  z.see_all(2.0)
+  a = z.step(2.0)
+  assert (a.state, a.block) == ("unknown", "dwell"), a
+
+
 def test_evidence_older_than_the_last_box_does_not_release():
   z = held_car()
   z.see_all(0.98)                                     # before the car's last box
