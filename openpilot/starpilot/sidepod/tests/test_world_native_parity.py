@@ -199,9 +199,11 @@ def withheld_box(head, view):
   raise AssertionError("no such box in this camera")
 
 
+@pytest.mark.parametrize("side", ["left", "right"])
 @pytest.mark.parametrize("score, counted", [(0.49, False), (0.5, True), (0.9, True)])
-def test_withheld_boxes_through_the_pipe_count_from_the_rules_score(score, counted):
-  """the score of rules.withheld_score reaches the C++ through pw_frame: the same answers, and "withheld" only from that score on."""
+def test_withheld_boxes_through_the_pipe_count_from_the_rules_score(score, counted, side):
+  """the score of rules.withheld_score reaches the C++ through pw_frame: the same answers, and "withheld" only from that score on.  On a right pod
+  too (the left pod's drive, mirrored): the count must reach that pod's own zone."""
   if not WS.RULES.withheld_n:
     pytest.skip("the rule is off")
   rules = dataclasses.replace(WS.RULES, withheld_score=0.5, withheld_n=1, weak_n=0)          # weakBox comes first
@@ -211,6 +213,9 @@ def test_withheld_boxes_through_the_pipe_count_from_the_rules_score(score, count
   kx, ky = withheld_box(head, view)
   det = [0, score, kx, ky, [1.0] * 5]
   stream = head, [dict(c, frames=[[s, cam, t, dets + [det] if cam == view else dets, lines] for s, cam, t, dets, lines in c["frames"]]) for c in cycles]
+  if side == "right":
+    head, mirrored = S.mirror(stream)
+    stream = head, list(mirrored)
   ref = list(WC.run(stream, wiring.WorldPipe(rules=rules)))
   rep = WC.compare(ref, WC.run(stream, NativeWorldPipe(rules=rules)), mode="exact")
   assert rep.ok, str(rep)
