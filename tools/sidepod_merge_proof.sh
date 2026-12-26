@@ -122,7 +122,7 @@ echo 0 > "$WORK/tree.wall"
 ORDER="build rf link clink full release drybuild isolation world1 world2 gate tree"
 FAILED=""; RAN=""
 say "merge proof of $(git rev-parse HEAD)  ($(git log -1 --format=%s | cut -c1-90))"
-say "started $(date '+%F %T'), load at start $LOAD_START (1 min average), quiet before timing steps: $QUIET, nproc $(nproc), workers $W (link/release $W3), free $(free -g | awk 'NR==2{print $7}') GB"
+say "started $(date -d "@$T0" '+%F %T'), load at start $LOAD_START (1 min average), quiet before timing steps: $QUIET, nproc $(nproc), workers $W (link/release $W3), free $(free -g | awk 'NR==2{print $7}') GB"
 say "environment: env -i + HOME USER LOGNAME LANG TERM PATH only; every step in tools/sidepod_test_ns.sh (no lock); PODTRACK_SLOW=1 only for step full"
 say ""
 for n in $ORDER; do
