@@ -23525,6 +23525,18 @@ msgid "Pod moved"
 msgstr "Pod déplacé"
 
 #: openpilot/starpilot/ui/translation_strings.py
+msgid "Left blind spot unavailable"
+msgstr "Angle mort gauche indisponible"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Right blind spot unavailable"
+msgstr "Angle mort droit indisponible"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Check mirror"
+msgstr "Voir rétroviseur"
+
+#: openpilot/starpilot/ui/translation_strings.py
 msgid "Radar Donor Type"
 msgstr "Type de donneur du radar"
 

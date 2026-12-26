@@ -23521,6 +23521,18 @@ msgid "Pod moved"
 msgstr "포드가 이동됨"
 
 #: openpilot/starpilot/ui/translation_strings.py
+msgid "Left blind spot unavailable"
+msgstr "왼쪽 사각지대 사용 불가"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Right blind spot unavailable"
+msgstr "오른쪽 사각지대 사용 불가"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Check mirror"
+msgstr "미러 확인"
+
+#: openpilot/starpilot/ui/translation_strings.py
 msgid "Radar Donor Type"
 msgstr "레이더 기증 차종"
 

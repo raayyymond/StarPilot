@@ -23521,6 +23521,18 @@ msgid "Pod moved"
 msgstr "ポッドが動きました"
 
 #: openpilot/starpilot/ui/translation_strings.py
+msgid "Left blind spot unavailable"
+msgstr "左の死角は利用不可"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Right blind spot unavailable"
+msgstr "右の死角は利用不可"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Check mirror"
+msgstr "ミラーを確認"
+
+#: openpilot/starpilot/ui/translation_strings.py
 msgstr "End to End"
 
 #: openpilot/starpilot/ui/replay_settings.py

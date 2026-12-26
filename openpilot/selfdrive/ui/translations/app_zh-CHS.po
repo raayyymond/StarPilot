@@ -23890,3 +23890,15 @@ msgstr "✓ 已订阅"
 #: openpilot/starpilot/ui/translation_strings.py
 msgid "Pod moved"
 msgstr "吊舱已移动"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Left blind spot unavailable"
+msgstr "左侧盲区不可用"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Right blind spot unavailable"
+msgstr "右侧盲区不可用"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Check mirror"
+msgstr "查看后视镜"

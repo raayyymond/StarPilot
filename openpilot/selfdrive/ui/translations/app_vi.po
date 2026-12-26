@@ -23521,6 +23521,18 @@ msgid "Pod moved"
 msgstr "Pod đã di chuyển"
 
 #: openpilot/starpilot/ui/translation_strings.py
+msgid "Left blind spot unavailable"
+msgstr "Điểm mù trái không khả dụng"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Right blind spot unavailable"
+msgstr "Điểm mù phải không khả dụng"
+
+#: openpilot/starpilot/ui/translation_strings.py
+msgid "Check mirror"
+msgstr "Xem gương"
+
+#: openpilot/starpilot/ui/translation_strings.py
 msgid "Radar Donor Type"
 msgstr "Loại xe cho radar"
 
