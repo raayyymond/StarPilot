@@ -5,15 +5,19 @@ source 2, which reads "design" and keeps its floor).  The standard simulated dri
 import copy
 import dataclasses
 import functools
+import json
 from types import SimpleNamespace as NS
 
 import pytest
 
-from openpilot.starpilot.sidepod import podcalibd
+from openpilot.starpilot.sidepod import calibration, podcalibd
+from openpilot.starpilot.sidepod.podcal import record as podcal_record
 from openpilot.starpilot.sidepod.podcal import msg as pm
+from openpilot.starpilot.sidepod.preferences import PodEntry, Preferences
 from openpilot.starpilot.sidepod.tests import factory_util as fu
 from openpilot.starpilot.sidepod.tests import podcal_sim as ps
 from openpilot.starpilot.sidepod.tests import podcalibd_util as u
+from openpilot.starpilot.sidepod.tests.test_podcal_record import odd_document
 from openpilot.starpilot.sidepod.tests.test_podcalibd_parity import compare
 
 
@@ -400,3 +404,151 @@ def test_the_same_record_keeps_a_held_gravity_reference_without_an_estimate():
   replug_feeder(f, MINE)
   cal = d.pods["P0"].cal
   assert cal.moved_log == [] and cal.tilt.ref is not None
+
+
+# ---------------------------------------------------------------------------------------- `unknown` while not connected: "not asked yet"
+# podlinkd clears its picture of a pod at every new USB session and fills it again at the pod's HELLO: in between it may publish `unknown`, not connected.
+@pytest.mark.parametrize("gap", [1, 3])
+def test_a_data_gap_in_motion_with_unknown_leaves_the_pod_calibrated(gap):
+  w = Replug()
+  before = w.out()
+  w.car(10.0)
+  w.link(MINE, connected=False)
+  w.up += 1
+  for _ in range(gap):
+    w.link(UNKNOWN, connected=False, secs=0.02)
+    out = w.out()
+    assert ranges(out) == [0.0, 0.0] and (out.factorySource, out.factoryCrc) == (before.factorySource, before.factoryCrc)   # no range while not connected
+  w.link(MINE)
+  out = w.out()
+  assert w.events() == [] and w.cal.tilt.ref is not None
+  assert out.status == pm.Status.calibrated and pm.Reason.mountChanged not in out.reasons
+  assert (out.factorySource, out.factoryCrc) == (before.factorySource, before.factoryCrc)
+
+
+@pytest.mark.parametrize("gap", [1, 3])
+def test_a_replug_at_a_stop_with_unknown_keeps_the_reference_for_the_link_up_check(gap):
+  w = Replug()
+  w.replug(MINE, stopped=True, gap=gap)
+  assert w.events() == [] and w.cal.tilt.ref is not None and w.cal.link_pending
+  out = w.out()
+  assert out.status == pm.Status.recalibrating and pm.Reason.mountChanged not in out.reasons and ranges(out) == [0.0, 0.0]
+
+
+@pytest.mark.parametrize("stopped", [True, False], ids=["at a stop", "moving"])
+@pytest.mark.parametrize("after", [OTHER, NONE, CORRUPT], ids=["other", "none", "corrupt"])
+def test_another_record_after_unknown_is_exactly_one_event(after, stopped):
+  w = Replug()
+  w.replug(after, stopped=stopped, gap=2)
+  assert w.events() == ["M1factory"]
+  out = w.out()
+  assert pm.Reason.mountChanged in out.reasons and ranges(out) == [0.0, 0.0]
+
+
+def test_unknown_from_a_connected_pod_still_means_no_record():
+  """a podlinkd without the field says `unknown` for ever, also while connected"""
+  w = Replug()
+  w.car(10.0)
+  w.link(UNKNOWN)
+  out = w.out()
+  assert w.events() == ["M1factory"] and (out.factorySource, out.factoryCrc) == ("", 0)
+  assert pm.Reason.noFactoryRecord in out.reasons and ranges(out) == [0.0, 0.0]
+
+
+def not_asked(d, t, serial="P0"):
+  d.ingest(d.on_link_state, u.link_msg([dict(serial=serial, slot=0, connected=False, factory=UNKNOWN)], real=True), t)
+
+
+def hello(d, t, factory=MINE, serial="P0", **more):
+  d.ingest(d.on_link_state, u.link_msg([dict(serial=serial, slot=0, factory=factory) | more], real=True), t)
+
+
+@pytest.mark.parametrize("gap", [1, 2, 5])
+def test_a_start_that_sees_unknown_first_keeps_the_stored_calibration(gap):
+  d = u.new_daemon(params=params_with(record_for("P0", crc=MINE[2])), factory="link")
+  for i in range(gap):
+    not_asked(d, u.T0 + i * 20_000_000)
+    assert "P0" not in d.pods
+  hello(d, u.T0 + 500_000_000)
+  cal = d.pods["P0"].cal
+  assert cal.link_pending and cal.recal and cal.tilt.ref is not None
+  assert d.stats.get("storeVoidFactory", 0) == 0 and cal.moved_log == []
+
+
+def test_a_start_that_sees_unknown_first_keeps_what_was_learned_with_the_file_standing_in(tmp_path):
+  doc = odd_document()
+  doc["podRecord"]["standsInForFactory"] = True
+  (tmp_path / "P0.json").write_text(json.dumps(doc))
+  basis = podcal_record.from_calibration(calibration.parse(doc), 1, {})[0].basis()
+  stored = dataclasses.replace(record_for("P0", crc=basis), basis=basis)
+  listed = Preferences(enabled=True, pods=(("P0", PodEntry("left", "P0.json")),))
+  d = u.new_daemon(params=params_with(stored), factory="link", read_prefs=lambda: listed, read_record=podcalibd.file_record_reader(str(tmp_path)))
+  for i in range(3):
+    not_asked(d, u.T0 + i * 20_000_000)
+    assert "P0" not in d.pods
+  for i in range(1, 4):                                       # two agreeing messages settle the camera order
+    hello(d, u.T0 + i * 500_000_000, NONE, applied=1, cameras=[(0, "rear", 1600, 1000), (1, "forward", 1600, 1000)])
+  cal = d.pods["P0"].cal
+  assert cal.factory_crc == basis and cal.link_pending and cal.tilt.ref is not None
+  assert not [k for k in d.stats if k.startswith("storeVoid")]
+
+
+def test_a_pod_that_is_never_asked_waits_at_most_the_bound_and_is_counted_once():
+  d = u.new_daemon(factory="link")
+  end = int(podcalibd.FACTORY_PENDING_MAX_S * 1e9)
+  for t in range(0, end, 500_000_000):
+    not_asked(d, u.T0 + t)
+    assert "P0" not in d.pods
+  for t in range(end, end + 3_000_000_000, 500_000_000):
+    not_asked(d, u.T0 + t)
+  out = d.step_pods(u.T0 + end + 3_000_000_000).pods[0]
+  assert pm.Reason.noFactoryRecord in out.reasons and (out.factorySource, out.factoryCrc) == ("", 0) and ranges(out) == [0.0, 0.0]
+  assert d.stats["factoryNeverAsked"] == 1 and "factoryBytesNeverArrived" not in d.stats
+
+
+def test_another_serial_after_unknown_starts_from_nothing():
+  w = Replug()
+  w.car(0.0)
+  w.link(MINE, connected=False)
+  w.link(UNKNOWN, connected=False, secs=0.02, serial="P1")
+  assert "P1" not in w.d.pods and not w.pod.connected
+  theirs = record_state(fu.record_for("P1"))
+  w.t += 100_000_000
+  hello(w.d, w.t, theirs, serial="P1")
+  new = w.d.pods["P1"].cal
+  assert new is not w.cal and new.factory_crc == theirs[2] and new.tilt.ref is None and new.moved_log == []
+  assert w.events() == []                                     # P0 keeps what it has for the day it returns
+  assert ranges(w.d.step_pods(w.t).pods[-1]) == [0.0, 0.0]
+
+
+@functools.cache
+def drive_with_a_link_loss():
+  """the standard drive with the link lost for 200 ms while moving, long after it calibrated -> (log, serials)"""
+  log, serials = drive()
+  i = next(i for i, ev in enumerate(log) if ev[0] == "car" and ev[-1] > 300.0 and ev[2] > 3.0)
+  t = log[i][-1]
+  j = next(j for j, ev in enumerate(log) if ev[-1] > t + 0.2)
+  return log[:i + 1] + [("disconnect", "P0", t, t)] + log[i + 1:j] + [("connect", "P0", t + 0.2, t + 0.2)] + log[j:], serials
+
+
+def test_a_200_ms_link_loss_in_motion_reads_the_same_with_and_without_unknown(monkeypatch):
+  log, serials = drive_with_a_link_loss()
+
+  def run():
+    return u.replay_daemon(log, serials, daemon=u.new_daemon(t0=0, factory="link"), factory={"P0": MINE})
+
+  plain, _ = run()                                             # the down message still carries the record
+  down, make = [], u.link_msg
+
+  def link_msg(pods, real=False):
+    for p in pods:
+      if not p.get("connected", True):
+        down.append(p["serial"])
+        p["factory"] = UNKNOWN
+    return make(pods, real)
+
+  monkeypatch.setattr(u, "link_msg", link_msg)
+  steps, d = run()
+  assert down and d.pods["P0"].cal.stats["shortOutage"] >= 1
+  assert d.pods["P0"].cal.moved_log == [] and steps[-1][1]["P0"].status == pm.Status.calibrated
+  compare(plain, steps)

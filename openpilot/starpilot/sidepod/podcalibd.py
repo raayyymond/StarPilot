@@ -132,6 +132,15 @@ def factory_claims_pending(p):
     return False
 
 
+def factory_not_asked(p):
+  """True when the link state says nothing about the record YET: `unknown` and not connected.  podlinkd clears its picture of a pod at every new USB session
+  and fills it at the pod's HELLO, in the step that also sets `connected`.  `unknown` while connected is a podlinkd without the field: no record"""
+  try:
+    return enum_name(p.factoryState) == "unknown" and not bool(p.connected)
+  except Exception:
+    return False
+
+
 def factory_says_none(p):
   """True only when the link state says the pod holds no record (`none`): every other state, and a message without the field, does not"""
   try:
@@ -828,9 +837,12 @@ class PodCalibDaemon:
       if state is None or sync is None:
         self.count("unknownEnum:link")
       seen.add(serial)
-      factory = self.factory_of(lp)
-      self._note_factory(serial, lp, factory)
       p = self.pods.get(serial)
+      if p is not None and factory_not_asked(lp):
+        factory = self.factory_by_serial.get(serial, (None, 0))     # nothing new was said: the record in force stays
+      else:
+        factory = self.factory_of(lp)
+        self._note_factory(serial, lp, factory)
       received = factory                                            # what the pod itself says; `factory` is what is in force
       if p is not None or len(self.pods) < MAX_PODS:
         self._note_link(serial, lp)
@@ -876,19 +888,22 @@ class PodCalibDaemon:
       self._fault(p, now_ns, "rebuild", rebuild=True)
 
   def _factory_pending(self, serial, lp, factory, now_ns):
-    """True while a pod that has no calibrator yet announces a record (state open / sealed, crc not 0) whose bytes have not reached this daemon.
+    """True while a pod that has no calibrator yet has said nothing about its record (`factory_not_asked`), or announces a record (state open / sealed,
+    crc not 0) whose bytes have not reached this daemon.
     podlinkd sends the bytes on a link-up, on a change and every 10 s (`Publisher::kFactoryRepublishNs`), so a daemon that starts in between (a restart after
     a crash) sees the state and the crc first.  Building the calibrator now would give it crc 0, and `restore` would throw the STORED calibration away (the
     gravity reference of "Pod moved" with it).  So nothing is built or judged: the pod is simply not in the published message yet (as before the first link
-    state of any start), for at most FACTORY_PENDING_MAX_S; then the existing no-record path runs, with a counted fault `factoryBytesNeverArrived`."""
-    if factory[0] is not None or factory_claims_pending(lp) is False:
+    state of any start), for at most FACTORY_PENDING_MAX_S; then the existing no-record path runs, with a counted fault `factoryBytesNeverArrived`, or
+    `factoryNeverAsked` when the pod's HELLO never came."""
+    not_asked = factory_not_asked(lp)
+    if factory[0] is not None or not (not_asked or factory_claims_pending(lp)):
       self.factory_pending_since.pop(serial, None)
       return False
     since = self.factory_pending_since.setdefault(serial, now_ns)
     if now_ns - since < int(FACTORY_PENDING_MAX_S * 1e9):
       return True
     self.factory_pending_since.pop(serial, None)
-    self.count("factoryBytesNeverArrived")
+    self.count("factoryNeverAsked" if not_asked else "factoryBytesNeverArrived")
     return False
 
   def _stand_in(self, lp, factory, assumed):
