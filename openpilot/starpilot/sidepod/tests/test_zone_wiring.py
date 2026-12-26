@@ -174,7 +174,8 @@ def test_live_source_judges_the_verdict_on_its_own_boot_clock(monkeypatch, age, 
 
 
 def test_live_source_by_default_reads_the_boot_clock(monkeypatch):
-  assert inspect.signature(D.LiveSource).parameters["boot_clock"].default is blindspot.boot_ns
+  default = inspect.signature(D.LiveSource).parameters["boot_clock"].default       # by name: test_podtrackd_publish_path reloads blindspot
+  assert (default.__module__, default.__qualname__) == (blindspot.__name__, "boot_ns")
   monkeypatch.setattr(preferences, "enabled", lambda params: True)
   for age, expected in ((0, "none"), (2 * 1_000_000_000, "unavailable")):
     sm, now_boot = SM(), blindspot.boot_ns()
@@ -367,6 +368,13 @@ def test_a_single_right_pod_first_seen_in_slot_0_frees_the_left_side_once_decide
 def test_a_single_pod_lost_before_its_side_is_decided_leaves_the_slot_side_amber(switch):
   source = D.LiveSource(None)
   feed(source, 0, pods=(0,))
+  assert zones(feed(source, 100)) == ["unavailable", "none"]
+
+
+def test_a_saved_side_is_not_moved_by_the_slot_the_pod_comes_back_in(switch):
+  """a stored left pod reappears in the second slot, side not yet decided, and is lost: the saved side is a stated one"""
+  source = D.LiveSource(None, saved_pods=lambda: (("POD1", "left"),))
+  assert feed(source, 0, pods=(1,))[0].zone == "unavailable"
   assert zones(feed(source, 100)) == ["unavailable", "none"]
 
 
