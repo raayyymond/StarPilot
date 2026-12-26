@@ -36,6 +36,12 @@ pytestmark = needs_test_api("pt_test_world_state_part", "pt_test_world_front_new
 SCENE_NAMES = ["on_body", "edge", "right_pod", "both_pods"]
 
 
+@pytest.fixture(autouse=True, params=list(WS.PRESETS))
+def preset(request, monkeypatch):
+  """every test of this file with every rule off and with the strict set."""
+  return WS.use_rules(monkeypatch, request.param)
+
+
 # ---------------------------------------------------------------- stage tests: state load, one package's code, state compare
 def copy_of(trk):
   return WS.restore(WS.state_of(trk), trk.zone_cfg, trk.cfg, trk.sides, trk.meas_cfg)
@@ -134,13 +140,15 @@ def check_zones(trk, nat, pic, w, step, seen):
 
 
 @pytest.mark.parametrize("name", SCENE_NAMES)
-def test_w2_motion_and_shape_on_injected_states(name):
+def test_w2_motion_and_shape_on_injected_states(name, preset):
   seen = run_stages(name, ("predict", "motion"))
   assert seen["predict"] > 50 and seen["motion"] > 50, seen
 
 
 @pytest.mark.parametrize("name", SCENE_NAMES)
-def test_w3_zone_answers_on_injected_states(name):
+def test_w3_zone_answers_on_injected_states(name, preset):
+  if preset != ZoneRules.as_ported():
+    pytest.skip("the leaf part is add_view + step without tentative tracks and box counts; the whole zone stage runs in the step and life files")
   seen = run_stages(name, ("zones",))
   assert seen["free"] > 0 and seen["occupied"] > 0, seen
 
@@ -158,7 +166,7 @@ def test_shared_row_equals_reference():
   for name in ("parked_row", "stop_and_go"):
     head, _ = S.scene(name)
     items, _ = S.pictures(S.scene(name))
-    trk = WorldTracker(S.zone_of(head), None, tuple(head["calibration"]), rules=ZoneRules.as_ported())
+    trk = WorldTracker(S.zone_of(head), None, tuple(head["calibration"]), rules=WS.RULES)
     nat = WS.NativeWorld(S.zone_of(head), None, trk.sides)
     for n, item in enumerate(items):
       if item[0] != "picture":
@@ -180,7 +188,7 @@ def test_shared_helpers_equal_reference(name):
   """find, zone_track and near_zone (written at integration, used by packages 4 and 5) on the reference's states along a scene."""
   head, _ = S.scene(name)
   items, _ = S.pictures(S.scene(name))
-  trk = WorldTracker(S.zone_of(head), None, tuple(head["calibration"]), rules=ZoneRules.as_ported())
+  trk = WorldTracker(S.zone_of(head), None, tuple(head["calibration"]), rules=WS.RULES)
   nat = WS.NativeWorld(S.zone_of(head), None, trk.sides)
   seen = Counter()
   for n, item in enumerate(items):
@@ -204,7 +212,7 @@ def test_shared_helpers_equal_reference(name):
 
 # ---------------------------------------------------------------- whole runs: the native leaves inside the reference tracker
 def records(name, pipe=None):
-  return list(WC.run(S.scene(name), pipe or wiring.WorldPipe(rules=ZoneRules.as_ported())))
+  return list(WC.run(S.scene(name), pipe or wiring.WorldPipe(rules=WS.RULES)))
 
 
 def meas_of(got):
@@ -224,11 +232,15 @@ def patch_front(monkeypatch, seen, az_off=0.0):
       self.nat = [None if m is None else W1.Nat(m, outlines.view(side, view), side, k, zone_cfg)
                   for k, (view, m) in enumerate(zip(("front", "rear"), self.models, strict=True))]
       self.views = [None if n is None else (lambda az, r, n=n: W1.api().view_pd(n.h, az, r, None)) for n in self.nat]
+      # a second handle of each camera for the count of withheld boxes: it sees the same pictures, so its own-car memory stays the same
+      self.again = [None if m is None else W1.Nat(m, outlines.view(side, view), side, k, zone_cfg)
+                    for k, (view, m) in enumerate(zip(("front", "rear"), self.models, strict=True))]
 
     def boxes(self, k, t, detections, speed, yaw_rate):
       dets = (W1.PwDet * len(detections))(*[W1.det(*d) for d in detections])
       out = (W1.Meas * 64)()
       n = W1.api().boxes(self.nat[k].h, t, dets, len(detections), None, out)
+      self.withheld[k] = W1.api().withheld(self.again[k].h, t, dets, len(detections), None, self.rules.withheld_score)
       seen["boxes"] += n
       made = [meas_of(W1.Meas.from_buffer_copy(out[i])) for i in range(n)]
       for m in made:

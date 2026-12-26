@@ -12,6 +12,7 @@ import ctypes as C
 import dataclasses
 import math
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -29,6 +30,10 @@ STATES = ("unknown", "free", "occupied")        # PW_UNKNOWN ...
 CAUSES = ("", "vehicle", "hold", "noLane", "noEvidence", "warmup")     # 6 = external: the reason string is the cause
 EXTERNAL = 6
 REASONS = [None, "link", "calibration", "podMoved", "off"]             # external reason strings <-> the caller's codes
+BLOCKS = ("", "tentative", "maybe", "weakBox", "withheld", "large", "expired", "dwell", "stale")     # PW_BLOCK_*
+AGAINST = ("weak", "withheld")                  # AGAINST_*
+PRESETS = {"as_ported": ZoneRules.as_ported(), "default": ZoneRules()}      # every rule off / the strict set: the C++ has both
+RULES = PRESETS["as_ported"]                    # the set in force for `restore` and `NativeWorld`; `use_rules` changes it per test
 EDGE_KEYS = ("valid", "dist", "sigma", "x_from", "x_to", "age", "line_id", "slot")
 STATS = ("restart", "refused_time", "refused_future", "refused_ahead", "refused_late", "reattached", "start_inside_ego", "duplicate_start",
          "non_finite_dropped", "capacity", "bad_input")
@@ -43,8 +48,7 @@ PARTS = ("predict", "motion", "zones")             # numbers = pt_test_world_sta
 NOT_ON_LATE = ("miss", "zones")                 # skipped for a picture older than the state
 
 # ---------------------------------------------------------------- every attribute of the reference's state, by class.  "state": exchanged;
-# "config": set when the tracker is made, not exchanged; "output": written by publish(), never read; "not_ported": state of the zone safety rules
-# (rules.py), which the C++ does not have: without effect under ZoneRules.as_ported(), to be moved to "state" when the rules are ported
+# "config": set when the tracker is made, not exchanged; "output": written by publish(), never read; "not_ported" (none now): state the C++ lacks
 FIELDS = {
   "WorldTracker": {"state": {"tracks", "next_id", "t", "pose", "speed", "still_since", "_ahead", "_back", "zones", "edge_filters", "edges",
                              "_map_edge", "reason", "answers", "held", "stats"},
@@ -52,16 +56,16 @@ FIELDS = {
   "Track": {"state": {"id", "cls", "t0", "t_seen", "t_clear", "t_body", "cls_w", "stand", "conf", "in_view", "occluded", "p_stand", "az_last", "xS",
                       "PS", "xM", "PM", "cam", "last_cam_t", "l", "rate", "n_opp", "score_mean", "hits", "hist", "h", "L", "vL", "W", "vW",
                       "n_shape", "ov", "twin", "distinct"}, "config": set(), "output": set()},
-  "SideZone": {"state": {"window", "latch", "body", "released_t", "t0", "nl_since", "nl_last"}, "config": {"side", "cfg", "zone", "cells", "rules"},
-               "output": set(), "not_ported": {"against", "kind", "empty_since", "expired", "ok_since"}},
+  "SideZone": {"state": {"window", "latch", "body", "released_t", "t0", "nl_since", "nl_last", "against", "kind", "empty_since", "expired",
+                        "ok_since"}, "config": {"side", "cfg", "zone", "cells", "rules"}, "output": set()},
   "EdgeFilter": {"state": {"since", "last"}, "config": {"side", "half_width", "cfg"}, "output": set()},
   "NearEdge": {"state": {"valid", "dist", "sigma", "x_from", "x_to", "age", "line_id", "source"}, "config": set(), "output": set()},
-  "ZoneAnswer": {"state": {"state", "cause", "narrow", "share", "ids", "probability"}, "config": set(), "output": set(), "not_ported": {"block"}},
+  "ZoneAnswer": {"state": {"state", "cause", "narrow", "share", "ids", "probability", "block"}, "config": set(), "output": set()},
   "Held": {"state": {"cls", "pos", "h", "L", "W", "cov", "l", "car"}, "config": set(), "output": set()},
   "_Box": {"state": {"i", "cls", "own", "score", "az", "lr", "R", "sa", "sr", "sb", "centre_ok", "paz", "pR", "pok", "pcut"},
            "config": {"m"}, "output": set()},
-  "Picture": {"state": {"t", "cam", "origin", "pose", "speed", "boxes", "view", "rays", "placer", "edges"}, "config": set(), "output": set(),
-              "not_ported": {"withheld"}},
+  "Picture": {"state": {"t", "cam", "origin", "pose", "speed", "boxes", "view", "rays", "placer", "edges", "withheld"}, "config": set(),
+              "output": set()},
 }
 TRANSIENT = {"y", "H", "Rn", "S", "Si", "d2", "det"}       # filters.Innovation, not kept
 
@@ -123,7 +127,7 @@ def reason_code(s):
 def answer_of(a):
   ext = a.cause not in CAUSES
   return dict(state=STATES.index(a.state), cause=EXTERNAL if ext else CAUSES.index(a.cause), reason=reason_code(a.cause) if ext else 0,
-              narrow=bool(a.narrow), share=float(a.share), probability=float(a.probability), ids=[int(i) for i in a.ids])
+              narrow=bool(a.narrow), share=float(a.share), probability=float(a.probability), ids=[int(i) for i in a.ids], block=BLOCKS.index(a.block))
 
 
 def edge_of(e):
@@ -155,14 +159,19 @@ def track_state(k):
 
 
 def _side_state(trk, side):
-  out = dict(window=[], latch={}, body={}, released_t=None, t0=None, nl_since=None, nl_last=None, filter_since=None, filter_last=None,
+  out = dict(window=[], latch={}, body={}, released_t=None, t0=None, nl_since=None, nl_last=None, against=[], ok_since=None, kind={},
+             empty_since={}, expired_since=None, expired=None, filter_since=None, filter_last=None,
              edge=edge_of(NearEdge()), map=None, reason=0, answer=None)
   if side not in trk.zones:
     return out
   z, f = trk.zones[side], trk.edge_filters[side]
   out.update(window=[dict(t=float(t), cam=cam_code(c), seen=int.from_bytes(np.packbits(np.asarray(m, bool), bitorder="little").tobytes(), "little")) for t, c, m in z.window],
              latch={int(i): float(v) for i, v in sorted(z.latch.items())}, body={int(i): float(v) for i, v in sorted(z.body.items())},
-             released_t=_f(z.released_t), t0=_f(z.t0), nl_since=_f(z.nl_since), nl_last=_f(z.nl_last), filter_since=_f(f.since),
+             released_t=_f(z.released_t), t0=_f(z.t0), nl_since=_f(z.nl_since), nl_last=_f(z.nl_last),
+             against=[dict(t=float(t), cam=cam_code(c), kind=AGAINST.index(k), n=int(n)) for t, c, k, n in z.against], ok_since=_f(z.ok_since),
+             kind={int(i): int(v) for i, v in sorted(z.kind.items())},
+             empty_since={int(i): float(v) for i, v in sorted((i, v) for i, v in z.empty_since.items() if i != "expired")},
+             expired_since=_f(z.empty_since.get("expired")), expired=_f(z.expired), filter_since=_f(f.since),
              filter_last=None if f.last is None else [float(v) for v in f.last], edge=edge_of(trk.edges[side]),
              reason=reason_code(trk.reason.get(side)), answer=answer_of(trk.answers[side]) if side in trk.answers else None)
   m = trk._map_edge.get(side)
@@ -180,9 +189,15 @@ def state_of(trk):
 
 
 # ---------------------------------------------------------------- canonical -> reference
-def restore(s, zone_cfg, cfg=None, sides=("left",), meas_cfg=None):
-  """-> a reference WorldTracker holding state `s`."""
-  trk = WorldTracker(zone_cfg, cfg, sides, meas_cfg, rules=ZoneRules.as_ported())
+def use_rules(monkeypatch, name):
+  """for the autouse fixture of a module whose tests run once with every preset."""
+  monkeypatch.setattr(sys.modules[__name__], "RULES", PRESETS[name])
+  return PRESETS[name]
+
+
+def restore(s, zone_cfg, cfg=None, sides=("left",), meas_cfg=None, rules=None):
+  """-> a reference WorldTracker holding state `s`.  rules: None = RULES."""
+  trk = WorldTracker(zone_cfg, cfg, sides, meas_cfg, rules=rules or RULES)
   trk.t, trk.pose, trk.speed, trk.still_since = s["t"], tuple(s["pose"]), s["speed"], s["still_since"]
   trk._ahead, trk._back, trk.next_id = s["ahead"], s["back"], s["next_id"]
   for d in s["tracks"]:
@@ -206,6 +221,10 @@ def restore(s, zone_cfg, cfg=None, sides=("left",), meas_cfg=None):
     z.window = collections.deque((w["t"], cam_name(w["cam"]), np.array([w["seen"] >> i & 1 for i in range(len(z.cells))], bool)) for w in d["window"])
     z.latch, z.body = dict(d["latch"]), dict(d["body"])
     z.released_t, z.t0, z.nl_since, z.nl_last = d["released_t"], d["t0"], d["nl_since"], d["nl_last"]
+    z.against = collections.deque((a["t"], cam_name(a["cam"]), AGAINST[a["kind"]], a["n"]) for a in d["against"])
+    z.ok_since, z.expired, z.kind, z.empty_since = d["ok_since"], d["expired"], dict(d["kind"]), dict(d["empty_since"])
+    if d["expired_since"] is not None:
+      z.empty_since["expired"] = d["expired_since"]
     f.since, f.last = d["filter_since"], None if d["filter_last"] is None else tuple(d["filter_last"])
     trk.edges[side] = _near(d["edge"])
     trk._map_edge[side] = None if d["map"] is None else (d["map"]["t"], _near(d["map"]["edge"]))
@@ -214,7 +233,7 @@ def restore(s, zone_cfg, cfg=None, sides=("left",), meas_cfg=None):
     a = d["answer"]
     if a is not None:
       cause = REASONS[a["reason"]] if a["cause"] == EXTERNAL else CAUSES[a["cause"]]
-      trk.answers[side] = ZoneAnswer(STATES[a["state"]], cause, a["narrow"], a["share"], tuple(a["ids"]), a["probability"])
+      trk.answers[side] = ZoneAnswer(STATES[a["state"]], cause, a["narrow"], a["share"], tuple(a["ids"]), a["probability"], BLOCKS[a["block"]])
   trk.held = {i: dict(h, pos=np.array(h["pos"], float), cov=np.array(h["cov"], float)) for i, h in s["held"].items()}
   trk.stats = {k: v for k, v in s["stats"].items() if v}
   return trk
@@ -254,7 +273,13 @@ def flat(s):
       o += [w["t"], w["cam"], w["seen"]]
     o.map(d["latch"])
     o.map(d["body"])
-    o += [_opt(d["released_t"]), _opt(d["t0"]), _opt(d["nl_since"]), _opt(d["nl_last"]), _opt(d["filter_since"])]
+    o += [_opt(d["released_t"]), _opt(d["t0"]), _opt(d["nl_since"]), _opt(d["nl_last"]), len(d["against"])]
+    for a in d["against"]:
+      o += [a["t"], a["cam"], a["kind"], a["n"]]
+    o.append(_opt(d["ok_since"]))
+    o.map(d["kind"])
+    o.map(d["empty_since"])
+    o += [_opt(d["expired_since"]), _opt(d["expired"]), _opt(d["filter_since"])]
     o += [math.nan, 0, 0, 0, 0] if d["filter_last"] is None else d["filter_last"]
     o.edge(d["edge"])
     o.append(math.nan if d["map"] is None else d["map"]["t"])
@@ -265,9 +290,10 @@ def flat(s):
   for d in s["sides"]:       # reason, answer
     a = d["answer"]
     o += [d["reason"], a is not None]
-    a = a or dict(state=0, cause=0, reason=0, narrow=False, share=0.0, probability=0.0, ids=[])
+    a = a or dict(state=0, cause=0, reason=0, narrow=False, share=0.0, probability=0.0, ids=[], block=0)
     o += [a["state"], a["cause"], a["reason"], a["narrow"], a["share"], a["probability"]]
     o.seq(a["ids"])
+    o.append(a["block"])
   o += [s["stats"][k] for k in STATS]
   return np.array(o, float)
 
@@ -322,7 +348,9 @@ def unflat(v):
   sides = []
   for _ in SIDES:
     d = dict(window=[dict(t=r.f(), cam=r.n(), seen=r.n()) for _ in range(r.n())], latch=r.map(float), body=r.map(float), released_t=r.opt(),
-             t0=r.opt(), nl_since=r.opt(), nl_last=r.opt(), filter_since=r.opt())
+             t0=r.opt(), nl_since=r.opt(), nl_last=r.opt())
+    d["against"] = [dict(t=r.f(), cam=r.n(), kind=r.n(), n=r.n()) for _ in range(r.n())]
+    d.update(ok_since=r.opt(), kind=r.map(int), empty_since=r.map(float), expired_since=r.opt(), expired=r.opt(), filter_since=r.opt())
     last = r.fs(5)
     d["filter_last"] = None if math.isnan(last[0]) else last
     d["edge"] = r.edge()
@@ -336,6 +364,7 @@ def unflat(v):
     has = r.b()
     a = dict(state=r.n(), cause=r.n(), reason=r.n(), narrow=r.b(), share=r.f(), probability=r.f())
     a["ids"] = [r.n() for _ in range(r.n())]
+    a["block"] = r.n()
     d["answer"] = a if has else None
   s["stats"] = {k: r.n() for k in STATS}
   r.end()
@@ -391,9 +420,16 @@ def named(trk):
     for n, d in (("latch", z.latch), ("body", z.body)):
       for i, v in d.items():
         put(f"{p}.{n}{{{i}}}", v)
-    for n in ("released_t", "t0", "nl_since", "nl_last"):
+    for n in ("released_t", "t0", "nl_since", "nl_last", "ok_since", "expired"):
       if getattr(z, n) is not None:
         put(f"{p}.{n}", getattr(z, n))
+    for i, (t, cam, kind, count) in enumerate(z.against):
+      for n, v in (("t", t), ("cam", cam_code(cam)), ("kind", AGAINST.index(kind)), ("n", count)):
+        put(f"{p}.against[{i}].{n}", v)
+    for i, v in z.kind.items():
+      put(f"{p}.kind{{{i}}}", v)
+    for i, v in z.empty_since.items():
+      put(p + ".exp_since" if i == "expired" else f"{p}.empty_since{{{i}}}", v)
     if f.since is not None:
       put(p + ".filter.since", f.since)
     if f.last is not None:
@@ -406,7 +442,7 @@ def named(trk):
     put(p + ".reason", reason_code(trk.reason.get(side)))
     if side in trk.answers:
       a = answer_of(trk.answers[side])
-      for n in ("state", "cause", "reason", "narrow", "share", "probability"):
+      for n in ("state", "cause", "reason", "narrow", "share", "probability", "block"):
         put(f"{p}.answer.{n}", a[n])
       for i, v in enumerate(a["ids"]):
         put(f"{p}.answer.ids[{i}]", v)
@@ -544,6 +580,7 @@ def flat_picture(pic, view_kind, now=None, reason=None):
       o += [1, len(xs), *np.asarray(xs, float), *np.asarray(ys, float),
             *(np.asarray(var, float) if var is not None else [math.nan] * len(xs)), *np.asarray(known, float)]
   o += [reason_code((reason or {}).get(s)) for s in SIDES]
+  o += [(pic.withheld or {}).get(s, 0) for s in SIDES]
   return np.array(o, float)
 
 
@@ -627,7 +664,8 @@ def py_stage(trk, name, pic, w, reason=None, now=None, arg=0):
 
 # ---------------------------------------------------------------- the native tracker's test interface
 class NativeWorld:
-  def __init__(self, zone_cfg, cfg=None, sides=("left",), meas_cfg=None, lib=None):
+  def __init__(self, zone_cfg, cfg=None, sides=("left",), meas_cfg=None, lib=None, rules=None):
+    """rules: ZoneRules; None = RULES."""
     from openpilot.starpilot.sidepod.track import native as N
     from openpilot.starpilot.sidepod.track import measure as ME
     require_test_api("pt_test_world_state_new")            # skip on the device, fail on a PC
@@ -651,6 +689,15 @@ class NativeWorld:
     self.h = self.fn["new"](C.byref(zone), bits, self._ptr(values), len(values))
     if not self.h:
       raise RuntimeError("pt_test_world_state_new failed")
+    self.set_rules(rules or RULES)
+
+  def set_rules(self, rules):
+    """every field, also the two the C interface refuses (the test interface ignores them)."""
+    fn = self.lib.pt_test_world_state_rules
+    fn.restype, fn.argtypes = C.c_int, [C.c_void_p, C.POINTER(C.c_double), C.c_int]
+    values = np.array([math.nan if getattr(rules, f.name) is None else float(getattr(rules, f.name)) for f in dataclasses.fields(rules)])
+    if fn(self.h, self._ptr(values), len(values)) != 0:
+      raise ValueError("the native side does not take these rules")
 
   def __del__(self):
     if getattr(self, "h", None):
@@ -779,7 +826,9 @@ class NativeWorld:
     zones = {}
     for s in SIDES:
       z = dict(has=r.b(), state=r.n(), cause=r.n(), reason=r.n(), narrow=r.b(), share=r.f(), probability=r.f())
+      block = r.n()
       z["ids"] = [r.n() for _ in range(r.n())]
+      z["block"] = block
       if z.pop("has"):
         zones[s] = z
     r.end()

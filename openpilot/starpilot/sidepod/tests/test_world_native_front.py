@@ -65,7 +65,7 @@ def api():
       ("mask_cell", I, [D, D, I, I]), ("mask", None, [C.POINTER(PwCamera), D, I, V]), ("own", None, [V, I, V, V, V, V]), ("spots", I, [V, V]),
       ("boxes", I, [V, D, C.POINTER(PwDet), I, V, C.POINTER(Meas)]), ("measure", I, [V, C.POINTER(PwDet), I, V, C.POINTER(Meas)]),
       ("corners", I, [C.POINTER(Meas), D, D, D, V, C.POINTER(Meas)]), ("bias_sigma", D, [D, V]), ("bias_keep", D, [D, I, V]),
-      ("view_pd", D, [V, D, D, V]), ("line_rays", I, [V, I, V, V, V, V, I, V, V])):
+      ("view_pd", D, [V, D, D, V]), ("line_rays", I, [V, I, V, V, V, V, I, V, V]), ("withheld", I, [V, D, C.POINTER(PwDet), I, V, D])):
     f = getattr(lib, "pt_test_world_front_" + name)
     f.restype, f.argtypes = res, args
     setattr(a, name, f)
@@ -138,7 +138,8 @@ def camera(m, outline, side="left", view=0):
 class Nat:
   def __init__(self, m, outline, side="left", view=0, zone=ZCFG):
     z = N.ZoneConfig()
-    z.ego_front, z.ego_rear, z.ego_half_width = zone.ego_front, zone.ego_rear, zone.ego_half_width
+    for name, _ in N.ZoneConfig._fields_:
+      setattr(z, name, getattr(zone, name))
     self.cam = camera(m, outline, side, view)
     self.h = api().new(C.byref(self.cam), C.byref(z))
 
@@ -620,6 +621,55 @@ def test_one_camera_over_many_pictures_equals_the_reference_front_end(side):
       CASES["pictures"] += 1
     assert api().boxes(nat.h, 100.0, None, 0, None, out) == 0
   assert kept["kept"] > 500 and kept["left out"] > 500, kept
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_the_count_of_withheld_boxes_equals_the_reference(side):
+  """rules.py 3c: vehicle boxes the own-car filter withholds that reach into the zone, picture by picture."""
+  rng = np.random.default_rng(14)
+  total = Counter()
+  for view in (0, 1):
+    m = model(None, side, view)
+    outline = example(side).view(side, ("front", "rear")[view])
+    zone = ZoneConfig(ego_front=3.5, ego_rear=-1.0, ego_half_width=0.9)
+    fe = PodFrontEnd((m, None) if view == 0 else (None, m), zone, example(side), side)
+    nat = Nat(m, outline, side, view, zone)
+    for k in range(1500):
+      t = 0.05 * k
+      kx, ky = random_boxes(rng, int(rng.integers(1, 7)), example("left").view("left", ("front", "rear")[view]))
+      if side == "right":
+        kx = W - 1 - kx
+      # scores on and around the limit, every class
+      dets = [(int(rng.integers(0, 5)), float(rng.choice([0.2999999, 0.3, 0.6, 0.9])), x.tolist(), y.tolist(), [1.0] * 5)
+              for x, y in zip(kx, ky, strict=True)]
+      fe.boxes(view, t, dets, 0.0, 0.0)
+      got = api().withheld(nat.h, t, (PwDet * len(dets))(*[det(*d) for d in dets]), len(dets), None, fe.rules.withheld_score)
+      assert got == fe.withheld[view], (view, k)
+      total[min(got, 2)] += 1
+  assert total[0] > 100 and total[1] + total[2] > 100, total
+
+
+def test_the_centre_is_not_a_corner_of_a_withheld_box():
+  """rules.py 3c asks for a road corner in the zone; a centre keypoint there with every corner in the sky is not one."""
+  zone = ZoneConfig(ego_front=3.5, ego_rear=-1.0, ego_half_width=0.9)
+  x0, x1, (y0, y1) = zone.bsz(1)
+  found = 0
+  for view, name in enumerate(("front", "rear")):
+    m = model(None, "left", view)
+    fe = PodFrontEnd((m, None) if view == 0 else (None, m), zone, example("left"), "left")
+    nat = Nat(m, example("left").view("left", name), "left", view, zone)
+    for u in range(0, W, 16):
+      for v in range(0, H, 16):
+        kx, ky = [float(u)] * 5, [-4000.0] * 4 + [float(v)]
+        g = fe.filters[view].road_point(u, v)
+        why = fe.filters[view].box(0.0, 0, kx, ky, 0.0, 0.0).reason
+        if why not in ("partial", "inside") or g is None or not (x0 <= g[0] <= x1 and y0 <= g[1] <= y1):
+          continue
+        found += 1
+        assert not fe.speaks_against_empty(view, 0, 0.9, kx, ky, why)
+        dets = (PwDet * 1)(det(0, 0.9, kx, ky, [1.0] * 5))
+        assert api().withheld(nat.h, 0.0, dets, 1, None, 0.3) == 0, (view, u, v)
+  assert found > 0
 
 
 def test_right_side_is_the_exact_mirror_of_the_left():

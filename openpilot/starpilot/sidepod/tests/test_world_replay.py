@@ -46,7 +46,7 @@ def play(rules=None):
 
 @pytest.mark.parametrize("name, rules", [("default", ZoneRules()), ("as_ported", ZoneRules.as_ported())], ids=["default", "as_ported"])
 def test_made_up_drive_gives_the_stored_answers(name, rules):
-  """`default`: what the C++ must give once it has the safety rules.  `as_ported`: what it must give today (never rewritten with the rules)."""
+  """`default`: the answers with the safety rules.  `as_ported`: without them (never rewritten with the rules)."""
   want = json.loads(ANSWERS.read_text())[name]
   got = play(rules)
   assert [g[:2] for g in got] == [w[:2] for w in want]

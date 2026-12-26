@@ -10,7 +10,7 @@ from openpilot.starpilot.sidepod.track.world.zone import SideZone, ZoneTrack, ce
 from openpilot.starpilot.sidepod.tests.world_util import ZCFG
 
 CFG = WorldConfig()
-PORTED, DEFAULT = ZoneRules.as_ported(), ZoneRules()        # no safety rules (what the C++ has); the reference's default
+PORTED, DEFAULT = ZoneRules.as_ported(), ZoneRules()        # no safety rules; the default of both cores
 BOTH = pytest.mark.parametrize("rules", [PORTED, DEFAULT], ids=["ported", "default"])
 ON = WorldConfig(no_lane=True, edge_no_lane_steady_s=0.0)     # the noLane switch (off in the product)
 

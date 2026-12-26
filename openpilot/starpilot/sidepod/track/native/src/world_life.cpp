@@ -106,7 +106,7 @@ void clear_state(World& w) {
     w.has_answer[s] = false;
     w.answers[s] = ZoneAnswer{};
     if (w.sides >> s & 1) {
-      w.zones[s].init(s ? -1 : 1, w.zone, w.cfg);
+      w.zones[s].init(s ? -1 : 1, w.zone, w.cfg, w.rules);
       new_edges(w, s);
     } else {
       w.zones[s] = SideZone{};
@@ -508,15 +508,47 @@ void World::stage_forget_dead() {
 void World::stage_zones(const Pic& p, Work& w) {
   Rays rays = p.rays;
   if (!add_box_rays(w.boxes, p.pose[2], cfg, rays)) { failed = true; return; }
-  const std::vector<ZoneTrack> asked = zone_tracks(*this, pose, 0.0);
+  const std::vector<ZoneTrack> asked = zone_tracks(*this, pose, 0.0), tentative = tentative_tracks(pose, 0.0);
   for (int s = 0; s < 2; s++) {
     if (!(sides >> s & 1)) continue;
     edges[s] = edge_of(s, p.edge[s]);
     zones[s].add_view(t, p.origin, rays, p.cam.bit());
-    answers[s] = zones[s].step(t, asked, edges[s], reason[s]);
+    if (rules.weak_n != 0) {
+      int n = 0;
+      for (const BoxMeas& m : p.boxes)
+        n += m.own != OWN && (m.cls == 0 || m.cls == 1 || m.cls == 2 || m.cls == 4) && m.score >= rules.weak_score && box_in_zone(m, s);
+      zones[s].add_against(t, AGAINST_WEAK, n, p.cam.bit());
+    }
+    if (rules.withheld_n != 0) zones[s].add_against(t, AGAINST_WITHHELD, p.withheld[s], p.cam.bit());
+    answers[s] = zones[s].step(t, asked, edges[s], reason[s], tentative);
     has_answer[s] = true;
   }
   remember_held(*this);
+}
+
+std::vector<ZoneTrack> World::tentative_tracks(const double pose_[3], double ahead_s) const {
+  const std::vector<int64_t> holding = latched(*this);
+  std::vector<ZoneTrack> out;
+  for (const Track& k : tracks)
+    if (!(k.conf && (k.l >= 0 || has_id(holding, k.id)))) out.push_back(zone_track(k, pose_, t - k.t_seen, ahead_s));
+  return out;
+}
+
+// does the road outline of a box (its road corners, vehicle frame) reach into the zone of `side`?  Corners above the horizon cannot tell
+bool World::box_in_zone(const BoxMeas& m, int side) const {
+  double q[4][2];
+  int k = 0;
+  for (int i = 0; i < 4; i++) {
+    const double R = m.pt_R[i], az = m.pt_az[i];
+    if (!(std::isfinite(R) && std::isfinite(az))) continue;
+    q[k][0] = m.origin[0] + R * std::cos(az);
+    q[k][1] = m.origin[1] + R * std::sin(az);
+    k++;
+  }
+  if (!k) return false;
+  double x0, x1, y0, y1;
+  pt::zone_bsz(zone, side ? -1 : 1, x0, x1, y0, y1);
+  return quad_in_rect(q, k, x0, x1, y0, y1);
 }
 
 // the edge of `side` after a picture that brought `e` for it: the line map's NearEdge, today's slot, or nothing (then the old one ages)
@@ -552,15 +584,20 @@ void World::publish(double t_ref, const double pose_[3], const int* reason_, pw_
   out.t = t;
   out.t_ref = at;
 
-  const std::vector<ZoneTrack> asked = zone_tracks(*this, ps, lead);
+  const std::vector<ZoneTrack> asked = zone_tracks(*this, ps, lead), tentative = tentative_tracks(ps, lead);
+  // no picture was accepted for too long: what was seen empty then says nothing now (the raw reference time, before the clip)
+  const bool old = !std::isnan(rules.free_max_age_s) && t_ref - t > rules.free_max_age_s;
   std::vector<int64_t> named = latched(*this);
   for (int s = 0; s < 2; s++) {
     if (!(sides >> s & 1) || !has_answer[s]) continue;
     SideZone copy = zones[s];
-    const ZoneAnswer a = copy.step(t, asked, edges[s], why[s]);
+    ZoneAnswer a = copy.step(t, asked, edges[s], why[s], tentative);
+    if (old && a.state == PW_FREE) {
+      a.state = PW_UNKNOWN; a.cause = PW_CAUSE_NO_EVIDENCE; a.probability = 0.0; a.block = PW_BLOCK_STALE;
+    }
     pw_zone_out& z = out.zone[s];
     z.has = 1;
-    z.state = a.state; z.cause = a.cause; z.reason = a.reason; z.narrow = a.narrow ? 1 : 0;
+    z.state = a.state; z.cause = a.cause; z.reason = a.reason; z.block = a.block; z.narrow = a.narrow ? 1 : 0;
     z.share = a.share; z.probability = a.probability;
     z.n_ids = static_cast<int>(std::min<size_t>(a.ids.size(), PW_MAX_OUT));
     for (int i = 0; i < z.n_ids; i++) z.ids[i] = a.ids[static_cast<size_t>(i)];

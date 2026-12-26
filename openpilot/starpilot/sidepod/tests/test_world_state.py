@@ -62,12 +62,20 @@ def random_tracker(seed):
     z.nl_since, z.nl_last = (num(), num()) if flag() else (None, None)
     f.since = maybe(num)
     f.last = maybe(lambda: (num(), num(), num(), num(), num()))
+    y = np.random.default_rng([seed, side == "left"])           # the safety rules' state, from its own stream
+    at = lambda: float(y.normal(0, 100))
+    z.against.extend((at(), WS.cam_name(int(y.integers(4))), str(y.choice(WS.AGAINST)), int(y.integers(1, 9))) for _ in range(int(y.integers(0, 4))))
+    z.ok_since, z.expired = (None if y.random() < 0.4 else at() for _ in range(2))
+    z.kind = {int(i): int(y.integers(5)) for i in y.choice(np.arange(1, 30), int(y.integers(0, 4)), replace=False)}
+    z.empty_since = {int(i): at() for i in y.choice(np.arange(1, 30), int(y.integers(0, 4)), replace=False)}
+    if y.random() < 0.4:
+      z.empty_since["expired"] = at()
     trk.edges[side] = edge()
     trk._map_edge[side] = maybe(lambda: (num(), edge()))
     if flag():
       trk.reason[side] = str(rng.choice(["link", "calibration"]))
     if flag():
-      trk.answers[side] = answer()
+      trk.answers[side] = dataclasses.replace(answer(), block=str(y.choice(WS.BLOCKS)))
   trk.held = {i: dict(cls=whole(0, 5), pos=rng.normal(0, 9, 2), h=num(), L=num(), W=num(), cov=mat(2), l=num(), car=flag())
               for i in sorted(rng.choice(np.arange(1, 90), whole(0, 4), replace=False).tolist())}
   trk.stats = {k: whole(1, 99) for k in WS.STATS if flag()}
@@ -123,10 +131,8 @@ def test_every_field_of_the_reference_is_in_the_exchange_tables():
     assert WS.unknown_fields(random_tracker(seed)[0]) == []
 
 
-def test_the_rules_state_is_exchanged_once_the_cpp_has_the_rules():
-  from openpilot.starpilot.sidepod.track.native.world import IMPLEMENTED_RULES
-  missing = set().union(*(f.get("not_ported", set()) for f in WS.FIELDS.values()))
-  assert bool(missing) == (IMPLEMENTED_RULES != ZoneRules()), missing
+def test_every_part_of_the_rules_state_is_ported():
+  assert not any(f.get("not_ported") for f in WS.FIELDS.values())
 
 
 def test_a_new_field_of_the_reference_is_reported(monkeypatch):
@@ -403,8 +409,8 @@ def test_a_one_step_delay_and_a_shorter_run_are_caught(reference):
 class Faulty(wiring.WorldPipe):
   """the reference with a fault inside: the harness must catch it through run() too."""
 
-  def __init__(self, fault):
-    super().__init__(rules=ZoneRules.as_ported())
+  def __init__(self, fault, rules=None):
+    super().__init__(rules=rules or ZoneRules.as_ported())
     self.fault, self.n, self.prev = fault, 0, None
 
   def cycle(self, frames, specs, zone, outlines, ego, edges, t_ref):
@@ -480,4 +486,4 @@ def test_the_runner_reads_a_stream_file_and_says_where_it_differs(tmp_path, caps
 
 class ShiftedPipe(Faulty):
   def __init__(self):
-    super().__init__("shift")
+    super().__init__("shift", ZoneRules())                             # the runner's own reference runs the default set

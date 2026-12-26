@@ -3,6 +3,7 @@
 The layout and round-trip tests build a small C++ probe against the header itself: it reports the offset of every member and copies every value of a
 struct the binding filled, so that a binding that swaps two fields of one type is caught as well as a wrong size."""
 import ctypes as C
+import dataclasses
 import math
 import re
 import subprocess
@@ -20,6 +21,7 @@ from openpilot.starpilot.sidepod.track.native import world as N
 from openpilot.starpilot.sidepod.track.measure import MeasureConfig
 from openpilot.starpilot.sidepod.track.world.config import WorldConfig
 from openpilot.starpilot.sidepod.track.world.edge import NearEdge
+from openpilot.starpilot.sidepod.track.world.rules import ZoneRules
 from openpilot.starpilot.sidepod.track.world.tracker import Picture
 from openpilot.starpilot.sidepod.track.zone import ZoneConfig
 
@@ -304,6 +306,34 @@ def test_create_refuses_bad_arguments(lib):
     assert not lib.pw_create(C.byref(zone(**kw)), 1, None, 0), kw
 
 
+def test_create_with_rules(lib):
+  want = ZoneRules()
+  for rules in (want, ZoneRules.as_ported()):
+    a = N.rules_array(lib, rules)
+    h = lib.pw_create_rules(C.byref(zone()), 3, None, 0, a, len(a))
+    assert h
+    lib.pw_destroy(h)
+  h = lib.pw_create_rules(C.byref(zone()), 1, None, 0, None, 0)
+  assert h
+  lib.pw_destroy(h)
+
+
+@pytest.mark.parametrize("name,value", [("free_dwell_s", math.nan), ("expired_unknown", math.nan), ("weak_n", math.nan), ("weak_n", 2.5),
+                                        ("withheld_n", 3e9), ("free_all_cells", 0.5), ("large_no_release", 2.0), ("free_dwell_s", math.inf),
+                                        ("inside_margin", 0.3), ("box_clear_margin", 1.5)])
+def test_create_refuses_rules_it_cannot_hold(lib, name, value):
+  a = N.rules_array(lib, ZoneRules())
+  i = [f.name for f in dataclasses.fields(ZoneRules)].index(name)
+  a[i] = value
+  assert not lib.pw_create_rules(C.byref(zone()), 1, None, 0, a, len(a))
+
+
+def test_create_refuses_a_wrong_number_of_rules(lib):
+  a = N.rules_array(lib, ZoneRules())
+  for n in (0, len(a) - 1, len(a) + 1):
+    assert not lib.pw_create_rules(C.byref(zone()), 1, None, 0, a, n)
+
+
 def bad_zones():
   fields = [f for f, _ in core.ZoneConfig._fields_]
   return [{f: v} for f in fields for v in (math.nan, math.inf)] + [dict(ego_front=-1.0), dict(ego_front=-2.0), dict(ego_half_width=0.0),
@@ -454,7 +484,7 @@ def test_a_stale_or_foreign_library_is_refused(monkeypatch, tmp_path):
       return value
     return f
 
-  refused(Changed(pw_abi=fn(2)), "pw_abi is 2")
+  refused(Changed(pw_abi=fn(N.ABI + 1)), f"pw_abi is {N.ABI + 1}")
   for which in range(10):
     size = lambda i, which=which: real.pw_sizeof(i) + (i == which)
     refused(Changed(pw_sizeof=size), rf"#{which}")

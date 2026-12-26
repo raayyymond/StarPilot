@@ -31,6 +31,15 @@ struct MeasCfg {
 #undef M
 };
 
+// ZoneRules (rules.py); default-constructed = the Python default, the strict set
+struct RulesCfg {
+#define R(T, n, d) T n = d;
+#define O(n, d) double n = d;
+#include "world_rules.def"
+#undef R
+#undef O
+};
+
 inline double wrap(double a) { return pt::wrap_pi(a); }
 inline int group(int cls) { return cls <= 1 ? 0 : cls == 3 ? 2 : 1; }    // vehicles / two-wheelers / persons; cls is 0..4, checked at the C interface
 inline bool vehicle(int cls) { return cls == 0 || cls == 1; }
@@ -101,5 +110,5 @@ struct Track {                                         // tracker.py Track; the 
 struct Held { int cls = 0; double pos[2], h = 0, L = 0, W = 0, cov[2][2], l = 0; bool car = false; };    // tracker.py self.held
 
 struct ZoneTrack { int64_t id; int cls; double x, y, h, L, W, cov[3][3], age, p_exist, t_body; };
-struct ZoneAnswer { int state = PW_UNKNOWN, cause = PW_CAUSE_NONE, reason = 0; bool narrow = false; double share = 0, probability = 0; std::vector<int64_t> ids; };
+struct ZoneAnswer { int state = PW_UNKNOWN, cause = PW_CAUSE_NONE, reason = 0; bool narrow = false; double share = 0, probability = 0; std::vector<int64_t> ids; int block = PW_BLOCK_NONE; };
 }  // namespace ptw

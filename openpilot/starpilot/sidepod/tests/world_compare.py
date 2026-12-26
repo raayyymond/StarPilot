@@ -25,14 +25,13 @@ import numpy as np
 
 from openpilot.starpilot.sidepod import calibration, ownmask
 from openpilot.starpilot.sidepod.track.world import wiring
-from openpilot.starpilot.sidepod.track.world.rules import ZoneRules
 from openpilot.starpilot.sidepod.track.zone import ZoneConfig
 
 NATIVE = "openpilot.starpilot.sidepod.track.native.world:NativeWorldPipe"     # package 7
 POS_TOL = 0.05
 MOVE_DEG = 0.7                     # a "recalibrate" event: the pod has moved by this much pitch
 TRACK_FIELDS = ("id", "cls", "x", "y", "heading", "length", "width", "speed", "p_exist", "state", "seen_by", "cov")
-ZONE_FIELDS = ("state", "cause", "narrow", "ids", "share", "probability")
+ZONE_FIELDS = ("state", "cause", "narrow", "ids", "share", "probability", "block")
 
 
 # ---------------------------------------------------------------- streams on disk
@@ -155,7 +154,7 @@ def step_differences(a, b, mode="recording", pos_tol=POS_TOL):
   bad, notes, worst = [], [], 0.0
   if set(a["zones"]) != set(b["zones"]):
     bad.append(("zone", "sides answered", sorted(a["zones"]), sorted(b["zones"])))
-  same = ("state", "cause", "narrow") if mode == "recording" else ZONE_FIELDS
+  same = ("state", "cause", "narrow", "block") if mode == "recording" else ZONE_FIELDS
   for side in sorted(set(a["zones"]) & set(b["zones"])):
     for n in same:
       x, y = a["zones"][side][n], b["zones"][side][n]
@@ -256,7 +255,7 @@ def compare(reference, candidate, mode="recording", keep_going=True, pos_tol=POS
 
 def make_pipe(name):
   if name == "python":
-    return wiring.WorldPipe(rules=ZoneRules.as_ported())
+    return wiring.WorldPipe()
   mod, _, attr = (NATIVE if name == "native" else name).partition(":")
   return getattr(importlib.import_module(mod), attr)()
 

@@ -316,7 +316,7 @@ def test_shadow_records_both_answers_and_positions(monkeypatch, tmp_path):
   assert len(got) == len(pairs) > 8
   r, old = got[-1], pairs[-1][0]
   assert r["t"] == round(old.t_ref if old.t_ref is not None else r["t"], 4)
-  assert r["new"]["zones"]["left"] == ["occupied", "vehicle", 0, [MADE_UP_ID], 0.5, 0.9]
+  assert r["new"]["zones"]["left"] == ["occupied", "vehicle", 0, [MADE_UP_ID], 0.5, 0.9, ""]
   assert r["new"]["tracks"] == [[MADE_UP_ID, 0, -5.0, 3.0, 0.0, 4.5, 1.8, 2.0, 0.9, 1, 1]]
   assert r["old"]["zones"]["left"][0] == old.zones["left"].state
   assert [[k[0] for k in line["old"]["tracks"]] for line in got] == [[k.id for k in o.tracks] for o, _ in pairs]
@@ -392,7 +392,7 @@ class Spy:
 
   def __getattr__(self, name):
     f = getattr(self.lib, name)
-    if not name.startswith("pw_") or name.startswith("pw_config"):
+    if not name.startswith("pw_") or name.startswith(("pw_config", "pw_rules")):
       return f
 
     def call(*a):
@@ -403,7 +403,7 @@ class Spy:
         note += [c.side, c.view, a[2]]
       elif name == "pw_remove_camera":
         note += [a[1], a[2]]
-      elif name == "pw_create":
+      elif name == "pw_create_rules":
         note += [a[1]]
       elif name == "pw_frame":
         p = a[1]._obj
@@ -449,8 +449,8 @@ def test_the_pipe_makes_one_handle_loads_its_cameras_and_gives_every_picture():
   for args in steps[:30]:
     pipe.cycle(*args)
   calls = spy.taken()
-  assert calls[:3] == [("pw_create", 1), ("pw_set_camera", 0, 0, N.REFINE), ("pw_set_camera", 0, 1, N.REFINE)]
-  assert not [c for c in calls[3:] if c[0] in ("pw_create", "pw_set_camera", "pw_set_zone")]
+  assert calls[:3] == [("pw_create_rules", 1), ("pw_set_camera", 0, 0, N.REFINE), ("pw_set_camera", 0, 1, N.REFINE)]
+  assert not [c for c in calls[3:] if c[0] in ("pw_create_rules", "pw_set_camera", "pw_set_zone")]
   want = sum(len(a[0]) for a in steps[:30])
   assert len(frames_of(calls)) == want
   assert {c[2] for c in frames_of(calls)} == {0, 1} and any(c[3] for c in frames_of(calls)) and any(c[4] for c in frames_of(calls))
@@ -465,7 +465,7 @@ def test_pipe_rebuilds_as_the_reference_does():
     pipe.cycle(frames, specs, zone, outl, ego, edges, t_ref)
     return [c for c in spy.taken() if c[0] not in ("pw_frame", "pw_publish")]
 
-  assert [c[0] for c in cycle()] == ["pw_create", "pw_set_camera", "pw_set_camera"]
+  assert [c[0] for c in cycle()] == ["pw_create_rules", "pw_set_camera", "pw_set_camera"]
   assert cycle() == []
   moved = dict(specs)
   moved[("left", 0)] = WC._spec("left", 0, specs[("left", 0)].model, 1)
@@ -476,17 +476,17 @@ def test_pipe_rebuilds_as_the_reference_does():
   assert cycle(specs=rear_only, zone=wider) == [("pw_set_camera", 0, 1, N.RESEAT), ("pw_set_zone",)]
   pipe.reset()
   assert spy.taken() == [("pw_destroy",)]
-  assert [c[0] for c in cycle()] == ["pw_create", "pw_set_camera", "pw_set_camera"]
+  assert [c[0] for c in cycle()] == ["pw_create_rules", "pw_set_camera", "pw_set_camera"]
 
 
 def test_pipe_makes_a_new_handle_when_the_set_of_pods_changes():
   pipe, spy = spied()
   frames, specs, zone, outl, ego, edges, t_ref = cycles_of("both_pods")[0]
   pipe.cycle(frames, {k: v for k, v in specs.items() if k[0] == "left"}, zone, outl, ego, edges, t_ref)
-  assert spy.taken()[0] == ("pw_create", 1)
+  assert spy.taken()[0] == ("pw_create_rules", 1)
   pipe.cycle(frames, specs, zone, outl, ego, edges, t_ref)
   calls = [c for c in spy.taken() if c[0] not in ("pw_frame", "pw_publish")]
-  assert calls == [("pw_create", 3), *[("pw_set_camera", s, v, N.REFINE) for s in (0, 1) for v in (0, 1)], ("pw_destroy",)]
+  assert calls == [("pw_create_rules", 3), *[("pw_set_camera", s, v, N.REFINE) for s in (0, 1) for v in (0, 1)], ("pw_destroy",)]
 
 
 def test_pipe_without_an_outline_does_not_run():
@@ -528,8 +528,9 @@ def test_a_counter_reset_is_the_references():
 # ---------------------------------------------------------------- whole runs against the reference (need the tracker halves)
 @pytest.mark.xfail(SKELETON, reason="world_step.cpp / world_life.cpp are skeletons (packages 4 and 5)", strict=True)
 @pytest.mark.parametrize("scene", ["pass", "edge", "camera_removed", "recalibrate", "set_zone", "reset", "clock", "on_body", "right_pod", "both_pods"])
-def test_the_native_pipe_gives_the_references_answers(scene):
-  rep = WC.compare_stream(lambda: S.scene(scene), wiring.WorldPipe(rules=ZoneRules.as_ported()), N.NativeWorldPipe(), mode="exact")
+@pytest.mark.parametrize("rules", [ZoneRules.as_ported(), ZoneRules()], ids=["as_ported", "default"])
+def test_the_native_pipe_gives_the_references_answers(scene, rules):
+  rep = WC.compare_stream(lambda: S.scene(scene), wiring.WorldPipe(rules=rules), N.NativeWorldPipe(rules=rules), mode="exact")
   assert rep.ok, str(rep)
 
 
@@ -613,15 +614,17 @@ def test_shadow_without_an_outline_for_a_side_records_why_and_answers_only_the_s
 
 
 def test_the_switch_runs_the_cpp_only_with_rules_the_cpp_has():
-  """C++ has no zone safety rules yet: `new` says so (as_ported), and asking it for the reference's default set gives no tracker, never a silent downgrade."""
-  assert ZoneRules() != ZoneRules.as_ported() == N.IMPLEMENTED_RULES
-  for rules in (None, ZoneRules.as_ported()):
+  """`new` runs the strict set, as the reference's default; as_ported stays available.  A set with a rule the C++ does not have (the two distances of the
+  own-car filter) gives no tracker, never a silent downgrade."""
+  assert ZoneRules() != ZoneRules.as_ported()
+  for rules, want in ((None, ZoneRules()), (ZoneRules(), ZoneRules()), (ZoneRules.as_ported(), ZoneRules.as_ported()),
+                      (replace(ZoneRules(), free_dwell_s=0.1), replace(ZoneRules(), free_dwell_s=0.1))):
     w = wiring.Wiring("new", rules=rules)
-    assert isinstance(w.pipe, N.NativeWorldPipe) and w.pipe.rules == N.IMPLEMENTED_RULES
-  for rules in (ZoneRules(), replace(ZoneRules.as_ported(), free_dwell_s=0.1)):
-    log = []
+    assert isinstance(w.pipe, N.NativeWorldPipe) and w.pipe.rules == want
+  for name, value in (("inside_margin", 0.3), ("box_clear_margin", 1.5)):
+    rules, log = replace(ZoneRules(), **{name: value}), []
     w = wiring.Wiring("new", log=log.append, rules=rules)
-    assert w.pipe is None and len(log) == 1 and "safety rules" in log[0] and "published as unknown" in log[0]
+    assert w.pipe is None and len(log) == 1 and "safety rules" in log[0] and name in log[0] and "published as unknown" in log[0]
     with pytest.raises(N.NativeWorldUnavailable, match="safety rules"):
       N.NativeWorldPipe(rules=rules)
 

@@ -1,5 +1,5 @@
-"""Safety rules of the side zone, one switch each.  `ZoneRules()` = the agreed set = the default of the Python reference; `ZoneRules.as_ported()` = every
-rule off = what the C++ core does until it has them.
+"""Safety rules of the side zone, one switch each.  `ZoneRules()` = the agreed set = the default of the Python reference and of the C++ core;
+`ZoneRules.as_ported()` = every rule off, the zone as it was first ported.
 
 `free` is the only dangerous answer, so every rule here can only turn `free` into `unknown` or keep a hold longer; none can produce `free`.
 A shorter evidence window and a higher share are stricter; values looser than WorldConfig's are not meant to be used here."""
@@ -45,7 +45,7 @@ class ZoneRules:
 
   @staticmethod
   def as_ported():
-    """every rule off: the zone as ported to C++, and the only preset the C++ core implements (native parity tests compare against it)."""
+    """every rule off: the zone as first ported to C++ (the native parity tests run this and the default)."""
     return ZoneRules(free_share=None, free_window_s=None, release_share=None, release_window_s=None, release_dwell_s=0.0, expired_unknown=False,
                      free_all_cells=False, tentative_p=None, maybe_p=None, weak_n=0, withheld_n=0, large_p=None, large_no_release=False,
                      free_dwell_s=0.0, free_max_age_s=None)

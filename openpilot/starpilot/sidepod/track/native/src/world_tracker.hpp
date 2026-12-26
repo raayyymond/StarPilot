@@ -15,6 +15,7 @@ struct Pic {                                           // tracker.py Picture aft
   double (*flat_view)(int cam, double az, double rng) = nullptr;
   bool placer = true;                                                           // false: corner boxes keep their centre guess (Picture.placer None)
   EdgeIn edge[2]; int reason[2] = {0, 0};
+  int withheld[2] = {0, 0};                             // by side: boxes the own-car filter withheld that reach into that zone
 };
 struct Pair { int64_t id; Box b; };
 struct Work {                                          // what one picture hands from stage to stage
@@ -22,6 +23,7 @@ struct Work {                                          // what one picture hands
 };
 struct World {
   WorldCfg cfg; MeasCfg mc; pt_zone_config zone{}; int sides = 1;
+  RulesCfg rules;                                       // set before init(); zones[] keeps a pointer to it
   std::vector<Track> tracks; int64_t next_id = 1;
   bool has_t = false, has_still = false, has_ahead = false, has_back = false;
   double t = 0, pose[3] = {0, 0, 0}, speed = 0, still_since = 0, ahead = 0, back = 0;
@@ -65,6 +67,8 @@ struct World {
   ZoneTrack zone_track(const Track& k, const double pose_[3], double age, double ahead_s) const;
   Edge edge_of(int side, const EdgeIn& e);
   void publish(double t_ref, const double pose_[3], const int* reason_, pw_out& out) const;
+  std::vector<ZoneTrack> tentative_tracks(const double pose_[3], double ahead_s) const;    // _tentative
+  bool box_in_zone(const BoxMeas& m, int side) const;           // _box_in_zone, margin 0
   Track* find(int64_t id);
 };
 }  // namespace ptw

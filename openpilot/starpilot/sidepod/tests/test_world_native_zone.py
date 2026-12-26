@@ -16,7 +16,7 @@ from openpilot.starpilot.sidepod.track import native as N
 from openpilot.starpilot.sidepod.track.world.config import WorldConfig
 from openpilot.starpilot.sidepod.track.world.edge import EdgeFilter, NearEdge
 from openpilot.starpilot.sidepod.track.world.rules import ZoneRules
-from openpilot.starpilot.sidepod.track.world.zone import SideZone, ZoneTrack, cells, overlap_p, seen_through
+from openpilot.starpilot.sidepod.track.world.zone import SideZone, ZoneTrack, cells, overlap_p, quad_in_rect, seen_through
 from openpilot.starpilot.sidepod.track.zone import ZoneConfig
 
 HAVE_TEST_API = has_test_api("pt_test_world_zone_new")
@@ -27,11 +27,12 @@ STATE = {"unknown": 0, "free": 1, "occupied": 2}
 CAUSE = {"": 0, "vehicle": 1, "hold": 2, "noLane": 3, "noEvidence": 4, "warmup": 5}
 REASONS = {"link": 1, "calibration": 2}
 EXTERNAL, EDGE_SLOT = 6, 1
+BLOCKS = ("", "tentative", "maybe", "weakBox", "withheld", "large", "expired", "dwell", "stale")
 ZCFG = ZoneConfig(ego_front=3.8, ego_rear=-1.0, ego_half_width=0.9)
 _SIGS = {
   "overlap": (D, [C.POINTER(I64), C.POINTER(I), C.POINTER(D), C.POINTER(D), I]),
   "seen_through": (U64, [C.POINTER(D), C.POINTER(D), I, C.POINTER(D), C.POINTER(D), C.POINTER(D)]),
-  "new": (C.c_void_p, [I, C.POINTER(D), C.POINTER(D)]),
+  "new": (C.c_void_p, [I, C.POINTER(D), C.POINTER(D), C.POINTER(D)]),
   "free": (None, [C.c_void_p]),
   "set_zone": (None, [C.c_void_p, C.POINTER(D)]),
   "cells": (None, [C.c_void_p, C.POINTER(D)]),
@@ -39,8 +40,13 @@ _SIGS = {
   "drop_camera": (None, [C.c_void_p, I]),
   "restart": (None, [C.c_void_p, D]),
   "merged": (None, [C.c_void_p, I64, I64]),
-  "seen_share": (D, [C.c_void_p, D, C.POINTER(D), I, D]),
-  "step": (None, [C.c_void_p, D, I, C.POINTER(I64), C.POINTER(I), C.POINTER(D), C.POINTER(D), I, I, C.POINTER(I), C.POINTER(D), C.POINTER(I64)]),
+  "seen_share": (D, [C.c_void_p, D, C.POINTER(D), I, D, D]),
+  "add_against": (None, [C.c_void_p, D, I, I, I]),
+  "quad": (I, [C.POINTER(D), I, C.POINTER(D)]),
+  "get_rules_state": (I, [C.c_void_p, C.POINTER(D), I]),
+  "set_rules_state": (None, [C.c_void_p, C.POINTER(D)]),
+  "step": (None, [C.c_void_p, D, I, C.POINTER(I64), C.POINTER(I), C.POINTER(D), C.POINTER(D), I, I, I, C.POINTER(I64), C.POINTER(I), C.POINTER(D),
+                  C.POINTER(I), C.POINTER(D), C.POINTER(I64)]),
   "set_state": (None, [C.c_void_p, I, C.POINTER(D), C.POINTER(I), C.POINTER(U64), I, C.POINTER(I64), C.POINTER(D), I, C.POINTER(I64), C.POINTER(D),
                        C.POINTER(I), C.POINTER(D)]),
   "get_state": (None, [C.c_void_p, I, C.POINTER(I), C.POINTER(D), C.POINTER(I), C.POINTER(U64), C.POINTER(I64), C.POINTER(D), C.POINTER(I64),
@@ -71,6 +77,10 @@ def cfg_values(cfg):
   return arr(D, out)
 
 
+def rules_values(r):
+  return arr(D, [math.nan if getattr(r, f.name) is None else float(getattr(r, f.name)) for f in dataclasses.fields(r)])
+
+
 def zone_values(z):
   return arr(D, [z.ego_front, z.ego_rear, z.ego_half_width, z.lat_min, z.lat_max, z.bsz_behind])
 
@@ -98,10 +108,11 @@ def same(a, b):
 class Pair:
   """the reference's SideZone and the native one, fed the same things; every call compares."""
 
-  def __init__(self, side=1, cfg=None, zone=ZCFG):
-    self.cfg = cfg or WorldConfig()
-    self.py = SideZone(side, zone, self.cfg, rules=ZoneRules.as_ported())
-    self.h = native("new")(side, zone_values(zone), cfg_values(self.cfg))
+  def __init__(self, side=1, cfg=None, zone=ZCFG, rules=None):
+    """rules: None = ZoneRules.as_ported()."""
+    self.cfg, self.rules = cfg or WorldConfig(), rules or ZoneRules.as_ported()
+    self.py = SideZone(side, zone, self.cfg, rules=self.rules)
+    self.h = native("new")(side, zone_values(zone), cfg_values(self.cfg), rules_values(self.rules))
     self.check_cells()
 
   def __del__(self):
@@ -143,9 +154,15 @@ class Pair:
     native("merged")(self.h, a, b)
     self.check_state()
 
-  def seen_share(self, t, edge=None, after=None):
-    p = self.py.seen_share(t, edge, after)
-    n = native("seen_share")(self.h, t, None if edge is None else edge_values(edge), after is not None, after or 0.0)
+  def add_against(self, t, kind, n, cam=0):
+    self.py.add_against(t, kind, n, cam)
+    native("add_against")(self.h, t, ("weak", "withheld").index(kind), n, cam)
+    self.check_state()
+
+  def seen_share(self, t, edge=None, after=None, within=None):
+    p = self.py.seen_share(t, edge, after, within)
+    n = native("seen_share")(self.h, t, None if edge is None else edge_values(edge), after is not None, after or 0.0,
+                             math.nan if within is None else within)
     assert p == n, (p, n)
     return p
 
@@ -157,7 +174,24 @@ class Pair:
                         len(p.latch), arr(I64, p.latch), arr(D, p.latch.values()), len(p.body), arr(I64, p.body), arr(D, p.body.values()),
                         arr(I, [p.released_t is not None, p.t0 is not None, p.nl_since is not None]),
                         arr(D, [p.released_t or 0.0, p.t0 or 0.0, p.nl_since or 0.0, p.nl_last or 0.0]))
+    native("set_rules_state")(self.h, arr(D, self.rules_state()))
     self.check_state()
+
+  def rules_state(self):
+    """the reference's state of the safety rules, flat, in the order of pt_test_world_zone_get_rules_state."""
+    p = self.py
+    out = [len(p.against)]
+    for t, cam, kind, n in p.against:
+      out += [t, -1 if cam is None else cam, ("weak", "withheld").index(kind), n]
+    out += [p.ok_since is not None, p.ok_since or 0.0, len(p.kind)]
+    for i, v in sorted(p.kind.items()):
+      out += [i, v]
+    since = sorted((i, v) for i, v in p.empty_since.items() if i != "expired")
+    out.append(len(since))
+    for i, v in since:
+      out += [i, v]
+    x = p.empty_since.get("expired")
+    return [float(v) for v in [*out, x is not None, x or 0.0, p.expired is not None, p.expired or 0.0]]
 
   def check_state(self):
     cap = 4096
@@ -172,16 +206,21 @@ class Pair:
     assert list(flags) == [p.released_t is not None, p.t0 is not None, p.nl_since is not None]
     for flag, mine, ref in ((0, times[0], p.released_t), (1, times[1], p.t0), (2, times[2], p.nl_since), (2, times[3], p.nl_last)):
       assert not flags[flag] or mine == ref
+    got = (D * 65536)()
+    n = native("get_rules_state")(self.h, got, len(got))
+    assert list(got[:n]) == self.rules_state()
 
-  def step(self, t, tracks=(), edge=None, reason=None, copy=False):
+  def step(self, t, tracks=(), edge=None, reason=None, tentative=(), copy=False):
     """-> the reference's answer; the native one must be the same.  copy: asked as publish() asks, on a copy."""
     py = self.py.copy() if copy else self.py
-    a = py.step(t, list(tracks), edge, reason)
+    a = py.step(t, list(tracks), edge, reason, list(tentative))
     ids, cls, vals = track_arrays(tracks)
-    oi, od, oid = (I * 5)(), (D * 2)(), (I64 * 512)()
-    native("step")(self.h, t, len(tracks), ids, cls, vals, edge_values(edge), REASONS[reason] if reason else 0, copy, oi, od, oid)
-    want = (STATE[a.state], EXTERNAL if reason else CAUSE[a.cause], REASONS.get(reason, 0), int(a.narrow), a.ids)
-    got = (oi[0], oi[1], oi[2], oi[3], tuple(oid[i] for i in range(oi[4])))
+    tids, tcls, tvals = track_arrays(tentative)
+    oi, od, oid = (I * 6)(), (D * 2)(), (I64 * 512)()
+    native("step")(self.h, t, len(tracks), ids, cls, vals, edge_values(edge), REASONS[reason] if reason else 0, copy, len(tentative), tids, tcls, tvals,
+                   oi, od, oid)
+    want = (STATE[a.state], EXTERNAL if reason else CAUSE[a.cause], REASONS.get(reason, 0), int(a.narrow), a.ids, BLOCKS.index(a.block))
+    got = (oi[0], oi[1], oi[2], oi[3], tuple(oid[i] for i in range(oi[4])), oi[5])
     assert want == got, (t, want, got, a)
     assert same(a.share, od[0]) and same(a.probability, od[1]), (t, a, list(od))
     self.check_state()
@@ -381,8 +420,10 @@ def random_edge(rng):
 class World:
   """a few road users drifting past, into and out of the zone, with gaps in their detection, clock gaps and restarts."""
 
-  def __init__(self, seed, side, cfg):
-    self.rng, self.side, self.z = np.random.default_rng(seed), side, Pair(side, cfg)
+  def __init__(self, seed, side, cfg, rules=None):
+    self.rng, self.side, self.z = np.random.default_rng(seed), side, Pair(side, cfg, rules=rules)
+    self.against = rules is not None and rules != ZoneRules.as_ported()
+    self.extra = np.random.default_rng([seed, 3])      # tentative tracks and box counts: their own stream, the rest stays as it was
     self.users, self.next_id, self.t = {}, 1, 100.0
 
   def spawn(self):
@@ -447,8 +488,17 @@ class World:
         z.set_zone(ZoneConfig(ego_front=float(r.uniform(2, 5)), ego_rear=-1.0, ego_half_width=float(r.uniform(0.7, 1.2))))
       if r.random() < 0.01:
         edge = random_edge(r)
-      a = z.step(self.t, tracks, random_edge(r) if r.random() < 0.02 else edge, "calibration" if r.random() < 0.004 else None, copy=r.random() < 0.03)
+      tentative, x = [], self.extra
+      if self.against:
+        if x.random() < 0.05:
+          tentative = [dataclasses.replace(random_track(x, 900, self.side, self.t), age=float(x.choice([0.0, 0.3, 0.4])), cls=int(x.integers(0, 2)))]
+        if x.random() < 0.06:
+          z.add_against(self.t, "weak" if x.random() < 0.5 else "withheld", int(x.integers(1, 4)), cam=int(x.integers(2)))
+      a = z.step(self.t, tracks, random_edge(r) if r.random() < 0.02 else edge, "calibration" if r.random() < 0.004 else None, tentative=tentative,
+                 copy=r.random() < 0.03)
       count[a.state, a.cause] = count.get((a.state, a.cause), 0) + 1
+      if a.block:
+        count[a.block] = count.get(a.block, 0) + 1
 
 
 def test_long_random_sequences():
@@ -680,12 +730,332 @@ def test_time_gaps():
   assert z.step(100.0).state == "unknown"
 
 
+# ------------------------------------------------------------------ the safety rules (rules.py), on both
+PORTED, STRICT = ZoneRules.as_ported(), ZoneRules()
+# every switch of the strict set: its fields.  "alone": only that one on; "without": the strict set with that one off
+GROUPS = dict(free=("free_share", "free_window_s"), release=("release_share", "release_window_s", "release_dwell_s"), expired=("expired_unknown",),
+              cells=("free_all_cells",), tentative=("tentative_p",), maybe=("maybe_p",), weak=("weak_n",), withheld=("withheld_n",),
+              large=("large_p",), large_release=("large_no_release",), dwell=("free_dwell_s",), age=("free_max_age_s",))
+ALONE = {k: dataclasses.replace(PORTED, **{f: getattr(STRICT, f) for f in v}) for k, v in GROUPS.items()}
+WITHOUT = {k: dataclasses.replace(STRICT, **{f: getattr(PORTED, f) for f in v}) for k, v in GROUPS.items()}
+SETS = {"strict": STRICT, **{f"alone_{k}": v for k, v in ALONE.items() if k != "age"}, **{f"without_{k}": v for k, v in WITHOUT.items() if k != "age"}}
+
+
+@pytest.mark.parametrize("name", list(SETS))
+def test_long_random_sequences_with_the_rules(name):
+  """one rule at a time, and the strict set with one rule taken out: lock step, state and answer (with the rule's name) after every step."""
+  seed = list(SETS).index(name)
+  count = {}
+  World(2000 + seed, 1 if seed % 2 else -1, WorldConfig(latch_s=1.5), SETS[name]).run(700, count)
+  World(3000 + seed, -1 if seed % 2 else 1, WorldConfig(no_lane=True), SETS[name]).run(700, count)
+  assert count.get(("occupied", "hold"), 0) > 20, count
+
+
+def test_long_random_sequences_with_the_strict_set_reach_every_block():
+  count = {}
+  for seed in range(8):
+    World(1000 + seed, 1 if seed % 2 else -1, WorldConfig(latch_s=0.6) if seed % 4 > 1 else WorldConfig(latch_s=1.5), STRICT).run(1000, count)
+  print(sorted((str(k), v) for k, v in count.items()))
+  for block in BLOCKS[1:-1]:                       # "stale" is publish()'s, not the zone's
+    assert count.get(block, 0) > (0 if block == "expired" else 5), (block, count)      # "expired" shows only for release_dwell_s per expiry
+  assert count.get(("free", ""), 0) > 100
+
+
+def rules_state(rng, z, t):
+  """any state of the rules in the reference's zone, with the times on and around their limits."""
+  p = z.py
+  for _ in range(int(rng.integers(0, 6))):
+    p.window.append((t - float(rng.choice([0.0, 0.3, 0.5, 0.5000005, 0.500002, 1.0, 1.0000005, 1.3])), int(rng.integers(4)),
+                     rng.random(33) < rng.choice([0.3, 0.95, 1.0, 1.0])))
+  for i in range(int(rng.integers(0, 4))):
+    p.latch[i] = t - float(rng.choice([0.0, 0.4, 1.0, 1.99, 2.0, 2.01, 9.99, 10.0, 10.01]))
+    if rng.random() < 0.5:
+      p.body[i] = t - float(rng.choice([0.0, 0.3, 1.0, 1.01]))
+    if rng.random() < 0.5:
+      p.kind[i] = int(rng.integers(0, 5))
+    if rng.random() < 0.5:
+      p.empty_since[i] = t - float(rng.choice([0.0, 0.05, 0.1, 0.0999995, 0.099998, 0.3]))
+  if rng.random() < 0.4:
+    p.expired = t - float(rng.choice([0.0, 0.3, 1.0, 12.0]))
+    if rng.random() < 0.6:
+      p.empty_since["expired"] = t - float(rng.choice([0.0, 0.1, 0.099998, 0.3]))
+  if rng.random() < 0.6:
+    p.ok_since = t - float(rng.choice([0.0, 0.1, 0.2, 0.1999995, 0.199998, 1.0]))
+  for _ in range(int(rng.integers(0, 6)) if rng.random() < 0.5 else 0):
+    p.against.append((t - float(rng.choice([0.0, 0.3, 0.5, 0.5000005, 0.500002, 0.8])), int(rng.integers(4)),
+                      str(rng.choice(["weak", "withheld"])), int(rng.integers(1, 4))))
+  if rng.random() < 0.5:
+    p.released_t = t - float(rng.choice([0.0, 0.3, 0.31]))
+  p.t0 = t - float(rng.choice([0.0, 5.0, 5.0, 5.0]))
+
+
+@pytest.mark.parametrize("name", ["strict", "as_ported"])
+def test_any_state_of_the_rules_then_one_step(name):
+  rng = np.random.default_rng(16)
+  sets = [STRICT, *WITHOUT.values()] if name == "strict" else [PORTED]
+  seen = set()
+  for n in range(3000):
+    side = 1 if n % 2 else -1
+    z = Pair(side, WorldConfig(latch_s=2.0) if n % 4 > 1 else None, rules=sets[n % len(sets)])
+    t = float(rng.uniform(5, 500))
+    rules_state(rng, z, t)
+    z.load()
+    tracks = [random_track(rng, i, side, t) for i in range(int(rng.integers(0, 3)))]
+    tentative = [random_track(rng, 10 + i, side, t) for i in range(int(rng.integers(0, 3)))] if rng.random() < 0.5 else []
+    with np.errstate(invalid="ignore", over="ignore"):
+      a = z.step(t, tracks, random_edge(rng), None, tentative=tentative, copy=n % 5 == 0)
+    seen.add((a.state, a.block))
+  if name == "strict":
+    assert {b for _, b in seen} >= set(BLOCKS[:-1]), seen
+
+
+def test_quad_in_rect_equals_the_reference():
+  rng = np.random.default_rng(17)
+  f = native("quad")
+  hit = miss = 0
+  for n in range(6000):
+    k = int(rng.integers(1, 5))
+    q = rng.uniform(-6, 6, (k, 2))
+    if n % 3 == 0:
+      q = np.round(q * 2) / 2                      # corners and sides exactly on the rectangle's limits
+    rect = (-2.0, 1.5, -1.0, 2.5)
+    want = quad_in_rect(q, rect)
+    assert want == bool(f(arr(D, q.ravel()), k, arr(D, rect))), (n, q)
+    hit += want
+    miss += not want
+  assert hit > 1000 and miss > 1000
+
+
+# ---- every limit of every rule, from both sides of it: the two must agree, and the reference's answer says which side we are on
+def looked_at(rules, cfg=None, cells_seen=33, t=10.0, age=0.0):
+  """a warm zone with one picture `age` s old that cleared the first `cells_seen` cells."""
+  z = Pair(1, cfg, rules=rules)
+  z.py.t0 = 0.0
+  z.py.window.append((t - age, 0, np.arange(33) < cells_seen))
+  z.load()
+  return z
+
+
+def lands_on(x, less):
+  """v with v - less == x to the bit: the one value at which `>= v - less` and `> v - less` give different answers."""
+  v = x + less
+  for _ in range(4):
+    if v - less == x:
+      return v
+    v = math.nextafter(v, 2.0 if v - less < x else 0.0)
+  raise AssertionError((x, less))
+
+
+@pytest.mark.parametrize("field", ["free_share", "clear_share"])
+@pytest.mark.parametrize("more, state", [(0.0, "free"), (5e-10, "free"), (None, "free"), (2e-9, "unknown")])
+def test_the_share_for_free_at_its_limit(field, more, state):
+  """`seen >= need - 1e-9` (rounding).  30 of 33 cells exactly; None: need - 1e-9 IS 30/33, which a strict `>` would refuse."""
+  need = lands_on(30 / 33, 1e-9) if more is None else 30 / 33 + more
+  rules = dataclasses.replace(PORTED, free_share=need) if field == "free_share" else PORTED
+  cfg = WorldConfig(clear_share=need) if field == "clear_share" else None
+  assert looked_at(rules, cfg, 30).step(10.0).state == state
+  assert looked_at(rules, cfg, 29).step(10.0).state == "unknown"
+
+
+@pytest.mark.parametrize("field", ["release_share", "clear_share"])
+@pytest.mark.parametrize("more, cause", [(0.0, ""), (5e-10, ""), (None, ""), (2e-9, "hold")])
+def test_the_share_for_a_release_at_its_limit(field, more, cause):
+  need = lands_on(30 / 33, 1e-9) if more is None else 30 / 33 + more
+  rules = dataclasses.replace(PORTED, release_share=need, free_share=0.5) if field == "release_share" else dataclasses.replace(PORTED, free_share=0.5)
+  z = looked_at(rules, WorldConfig(clear_share=need) if field == "clear_share" else None, 30, t=12.0)
+  z.py.latch[1] = 10.0
+  z.load()
+  assert z.step(12.0).cause == cause
+
+
+@pytest.mark.parametrize("field", ["free_window_s", "release_window_s"])
+@pytest.mark.parametrize("more, inside", [(-2e-6, True), (5e-7, True), (2e-6, False)])
+def test_the_windows_at_their_limits(field, more, inside):
+  rules = dataclasses.replace(PORTED, **{field: 0.5})
+  z = looked_at(rules, t=10.0, age=0.5 + more)
+  if field == "release_window_s":
+    z.py.latch[1] = 8.0
+    z.load()
+    assert (z.step(10.0).cause != "hold") == inside
+  else:
+    assert (z.step(10.0).state == "free") == inside
+
+
+@pytest.mark.parametrize("free_w, release_w, more, kept", [(2.0, None, 5e-7, 1), (2.0, None, 2e-6, 0), (None, 3.0, 5e-7, 1), (None, 3.0, 2e-6, 0),
+                                                           (0.2, 0.3, 5e-7, 1), (0.2, 0.3, 2e-6, 0)])
+def test_the_window_is_kept_for_the_longest_of_the_three(free_w, release_w, more, kept):
+  rules = dataclasses.replace(PORTED, free_window_s=free_w, release_window_s=release_w)
+  longest = max(1.0, free_w or 0.0, release_w or 0.0)
+  z = looked_at(rules, t=10.0, age=longest + more)
+  z.step(10.0)
+  assert len(z.py.window) == kept                  # check_state compares the native window
+
+
+@pytest.mark.parametrize("field, start", [("release_dwell_s", 0.1), ("free_dwell_s", 0.2)])
+@pytest.mark.parametrize("more, done", [(2e-6, True), (-5e-7, True), (-2e-6, False)])
+def test_the_dwells_at_their_limits(field, start, more, done):
+  z = looked_at(dataclasses.replace(PORTED, **{field: start}), t=10.0)
+  if field == "release_dwell_s":
+    z.py.latch[1], z.py.empty_since[1] = 8.0, 10.0 - (start + more)
+    z.load()
+    assert (z.step(10.0).cause != "hold") == done
+  else:
+    z.py.ok_since = 10.0 - (start + more)
+    z.load()
+    a = z.step(10.0)
+    assert (a.state, a.block) == (("free", "") if done else ("unknown", "dwell"))
+
+
+@pytest.mark.parametrize("block", ["tentative", "maybe"])
+def test_the_overlap_that_blocks_at_its_limit(block):
+  k = car(1, x=2.0, y=5.4, sig=0.4)
+  p = overlap_p(k, ZCFG, 1)
+  assert 0.02 < p < 0.29
+  for limit, blocked in ((p, True), (math.nextafter(p, 1.0), False), (math.nextafter(p, 0.0), True)):
+    z = looked_at(dataclasses.replace(PORTED, **{block + "_p": limit}))
+    a = z.step(10.0, [k] if block == "maybe" else [], tentative=[k] if block == "tentative" else [])
+    assert a.block == (block if blocked else ""), (limit, a)
+    z = looked_at(dataclasses.replace(PORTED, **{block + "_p": limit}))          # each list only for its own rule
+    assert z.step(10.0, [k] if block == "tentative" else [], tentative=[k] if block == "maybe" else []).block == ""
+
+
+@pytest.mark.parametrize("more, blocked", [(5e-7, True), (2e-6, False)])
+def test_how_long_an_unconfirmed_track_blocks(more, blocked):
+  z = looked_at(dataclasses.replace(PORTED, tentative_p=0.15))
+  assert (z.step(10.0, tentative=[car(1, age=0.3 + more)]).block == "tentative") == blocked
+
+
+@pytest.mark.parametrize("kind, block, n_field, window_field", [("weak", "weakBox", "weak_n", "weak_window_s"),
+                                                                ("withheld", "withheld", "withheld_n", "withheld_window_s")])
+def test_the_box_counts_at_their_limits(kind, block, n_field, window_field):
+  rules = dataclasses.replace(PORTED, **{n_field: 3, window_field: 0.5})
+  for n, age, blocked in ((3, 0.0, True), (2, 0.0, False), (3, 0.5 + 5e-7, True), (3, 0.5 + 2e-6, False)):
+    z = looked_at(rules)
+    z.add_against(10.0 - age, kind, n - 1)
+    z.add_against(10.0 - age, kind, 1)
+    assert (z.step(10.0).block == block) == blocked, (n, age)
+  z = looked_at(rules)
+  z.add_against(10.0, "withheld" if kind == "weak" else "weak", 3)         # the other kind does not count
+  assert z.step(10.0).block == ""
+  z = looked_at(rules)
+  z.add_against(10.0, kind, 3, cam=1)
+  z.drop_camera(1)
+  assert z.step(10.0).block == ""
+
+
+def test_counts_are_kept_for_the_longer_window():
+  for weak, withheld in ((0.5, 2.0), (2.0, 0.5)):
+    z = looked_at(dataclasses.replace(PORTED, weak_n=1, withheld_n=1, weak_window_s=weak, withheld_window_s=withheld))
+    z.add_against(8.5, "weak" if weak > withheld else "withheld", 1)
+    assert z.step(10.0).block == ("weakBox" if weak > withheld else "withheld")
+
+
+def test_the_large_vehicle_rule_at_its_limits():
+  rules = dataclasses.replace(PORTED, large_p=0.3)
+  k = car(1, x=ZCFG.ego_front + 6.5, y=2.8, cls=1, L=6.0, W=2.5, sig=0.4)
+  grown = dataclasses.replace(k, length=k.length + 6.0, width=k.width + 1.0)
+  p = overlap_p(grown, ZCFG, 1)
+  assert 0.02 < p < 0.98 and overlap_p(k, ZCFG, 1) < p
+  for limit, blocked in ((p, True), (math.nextafter(p, 1.0), False)):
+    for listed in ("tracks", "tentative"):
+      z = looked_at(dataclasses.replace(rules, large_p=limit))
+      assert (z.step(10.0, **{listed: [k]}).block == "large") == blocked, (limit, listed)
+  for cls in (0, 2, 3, 4):
+    assert looked_at(dataclasses.replace(rules, large_p=p)).step(10.0, [dataclasses.replace(k, cls=cls)]).block == ""
+  for age, blocked in ((2.0 + 5e-7, True), (2.0 + 2e-6, False)):
+    assert (looked_at(dataclasses.replace(rules, large_p=p)).step(10.0, [dataclasses.replace(k, age=age)]).block == "large") == blocked
+  for field, less in (("large_along", 2.9), ("large_across", 0.4)):          # each margin on its own
+    assert looked_at(dataclasses.replace(rules, large_p=p, **{field: less})).step(10.0, [k]).block == ""
+
+
+def test_the_order_of_the_blocks():
+  """expired, tentative, maybe, weakBox, withheld, large, dwell: each one wins over all that follow."""
+  big = car(2, x=ZCFG.ego_front + 4.0, y=2.8, cls=1, L=6.0, W=2.5)
+  maybe = car(1, x=2.0, y=5.4, sig=0.4)
+  rules = dataclasses.replace(STRICT, maybe_p=0.01, expired_unknown=True, release_share=1.0)
+  p_in = car(3, x=2.0, y=5.4, sig=0.4)
+  args = dict(expired=True, tentative=[p_in], tracks=[maybe], weak=True, withheld=True, large=big)
+  for block in ("expired", "tentative", "maybe", "weakBox", "withheld", "large", "dwell"):
+    z = looked_at(rules)
+    if args["expired"]:
+      z.py.expired = 10.0                        # seen empty only from before it: not let go
+    z.load()
+    for kind, key in (("weak", "weak"), ("withheld", "withheld")):
+      if args[key]:
+        z.add_against(10.0, kind, 3)
+    tracks = [*args["tracks"], *([args["large"]] if args["large"] else [])]
+    assert z.step(10.0, tracks, tentative=args["tentative"]).block == block, (block, args)
+    args.update({"expired": dict(expired=False), "tentative": dict(tentative=[]), "maybe": dict(tracks=[]), "weakBox": dict(weak=False),
+                 "withheld": dict(withheld=False), "large": dict(large=None), "dwell": {}}[block])
+
+
+def test_a_held_large_vehicle_is_kept_whatever_is_seen_and_its_class_is_remembered():
+  z = Pair(1, rules=STRICT)
+  warm(z)
+  z.step(1.0, [car(1, 0.0, 2.6, cls=1, L=9.0, W=2.5)])
+  for t in np.arange(1.4, 6.0, 0.1):
+    z.see_all(float(t))
+    a = z.step(float(t))                          # the track is gone: the class comes from the zone's own memory
+    assert (a.state, a.cause, a.ids) == ("occupied", "hold", (1,))
+  z.see_all(11.2)
+  a = z.step(11.2)
+  assert (a.state, a.block, a.ids) == ("unknown", "expired", ()), a             # past the cap: let go, but not free before it is seen empty again
+  assert 1 not in z.py.latch
+
+
+def test_an_expired_hold_is_unknown_until_the_release_condition_holds():
+  z = looked_at(STRICT, WorldConfig(latch_s=2.0), 30, t=10.0)
+  z.py.latch[1] = 7.0
+  z.load()
+  assert z.step(10.0).ids == () and z.py.expired == 7.0
+  for t in (10.1, 10.2, 10.3, 10.4):
+    z.view(t)
+    assert z.step(t).block == ""                   # not enough seen: unknown, not "expired"
+  for t, block in ((10.5, "expired"), (10.55, "expired"), (10.6, "dwell")):
+    z.see_all(t)
+    assert z.step(t).block == block, t
+  z = looked_at(dataclasses.replace(STRICT, expired_unknown=False), WorldConfig(latch_s=2.0), t=10.0)
+  z.py.latch[1] = 7.0
+  z.load()
+  assert z.step(10.0).block == "dwell"
+
+
+def test_a_late_picture_on_both():
+  for rules, share in ((STRICT, 0.0), (PORTED, 1.0)):
+    z = Pair(1, rules=rules)
+    z.py.window.append((9.9, 0, np.zeros(33, bool)))
+    z.py.window.append((8.5, 0, np.ones(33, bool)))
+    z.load()
+    assert z.seen_share(10.0, None, within=rules.free_window_s) == share
+
+
+def test_an_edge_removes_no_cell_under_the_strict_set():
+  edge = NearEdge(True, 1.4, 0.05, -10.0, 10.0, 0.0, source="slot")
+  for rules, state in ((PORTED, "free"), (dataclasses.replace(PORTED, free_all_cells=True), "unknown")):
+    z = Pair(1, rules=rules)
+    z.py.t0 = 0.0
+    z.py.window.append((10.0, 0, z.py.drivable(edge)))
+    z.load()
+    assert z.step(10.0, edge=edge).state == state
+
+
+def test_an_expired_hold_after_the_clock_jumps_back():
+  z = looked_at(STRICT, t=1000.0)
+  z.py.expired = 999.0
+  z.load()
+  z.restart(5.0)                                  # the clock jumped: "since the hold expired" counts from the new time
+  for t in np.arange(5.1, 7.0, 0.1):
+    z.see_all(float(t))
+    a = z.step(float(t))
+  assert (a.state, a.block) == ("free", ""), a
+
+
 # ------------------------------------------------------------------ speed
 @pytest.mark.parametrize("ntracks,npoints", [(3, 350), (8, 1500), (16, 2300), (19, 4000)])
 def test_bench(ntracks, npoints):
   rng = np.random.default_rng(11)
   cv = cfg_values(WorldConfig())
-  h = native("new")(1, zone_values(ZCFG), cv)
+  h = native("new")(1, zone_values(ZCFG), cv, rules_values(ZoneRules.as_ported()))
   tracks = [car(i, float(rng.uniform(-9, 8)), float(rng.uniform(1.5, 6.0))) for i in range(ntracks)]
   az, r = rng.uniform(-0.3, 3.4, npoints), rng.uniform(2, 40, npoints)
   # the heavy case for the seen-empty cells: rays that never reach the outer row, so no cell of it is ever done

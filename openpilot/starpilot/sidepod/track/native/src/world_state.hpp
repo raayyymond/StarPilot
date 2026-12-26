@@ -23,12 +23,14 @@ template <class A> void visit(A& a, Edge& e) { a(e.valid); a(e.dist); a(e.sigma)
 template <class A> void visit(A& a, SideZone& z) {
   a.views(z.window); visit(a, z.latch); visit(a, z.body);
   a.opt(z.has_released, z.released_t); a.opt(z.has_t0, z.t0); a.opt(z.has_nl, z.nl_since); a.opt(z.has_nl, z.nl_last);
+  a.against(z.against); a.opt(z.has_ok, z.ok_since); visit(a, z.kind); visit(a, z.empty_since);
+  a.opt(z.has_exp_since, z.exp_since); a.opt(z.has_expired, z.expired);
 }
 template <class A> void visit(A& a, EdgeFilter& f) {
   a.opt(f.has_since, f.since); a.opt(f.has_last, f.last.t); a(f.last.dist); a(f.last.sigma); a(f.last.x0); a(f.last.x1);
 }
 template <class A> void visit(A& a, ZoneAnswer& z) {
-  a(z.state); a(z.cause); a(z.reason); a(z.narrow); a(z.share); a(z.probability); a.ids(z.ids);      // ids: count, then each
+  a(z.state); a(z.cause); a(z.reason); a(z.narrow); a(z.share); a(z.probability); a.ids(z.ids); a(z.block);      // ids: count, then each
 }
 template <class A> void visit(A& a, World& w) {
   a.opt(w.has_t, w.t); for (double& x : w.pose) a(x);

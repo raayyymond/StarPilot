@@ -103,6 +103,14 @@ TEST_API int pt_test_world_front_boxes(void* h, double t, const pw_det* dets, in
   return static_cast<int>(p->boxes.size());
 }
 
+// boxes() of one picture: how many the own-car filter withheld that reach into the zone of this camera's side
+TEST_API int pt_test_world_front_withheld(void* h, double t, const pw_det* dets, int n, const double* cfg, double min_score) {
+  Handle* p = static_cast<Handle*>(h);
+  int count = -1;
+  p->fe.boxes(t, dets, n, read_cfg(cfg).m, p->boxes, min_score, &count);
+  return count;
+}
+
 TEST_API int pt_test_world_front_measure(const void* h, const pw_det* det, int own, const double* cfg, Meas* out) {
   BoxMeas m;
   if (!measure(static_cast<const Handle*>(h)->fe.lens, *det, own, read_cfg(cfg).m, m)) return 0;

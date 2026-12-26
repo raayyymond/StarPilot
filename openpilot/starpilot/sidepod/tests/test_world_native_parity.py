@@ -1,25 +1,34 @@
 """Whole runs through the pipes, C++ against the frozen Python reference (port-plan section 9, item 1): every named scene, each also mirrored to the
 other pod, long mixed traffic with one and two pods, time gaps and clock restarts.  Zone answers, causes, ids and track numbers must be equal and
 every number within 1e-6 (world_compare mode "exact").  PW_PARITY_SECONDS: length of the long drives (default 120 s each).  Owner: package 8."""
+import dataclasses
 import os
 
 import numpy as np
 import pytest
 
-from openpilot.starpilot.sidepod.tests import world_compare as WC, world_scenes as S
+from openpilot.starpilot.sidepod import calibration, ownmask
+from openpilot.starpilot.sidepod.tests import world_compare as WC, world_scenes as S, world_state as WS
 from openpilot.starpilot.sidepod.track.native.world import NativeWorldPipe
 from openpilot.starpilot.sidepod.track.world import wiring
+from openpilot.starpilot.sidepod.track.world.adapter import PodFrontEnd
 
 SECONDS = float(os.environ.get("PW_PARITY_SECONDS", "120"))
+
+
+@pytest.fixture(autouse=True, params=list(WS.PRESETS))
+def preset(request, monkeypatch):
+  """every test of this file with every rule off and with the strict set."""
+  return WS.use_rules(monkeypatch, request.param)
 
 
 def check(make, what):
   """make() -> the stream.  It is made once and fed to both trackers (WC.run reads a cycle and never writes into it)."""
   head, cycles = make()
   stream = head, list(cycles)
-  rep = WC.compare_stream(lambda: stream, wiring.WorldPipe(), NativeWorldPipe(), mode="exact")
-  print(f"PARITY {what}: {rep.steps} steps, {rep.answered} answered, {rep.bad_steps} differ, worst {rep.worst:.3g} m, "
-        f"states {sorted(rep.states)}")
+  rep = WC.compare_stream(lambda: stream, wiring.WorldPipe(rules=WS.RULES), NativeWorldPipe(rules=WS.RULES), mode="exact")
+  name = next(n for n, r in WS.PRESETS.items() if r == WS.RULES)
+  print(f"PARITY {what} [{name}]: {rep.steps} steps, {rep.answered} answered, {rep.bad_steps} differ, worst {rep.worst:.3g} m, states {sorted(rep.states)}")
   assert rep.ok, str(rep)
   assert rep.answered > 0 and rep.worst <= WC.POS_TOL
   return rep
@@ -166,3 +175,43 @@ def test_long_traffic(sides, seed):
 @pytest.mark.parametrize("sides,seed", [(("left",), 21), (("left", "right"), 22)], ids=["left", "both"])
 def test_long_traffic_with_time_faults(sides, seed):
   check(lambda: faulted(S.traffic(seed, SECONDS, sides=sides), seed), f"traffic with time faults {'+'.join(sides)} seed {seed}")
+
+
+# ---------------------------------------------------------------- a box the own-car filter withholds (rules.py 3c), found in the scene's own camera
+def withheld_box(head, view):
+  """-> (kx, ky): the centre keypoint on our own car but beside our side, one road corner in the zone, the other corners in the sky."""
+  doc = calibration.parse(S.calibration_document("left"))
+  zone = S.zone_of(head)
+  fe = PodFrontEnd(tuple(doc.cameras[v] for v in (0, 1)), zone, ownmask.parse_outlines(S.outline_document(("left",))), "left")
+  f = fe.filters[view]
+  x0, x1, (y0, y1) = zone.bsz(1)
+
+  def in_zone(g):
+    return g is not None and x0 <= g[0] <= x1 and y0 <= g[1] <= y1
+
+  grid = [(float(u), float(v)) for v in range(100, 1080, 20) for u in range(0, 1920, 20)]
+  corner = next(p for p in grid if in_zone(f.road_point(*p)))
+  for u, v in grid:
+    kx, ky = [corner[0]] + [u] * 3 + [u], [corner[1]] + [-4000.0] * 3 + [v]
+    why = f.box(0.0, 0, kx, ky, 0.0, 0.0).reason
+    if fe.speaks_against_empty(view, 0, 1.0, kx, ky, why):
+      return kx, ky
+  raise AssertionError("no such box in this camera")
+
+
+@pytest.mark.parametrize("score, counted", [(0.49, False), (0.5, True), (0.9, True)])
+def test_withheld_boxes_through_the_pipe_count_from_the_rules_score(score, counted):
+  """the score of rules.withheld_score reaches the C++ through pw_frame: the same answers, and "withheld" only from that score on."""
+  if not WS.RULES.withheld_n:
+    pytest.skip("the rule is off")
+  rules = dataclasses.replace(WS.RULES, withheld_score=0.5, withheld_n=1, weak_n=0)          # weakBox comes first
+  head, cycles = S.scene("pass")
+  cycles = list(cycles)
+  view = 1
+  kx, ky = withheld_box(head, view)
+  det = [0, score, kx, ky, [1.0] * 5]
+  stream = head, [dict(c, frames=[[s, cam, t, dets + [det] if cam == view else dets, lines] for s, cam, t, dets, lines in c["frames"]]) for c in cycles]
+  ref = list(WC.run(stream, wiring.WorldPipe(rules=rules)))
+  rep = WC.compare(ref, WC.run(stream, NativeWorldPipe(rules=rules)), mode="exact")
+  assert rep.ok, str(rep)
+  assert any(z.get("block") == "withheld" for r in ref for z in r["zones"].values()) == counted

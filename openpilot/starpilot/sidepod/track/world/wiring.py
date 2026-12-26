@@ -287,7 +287,7 @@ def record_of(old, got, t_ref):
   new = None
   if got is not None:
     views, answers, _ = got
-    new = dict(zones={s: [a.state, a.cause, int(a.narrow), [int(i) for i in a.ids], r(a.share), r(a.probability)] for s, a in answers.items()},
+    new = dict(zones={s: [a.state, a.cause, int(a.narrow), [int(i) for i in a.ids], r(a.share), r(a.probability), a.block] for s, a in answers.items()},
                tracks=[[*box(v), r(v.p_exist), int(v.state == "confirmed"), len(v.seen_by)] for v in views])
   return dict(t=round(float(t_ref), 4), new=new,
               old=dict(zones={s: [z.state, [int(i) for i in z.occupying_ids], z.unknown_reason] for s, z in old.zones.items()},
@@ -296,8 +296,8 @@ def record_of(old, got, t_ref):
 
 class Wiring:
   def __init__(self, mode, cfg=None, log=None, threaded=True, pipe=None, record_dir=None, rules=None):
-    """pipe: None = the C++ tracker (the product), "python" = the reference (tests), or a pipe object.  rules: ZoneRules; None = the pipe's own set, which
-    for the C++ is ZoneRules.as_ported(), WITHOUT the safety rules; a set the C++ does not have makes it unusable (`new`: both sides unknown)."""
+    """pipe: None = the C++ tracker (the product), "python" = the reference (tests), or a pipe object.  rules: ZoneRules; None = the default, the strict
+    set; a set the C++ does not have makes it unusable (`new`: both sides unknown)."""
     if mode not in ("shadow", "new"):
       raise ValueError(mode)
     self.mode, self.log = mode, log or (lambda text: None)

@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define PW_ABI 1
+#define PW_ABI 2
 #define PW_MAX_DETS 64        /* detections of one picture (the wire limit); more: PT_ERR_RANGE */
 #define PW_MAX_LINES 64
 #define PW_MAX_LINE_PTS 1024
@@ -25,6 +25,9 @@ enum { PW_FRONT = 0, PW_REAR = 1 };                                  /* view */
 enum { PW_REFINE = 0, PW_RESEAT = 1 };
 enum { PW_UNKNOWN = 0, PW_FREE = 1, PW_OCCUPIED = 2 };               /* the numbers of PodTracks.Zone.State */
 enum { PW_CAUSE_NONE = 0, PW_CAUSE_VEHICLE, PW_CAUSE_HOLD, PW_CAUSE_NO_LANE, PW_CAUSE_NO_EVIDENCE, PW_CAUSE_WARMUP, PW_CAUSE_EXTERNAL };
+/* which safety rule (track/world/rules.py) kept a zone that would read free at unknown: ZoneAnswer.block of the reference */
+enum { PW_BLOCK_NONE = 0, PW_BLOCK_TENTATIVE, PW_BLOCK_MAYBE, PW_BLOCK_WEAK_BOX, PW_BLOCK_WITHHELD, PW_BLOCK_LARGE, PW_BLOCK_EXPIRED,
+       PW_BLOCK_DWELL, PW_BLOCK_STALE };
 enum { PW_EDGE_NONE = 0, PW_EDGE_SLOT, PW_EDGE_NEAR };
 
 typedef struct pw_tracker pw_tracker;
@@ -78,6 +81,7 @@ typedef struct {
   int has, state, cause, reason, narrow;
   double share, probability;
   int n_ids; int64_t ids[PW_MAX_OUT];    /* ascending */
+  int block;                             /* PW_BLOCK_*; other than NONE only with unknown / noEvidence */
 } pw_zone_out;
 
 typedef struct { double t, t_ref; int n; pw_track_out tracks[PW_MAX_OUT]; pw_zone_out zone[2]; } pw_out;
@@ -94,6 +98,13 @@ PT_API int pw_config_count(void);
 PT_API const char* pw_config_name(int i);
 PT_API double pw_config_default(int i);
 
+/* the safety rules by position: the fields of rules.py ZoneRules (world_rules.def).  NaN = None; only the fields that may be None take it. */
+PT_API int pw_rules_count(void);
+PT_API const char* pw_rules_name(int i);
+PT_API double pw_rules_default(int i);
+/* pw_create with the safety rules: rules = pw_rules_count() values, or NULL = the defaults (the strict set, as pw_create).  NULL is returned for a set
+   the native tracker does not have: inside_margin or box_clear_margin other than NaN. */
+PT_API pw_tracker* pw_create_rules(const pt_zone_config* zone, int sides, const double* cfg, int n_cfg, const double* rules, int n_rules);
 /* sides: bit 0 left, bit 1 right (sides that have a pod).  cfg: pw_config_count() values, or NULL = defaults; NULL is returned for values the
    native tracker cannot run (cells_along other than 11). */
 PT_API pw_tracker* pw_create(const pt_zone_config* zone, int sides, const double* cfg, int n_cfg);

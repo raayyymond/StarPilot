@@ -16,6 +16,7 @@ from collections import Counter
 import numpy as np
 import pytest
 
+from openpilot.starpilot.sidepod.ownmask import OWN
 from openpilot.starpilot.sidepod.tests import world_scenes as S
 from openpilot.starpilot.sidepod.tests import world_state as WS
 from openpilot.starpilot.sidepod.tests.native_api import needs_test_api
@@ -23,13 +24,17 @@ from openpilot.starpilot.sidepod.track import measure as ME
 from openpilot.starpilot.sidepod.track.world import WorldTracker, tracker as T
 from openpilot.starpilot.sidepod.track.world.config import WorldConfig
 from openpilot.starpilot.sidepod.track.world.edge import NearEdge
-from openpilot.starpilot.sidepod.track.world.rules import ZoneRules
 from openpilot.starpilot.sidepod.track.zone import ZoneConfig
 
 pytestmark = needs_test_api("pt_test_world_state_new", "pt_test_world_state_stage")
 
 LIFE = ("twins", "births", "exclude", "guard", "prune", "forget", "zones")
 ZONE = ZoneConfig(**S.ZONE)
+
+@pytest.fixture(autouse=True, params=list(WS.PRESETS))
+def preset(request, monkeypatch):
+  """every test of this file with every rule off and with the strict set."""
+  return WS.use_rules(monkeypatch, request.param)
 
 
 @functools.lru_cache(maxsize=None)
@@ -56,7 +61,7 @@ def drive(head, items, publish_every=3):
   """the reference runs the stream; every life stage, publish, restart and reconfiguration is also run natively from the reference's state."""
   seen = Counter()
   zone, sides = S.zone_of(head), tuple(head["calibration"])
-  trk = WorldTracker(zone, None, sides, rules=ZoneRules.as_ported())
+  trk = WorldTracker(zone, None, sides, rules=WS.RULES)
   nat = WS.NativeWorld(zone, None, sides)
   step = 0
 
@@ -192,7 +197,17 @@ def random_state(rng):
     if rng.random() < 0.4:
       d["map"] = dict(t=t - pick(rng, [0.0, 0.1, 0.15, 0.4]), edge=random_edge(rng))
     if rng.random() < 0.7:
-      d["answer"] = dict(state=1, cause=0, reason=0, narrow=False, share=0.5, probability=0.25, ids=sorted(latch)[:2])
+      d["answer"] = dict(state=1, cause=0, reason=0, narrow=False, share=0.5, probability=0.25, ids=sorted(latch)[:2], block=0)
+    y = np.random.default_rng([int(t * 1e6), len(sides)])          # the safety rules' state, from its own stream
+    ago = lambda y=y: t - float(y.choice([0.0, 0.1, 0.2, 0.4, 1.0]))
+    d["against"] = [dict(t=ago(), cam=int(y.integers(2)), kind=int(y.integers(2)), n=int(y.integers(1, 4))) for _ in range(int(y.integers(0, 3)))]
+    d["ok_since"], d["expired"] = (None if y.random() < p else ago() for p in (0.4, 0.8))
+    d["kind"] = {i: int(y.integers(3)) for i in latch if y.random() < 0.7}
+    d["empty_since"] = {i: ago() for i in latch if y.random() < 0.3}
+    d["expired_since"] = None if d["expired"] is None or y.random() < 0.5 else ago()
+    if y.random() < 0.6:                                           # everything seen empty, nothing against it: `free` under the strict set too
+      d.update(window=[dict(t=t - 0.01, cam=0, seen=(1 << 33) - 1)], latch={}, body={}, against=[], ok_since=t - 1.0, kind={}, empty_since={},
+               expired=None, expired_since=None, released_t=None, t0=t - 50.0, reason=0)
     sides.append(d)
   for i in sorted({i for d in sides for i in d["latch"]}):
     if rng.random() < 0.8:
@@ -267,7 +282,7 @@ class Pair:
 
   def reference(self, state):
     if len(self.sides) < 2:       # a side without a pod keeps nothing
-      empty = WS.state_of(WorldTracker(ZONE, self.cfg, (), rules=ZoneRules.as_ported()))["sides"]
+      empty = WS.state_of(WorldTracker(ZONE, self.cfg, (), rules=WS.RULES))["sides"]
       state = dict(state, sides=[d if s in self.sides else empty[i] for i, (s, d) in enumerate(zip(WS.SIDES, state["sides"], strict=True))])
     return WS.restore(state, ZONE, self.cfg, self.sides)
 
@@ -392,7 +407,7 @@ def closed_loop(head, items):
   """two references on the same pictures; in one the life stages are replaced by the native ones, whose result is what it goes on with."""
   seen = Counter()
   zone, sides = S.zone_of(head), tuple(head["calibration"])
-  ref, hyb = WorldTracker(zone, None, sides, rules=ZoneRules.as_ported()), WorldTracker(zone, None, sides, rules=ZoneRules.as_ported())
+  ref, hyb = WorldTracker(zone, None, sides, rules=WS.RULES), WorldTracker(zone, None, sides, rules=WS.RULES)
   nat = WS.NativeWorld(zone, None, sides)
   step = 0
 
@@ -470,7 +485,7 @@ def held_entry(x, y, **kw):
 
 
 def plain_state(tracks, latch=None, held=None, **kw):
-  s = WS.state_of(WorldTracker(ZONE, None, ("left", "right"), rules=ZoneRules.as_ported()))
+  s = WS.state_of(WorldTracker(ZONE, None, ("left", "right"), rules=WS.RULES))
   s.update(t=T_NOW, tracks=sorted(tracks, key=lambda k: k["id"]), next_id=1000, held=held or {})
   if latch:
     s["sides"][0]["latch"] = dict(latch)
@@ -652,7 +667,7 @@ def test_publish_leaves_out_weak_and_inside_tracks_but_names_every_id_of_an_answ
   pair = Pair()
   tracks = [plain_track(1, 10, 3.3, conf=False), plain_track(2, 1.0, 0.0, t_seen=T_NOW - 1), plain_track(3, 12, 3.3, l=-0.1), plain_track(4, 14, 3.3)]
   state = plain_state(tracks)
-  state["sides"][0]["answer"] = dict(state=1, cause=0, reason=0, narrow=False, share=1.0, probability=0.0, ids=[])
+  state["sides"][0]["answer"] = dict(state=1, cause=0, reason=0, narrow=False, share=1.0, probability=0.0, ids=[], block=0)
   assert [t["id"] for t in published(pair, state, T_NOW)[0]] == [4]
   state["sides"][0]["latch"] = {1: T_NOW, 3: T_NOW, 9: T_NOW}
   state["held"] = {9: held_entry(-1.0, 3.3)}
@@ -711,7 +726,7 @@ def test_a_published_list_that_is_full_never_loses_the_zone_answer():
   pair = Pair()
   live = [plain_track(i, -20 + 0.5 * i, 3.3) for i in range(1, 65)]
   state = plain_state(live, latch=dict.fromkeys(range(1, 165), T_NOW), held={i: held_entry(-1.0, 3.3) for i in range(65, 165)})
-  state["sides"][0]["answer"] = dict(state=1, cause=0, reason=0, narrow=False, share=1.0, probability=0.0, ids=[])
+  state["sides"][0]["answer"] = dict(state=1, cause=0, reason=0, narrow=False, share=1.0, probability=0.0, ids=[], block=0)
   state["sides"][0]["t0"] = T_NOW - 100          # long past the warm-up
   want = pair.reference(state)
   want.publish(T_NOW, (0.0, 0.0, 0.0))
@@ -720,3 +735,44 @@ def test_a_published_list_that_is_full_never_loses_the_zone_answer():
   assert len(got) == 128 and len({t["id"] for t in got}) == 128
   assert WS.STATES[zones["left"]["state"]] == want.published["left"].state == "occupied"
   assert set(zones["left"]["ids"]) == set(want.published["left"].ids) and len(zones["left"]["ids"]) > 100
+
+
+# ---------------------------------------------------------------- what the safety rules take from a picture and from publish(), at their limits
+def zones_picture(boxes=(), withheld=0):
+  """a left picture with boxes (cls, score, own, y): all four road corners at (0, y) of our car."""
+  made = [ME.BoxMeas(cls, score, own, np.array([0.0, y]), 1.0, None, None, None, None, None, True, np.zeros(5), np.zeros(5), np.zeros(5),
+                     np.ones(5, bool), np.zeros(5, bool)) for cls, score, own, y in boxes]
+  return T.Picture(T_NOW, ("left", "front"), (0.0, 0.0), (0.0, 0.0, 0.0), 1.0, made, None, (np.zeros(0), np.zeros(0)), None, {}, {"left": withheld})
+
+
+@pytest.mark.parametrize("box, counted", [((0, 0.2, 0, 2.5), 1), ((0, 0.1999999, 0, 2.5), 0), ((1, 0.9, 1, 2.5), 1), ((2, 0.9, 0, 2.5), 1),
+                                          ((4, 0.9, 0, 2.5), 1), ((3, 0.9, 0, 2.5), 0), ((0, 0.9, OWN, 2.5), 0), ((0, 0.9, 0, 30.0), 0),
+                                          ((0, 0.9, 0, -2.5), 0)])
+def test_which_boxes_count_against_an_empty_zone(box, counted):
+  trk, _ = Pair().run(plain_state([]), "zones", zones_picture([box]))
+  assert sum(n for _, _, kind, n in trk.zones["left"].against if kind == "weak") == (counted if WS.RULES.weak_n else 0)
+
+
+def test_withheld_boxes_of_a_picture_reach_the_zone():
+  trk, _ = Pair().run(plain_state([]), "zones", zones_picture(withheld=2))
+  assert [(kind, n) for _, _, kind, n in trk.zones["left"].against] == ([("withheld", 2)] if WS.RULES.withheld_n else [])
+
+
+def all_seen_empty(tracks=()):
+  state = plain_state(list(tracks), t=0.0)
+  for d in state["sides"]:
+    d.update(window=[dict(t=0.0, cam=0, seen=(1 << 33) - 1)], ok_since=-1.0, t0=-50.0,
+             answer=dict(state=0, cause=0, reason=0, narrow=False, share=1.0, probability=0.0, ids=[], block=0))
+  return state
+
+
+@pytest.mark.parametrize("ahead, stale", [(0.0, False), (0.3, False), (0.3000001, True), (2.0, True)])
+def test_no_free_from_an_old_picture(ahead, stale):
+  got = published(Pair(), all_seen_empty(), ahead)[1]["left"]
+  assert (WS.STATES[got["state"]], WS.BLOCKS[got["block"]]) == (("unknown", "stale") if stale and WS.RULES.free_max_age_s else ("free", ""))
+
+
+def test_publish_asks_about_unconfirmed_tracks():
+  k = plain_track(1, 0.0, 2.6, conf=False, t_seen=0.0)
+  got = published(Pair(), all_seen_empty([k]), 0.0)[1]["left"]
+  assert (WS.STATES[got["state"]], WS.BLOCKS[got["block"]]) == (("unknown", "tentative") if WS.RULES.tentative_p else ("free", ""))

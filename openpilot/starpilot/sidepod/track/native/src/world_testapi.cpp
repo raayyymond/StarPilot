@@ -25,14 +25,14 @@ namespace {
   { [[maybe_unused]] auto& [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26,
                             a27, a28, a29, a30, a31, a32, a33] = v; }
   { [[maybe_unused]] auto& [N8] = e_; }
-  { [[maybe_unused]] auto& [N7, h, i, j, k, l, m, n] = z; }
+  { [[maybe_unused]] auto& [N8, i, j, k, l, m, n, o, q, r_, s_, t_, u_, v_, w_, x_, y_] = z; }
   { [[maybe_unused]] auto& [N3, d, e, f] = f_; }
   { [[maybe_unused]] auto& [N3, d, e] = f_.last; }
   { [[maybe_unused]] auto& [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25,
-                            a26, a27] = w; }
-  { [[maybe_unused]] auto& [N7] = za; }
+                            a26, a27, a28] = w; }
+  { [[maybe_unused]] auto& [N8] = za; }
   { [[maybe_unused]] auto& [N8] = hd; }
-  { [[maybe_unused]] auto& [N7, h, i, j, k, l, m, n] = p; }
+  { [[maybe_unused]] auto& [N8, i, j, k, l, m, n, o] = p; }
   { [[maybe_unused]] auto& [N8] = wk; }
   { [[maybe_unused]] auto& [N8, i, j, k, l, m, n, o, q] = bx; }
   { [[maybe_unused]] auto& [N8, i, j, k, l, m, n, o, q, r] = bm; }
@@ -60,6 +60,10 @@ struct Writer {
   void views(std::deque<SideZone::View>& w) {
     (*this)(static_cast<int64_t>(w.size()));
     for (auto& v : w) { (*this)(v.t); (*this)(v.cam); (*this)(static_cast<int64_t>(v.seen)); }
+  }
+  void against(std::deque<SideZone::Against>& w) {
+    (*this)(static_cast<int64_t>(w.size()));
+    for (auto& v : w) { (*this)(v.t); (*this)(v.cam); (*this)(v.kind); (*this)(v.n); }
   }
   void tracks(std::vector<Track>& t) {
     (*this)(static_cast<int64_t>(t.size()));
@@ -122,6 +126,15 @@ struct Reader {
       SideZone::View v{};
       (*this)(v.t); (*this)(v.cam);
       v.seen = static_cast<uint64_t>(integer());
+      w.push_back(v);
+    }
+  }
+  void against(std::deque<SideZone::Against>& w) {
+    size_t c = count();
+    w.clear();
+    for (size_t k = 0; k < c && ok; k++) {
+      SideZone::Against v{};
+      (*this)(v.t); (*this)(v.cam); (*this)(v.kind); (*this)(v.n);
       w.push_back(v);
     }
   }
@@ -214,6 +227,15 @@ void dump_world(Dump& d, const World& w) {
     if (z.has_released) d.f(p + ".released_t", z.released_t);
     if (z.has_t0) d.f(p + ".t0", z.t0);
     if (z.has_nl) { d.f(p + ".nl_since", z.nl_since); d.f(p + ".nl_last", z.nl_last); }
+    int na = 0;
+    for (auto& v : z.against) {
+      std::string q = p + ".against[" + std::to_string(na++) + "]";
+      d.f(q + ".t", v.t); d.f(q + ".cam", v.cam); d.f(q + ".kind", v.kind); d.f(q + ".n", v.n);
+    }
+    if (z.has_ok) d.f(p + ".ok_since", z.ok_since);
+    d.map(p + ".kind", z.kind); d.map(p + ".empty_since", z.empty_since);
+    if (z.has_exp_since) d.f(p + ".exp_since", z.exp_since);
+    if (z.has_expired) d.f(p + ".expired", z.expired);
     const EdgeFilter& e = w.edge_filters[s];
     if (e.has_since) d.f(p + ".filter.since", e.since);
     if (e.has_last) {
@@ -227,6 +249,7 @@ void dump_world(Dump& d, const World& w) {
       const ZoneAnswer& a = w.answers[s];
       d.f(p + ".answer.state", a.state); d.f(p + ".answer.cause", a.cause); d.f(p + ".answer.reason", a.reason); d.f(p + ".answer.narrow", a.narrow);
       d.f(p + ".answer.share", a.share); d.f(p + ".answer.probability", a.probability);
+      d.f(p + ".answer.block", a.block);
       for (size_t i2 = 0; i2 < a.ids.size(); i2++) d.f(p + ".answer.ids[" + std::to_string(i2) + "]", static_cast<double>(a.ids[i2]));
     }
   }
@@ -288,6 +311,20 @@ EXPORT void* pt_test_world_state_new(const pt_zone_config* zone, int sides, cons
 }
 EXPORT void pt_test_world_state_free(void* h) { delete static_cast<Harness*>(h); }
 
+// the safety rules, pw_rules_count() values in world_rules.def order, NaN = None (also the two the C interface refuses: they are ignored here).
+// Set before any state: the zones start afresh
+EXPORT int pt_test_world_state_rules(void* hv, const double* v, int n) {
+  auto* h = static_cast<Harness*>(hv);
+  if (n != pw_rules_count()) return -1;
+  int i = 0;
+#define R(T, f, d) h->w.rules.f = static_cast<T>(v[i++]);
+#define O(f, d) h->w.rules.f = v[i++];
+#include "world_rules.def"
+#undef R
+#undef O
+  return 0;
+}
+
 // 0 ok, -1 wrong length or a bad value (the state is then unchanged)
 EXPORT int pt_test_world_state_set(void* hv, const double* v, int n) {
   auto* h = static_cast<Harness*>(hv);
@@ -297,7 +334,7 @@ EXPORT int pt_test_world_state_set(void* hv, const double* v, int n) {
   if (!r.ok || r.i != r.n) return -1;
   tmp.failed = false;
   h->w = std::move(tmp);
-  for (int s = 0; s < 2; s++) h->w.zones[s].c = &h->w.cfg;   // the copy must not point into the old object
+  for (int s = 0; s < 2; s++) { h->w.zones[s].c = &h->w.cfg; h->w.zones[s].rules = &h->w.rules; }   // the copy must not point into the old object
   return 0;
 }
 // -> number of doubles; written only when cap is large enough
@@ -357,6 +394,7 @@ EXPORT int pt_test_world_state_pic(void* hv, const double* v, int n) {
     }
   }
   r(p.reason[0]); r(p.reason[1]);
+  r(p.withheld[0]); r(p.withheld[1]);
   if (!r.ok || r.i != r.n) return -1;
   int cam = p.cam.side * 2 + p.cam.view;
   if (cam < 0 || cam > 3) return -1;
@@ -492,9 +530,9 @@ EXPORT int pt_test_world_state_part(void* hv, int part, const double* arg, int n
       if (!(w.sides >> s & 1)) continue;
       // World::init (W5) may still be a stub: the constants of the zone and the filter are taken from fresh ones, the STATE stays as loaded
       ptw::SideZone fresh;
-      fresh.init(s ? -1 : 1, w.zone, w.cfg);
+      fresh.init(s ? -1 : 1, w.zone, w.cfg, w.rules);
       ptw::SideZone& z = w.zones[s];
-      z.sgn = fresh.sgn; z.c = &w.cfg; z.zone = fresh.zone;
+      z.sgn = fresh.sgn; z.c = &w.cfg; z.rules = &w.rules; z.zone = fresh.zone;
       std::memcpy(z.cells, fresh.cells, sizeof z.cells);
       w.edge_filters[s].sgn = s ? -1 : 1;
       w.edge_filters[s].half_width = w.zone.ego_half_width;
@@ -549,7 +587,7 @@ EXPORT int pt_test_world_state_publish(void* hv, double t_ref, const double pose
     wr(t.seen_mask);
   }
   for (const pw_zone_out& z : o->zone) {
-    wr(z.has); wr(z.state); wr(z.cause); wr(z.reason); wr(z.narrow); wr(z.share); wr(z.probability); wr(z.n_ids);
+    wr(z.has); wr(z.state); wr(z.cause); wr(z.reason); wr(z.narrow); wr(z.share); wr(z.probability); wr(z.block); wr(z.n_ids);
     for (int i = 0; i < z.n_ids && i < PW_MAX_OUT; i++) wr(z.ids[i]);
   }
   return ptw::give(wr.out, out, cap);

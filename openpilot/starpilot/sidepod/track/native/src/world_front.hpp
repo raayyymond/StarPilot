@@ -25,7 +25,11 @@ struct OwnCarFilter {
   const pw_camera* cam = nullptr; const Lens* lens = nullptr; pt_zone_config zone{};
   BodyMask body, line_body; StillSpots spots;
   void init(const pw_camera& c, const Lens& l, const pt_zone_config& z);
-  int box(double t, int cls, const double kx[5], const double ky[5]);           // OwnLevel; changes `spots`
+  enum Why { OTHER = 0, INSIDE = 1, PART = 2 };                                // the Verdict.reason that rules.py 3c asks about
+  int box(double t, int cls, const double kx[5], const double ky[5], Why* why = nullptr);   // OwnLevel; changes `spots`
+  bool road_point(double u, double v, double& x, double& y, double& theta) const;          // false = None
+  // adapter.speaks_against_empty
+  bool speaks_against_empty(int cls, double score, const double kx[5], const double ky[5], Why why, double min_score) const;
 };
 double range_bias_sigma(double R, const MeasCfg& c);
 double bias_keep(double view_change, bool camera_changed, const MeasCfg& c);
@@ -36,7 +40,8 @@ struct FrontEnd {                                      // one camera
   std::unique_ptr<pw_camera> cam; Lens lens; OwnCarFilter own;
   void init(const pw_camera& c, const pt_zone_config& z);
   // boxes and rays REPLACE `out` (the reference returns new lists).  pw_reset also clears own.spots.s ("handle memory goes").
-  void boxes(double t, const pw_det* d, int n, const MeasCfg& c, std::vector<BoxMeas>& out);
+  // withheld: if given, how many of them the own-car filter withheld that reach into the zone of this camera's side (score at least min_score)
+  void boxes(double t, const pw_det* d, int n, const MeasCfg& c, std::vector<BoxMeas>& out, double min_score = 0, int* withheld = nullptr);
   void rays(const pw_line* l, int n, const WorldCfg& c, Rays& out) const;       // 4x interpolation, cut at line_body, line_rays
 };
 }  // namespace ptw

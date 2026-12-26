@@ -30,9 +30,15 @@ ZCFG = S.zone_of({"zone": S.ZONE})
 TOL = 1e-9
 
 
+@pytest.fixture(autouse=True, params=list(WS.PRESETS))
+def preset(request, monkeypatch):
+  """every test of this file with every rule off and with the strict set."""
+  return WS.use_rules(monkeypatch, request.param)
+
+
 def life_is_native():
   """is world_life.cpp written (does the native restart do anything)?"""
-  trk = WorldTracker(ZCFG)
+  trk = WorldTracker(ZCFG, rules=WS.RULES)
   trk.t = 1.0
   trk.tracks = [rand_track(np.random.default_rng(0), 1, 1.0, (0.0, 0.0, 0.0))]
   trk.next_id = 2
@@ -43,7 +49,7 @@ def life_is_native():
 
 
 def reference(*args, **kw):
-  trk = WorldTracker(*args, **kw)
+  trk = WorldTracker(*args, **kw, rules=WS.RULES)
   if not life_is_native():
     trk._restart = lambda t: None
   return trk

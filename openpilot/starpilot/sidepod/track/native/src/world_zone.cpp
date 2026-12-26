@@ -82,6 +82,30 @@ double zone_overlap_p(const ZoneTrack& tk, const pt_zone_config& z, int sgn) {
   return pt::p_overlap(o, x0, x1, y0, y1, 1.0);
 }
 
+bool quad_in_rect(const double q[][2], int k, double x0, double x1, double y0, double y1) {
+  constexpr int N = 8;
+  for (int i = 0; i < k; i++) {
+    const double* a = q[i];
+    const double* b = q[(i + 1) % k];
+    for (int j = 0; j <= N; j++) {                    // np.linspace(0, 1, 9): both ends
+      const double u = j * (1.0 / N);
+      const double px = a[0] + u * (b[0] - a[0]), py = a[1] + u * (b[1] - a[1]);
+      if (px >= x0 && px <= x1 && py >= y0 && py <= y1) return true;
+    }
+  }
+  const double cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+  bool pos = true, neg = true;                        // the rectangle's centre inside the quadrilateral
+  for (int i = 0; i < k; i++) {
+    const double* a = q[i];
+    const double* b = q[(i + 1) % k];
+    const double ex = b[0] - a[0], ey = b[1] - a[1], dx = cx - a[0], dy = cy - a[1];
+    const double z = ex * dy - ey * dx;
+    pos = pos && z > 0;
+    neg = neg && z < 0;
+  }
+  return pos || neg;
+}
+
 uint64_t seen_through(const double cells[NCELL][2], const double origin[2], const Rays& r, const WorldCfg& c) {
   const size_t n = std::min(r.az.size(), r.rng.size());
   if (n == 0) return 0;
@@ -111,10 +135,11 @@ uint64_t seen_through(const double cells[NCELL][2], const double origin[2], cons
   return got;
 }
 
-void SideZone::init(int sgn_, const pt_zone_config& z, const WorldCfg& cfg) {
+void SideZone::init(int sgn_, const pt_zone_config& z, const WorldCfg& cfg, const RulesCfg& rules_) {
   *this = SideZone{};
   sgn = sgn_;
   c = &cfg;
+  rules = &rules_;
   set_zone(z);
 }
 
@@ -132,16 +157,28 @@ void SideZone::set_zone(const pt_zone_config& z) {
     }
   }
   window.clear();
+  against.clear();
+  has_ok = false;
+}
+
+void SideZone::add_against(double t, int kind_, int n, int cam) {
+  if (n) against.push_back({t, cam, kind_, n});
 }
 
 void SideZone::add_view(double t, const double origin[2], const Rays& r, int cam) { window.push_back({t, cam, seen_through(cells, origin, r, *c)}); }
 
 void SideZone::drop_camera(int cam) {
   window.erase(std::remove_if(window.begin(), window.end(), [cam](const View& w) { return w.cam == cam; }), window.end());
+  against.erase(std::remove_if(against.begin(), against.end(), [cam](const Against& a) { return a.cam == cam; }), against.end());
 }
 
 void SideZone::restart(double t) {
   window.clear();
+  against.clear();
+  has_ok = false;
+  empty_since.v.clear();
+  has_exp_since = false;
+  if (has_expired) expired = t;
   for (auto& e : latch.v) e.second = t;
   body.v.clear();
   has_released = has_t0 = has_nl = false;
@@ -159,11 +196,13 @@ void SideZone::merged(int64_t old_id, int64_t new_id) {
   }
 }
 
-double SideZone::seen_share(double t, const Edge* e, bool has_after, double after) {
-  while (!window.empty() && t - window.front().t > c->clear_window_s + 1e-6) window.pop_front();
+double SideZone::seen_share(double t, const Edge* e, bool has_after, double after, double within) {
+  const double keep = py_max(py_max(c->clear_window_s, std::isnan(rules->free_window_s) ? 0.0 : rules->free_window_s),
+                             std::isnan(rules->release_window_s) ? 0.0 : rules->release_window_s);
+  while (!window.empty() && t - window.front().t > keep + 1e-6) window.pop_front();
   uint64_t got = 0;
-  for (const View& w : window)
-    if (!has_after || w.t > after + 1e-6) got |= w.seen;
+  for (const View& w : window)       // every entry's age is tested: a late picture stands behind a newer one
+    if ((std::isnan(within) || t - w.t <= within + 1e-6) && (!has_after || w.t > after + 1e-6)) got |= w.seen;
   int nd = 0, ng = 0;
   const bool edge = e != nullptr && e->valid;
   for (int k = 0; k < NCELL; k++) {
@@ -178,7 +217,45 @@ double SideZone::seen_share(double t, const Edge* e, bool has_after, double afte
   return nd ? static_cast<double>(ng) / nd : 0.0;
 }
 
-ZoneAnswer SideZone::step(double t, const std::vector<ZoneTrack>& tracks, const Edge& e, int reason) {
+// every sample point (whatever an edge says) seen empty after `t_in`, and that for release_dwell_s.  since: from when the condition holds
+int SideZone::release_state(bool has_since, double& since, double t, double t_in) {
+  const double need = std::isnan(rules->release_share) ? c->clear_share : rules->release_share;
+  if (seen_share(t, nullptr, true, t_in, rules->release_window_s) < need - 1e-9) return -1;
+  if (!has_since) since = t;
+  return t - since >= rules->release_dwell_s - 1e-6 ? 1 : 0;
+}
+
+// the safety rules that keep an apparently empty zone from reading free -> PW_BLOCK_* of the first that applies, or NONE
+int SideZone::why_not_free(double t, const std::vector<ZoneTrack>& tracks, const std::vector<ZoneTrack>& tentative) {
+  const double longest = py_max(rules->weak_window_s, rules->withheld_window_s);
+  while (!against.empty() && t - against.front().t > longest + 1e-6) against.pop_front();
+  auto boxes = [this, t](int kind_, double window_s) {
+    int sum = 0;
+    for (const Against& a : against)
+      if (a.kind == kind_ && t - a.t <= window_s + 1e-6) sum += a.n;
+    return sum;
+  };
+  if (!std::isnan(rules->tentative_p))
+    for (const ZoneTrack& k : tentative)
+      if (k.age <= rules->tentative_seen_s + 1e-6 && zone_overlap_p(k, zone, sgn) >= rules->tentative_p) return PW_BLOCK_TENTATIVE;
+  if (!std::isnan(rules->maybe_p))
+    for (const ZoneTrack& k : tracks)
+      if (zone_overlap_p(k, zone, sgn) >= rules->maybe_p) return PW_BLOCK_MAYBE;
+  if (rules->weak_n != 0 && boxes(AGAINST_WEAK, rules->weak_window_s) >= rules->weak_n) return PW_BLOCK_WEAK_BOX;
+  if (rules->withheld_n != 0 && boxes(AGAINST_WITHHELD, rules->withheld_window_s) >= rules->withheld_n) return PW_BLOCK_WITHHELD;
+  if (!std::isnan(rules->large_p))
+    for (const std::vector<ZoneTrack>* list : {&tracks, &tentative})
+      for (const ZoneTrack& k : *list) {
+        if (!(k.cls == 1 && k.age <= rules->large_seen_s + 1e-6)) continue;
+        ZoneTrack bigger = k;
+        bigger.L = k.L + 2 * rules->large_along;
+        bigger.W = k.W + 2 * rules->large_across;
+        if (zone_overlap_p(bigger, zone, sgn) >= rules->large_p) return PW_BLOCK_LARGE;
+      }
+  return PW_BLOCK_NONE;
+}
+
+ZoneAnswer SideZone::step(double t, const std::vector<ZoneTrack>& tracks, const Edge& e, int reason, const std::vector<ZoneTrack>& tentative) {
   if (!has_t0) { t0 = t; has_t0 = true; }
   const bool narrow = e.valid && c->edge_no_lane <= e.dist && e.dist < c->edge_narrow;
   // no_lane(): switch on, today's edge slot, near enough with its uncertainty, steady
@@ -217,25 +294,60 @@ ZoneAnswer SideZone::step(double t, const std::vector<ZoneTrack>& tracks, const 
       }
     }
   }
-  const double share = seen_share(t, &e, false, 0);
+  const double share = seen_share(t, rules->free_all_cells ? nullptr : &e, false, 0, rules->free_window_s);
+  IdMap<int> classes;                                // of the latched tracks, remembered while the track itself is gone
+  for (const auto& x : latch.v) {
+    const int* was = kind.find(x.first);
+    int cls = was ? *was : 0;
+    for (const ZoneTrack& tk : tracks)
+      if (tk.id == x.first) cls = tk.cls;
+    classes.set(x.first, cls);
+  }
+  kind = std::move(classes);
   size_t keep = 0;
   for (size_t i = 0; i < latch.v.size(); i++) {
     const int64_t id = latch.v[i].first;
     const double t_in = latch.v[i].second;
     const double* bp = body.find(id);
     const double tb = bp ? *bp : -INF;
-    if (t - t_in > c->latch_s + 1e-6) continue;
-    if (std::find(seen.begin(), seen.end(), id) == seen.end() && t - tb > c->clear_window_s + 1e-6 &&
-        seen_share(t, nullptr, true, py_max(t_in, tb)) >= c->clear_share) continue;    // seen empty (every cell) after that vehicle's last box
+    if (t - t_in > c->latch_s + 1e-6) {
+      if (rules->expired_unknown) {                      // never seen empty since: not free either, until it is
+        expired = has_expired ? py_max(t_in, expired) : t_in;
+        has_expired = true;
+      }
+      continue;
+    }
+    if (!(rules->large_no_release && *kind.find(id) == 1) &&      // the road is seen under a high trailer: seen empty says nothing about it
+        std::find(seen.begin(), seen.end(), id) == seen.end() && t - tb > c->clear_window_s + 1e-6) {
+      const double* found = empty_since.find(id);
+      double since = found ? *found : 0.0;
+      const int state = release_state(found != nullptr, since, t, py_max(t_in, tb));      // seen empty (every cell) after that vehicle's last box
+      if (state < 0) empty_since.erase(id);
+      else empty_since.set(id, since);
+      if (state > 0) continue;
+    }
     latch.v[keep++] = latch.v[i];
   }
   latch.v.resize(keep);
   body.v.erase(std::remove_if(body.v.begin(), body.v.end(), [this](const std::pair<int64_t, double>& x) { return !latch.find(x.first); }), body.v.end());
+  if (has_expired) {
+    const int state = release_state(has_exp_since, exp_since, t, expired);
+    has_exp_since = state >= 0;
+    if (state > 0) has_expired = false;
+  }
+  empty_since.v.erase(std::remove_if(empty_since.v.begin(), empty_since.v.end(),
+                                     [this](const std::pair<int64_t, double>& x) { return !latch.find(x.first); }), empty_since.v.end());
+  has_exp_since = has_exp_since && has_expired;
 
   ZoneAnswer a;
   a.narrow = narrow;
   a.share = share;
   const bool any_seen = !seen.empty();
+  const bool empty = share >= (std::isnan(rules->free_share) ? c->clear_share : rules->free_share) - 1e-9;
+  int why = has_expired ? PW_BLOCK_EXPIRED : why_not_free(t, tracks, tentative);
+  if (!empty || why || any_seen || !latch.v.empty()) has_ok = false;
+  else if (!has_ok) { ok_since = t; has_ok = true; }
+  if (empty && !why && has_ok && t - ok_since < rules->free_dwell_s - 1e-6) why = PW_BLOCK_DWELL;
   a.ids = std::move(seen);
   for (const auto& x : latch.v) a.ids.push_back(x.first);
   std::sort(a.ids.begin(), a.ids.end());
@@ -246,8 +358,8 @@ ZoneAnswer SideZone::step(double t, const std::vector<ZoneTrack>& tracks, const 
   else if (any_seen) { a.state = PW_OCCUPIED; a.cause = PW_CAUSE_VEHICLE; }
   else if (!latch.v.empty() || (has_released && t - released_t < c->rel_s)) { a.state = PW_OCCUPIED; a.cause = PW_CAUSE_HOLD; }
   else if (no_lane) { a.state = PW_OCCUPIED; a.cause = PW_CAUSE_NO_LANE; }
-  else if (share >= c->clear_share) { a.state = PW_FREE; a.cause = PW_CAUSE_NONE; }
-  else { a.state = PW_UNKNOWN; a.cause = PW_CAUSE_NO_EVIDENCE; }
+  else if (empty && !why) { a.state = PW_FREE; a.cause = PW_CAUSE_NONE; }
+  else { a.state = PW_UNKNOWN; a.cause = PW_CAUSE_NO_EVIDENCE; a.block = empty ? why : PW_BLOCK_NONE; }
   a.probability = a.state == PW_UNKNOWN ? 0.0 : a.state == PW_OCCUPIED ? py_max(1.0 - q, c->p_on) : 1.0 - q;
   return a;
 }

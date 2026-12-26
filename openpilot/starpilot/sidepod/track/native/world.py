@@ -7,12 +7,12 @@ Only two things differ: a pod's front end is a set of `pw_camera` structs (the C
 One known difference from the Python pipe: when the SET of pods changes, the handle is made anew and every camera's door-handle memory starts again
 (the Python pipe keeps it; the C interface cannot move it).
 
-The C++ core does NOT have the zone safety rules yet (track/world/rules.py, the default of the Python reference): its answers are those of
-`ZoneRules.as_ported()`, so it can say `free` where the reference says `unknown`.
+The zone safety rules (track/world/rules.py) are in the C++ too, and `rules=None` is the reference's default, the strict set.  Two switches that are off
+in that set, `inside_margin` and `box_clear_margin`, are not in the C++: a set that uses one is refused.
 
 Importing this module needs no library; making a `NativeWorldPipe` raises `NativeWorldUnavailable` when the library cannot be used."""
 import ctypes as C
-from dataclasses import replace
+from dataclasses import fields, replace
 import platform
 import struct
 
@@ -27,7 +27,7 @@ from .. import native as core
 from ..zone import ZoneConfig
 from . import NativeTrackerUnavailable, ZoneConfig as ZoneC
 
-ABI = 1                     # PW_ABI of podtrack_world.h this binding was written against
+ABI = 2                     # PW_ABI of podtrack_world.h this binding was written against
 MAX_DETS, MAX_LINES, MAX_LINE_PTS, MAX_OUT, MAX_POLY, MAX_POLY_PTS = 64, 64, 1024, 128, 16, 256
 SIDES = ("left", "right")   # PW_LEFT, PW_RIGHT
 REFINE, RESEAT = 0, 1
@@ -35,12 +35,13 @@ EDGE_NONE, EDGE_SLOT, EDGE_NEAR = 0, 1, 2
 STATES = ("unknown", "free", "occupied")
 CAUSES = ("", "vehicle", "hold", "noLane", "noEvidence", "warmup")     # 6 = external: the cause is the reason string
 EXTERNAL = 6
+BLOCKS = ("", "tentative", "maybe", "weakBox", "withheld", "large", "expired", "dwell", "stale")     # PW_BLOCK_*: ZoneAnswer.block
 ERR_ARG, ERR_RANGE, ERR_INTERNAL = -1, -2, -3
 STAT_NAMES = ("restart", "refused_time", "refused_future", "refused_ahead", "refused_late", "reattached", "start_inside_ego", "duplicate_start",
               "non_finite_dropped", "capacity", "bad_input")
 ELF_MACHINES = {0x3E: "x86_64", 0xB7: "aarch64", 0x28: "arm", 0x03: "x86"}
 
-IMPLEMENTED_RULES = ZoneRules.as_ported()     # the zone safety rules the C++ has: none yet
+NOT_IMPLEMENTED_RULES = ("inside_margin", "box_clear_margin")     # ZoneRules fields the C++ takes only as None
 
 D, I = C.c_double, C.c_int
 
@@ -89,7 +90,7 @@ class TrackOutC(C.Structure):
 
 class ZoneOutC(C.Structure):
   _fields_ = [("has", I), ("state", I), ("cause", I), ("reason", I), ("narrow", I), ("share", D), ("probability", D), ("n_ids", I),
-              ("ids", C.c_int64 * MAX_OUT)]
+              ("ids", C.c_int64 * MAX_OUT), ("block", I)]
 
 
 class OutC(C.Structure):
@@ -137,10 +138,14 @@ def load():
     L.pw_config_count.restype = I
     L.pw_config_name.argtypes, L.pw_config_name.restype = [I], C.c_char_p
     L.pw_config_default.argtypes, L.pw_config_default.restype = [I], D
+    L.pw_rules_count.restype = I
+    L.pw_rules_name.argtypes, L.pw_rules_name.restype = [I], C.c_char_p
+    L.pw_rules_default.argtypes, L.pw_rules_default.restype = [I], D
     V, pD = C.c_void_p, C.POINTER(D)
     for name, args, res in (("pw_create", [C.POINTER(ZoneC), I, pD, I], V), ("pw_destroy", [V], None), ("pw_reset", [V], I),
                             ("pw_set_zone", [V, C.POINTER(ZoneC)], I), ("pw_set_camera", [V, C.POINTER(CameraC), I], I),
                             ("pw_remove_camera", [V, I, I], I), ("pw_frame", [V, C.POINTER(PictureC)], I),
+                            ("pw_create_rules", [C.POINTER(ZoneC), I, pD, I, pD, I], V),
                             ("pw_publish", [V, D, pD, C.POINTER(I), C.POINTER(C.POINTER(OutC))], I), ("pw_get_stats", [V, C.POINTER(StatsC)], I)):
       f = getattr(L, name)
       f.argtypes, f.restype = args, res
@@ -183,6 +188,14 @@ def config_array(L, cfg):
       if len(getattr(cfg, base)) != n:
         raise ValueError(f"config: {base} needs {n} values")
   return out
+
+
+def rules_array(L, rules):
+  """pw_rules_count() values: the fields of `rules` (a ZoneRules) by name, None as NaN.  ValueError: the library's list is not this dataclass."""
+  names = [L.pw_rules_name(i).decode() for i in range(L.pw_rules_count())]
+  if names != [f.name for f in fields(rules)]:
+    raise ValueError("zone safety rules: the library's list is not rules.py ZoneRules (rebuild it)")
+  return (D * len(names))(*[float("nan") if getattr(rules, n) is None else float(getattr(rules, n)) for n in names])
 
 
 # ---------------------------------------------------------------- Python objects <-> structs
@@ -295,7 +308,8 @@ def decode_zones(out, reasons=()):
     z = out.zone[i]
     if z.has:
       cause = (reasons[z.reason] if z.reason < len(reasons) else f"external{z.reason}") if z.cause == EXTERNAL else CAUSES[z.cause]
-      answers[side] = ZoneAnswer(STATES[z.state], cause, bool(z.narrow), z.share, tuple(z.ids[:z.n_ids]), z.probability)
+      answers[side] = ZoneAnswer(STATES[z.state], cause, bool(z.narrow), z.share, tuple(z.ids[:z.n_ids]), z.probability,
+                                 BLOCKS[z.block])
   return answers
 
 
@@ -303,15 +317,16 @@ def decode_zones(out, reasons=()):
 class NativeTracker:
   """one pw_tracker, with the calls of tracker.WorldTracker that the pipe uses.  Not thread safe."""
 
-  def __init__(self, zone, sides, cfg=None, library=None):
+  def __init__(self, zone, sides, cfg=None, library=None, rules=None):
     self.h = None
     self.lib = library or load()
     self.sides = tuple(sides)
     self.cfg_array = config_array(self.lib, cfg)
     mask = sum(1 << SIDES.index(s) for s in set(self.sides))
-    self.h = self.lib.pw_create(C.byref(zone_struct(zone)), mask, self.cfg_array, len(self.cfg_array))
+    values = rules_array(self.lib, ZoneRules() if rules is None else rules)
+    self.h = self.lib.pw_create_rules(C.byref(zone_struct(zone)), mask, self.cfg_array, len(self.cfg_array), values, len(values))
     if not self.h:
-      raise ValueError("pw_create refused the zone or the configuration")
+      raise ValueError("pw_create_rules refused the zone, the configuration or the zone safety rules")
     self.t, self.published, self.cameras = None, {}, {}      # cameras: (side, view number) -> the pw_camera the handle holds
 
   def close(self):
@@ -396,12 +411,14 @@ class NativeFront:
 
 class NativeWorldPipe(WorldPipe):
   def __init__(self, cfg=None, budget_s=None, clock=None, rules=None):
-    """rules: None = the preset the C++ implements; any other set is refused, it would silently not be applied."""
-    if rules is not None and rules != IMPLEMENTED_RULES:
-      raise NativeWorldUnavailable("the C++ tracker does not have these zone safety rules (only ZoneRules.as_ported())")
+    """rules: None = the reference's default, the strict set.  A set the C++ does not have is refused, it would silently not be applied."""
+    rules = ZoneRules() if rules is None else rules
+    missing = [n for n in NOT_IMPLEMENTED_RULES if getattr(rules, n) is not None]
+    if missing:
+      raise NativeWorldUnavailable(f"the C++ tracker does not have these zone safety rules: {', '.join(missing)}")
     self.lib = load()
-    super().__init__(cfg, budget_s, rules=IMPLEMENTED_RULES, **({} if clock is None else {"clock": clock}))
-    NativeTracker(ZoneConfig(), ("left",), self.cfg, self.lib).close()     # a configuration C++ cannot hold is found now, not on the road
+    super().__init__(cfg, budget_s, rules=rules, **({} if clock is None else {"clock": clock}))
+    NativeTracker(ZoneConfig(), ("left",), self.cfg, self.lib, self.rules).close()     # what C++ cannot hold is found now, not on the road
 
   def reset(self):
     if getattr(self, "trk", None) is not None:
@@ -416,7 +433,7 @@ class NativeWorldPipe(WorldPipe):
       self.trk.reseat(side, view, None if fe is None else fe.cams[view])
 
   def _new_tracker(self, zone, sides):
-    trk = NativeTracker(zone, sides, self.cfg, self.lib)
+    trk = NativeTracker(zone, sides, self.cfg, self.lib, self.rules)
     for side in sides:
       for camera in self.front[side][1].cams:
         if camera is not None:

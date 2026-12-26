@@ -1,6 +1,8 @@
 // Package 7: the C interface podtrack_world.h.  A handle is one World plus the front end of each camera.  Every argument is checked before anything
 // changes (PT_ERR_ARG / PT_ERR_RANGE leave the handle as it was); no exception crosses the interface (PT_ERR_INTERNAL until pw_reset).  Owner: W7.
 #include <cmath>
+#include <limits>
+#include <type_traits>
 #include <memory>
 #include <new>
 
@@ -18,6 +20,33 @@ constexpr Constant CONSTANTS[] = {
 constexpr int N_CONSTANTS = static_cast<int>(sizeof(CONSTANTS) / sizeof(CONSTANTS[0]));
 constexpr int MAX_SIZE = 8192, MIN_SIZE = 16;      // picture sizes (ownmask.parse_outlines)
 constexpr double MAX_PIXEL = 1e5;                  // outline numbers (ownmask._finite)
+
+using ptw::NaN;
+struct Rule { const char* name; double value; bool optional, integer, boolean; };
+constexpr Rule RULES[] = {
+#define R(T, n, d) {#n, static_cast<double>(d), false, static_cast<T>(0.5) == static_cast<T>(0), std::is_same<T, bool>::value},
+#define O(n, d) {#n, d, true, false, false},
+#include "world_rules.def"
+#undef R
+#undef O
+};
+constexpr int N_RULES = static_cast<int>(sizeof(RULES) / sizeof(RULES[0]));
+
+// the values of pw_rules_default() order -> the struct; false: a value of the wrong kind, or a rule the native tracker does not have
+bool make_rules(const double* v, ptw::RulesCfg& rules) {
+  for (int i = 0; i < N_RULES; i++) {
+    if (!(std::isfinite(v[i]) || (RULES[i].optional && std::isnan(v[i])))) return false;
+    if (RULES[i].integer && !(std::fabs(v[i]) <= 1e9 && std::floor(v[i]) == v[i])) return false;
+    if (RULES[i].boolean && !(v[i] == 0.0 || v[i] == 1.0)) return false;
+  }
+  int i = 0;
+#define R(T, n, d) rules.n = static_cast<T>(v[i++]);
+#define O(n, d) rules.n = v[i++];
+#include "world_rules.def"
+#undef R
+#undef O
+  return std::isnan(rules.inside_margin) && std::isnan(rules.box_clear_margin);
+}
 
 bool finite(const double* v, int n) {
   for (int i = 0; i < n; i++)
@@ -136,13 +165,24 @@ int pw_config_count(void) { return N_CONSTANTS; }
 const char* pw_config_name(int i) { return i >= 0 && i < N_CONSTANTS ? CONSTANTS[i].name : nullptr; }
 double pw_config_default(int i) { return i >= 0 && i < N_CONSTANTS ? CONSTANTS[i].value : ptw::NaN; }
 
+int pw_rules_count(void) { return N_RULES; }
+const char* pw_rules_name(int i) { return i >= 0 && i < N_RULES ? RULES[i].name : nullptr; }
+double pw_rules_default(int i) { return i >= 0 && i < N_RULES ? RULES[i].value : ptw::NaN; }
+
 pw_tracker* pw_create(const pt_zone_config* zone, int sides, const double* cfg, int n_cfg) {
-  if (!zone_ok(zone) || sides < 1 || sides > 3 || (cfg && n_cfg != N_CONSTANTS)) return nullptr;
+  return pw_create_rules(zone, sides, cfg, n_cfg, nullptr, 0);
+}
+
+pw_tracker* pw_create_rules(const pt_zone_config* zone, int sides, const double* cfg, int n_cfg, const double* rules, int n_rules) {
+  if (!zone_ok(zone) || sides < 1 || sides > 3 || (cfg && n_cfg != N_CONSTANTS) || (rules && n_rules != N_RULES)) return nullptr;
   try {
     ptw::WorldCfg wc;
     ptw::MeasCfg mc;
     if (cfg && !make_config(cfg, wc, mc)) return nullptr;
+    ptw::RulesCfg rc;
+    if (rules && !make_rules(rules, rc)) return nullptr;
     std::unique_ptr<pw_tracker> t(new pw_tracker());
+    t->w.rules = rc;
     t->w.init(*zone, sides, wc, mc);
     // what the front end and this file read, whatever World::init does with it
     t->w.cfg = wc;
@@ -240,7 +280,8 @@ int pw_frame(pw_tracker* t, const pw_picture* pic) {
       p.reason[s] = pic->reason[s];
     }
     // as in the reference the front end runs before the time guard: its door-handle memory sees every picture
-    f->boxes(pic->t, pic->dets, pic->n_dets, t->w.mc, p.boxes);
+    p.withheld[0] = p.withheld[1] = 0;
+    f->boxes(pic->t, pic->dets, pic->n_dets, t->w.mc, p.boxes, t->w.rules.withheld_score, &p.withheld[pic->side]);
     f->rays(pic->lines, pic->n_lines, t->w.cfg, p.rays);
     const bool taken = t->w.frame(p);
     if (t->w.failed) return PT_ERR_INTERNAL;

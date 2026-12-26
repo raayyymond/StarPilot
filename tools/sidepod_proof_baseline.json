@@ -148,6 +148,7 @@
    "openpilot/starpilot/sidepod/tests/test_world_tracker.py",
    "openpilot/starpilot/sidepod/tests/test_world_wiring.py",
    "openpilot/starpilot/sidepod/tests/test_world_zone.py",
+   "openpilot/starpilot/sidepod/tests/test_world_zone_rules.py",
    "openpilot/starpilot/sidepod/tests/test_zone_display.py",
    "openpilot/starpilot/sidepod/tests/test_zone_hold.py",
    "openpilot/starpilot/sidepod/tests/test_zone_wiring.py",
@@ -159,7 +160,7 @@
    "openpilot/starpilot/ui/tests/test_pod_identity_base_tree.py",
    "openpilot/starpilot/ui/tests/test_sidepod_settings.py"
   ],
-  "min_tests": 3736
+  "min_tests": 4198
  },
  "gate": {
   "files": [],

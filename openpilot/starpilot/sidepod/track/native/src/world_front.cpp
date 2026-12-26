@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "internal.hpp"   // pt::zone_bsz
+
 namespace ptw {
 namespace {
 
@@ -338,21 +340,41 @@ void OwnCarFilter::init(const pw_camera& c, const Lens& l, const pt_zone_config&
   spots.s.reserve(HANDLE_SPOTS);
 }
 
-int OwnCarFilter::box(double t, int cls, const double kx[5], const double ky[5]) {
+bool OwnCarFilter::road_point(double u, double v, double& x, double& y, double& theta) const {
+  double d[3];
+  vehicle_ray(*lens, u, v, d, theta);
+  if (!(d[2] < -ROAD_MIN_DOWN)) return false;
+  const double s = lens->p[2] / -d[2];
+  x = lens->p[0] + s * d[0];
+  y = lens->p[1] + s * d[1];
+  return true;
+}
+
+bool OwnCarFilter::speaks_against_empty(int cls, double score, const double kx[5], const double ky[5], Why why, double min_score) const {
+  if (!(why == PART || why == INSIDE) || !vehicle(cls) || !(score >= min_score)) return false;
+  const int sgn = cam->side == PW_LEFT ? 1 : -1;
+  double x, y, theta;
+  if (why == INSIDE && !(road_point(kx[CENTRE], ky[CENTRE], x, y, theta) && sgn * y > zone.ego_half_width)) return false;
+  double x0, x1, y0, y1;
+  pt::zone_bsz(zone, sgn, x0, x1, y0, y1);
+  for (int i = 0; i < CENTRE; i++)
+    if (road_point(kx[i], ky[i], x, y, theta) && x0 <= x && x <= x1 && y0 <= y && y <= y1) return true;
+  return false;
+}
+
+int OwnCarFilter::box(double t, int cls, const double kx[5], const double ky[5], Why* why) {
+  if (why) *why = OTHER;
   for (int i = 0; i < 5; i++)
     if (!std::isfinite(kx[i]) || !std::isfinite(ky[i])) return CLEAR;
   const double u = kx[CENTRE], v = ky[CENTRE];
   if (cam->has_handle && handle_holds(*cam, kx, ky) && spots.seen(t, u, v)) return OWN;
   const bool veh = vehicle(cls);
   if (veh) {                                        // a vehicle cannot stand in our own car
-    double d[3], theta;
-    vehicle_ray(*lens, u, v, d, theta);
-    if (d[2] < -ROAD_MIN_DOWN) {
-      const double s = lens->p[2] / -d[2];
-      const double x = lens->p[0] + s * d[0], y = lens->p[1] + s * d[1];
-      if (theta <= CENTRE_TRUST_RAD && zone.ego_rear - FOOT_REAR <= x && x <= zone.ego_front + FOOT_FRONT &&
-          std::fabs(y) <= zone.ego_half_width + FOOT_SIDE)
-        return OWN;
+    double x, y, theta;
+    if (road_point(u, v, x, y, theta) && theta <= CENTRE_TRUST_RAD && zone.ego_rear - FOOT_REAR <= x && x <= zone.ego_front + FOOT_FRONT &&
+        std::fabs(y) <= zone.ego_half_width + FOOT_SIDE) {
+      if (why) *why = INSIDE;
+      return OWN;
     }
   }
   const bool centre = body.on(u, v);
@@ -360,6 +382,7 @@ int OwnCarFilter::box(double t, int cls, const double kx[5], const double ky[5])
   int corners = 0;
   for (int i = 0; i < CENTRE; i++) corners += body.on(kx[i], ky[i]);
   if (corners >= CORNERS_OWN) return OWN;
+  if (centre && why) *why = PART;
   return centre ? PARTIAL : CLEAR;
 }
 
@@ -472,10 +495,13 @@ void FrontEnd::init(const pw_camera& c, const pt_zone_config& z) {
 }
 
 // `out` is replaced (the reference returns a new list per picture)
-void FrontEnd::boxes(double t, const pw_det* d, int n, const MeasCfg& c, std::vector<BoxMeas>& out) {
+void FrontEnd::boxes(double t, const pw_det* d, int n, const MeasCfg& c, std::vector<BoxMeas>& out, double min_score, int* withheld) {
   out.clear();
+  if (withheld) *withheld = 0;
   for (int i = 0; i < n; i++) {
-    const int level = own.box(t, d[i].cls, d[i].kx, d[i].ky);
+    OwnCarFilter::Why why;
+    const int level = own.box(t, d[i].cls, d[i].kx, d[i].ky, &why);
+    if (withheld) *withheld += own.speaks_against_empty(d[i].cls, d[i].score, d[i].kx, d[i].ky, why, min_score);
     if (level == OWN) continue;
     BoxMeas m;
     if (measure(lens, d[i], level, c, m)) out.push_back(m);

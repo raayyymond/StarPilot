@@ -57,10 +57,10 @@ only the answer `free` leaves out the cells behind a valid edge.
 noLane is OFF (`no_lane`).  When on: today's edge slot only (NearEdge.source "slot"), never the line map; dist + edge_sigma_k * sigma <
 edge_no_lane, steady for edge_no_lane_steady_s.
 
-### Safety rules (`rules.py`, NOT in the C++ yet)
-`ZoneRules()` = the agreed set = the default of the reference; `ZoneRules.as_ported()` = every rule off = what the C++ does today.  The C++ pipe takes no
-rules, so mode `new` with the C++ core runs WITHOUT them: do not switch it on before they are ported.  Tests that compare the two give the reference
-`ZoneRules.as_ported()`; `world_state.py` does not carry the state below, so it works with the rules off only.  They only turn `free` into `unknown` (`ZoneAnswer.block` names the rule) or keep a hold longer.  More state per side:
+### Safety rules (`rules.py`)
+`ZoneRules()` = the agreed set = the default of the reference AND of the C++ (`world_rules.def`, `pw_create` / `pw_create_rules`);
+`ZoneRules.as_ported()` = every rule off, kept in both.  `inside_margin` and `box_clear_margin` (off in the agreed set) are NOT in the C++: a set that
+uses one is refused.  The rules only turn `free` into `unknown` (`ZoneAnswer.block` names the rule, `PW_BLOCK_*`) or keep a hold longer.  More state per side:
 - `window` kept for the longest of the three windows; `against`: (time, camera, "weak" / "withheld", count) for 0.5 s, dropped with its camera;
 - per held id its class (`kind`) and since when the release condition holds (`empty_since`); `expired`: last sighting of a hold ended by the cap;
 - `ok_since` (rule `free_dwell_s`): since when every condition of `free` has held.
