@@ -193,6 +193,7 @@ void SideZone::merged(int64_t old_id, int64_t new_id) {
       any = true;
       all = all && went.find(i);
     }
+  if ((latch.find(old_id) && went.find(old_id)) || (latch.find(new_id) && went.find(new_id))) empty_since.erase(new_id);
   went.erase(old_id);
   went.erase(new_id);
   if (any && all) went.set(new_id, 1);
@@ -207,13 +208,19 @@ void SideZone::merged(int64_t old_id, int64_t new_id) {
 }
 
 double SideZone::seen_share(double t, const Edge* e, bool has_after, double after, double within) {
-  const double keep = py_max(py_max(py_max(c->clear_window_s, std::isnan(rules->free_window_s) ? 0.0 : rules->free_window_s),
-                                    std::isnan(rules->release_window_s) ? 0.0 : rules->release_window_s),
-                             rules->long_hold ? rules->long_hold_window_s : 0.0);
+  const double base = py_max(py_max(c->clear_window_s, std::isnan(rules->free_window_s) ? 0.0 : rules->free_window_s),
+                             std::isnan(rules->release_window_s) ? 0.0 : rules->release_window_s);
+  const double keep = py_max(base, rules->long_hold ? rules->long_hold_window_s : 0.0);   // beyond `base`: for long_hold alone
   while (!window.empty() && t - window.front().t > keep + 1e-6) window.pop_front();
   uint64_t got = 0;
-  for (const View& w : window)       // every entry's age is tested: a late picture stands behind a newer one
+  bool older = std::isnan(within);   // without an age test: from the front, leave out what would have been dropped without long_hold
+  for (const View& w : window) {     // every entry's age is tested: a late picture stands behind a newer one
+    if (older) {
+      if (t - w.t > base + 1e-6) continue;
+      older = false;
+    }
     if ((std::isnan(within) || t - w.t <= within + 1e-6) && (!has_after || w.t > after + 1e-6)) got |= w.seen;
+  }
   int nd = 0, ng = 0;
   const bool edge = e != nullptr && e->valid;
   for (int k = 0; k < NCELL; k++) {
@@ -241,6 +248,11 @@ bool SideZone::seen_enough_to_go(double t, double t_in) {
   return seen_share(t, nullptr, true, t_in, rules->long_hold_window_s) >= rules->long_hold_share - 1e-9;
 }
 
+void SideZone::ordinary_again(int64_t id) {            // nothing of its release dwell while long_hold kept it counts
+  if (!went.find(id)) return;
+  went.erase(id);
+  empty_since.erase(id);
+}
 bool SideZone::stays(double t, const ZoneTrack& tk, double t_in) {
   if (!(rules->long_hold && (went.find(tk.id) || tk.L >= rules->long_hold_length || tk.both))) return false;
   return !seen_enough_to_go(t, t_in);
@@ -295,7 +307,7 @@ ZoneAnswer SideZone::step(double t, const std::vector<ZoneTrack>& tracks, const 
     const bool inside = po >= c->p_on;
     // a hold long_hold keeps is renewed only by a footprint in the zone: else boxes on our body would lift its time limit
     if (vehicle_class(tk.cls) && t - tk.t_body <= c->zone_seen_s + 1e-6 && (inside || (latch.find(tk.id) && !went.find(tk.id)))) {
-      went.erase(tk.id);                             // in the zone again: an ordinary hold
+      ordinary_again(tk.id);                         // in the zone again
       const double* l = latch.find(tk.id);
       latch.set(tk.id, py_max(tk.t_body, l ? *l : -INF));
       const double* b = body.find(tk.id);
@@ -305,7 +317,7 @@ ZoneAnswer SideZone::step(double t, const std::vector<ZoneTrack>& tracks, const 
     if (tk.age <= c->zone_seen_s + 1e-6) {
       if (inside) {
         seen.push_back(tk.id);
-        went.erase(tk.id);
+        ordinary_again(tk.id);
         if (vehicle_class(tk.cls)) {
           const double* l = latch.find(tk.id);
           latch.set(tk.id, py_max(t - tk.age, l ? *l : -INF));
@@ -313,7 +325,10 @@ ZoneAnswer SideZone::step(double t, const std::vector<ZoneTrack>& tracks, const 
           released_t = t; has_released = true;     // a pedestrian: held rel_s only
         }
       } else if (const double* held = latch.find(tk.id)) {      // tracked elsewhere
-        if (!went.find(tk.id)) { released_t = t; has_released = true; }   // rel_s runs from when it went, kept by long_hold or not
+        if (!went.find(tk.id)) {                                 // rel_s runs from when it went, kept by long_hold or not
+          released_t = t; has_released = true;
+          empty_since.erase(tk.id);
+        }
         if (stays(t, tk, *held)) went.set(tk.id, 1);             // held on: the road was not seen empty
         else latch.erase(tk.id);
       }
@@ -340,6 +355,7 @@ ZoneAnswer SideZone::step(double t, const std::vector<ZoneTrack>& tracks, const 
       if (rules->expired_unknown) {                      // never seen empty since: not free either, until it is
         expired = has_expired ? py_max(t_in, expired) : t_in;
         has_expired = true;
+        if (rules->long_hold) has_exp_since = false;     // a kept hold may have started that dwell: without the rule no limit would have
       }
       continue;
     }

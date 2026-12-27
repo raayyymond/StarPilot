@@ -167,6 +167,8 @@ class SideZone:
     """the tracker merged `old_id` into `new_id`: what the old one holds, the new one holds."""
     held = [i for i in (old_id, new_id) if i in self.latch]
     went = bool(held) and all(i in self.went for i in held)    # one hold that asks for every point keeps the joint hold asking for it
+    if any(i in self.went for i in held):
+      self.empty_since.pop(new_id, None)
     self.went.pop(old_id, None)
     self.went.pop(new_id, None)
     if went:
@@ -189,11 +191,17 @@ class SideZone:
     """within: only what was seen in the last so many s.  None: clear_window_s as ported to C++, where a late picture (out of time order) behind a newer
     one stays until that one is dropped, so it can count for longer."""
     c, r = self.cfg, self.rules
-    keep = max(c.clear_window_s, r.free_window_s or 0.0, r.release_window_s or 0.0, r.long_hold_window_s if r.long_hold else 0.0)
+    base = max(c.clear_window_s, r.free_window_s or 0.0, r.release_window_s or 0.0)
+    keep = max(base, r.long_hold_window_s if r.long_hold else 0.0)      # what is kept beyond `base` is for long_hold alone
     while self.window and t - self.window[0][0] > keep + 1e-6:
       self.window.popleft()
     got = np.zeros(len(self.cells), bool)
+    older = within is None          # without an age test: from the front, leave out what would have been dropped without long_hold
     for tw, _, m in self.window:
+      if older:
+        if t - tw > base + 1e-6:
+          continue
+        older = False
       if (within is None or t - tw <= within + 1e-6) and (after is None or tw > after + 1e-6):
         got |= m
     d = self.drivable(edge)
@@ -223,6 +231,11 @@ class SideZone:
     """rule long_hold: enough of the sample points seen empty, lately and after `t_in`."""
     r = self.rules
     return self.seen_share(t, None, t_in, r.long_hold_window_s) >= r.long_hold_share - 1e-9
+
+  def ordinary_again(self, i):
+    """a hold long_hold kept is an ordinary one again: nothing of its release dwell while kept counts for it."""
+    if self.went.pop(i, None) is not None:
+      self.empty_since.pop(i, None)
 
   def stays(self, t, tk):
     """rule long_hold, for a held vehicle whose track is now elsewhere: is it kept?"""
@@ -268,7 +281,7 @@ class SideZone:
       inside = po >= c.p_on
       # a hold long_hold keeps is renewed only by a footprint in the zone: else boxes on our body would lift its time limit
       if tk.cls in VEHICLE_CLASSES and t - tk.t_body <= c.zone_seen_s + 1e-6 and (inside or (tk.id in self.latch and tk.id not in self.went)):
-        self.went.pop(tk.id, None)     # in the zone again: an ordinary hold
+        self.ordinary_again(tk.id)     # in the zone again
         self.latch[tk.id] = max(tk.t_body, self.latch.get(tk.id, -math.inf))
         self.body[tk.id] = max(tk.t_body, self.body.get(tk.id, -math.inf))
       if po > 0:
@@ -276,7 +289,7 @@ class SideZone:
       if tk.age <= c.zone_seen_s + 1e-6:
         if inside:
           seen.append(tk.id)
-          self.went.pop(tk.id, None)
+          self.ordinary_again(tk.id)
           if tk.cls in VEHICLE_CLASSES:
             self.latch[tk.id] = max(t - tk.age, self.latch.get(tk.id, -math.inf))
           else:
@@ -284,6 +297,7 @@ class SideZone:
         elif tk.id in self.latch:     # tracked elsewhere
           if tk.id not in self.went:
             self.released_t = t       # the short hold (rel_s) runs from when it went, whether long_hold keeps it or not
+            self.empty_since.pop(tk.id, None)
           if self.stays(t, tk):
             self.went[tk.id] = 1      # held on: the road was not seen empty
           else:
@@ -302,6 +316,8 @@ class SideZone:
         del self.latch[i]
         if r.expired_unknown:         # never seen empty since: not free either, until it is
           self.expired = t_in if self.expired is None else max(t_in, self.expired)
+          if r.long_hold:           # a kept hold may have started that dwell: without the rule there was no limit to start it
+            self.empty_since.pop("expired", None)
       elif r.large_no_release and self.kind[i] == LARGE:
         continue                      # the road is seen under a high trailer: seen empty says nothing about it
       elif i not in seen and t - tb > c.clear_window_s + 1e-6 and self.release_ok(i, t, max(t_in, tb)):

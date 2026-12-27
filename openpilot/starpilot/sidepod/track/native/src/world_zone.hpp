@@ -46,6 +46,7 @@ struct SideZone {
   int release_state(bool has_since, double& since, double t, double t_in);   // -1 not seen empty, 0 not long enough, 1 let go
   bool seen_enough_to_go(double t, double t_in);                              // long_hold
   bool stays(double t, const ZoneTrack& tk, double t_in);                     // long_hold: a held vehicle whose track is elsewhere
+  void ordinary_again(int64_t id);                                            // long_hold: a kept hold no longer is one
   int why_not_free(double t, const std::vector<ZoneTrack>& tracks, const std::vector<ZoneTrack>& tentative);
  public:
 };

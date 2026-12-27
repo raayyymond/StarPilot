@@ -848,6 +848,13 @@ def test_long_hold_does_not_keep_the_track_alive_on_both(went):
   assert [q["id"] for q in nat.get()["tracks"]] == [q.id for q in trk.tracks] and (k in trk.tracks) is not went
 
 
+@pytest.mark.parametrize("window", ZR.WINDOWS)
+@pytest.mark.parametrize("preset", ["default", "as_ported"])
+def test_long_hold_never_makes_free_more_often_on_both(preset, window):
+  free, stricter = ZR.never_more_free(native_zone, preset, window, seeds=4)
+  assert free > 10 and stricter > 0, (free, stricter)
+
+
 def native_zone(side, rules):
   """test_world_zone_rules.reference_zone, on the reference and the C++ together."""
   z = Pair(side, rules=rules)

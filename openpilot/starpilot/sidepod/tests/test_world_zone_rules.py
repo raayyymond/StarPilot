@@ -624,3 +624,120 @@ def test_long_hold_both_cameras_of_one_pod(cams, both):
   for rules, want in ((LONG, both), (NEW, False)):
     trk, k = tracked(rules, cams)
     assert trk._zone_track(k, trk.pose, 0.0).both is want
+
+
+# ---------------------------------------------------------------- long_hold never makes `free` come more often
+def random_story(rng, side, steps=250):
+  """made-up zone input: views (some late, each a part of the zone from either end), up to three tracks that come, leave, age,
+  get boxes on our body and are sometimes merged."""
+  t, state = 0.0, {}
+  for _ in range(steps):
+    t += float(rng.choice([0.05, 0.1, 0.35, 1.2], p=[0.45, 0.35, 0.18, 0.02]))
+    views = []
+    for _ in range(int(rng.integers(0, 3))):
+      got = np.arange(33) < int(rng.choice([0, 10, 23, 24, 32, 33], p=[0.2, 0.2, 0.15, 0.15, 0.1, 0.2]))
+      views.append((t - float(rng.choice([0.0, 0.05, 0.4, 1.5], p=[0.6, 0.2, 0.1, 0.1])), got[::-1] if rng.random() < 0.3 else got))
+    for i in (1, 2, 3):
+      if rng.random() < 0.04:
+        state[i] = None if i in state and state[i] else (float(rng.choice([4.0, 8.0])), int(rng.choice([0, 1, 2], p=[0.7, 0.2, 0.1])))
+      elif i not in state:
+        state[i] = None
+    tracks = []
+    for i, kind in state.items():
+      if kind and rng.random() < 0.8:
+        k = tk(tid=i, y=side * float(rng.choice([2.8, 9.0])), L=kind[0], cls=kind[1], age=float(rng.choice([0.0, 0.0, 0.5])))
+        tracks.append(on_body(t, k) if rng.random() < 0.25 else k)
+    merge = (int(rng.integers(1, 4)), int(rng.integers(1, 4))) if rng.random() < 0.02 else None
+    yield t, views, tracks, merge
+
+
+def never_more_free(make, preset, window, seeds=6):
+  """the same story with the rule off and on: at no step is the answer with it nearer to free -> (free without, steps made stricter)."""
+  rank = {"free": 0, "unknown": 1, "occupied": 2}
+  base = ZoneRules() if preset == "default" else ZoneRules.as_ported()
+  on_rules = dataclasses.replace(base, long_hold=True, long_hold_window_s=window)
+  free = stricter = 0
+  for seed in range(seeds):
+    side = 1 if seed % 2 else -1
+    pair = [make(side, base), make(side, on_rules)]
+    for t, views, tracks, merge in random_story(np.random.default_rng([seed, 11]), side):
+      answers = []
+      for z, _, step in pair:
+        if merge and merge[0] != merge[1]:          # before the views: the paired zone compares both states here
+          z.merged(*merge)
+        getattr(z, "py", z).window.extend((tv, 0, got) for tv, got in views)
+        answers.append(step(t, tracks))
+      off, on = answers
+      assert rank[on.state] >= rank[off.state], (preset, window, seed, t, off, on)
+      free += off.state == "free"
+      stricter += rank[on.state] > rank[off.state]
+  return free, stricter
+
+
+WINDOWS = [0.2, 0.5, 1.0, 1.5, 3.0, 5.0]
+
+
+@pytest.mark.parametrize("window", WINDOWS)
+@pytest.mark.parametrize("preset", ["default", "as_ported"])
+def test_long_hold_never_makes_free_more_often(preset, window):
+  free, stricter = never_more_free(reference_zone, preset, window)
+  assert free > 20 and stricter > 0, (free, stricter)
+
+
+def scene_a_long_window_does_not_reach_free(make, side=1):
+  """without the strict set `free` counts every view still kept: the rule must not keep views for it."""
+  v = Held(make, side, rules=dataclasses.replace(FROZEN, long_hold=True, long_hold_window_s=3.0))
+  v.see(0.1, 33)
+  a = v.out(0.1)
+  assert a.ids == ()
+  for t in (2.0, 2.5):
+    assert v.step(t).state == "unknown", t
+
+
+SCENES_7.append(scene_a_long_window_does_not_reach_free)
+
+
+def scene_the_dwell_of_a_kept_hold_is_not_carried_over(make, side=1):
+  """road seen empty while the rule kept a hold (and off had long dropped it) must not count for the same track's next hold."""
+  v = Held(make, side, rules=dataclasses.replace(LONG, long_hold_window_s=0.2))
+  assert held(v.out(0.1))
+  v.see(0.2, 33)
+  assert held(v.out(0.5))                         # every point seen for the release, not lately enough for long_hold
+  v.step(2.0, [v.track(2.8)])
+  v.see(2.4, 33)
+  assert held(v.step(2.4))                        # a new hold: it starts its release_dwell_s now
+
+
+SCENES_7.append(scene_the_dwell_of_a_kept_hold_is_not_carried_over)
+
+
+def scene_a_second_time_limit_starts_its_own_dwell(make, side=1):
+  """a kept hold runs into the time limit first (without the rule there is none): the next one's "seen empty since the limit" starts anew."""
+  v = Held(make, side)
+  v.step(0.2, [v.track(2.8, tid=2)])              # vehicle 1 last in the zone at 0, vehicle 2 at 0.2
+  assert v.step(0.25, [v.track(9.0)]).ids == (1, 2)
+  a = v.step(10.11)                               # the first hold's limit; nothing seen
+  assert (a.state, a.ids) == ("occupied", (2,)), a
+  v.see(10.15, 33)
+  v.step(10.15)
+  v.see(10.25, 33)
+  a = v.step(10.25)                               # the second hold's limit
+  assert (a.state, a.block, a.ids) == ("unknown", "expired", ()), a
+
+
+SCENES_7.append(scene_a_second_time_limit_starts_its_own_dwell)
+
+
+def scene_a_merge_does_not_carry_the_dwell_of_a_kept_hold(make, side=1):
+  """a kept hold that takes over an ordinary one becomes ordinary: its release dwell starts anew."""
+  v = Held(make, side, rules=dataclasses.replace(LONG, long_hold_window_s=0.2))
+  assert held(v.out(0.1))
+  v.see(0.2, 33)
+  v.step(0.35, [v.track(2.8, tid=2)])
+  assert v.step(0.5, [v.track(9.0)]).ids == (1, 2)    # every point seen since vehicle 1 left the zone: its dwell starts
+  v.merged(2, 1)
+  v.see(0.6, 33)
+  assert held(v.step(0.6))
+
+
+SCENES_7.append(scene_a_merge_does_not_carry_the_dwell_of_a_kept_hold)
