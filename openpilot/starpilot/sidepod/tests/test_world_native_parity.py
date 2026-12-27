@@ -12,6 +12,7 @@ from openpilot.starpilot.sidepod.tests import world_compare as WC, world_scenes 
 from openpilot.starpilot.sidepod.track.native.world import NativeWorldPipe
 from openpilot.starpilot.sidepod.track.world import wiring
 from openpilot.starpilot.sidepod.track.world.adapter import PodFrontEnd
+from openpilot.starpilot.sidepod.track.world.zone import SideZone
 
 SECONDS = float(os.environ.get("PW_PARITY_SECONDS", "120"))
 
@@ -170,6 +171,53 @@ def test_long_traffic(sides, seed):
     make = lambda: S.traffic(seed, SECONDS, sides=sides)
   rep = check(make, f"traffic {'+'.join(sides)} seed {seed}")
   assert rep.states >= {"free", "occupied"}
+
+
+@pytest.mark.parametrize("preset", ["default"], indirect=True)
+@pytest.mark.parametrize("sides,seed,kind", [(("left",), 11, "plain"), (("right",), 13, "plain"), (("left", "right"), 14, "plain"),
+                                             (("left",), 31, "outliers"), (("left", "right"), 22, "faults")])
+def test_long_traffic_with_long_hold(sides, seed, kind, monkeypatch):
+  """rules.py long_hold on: random drives through the whole tracker, which also decides which tracks both cameras saw."""
+  monkeypatch.setattr(WS, "RULES", dataclasses.replace(WS.PRESETS["default"], long_hold=True, long_hold_length=3.0))
+  monkeypatch.setitem(WS.PRESETS, "long_hold", WS.RULES)
+  asked, stays = [], SideZone.stays
+
+  def counted(self, t, tk):
+    r = stays(self, t, tk)
+    asked.append((r, tk.both))
+    return r
+
+  monkeypatch.setattr(SideZone, "stays", counted)
+  def make():
+    if sides == ("right",):
+      return S.mirror(S.traffic(seed, SECONDS))
+    stream = S.traffic(seed, SECONDS, sides=sides)
+    if kind == "faults":
+      return faulted(stream, seed)
+    return outliers(stream, seed) if kind == "outliers" else stream
+
+  check(make, f"long_hold {'+'.join(sides)} {kind} seed {seed}")
+  print(f"long_hold asked {len(asked)}, kept {sum(r for r, _ in asked)}, both cameras {sum(b for _, b in asked)}")
+  assert asked, "no held vehicle's track ever went elsewhere: the run says nothing about the rule"
+
+
+@pytest.mark.parametrize("preset", ["default"], indirect=True)
+def test_long_hold_leaves_the_tracks_alone_and_only_adds_to_the_answer():
+  """the C++ with the rule off and on over one random drive: no answer is nearer to free, and every track published without the rule is there, unchanged."""
+  rank = {"free": 0, "unknown": 1, "occupied": 2}
+  head, cycles = outliers(S.traffic(31, SECONDS), 31)          # boxes far off: tracks that jump out of the zone
+  stream = head, list(cycles)
+  on = dataclasses.replace(WS.PRESETS["default"], long_hold=True, long_hold_length=0.5, long_hold_share=1.0)     # every vehicle, at its hardest
+  off_run = WC.run(stream, NativeWorldPipe(rules=WS.PRESETS["default"]))
+  stricter = 0
+  for a, b in zip(off_run, WC.run(stream, NativeWorldPipe(rules=on)), strict=True):
+    mine = {k["id"]: k for k in b["tracks"]}
+    assert all(mine.get(k["id"]) == k for k in a["tracks"]), a["t"]
+    assert set(a["zones"]) == set(b["zones"])
+    for side, z in a["zones"].items():
+      assert rank[b["zones"][side]["state"]] >= rank[z["state"]], (a["t"], side, z, b["zones"][side])
+      stricter += b["zones"][side] != z                       # a kept vehicle's id, or a stricter state
+  assert stricter > 0, "the rule never acted: the run says nothing"
 
 
 @pytest.mark.parametrize("sides,seed", [(("left",), 21), (("left", "right"), 22)], ids=["left", "both"])

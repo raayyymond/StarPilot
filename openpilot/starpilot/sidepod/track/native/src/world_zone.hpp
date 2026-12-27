@@ -27,6 +27,7 @@ struct SideZone {
   std::deque<Against> against;                                                  // boxes of one picture that speak against an empty zone
   bool has_ok = false; double ok_since = 0;                                     // free_dwell_s
   IdMap<int> kind;                                                              // class of a latched track
+  IdMap<int> went;                                                              // long_hold: held although its track went elsewhere
   IdMap<double> empty_since;                                                    // release_dwell_s, per latched track
   bool has_exp_since = false; double exp_since = 0;                             // the same for the expired hold
   bool has_expired = false; double expired = 0;                                 // expired_unknown
@@ -43,6 +44,8 @@ struct SideZone {
                   const std::vector<ZoneTrack>& tentative = {});               // publish() calls it on a copy
  private:
   int release_state(bool has_since, double& since, double t, double t_in);   // -1 not seen empty, 0 not long enough, 1 let go
+  bool seen_enough_to_go(double t, double t_in);                              // long_hold
+  bool stays(double t, const ZoneTrack& tk, double t_in);                     // long_hold: a held vehicle whose track is elsewhere
   int why_not_free(double t, const std::vector<ZoneTrack>& tracks, const std::vector<ZoneTrack>& tentative);
  public:
 };

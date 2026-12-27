@@ -186,6 +186,16 @@ void SideZone::restart(double t) {
 }
 
 void SideZone::merged(int64_t old_id, int64_t new_id) {
+  // one hold that asks for every point keeps the joint hold asking for it
+  bool any = false, all = true;
+  for (const int64_t i : {old_id, new_id})
+    if (latch.find(i)) {
+      any = true;
+      all = all && went.find(i);
+    }
+  went.erase(old_id);
+  went.erase(new_id);
+  if (any && all) went.set(new_id, 1);
   for (IdMap<double>* d : {&latch, &body}) {
     const double* found = d->find(old_id);
     if (found == nullptr) continue;
@@ -197,8 +207,9 @@ void SideZone::merged(int64_t old_id, int64_t new_id) {
 }
 
 double SideZone::seen_share(double t, const Edge* e, bool has_after, double after, double within) {
-  const double keep = py_max(py_max(c->clear_window_s, std::isnan(rules->free_window_s) ? 0.0 : rules->free_window_s),
-                             std::isnan(rules->release_window_s) ? 0.0 : rules->release_window_s);
+  const double keep = py_max(py_max(py_max(c->clear_window_s, std::isnan(rules->free_window_s) ? 0.0 : rules->free_window_s),
+                                    std::isnan(rules->release_window_s) ? 0.0 : rules->release_window_s),
+                             rules->long_hold ? rules->long_hold_window_s : 0.0);
   while (!window.empty() && t - window.front().t > keep + 1e-6) window.pop_front();
   uint64_t got = 0;
   for (const View& w : window)       // every entry's age is tested: a late picture stands behind a newer one
@@ -223,6 +234,16 @@ int SideZone::release_state(bool has_since, double& since, double t, double t_in
   if (seen_share(t, nullptr, true, t_in, rules->release_window_s) < need - 1e-9) return -1;
   if (!has_since) since = t;
   return t - since >= rules->release_dwell_s - 1e-6 ? 1 : 0;
+}
+
+// long_hold: enough of the sample points seen empty, lately and after `t_in`
+bool SideZone::seen_enough_to_go(double t, double t_in) {
+  return seen_share(t, nullptr, true, t_in, rules->long_hold_window_s) >= rules->long_hold_share - 1e-9;
+}
+
+bool SideZone::stays(double t, const ZoneTrack& tk, double t_in) {
+  if (!(rules->long_hold && (went.find(tk.id) || tk.L >= rules->long_hold_length || tk.both))) return false;
+  return !seen_enough_to_go(t, t_in);
 }
 
 // the safety rules that keep an apparently empty zone from reading free -> PW_BLOCK_* of the first that applies, or NONE
@@ -282,15 +303,17 @@ ZoneAnswer SideZone::step(double t, const std::vector<ZoneTrack>& tracks, const 
     if (tk.age <= c->zone_seen_s + 1e-6) {
       if (inside) {
         seen.push_back(tk.id);
+        went.erase(tk.id);
         if (vehicle_class(tk.cls)) {
           const double* l = latch.find(tk.id);
           latch.set(tk.id, py_max(t - tk.age, l ? *l : -INF));
         } else {
           released_t = t; has_released = true;     // a pedestrian: held rel_s only
         }
-      } else if (latch.find(tk.id)) {              // tracked elsewhere
-        latch.erase(tk.id);
-        released_t = t; has_released = true;
+      } else if (const double* held = latch.find(tk.id)) {      // tracked elsewhere
+        if (!went.find(tk.id)) { released_t = t; has_released = true; }   // rel_s runs from when it went, kept by long_hold or not
+        if (stays(t, tk, *held)) went.set(tk.id, 1);             // held on: the road was not seen empty
+        else latch.erase(tk.id);
       }
     }
   }
@@ -310,6 +333,7 @@ ZoneAnswer SideZone::step(double t, const std::vector<ZoneTrack>& tracks, const 
     const double t_in = latch.v[i].second;
     const double* bp = body.find(id);
     const double tb = bp ? *bp : -INF;
+    if (went.find(id) && seen_enough_to_go(t, t_in)) continue;   // kept by long_hold, now enough road was seen empty
     if (t - t_in > c->latch_s + 1e-6) {
       if (rules->expired_unknown) {                      // never seen empty since: not free either, until it is
         expired = has_expired ? py_max(t_in, expired) : t_in;
@@ -330,6 +354,7 @@ ZoneAnswer SideZone::step(double t, const std::vector<ZoneTrack>& tracks, const 
   }
   latch.v.resize(keep);
   body.v.erase(std::remove_if(body.v.begin(), body.v.end(), [this](const std::pair<int64_t, double>& x) { return !latch.find(x.first); }), body.v.end());
+  went.v.erase(std::remove_if(went.v.begin(), went.v.end(), [this](const std::pair<int64_t, int>& x) { return !latch.find(x.first); }), went.v.end());
   if (has_expired) {
     const int state = release_state(has_exp_since, exp_since, t, expired);
     has_exp_since = state >= 0;

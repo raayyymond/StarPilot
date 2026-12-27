@@ -4,7 +4,8 @@ Order of the answer:
   1. external reason (pod link, calibration, ...)     unknown / <reason>
   2. first warmup_s after start                       unknown / warmup
   3. a confirmed vehicle overlaps the zone, seen now  occupied / vehicle
-  4. one overlapped it and is not yet accounted for   occupied / hold     (until the zone is seen empty or it is tracked elsewhere, latch_s cap)
+  4. one overlapped it and is not yet accounted for   occupied / hold     (until the zone is seen empty or it is tracked elsewhere, latch_s cap;
+                                                                          rules.py long_hold: a long one only with most of the road seen empty)
   5. switch no_lane ON and today's edge slot says
      dist + edge_sigma_k sigma < edge_no_lane, steady
      for edge_no_lane_steady_s                         occupied / noLane     (OFF by default; never from the line map)
@@ -54,6 +55,7 @@ class ZoneTrack:
   age: float                  # s since the last box
   p_exist: float = 1.0
   t_body: float = -math.inf   # time of the last box of it that lies partly on our body (centre on the body)
+  both: bool = False          # seen by both cameras of one pod within ZoneRules.long_hold_both_s (filled only while long_hold is on)
 
 
 def rect_zone(cfg_zone: ZoneConfig, side):
@@ -115,6 +117,7 @@ class SideZone:
     self.latch = {}                         # track id -> time it was last seen overlapping the zone
     self.body = {}                          # track id -> time of its last box partly on our body (while latched)
     self.kind = {}                          # track id -> its class (while latched)
+    self.went = {}                          # rule long_hold: track id -> 1, a long vehicle held although its track went elsewhere (while latched)
     self.empty_since = {}                   # rule release_dwell_s: track id -> since when the release condition holds
     self.expired = None                     # rule expired_unknown: last sighting of a hold that ended by the time cap
     self.released_t = None
@@ -156,10 +159,17 @@ class SideZone:
     c = copy.copy(self)
     c.window, c.latch, c.body = collections.deque(self.window), dict(self.latch), dict(self.body)
     c.against, c.kind, c.empty_since = collections.deque(self.against), dict(self.kind), dict(self.empty_since)
+    c.went = dict(self.went)
     return c
 
   def merged(self, old_id, new_id):
     """the tracker merged `old_id` into `new_id`: what the old one holds, the new one holds."""
+    held = [i for i in (old_id, new_id) if i in self.latch]
+    went = bool(held) and all(i in self.went for i in held)    # one hold that asks for every point keeps the joint hold asking for it
+    self.went.pop(old_id, None)
+    self.went.pop(new_id, None)
+    if went:
+      self.went[new_id] = 1
     for d in (self.latch, self.body):
       if old_id in d:
         d[new_id] = max(d.pop(old_id), d.get(new_id, -math.inf))
@@ -178,7 +188,7 @@ class SideZone:
     """within: only what was seen in the last so many s.  None: clear_window_s as ported to C++, where a late picture (out of time order) behind a newer
     one stays until that one is dropped, so it can count for longer."""
     c, r = self.cfg, self.rules
-    keep = max(c.clear_window_s, r.free_window_s or 0.0, r.release_window_s or 0.0)
+    keep = max(c.clear_window_s, r.free_window_s or 0.0, r.release_window_s or 0.0, r.long_hold_window_s if r.long_hold else 0.0)
     while self.window and t - self.window[0][0] > keep + 1e-6:
       self.window.popleft()
     got = np.zeros(len(self.cells), bool)
@@ -207,6 +217,18 @@ class SideZone:
       self.empty_since.pop(key, None)
       return False
     return t - self.empty_since.setdefault(key, t) >= r.release_dwell_s - 1e-6
+
+  def seen_enough_to_go(self, t, t_in):
+    """rule long_hold: enough of the sample points seen empty, lately and after `t_in`."""
+    r = self.rules
+    return self.seen_share(t, None, t_in, r.long_hold_window_s) >= r.long_hold_share - 1e-9
+
+  def stays(self, t, tk):
+    """rule long_hold, for a held vehicle whose track is now elsewhere: is it kept?"""
+    r = self.rules
+    if not (r.long_hold and (tk.id in self.went or tk.length >= r.long_hold_length or tk.both)):
+      return False
+    return not self.seen_enough_to_go(t, self.latch[tk.id])
 
   def why_not_free(self, t, tracks, tentative):
     """the safety rules that keep an apparently empty zone from reading free -> name of the first that applies, or ""."""
@@ -251,13 +273,18 @@ class SideZone:
       if tk.age <= c.zone_seen_s + 1e-6:
         if inside:
           seen.append(tk.id)
+          self.went.pop(tk.id, None)
           if tk.cls in VEHICLE_CLASSES:
             self.latch[tk.id] = max(t - tk.age, self.latch.get(tk.id, -math.inf))
           else:
             self.released_t = t       # a pedestrian: held rel_s only
         elif tk.id in self.latch:     # tracked elsewhere
-          del self.latch[tk.id]
-          self.released_t = t
+          if tk.id not in self.went:
+            self.released_t = t       # the short hold (rel_s) runs from when it went, whether long_hold keeps it or not
+          if self.stays(t, tk):
+            self.went[tk.id] = 1      # held on: the road was not seen empty
+          else:
+            del self.latch[tk.id]
     r = self.rules
     share = self.seen_share(t, None if r.free_all_cells else edge, within=r.free_window_s)
     classes = {tk.id: tk.cls for tk in tracks}
@@ -266,7 +293,9 @@ class SideZone:
     self.kind = {i: v for i, v in self.kind.items() if i in self.latch}
     for i, t_in in list(self.latch.items()):
       tb = self.body.get(i, -math.inf)
-      if t - t_in > c.latch_s + 1e-6:
+      if i in self.went and self.seen_enough_to_go(t, t_in):
+        del self.latch[i]             # kept by long_hold, and now enough road was seen empty (its track may have ended meanwhile)
+      elif t - t_in > c.latch_s + 1e-6:
         del self.latch[i]
         if r.expired_unknown:         # never seen empty since: not free either, until it is
           self.expired = t_in if self.expired is None else max(t_in, self.expired)
@@ -275,6 +304,7 @@ class SideZone:
       elif i not in seen and t - tb > c.clear_window_s + 1e-6 and self.release_ok(i, t, max(t_in, tb)):
         del self.latch[i]             # the zone was seen empty (every cell) after that vehicle's last box
     self.body = {i: v for i, v in self.body.items() if i in self.latch}
+    self.went = {i: v for i, v in self.went.items() if i in self.latch}
     if self.expired is not None and self.release_ok("expired", t, self.expired):
       self.expired = None
     self.empty_since = {i: v for i, v in self.empty_since.items() if i in self.latch or (i == "expired" and self.expired is not None)}

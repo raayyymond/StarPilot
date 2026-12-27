@@ -55,12 +55,13 @@ bool finite_state(const Track& k) {
   return true;
 }
 
-// the ids any zone holds, ascending, each once
-std::vector<int64_t> latched(const World& w) {
+// the ids any zone holds, ascending, each once.  alive: tracker.py _kept_alive, only the holds that also keep their track (not long_hold's)
+std::vector<int64_t> latched(const World& w, bool alive = false) {
   std::vector<int64_t> out;
   for (int s = 0; s < 2; s++) {
     if (!(w.sides >> s & 1)) continue;
-    for (const auto& e : w.zones[s].latch.v) out.push_back(e.first);
+    for (const auto& e : w.zones[s].latch.v)
+      if (!(alive && w.zones[s].went.find(e.first))) out.push_back(e.first);
   }
   std::sort(out.begin(), out.end());
   out.erase(std::unique(out.begin(), out.end()), out.end());
@@ -70,7 +71,7 @@ bool has_id(const std::vector<int64_t>& ascending, int64_t id) { return std::bin
 
 // tracker.py _zone_tracks: the confirmed tracks the zones are asked about
 std::vector<ZoneTrack> zone_tracks(const World& w, const double pose[3], double ahead) {
-  const std::vector<int64_t> held = latched(w);
+  const std::vector<int64_t> held = latched(w, true);
   std::vector<ZoneTrack> out;
   out.reserve(w.tracks.size());
   for (const Track& k : w.tracks)
@@ -450,7 +451,7 @@ void World::stage_guard() {
 }
 
 void World::stage_prune() {
-  const std::vector<int64_t> zone_held = latched(*this);
+  const std::vector<int64_t> zone_held = latched(*this, true);
   std::vector<size_t> keep;
   keep.reserve(tracks.size());
   for (size_t i = 0; i < tracks.size(); i++) {
@@ -527,7 +528,7 @@ void World::stage_zones(const Pic& p, Work& w) {
 }
 
 std::vector<ZoneTrack> World::tentative_tracks(const double pose_[3], double ahead_s) const {
-  const std::vector<int64_t> holding = latched(*this);
+  const std::vector<int64_t> holding = latched(*this, true);
   std::vector<ZoneTrack> out;
   for (const Track& k : tracks)
     if (!(k.conf && (k.l >= 0 || has_id(holding, k.id)))) out.push_back(zone_track(k, pose_, t - k.t_seen, ahead_s));
@@ -701,6 +702,9 @@ ZoneTrack World::zone_track(const Track& k, const double pose_[3], double age, d
   z.age = age;
   z.p_exist = 1 - std::exp(-(cfg.pd_min > k.l ? cfg.pd_min : k.l));          // Python max(k.l, pd_min)
   z.t_body = k.t_body;
+  if (rules.long_hold)                               // tracker.py _both_cameras: camera bits are side * 2 + view
+    for (int s = 0; s < 2; s++)
+      z.both = z.both || (k.last_cam_t[2 * s] > t - rules.long_hold_both_s && k.last_cam_t[2 * s + 1] > t - rules.long_hold_both_s);
   return z;
 }
 Track* World::find(int64_t id) {

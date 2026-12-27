@@ -326,3 +326,259 @@ def test_a_late_picture_does_not_count_longer_than_the_window(rules, share):
   z.window.append((9.9, 0, np.zeros(len(z.cells), bool)))
   z.window.append((8.5, 0, np.ones(len(z.cells), bool)))
   assert z.seen_share(10.0, None, within=rules.free_window_s) == share
+
+
+# ---------------------------------------------------------------- 7  a long vehicle whose track goes elsewhere (long_hold, off unless asked for)
+# The scenes take `make(side, rules) -> (zone, see, step)`, so that test_world_native_zone.py runs the same ones on the C++ beside the reference.
+LONG = dataclasses.replace(NEW, long_hold=True)
+ENOUGH = 24          # of the 33 sample points: 23 are under 70 %
+
+
+def reference_zone(side, rules):
+  z = zone(rules, side)
+
+  def see(t, n):
+    z.window.append((t, 0, np.arange(33) < n))
+  return z, see, z.step
+
+
+class Held:
+  """one vehicle that was in the zone at t = 0 and has stopped getting boxes there."""
+
+  def __init__(self, make, side=1, rules=LONG, L=7.0, W=2.5, cls=0, both=False):
+    self.side, self.L, self.W, self.cls, self.both = side, L, W, cls, both
+    self.z, self.see, self._step = make(side, rules)
+    self.step(0.0, [self.track(2.8)])
+
+  def track(self, y, **kw):
+    a = {"tid": 1, "x": 1.0, "y": self.side * y, "L": self.L, "W": self.W, "cls": self.cls}
+    a.update(kw)
+    return dataclasses.replace(tk(**a), both=self.both)
+
+  def step(self, t, tracks=()):
+    return self._step(t, list(tracks))
+
+  def out(self, t):
+    """its track is now well outside the zone."""
+    return self.step(t, [self.track(9.0)])
+
+
+def held(a):
+  return (a.state, a.cause, a.ids) == ("occupied", "hold", (1,))
+
+
+def scene_jump_out_while_road_unseen(make, side=1, **kw):
+  v = Held(make, side, **kw)
+  for t, n in ((0.1, 0), (0.2, 10), (0.3, ENOUGH - 1), (0.4, ENOUGH - 1)):
+    v.see(t, n)
+    assert held(v.out(t)), (t, n)
+
+
+def scene_leaves_and_the_road_is_seen(make, side=1):
+  v = Held(make, side)
+  v.see(0.1, 10)
+  assert held(v.out(0.1))
+  v.see(0.2, ENOUGH)
+  a = v.out(0.2)
+  assert a.ids == () and (a.state, a.cause) == ("occupied", "hold")      # the usual short hold after "tracked elsewhere"
+  a = v.out(0.6)
+  assert a.state == "unknown" and a.ids == ()                              # not `free`: that still asks for every point
+
+
+def scene_the_track_dies_while_held(make, side=1):
+  v = Held(make, side)
+  v.see(0.1, 10)
+  assert held(v.out(0.1))
+  v.see(0.2, ENOUGH - 1)
+  assert held(v.step(0.2))
+  v.see(0.5, ENOUGH)
+  a = v.step(0.5)
+  assert a.state == "unknown" and a.ids == ()
+
+
+def scene_length_and_both_cameras(make, side=1):
+  for kw, kept in (({"L": 5.5}, True), ({"L": 5.499}, False), ({"L": 4.6, "both": True}, True), ({"L": 4.6}, False), ({"L": 12.0, "both": True}, True)):
+    v = Held(make, side, **kw)
+    v.see(0.1, 10)
+    a = v.out(0.1)
+    assert held(a) == kept, (kw, a)
+    v.see(0.2, 10)
+    assert held(v.step(0.2)) == kept, kw
+
+
+def scene_the_class_is_not_asked(make, cls, side=1):
+  scene_jump_out_while_road_unseen(make, side, cls=cls)
+  v = Held(make, side, cls=cls, L=4.6)
+  v.see(0.1, 10)
+  assert not held(v.out(0.1))
+
+
+def scene_kept_stays_kept(make, side=1):
+  """the second camera lapses, the fitted length shrinks: the vehicle the rule kept still waits for the road."""
+  v = Held(make, side, L=6.0, both=True)
+  v.see(0.1, 10)
+  assert held(v.out(0.1))
+  v.L, v.both = 4.0, False
+  v.see(0.2, 10)
+  assert held(v.out(0.2))
+
+
+def scene_old_and_early_views_do_not_count(make, side=1):
+  for seen_at, jump_at, goes in ((0.5, 1.4999, True), (0.5, 1.500002, False)):      # within the last 1.0 s
+    v = Held(make, side)
+    v.see(seen_at, ENOUGH)
+    assert held(v.out(jump_at)) != goes, (seen_at, jump_at)
+  v = Held(make, side)                                                               # and after its last moment in the zone
+  v.see(0.1, ENOUGH)
+  v.step(0.2, [v.track(2.8)])
+  assert held(v.out(0.3))
+
+
+def scene_back_in_the_zone_it_is_an_ordinary_hold(make, side=1):
+  v = Held(make, side)
+  v.see(0.1, 10)
+  assert held(v.out(0.1))
+  v.step(0.2, [v.track(2.8)])
+  for t in (0.3, 0.4, 0.5):                       # lost inside the zone: every point, as ever
+    v.see(t, ENOUGH + 5)
+    assert held(v.step(t)), t
+
+
+def scene_a_track_that_dies_inside_asks_for_every_point(make, side=1):
+  v = Held(make, side)
+  for t in (0.4, 0.5, 0.6):
+    v.see(t, 32)
+    assert held(v.step(t)), t
+
+
+def scene_the_time_limit_is_unchanged(make, side=1):
+  v = Held(make, side)
+  assert held(v.out(0.1))
+  v.see(9.9, 10)
+  assert held(v.step(9.9))
+  v.see(10.01, 10)
+  a = v.step(10.01)
+  assert (a.state, a.block, a.ids) == ("unknown", "", ())
+
+
+def scene_a_longer_window_is_kept(make, side=1):
+  v = Held(make, side, rules=dataclasses.replace(LONG, long_hold_window_s=2.0))
+  v.see(0.1, ENOUGH)
+  v.see(1.6, 0)
+  assert not held(v.out(1.6))
+
+
+def scene_off_it_goes_at_once(make, side=1):
+  for rules in (NEW, FROZEN):
+    v = Held(make, side, rules=rules, L=9.0, both=True)
+    v.see(0.1, 0)
+    assert not held(v.out(0.1))
+
+
+def scene_merged(make, side=1):
+  """the tracker merges two tracks: a hold that asks for every point keeps the joint hold asking for it."""
+  for other_held, kept_by_rule_only in ((False, True), (True, False)):
+    v = Held(make, side)
+    if other_held:
+      v.step(0.05, [v.track(2.8), v.track(2.8, tid=2)])
+    v.see(0.1, 0)
+    v.out(0.1)
+    v.merged(1, 2)
+    v.see(0.3, ENOUGH)
+    a = v.step(0.3)
+    assert (a.ids == ()) == kept_by_rule_only, (other_held, a)
+
+
+Held.merged = lambda self, a, b: self.z.merged(a, b)
+
+SCENES_7 = [scene_jump_out_while_road_unseen, scene_leaves_and_the_road_is_seen, scene_the_track_dies_while_held, scene_length_and_both_cameras,
+            scene_kept_stays_kept, scene_old_and_early_views_do_not_count, scene_back_in_the_zone_it_is_an_ordinary_hold,
+            scene_a_track_that_dies_inside_asks_for_every_point, scene_the_time_limit_is_unchanged, scene_a_longer_window_is_kept,
+            scene_off_it_goes_at_once, scene_merged]
+
+
+def test_long_hold_is_off_in_both_sets_with_these_values():
+  for r in (NEW, FROZEN):
+    assert (r.long_hold, r.long_hold_length, r.long_hold_both_s, r.long_hold_share, r.long_hold_window_s) == (False, 5.5, 0.5, 0.7, 1.0)
+
+
+@pytest.mark.parametrize("side", [1, -1])
+@pytest.mark.parametrize("scene", SCENES_7, ids=lambda f: f.__name__[6:])
+def test_long_hold(scene, side):
+  scene(reference_zone, side=side)
+
+
+def test_long_hold_never_answers_less_than_without_it():
+  """random tracks in, out and gone, random looks: with the rule on the answer is never nearer to free than with it off."""
+  rank = {"free": 0, "unknown": 1, "occupied": 2}
+  stricter = 0
+  for seed in range(20):
+    rng = np.random.default_rng([seed, 7])
+    side = 1 if seed % 2 else -1
+    pair = [zone(NEW, side), zone(LONG, side)]
+    t, ys = 0.0, {}
+    for _ in range(400):
+      t += float(rng.choice([0.05, 0.1, 0.35, 2.0], p=[0.6, 0.25, 0.13, 0.02]))
+      for i in (1, 2, 3):
+        if i not in ys or rng.random() < 0.05:
+          ys[i] = float(rng.choice([2.8, 9.0]))
+      tracks = [tk(tid=i, y=side * y, L=float(rng.choice([4.0, 8.0])), age=float(rng.choice([0.0, 0.0, 0.5]))) for i, y in ys.items() if rng.random() < 0.6]
+      got = np.arange(33) < int(rng.choice([0, 10, ENOUGH - 1, ENOUGH, 33], p=[0.4, 0.3, 0.14, 0.14, 0.02]))
+      old = int(rng.integers(1, 4)) if rng.random() < 0.02 else None
+      answers = []
+      for z in pair:
+        z.window.append((t, 0, got))
+        if old:
+          z.merged(old, old % 3 + 1)
+        answers.append(z.step(t, tracks))
+      off, on = answers
+      assert rank[on.state] >= rank[off.state], (seed, t, off, on)
+      stricter += rank[on.state] > rank[off.state]
+  assert stricter > 20, stricter
+
+
+@pytest.mark.parametrize("went", [False, True])
+def test_long_hold_does_not_keep_the_track_alive(went):
+  """a hold the rule keeps does not keep its track: the tracker goes on as without the rule."""
+  trk, k = tracked(LONG, {})
+  z = trk.zones["left"]
+  z.latch[k.id] = trk.t
+  if went:
+    z.went[k.id] = 1
+  k.l = -50.0
+  assert (k.id in {q.id for q in trk._zone_tracks(trk.pose)}) is not went
+  assert (k.id in {q.id for q in trk._tentative(trk.pose)}) is went
+  trk._prune()
+  assert (k in trk.tracks) is not went
+
+
+@pytest.mark.parametrize("cls", [0, 1, 2, 4])
+def test_long_hold_does_not_ask_the_class(cls):
+  scene_the_class_is_not_asked(reference_zone, cls)
+
+
+CAMS = [
+  ({("left", "front"): 0.0, ("left", "rear"): 0.0}, True),
+  ({("right", "front"): 0.0, ("right", "rear"): -0.49}, True),
+  ({("left", "front"): 0.0, ("left", "rear"): -0.5}, False),
+  ({("left", "rear"): 0.0}, False),
+  ({("left", "front"): 0.0, ("right", "rear"): 0.0}, False),          # one camera of each pod is not "both cameras of a pod"
+  ({}, False),
+]
+
+
+def tracked(rules, cams):
+  """a tracker with one real track (a car beside us), last seen by `cams` (s before now)."""
+  w = World(sides=("left", "right"), rules=rules)
+  w.run(0.6, {"a": moving(1.0, 2.8, 10.0)})
+  k = w.trk.tracks[0]
+  k.last_cam_t = {c: w.trk.t + t for c, t in cams.items()}
+  return w.trk, k
+
+
+@pytest.mark.parametrize("cams, both", CAMS)
+def test_long_hold_both_cameras_of_one_pod(cams, both):
+  """what the tracker tells the zone about a track."""
+  for rules, want in ((LONG, both), (NEW, False)):
+    trk, k = tracked(rules, cams)
+    assert trk._zone_track(k, trk.pose, 0.0).both is want

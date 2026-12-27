@@ -25,7 +25,7 @@ namespace {
   { [[maybe_unused]] auto& [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26,
                             a27, a28, a29, a30, a31, a32, a33] = v; }
   { [[maybe_unused]] auto& [N8] = e_; }
-  { [[maybe_unused]] auto& [N8, i, j, k, l, m, n, o, q, r_, s_, t_, u_, v_, w_, x_, y_] = z; }
+  { [[maybe_unused]] auto& [N8, i, j, k, l, m, n, o, q, r_, s_, t_, u_, v_, w_, x_, y_, z_] = z; }
   { [[maybe_unused]] auto& [N3, d, e, f] = f_; }
   { [[maybe_unused]] auto& [N3, d, e] = f_.last; }
   { [[maybe_unused]] auto& [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25,
@@ -233,7 +233,7 @@ void dump_world(Dump& d, const World& w) {
       d.f(q + ".t", v.t); d.f(q + ".cam", v.cam); d.f(q + ".kind", v.kind); d.f(q + ".n", v.n);
     }
     if (z.has_ok) d.f(p + ".ok_since", z.ok_since);
-    d.map(p + ".kind", z.kind); d.map(p + ".empty_since", z.empty_since);
+    d.map(p + ".kind", z.kind); d.map(p + ".empty_since", z.empty_since); d.map(p + ".went", z.went);
     if (z.has_exp_since) d.f(p + ".exp_since", z.exp_since);
     if (z.has_expired) d.f(p + ".expired", z.expired);
     const EdgeFilter& e = w.edge_filters[s];
@@ -490,7 +490,7 @@ EXPORT int pt_test_world_state_stage(void* hv, int stage, double arg) {
 // state load -> real C++ -> state compare works before those exist.  tests/test_world_native_stages.py does the same calls on the reference.
 //   0 predict (W2): every track by arg[0] seconds
 //   1 motion (W2): for every pair of the Work: innovation and update of both guesses, then shape_update without a row heading
-//   2 zones (W3): arg = n, then per track id cls x y h L W cov9 age p_exist t_body (car frame).  Per side: edge filter, add_view, step
+//   2 zones (W3): arg = n, then per track id cls x y h L W cov9 age p_exist t_body both (car frame).  Per side: edge filter, add_view, step
 // -> 0, 1 where the reference would raise, -1 bad arguments
 EXPORT int pt_test_world_state_part(void* hv, int part, const double* arg, int n) {
   auto* h = static_cast<Harness*>(hv);
@@ -523,7 +523,7 @@ EXPORT int pt_test_world_state_part(void* hv, int part, const double* arg, int n
       r(z.id); r(z.cls); r(z.x); r(z.y); r(z.h); r(z.L); r(z.W);
       for (auto& row : z.cov)
         for (double& x : row) r(x);
-      r(z.age); r(z.p_exist); r(z.t_body);
+      r(z.age); r(z.p_exist); r(z.t_body); r(z.both);
     }
     if (!r.ok || r.i != r.n || !w.has_t) return -1;
     for (int s = 0; s < 2; s++) {
@@ -547,8 +547,8 @@ EXPORT int pt_test_world_state_part(void* hv, int part, const double* arg, int n
   return -1;
 }
 // the shared helpers of world_life.cpp for track `id`: -> 0 / 1 = near_zone, -1 no such track.  out: the ZoneTrack for (our pose, age, ahead):
-// id cls x y h L W cov9 age p_exist t_body
-EXPORT int pt_test_world_state_near(void* hv, int64_t id, double age, double ahead, double out[19]) {
+// id cls x y h L W cov9 age p_exist t_body both
+EXPORT int pt_test_world_state_near(void* hv, int64_t id, double age, double ahead, double out[20]) {
   auto* h = static_cast<Harness*>(hv);
   const ptw::Track* k = h->w.find(id);
   if (!k) return -1;
@@ -557,8 +557,8 @@ EXPORT int pt_test_world_state_near(void* hv, int64_t id, double age, double ahe
   wr(z.id); wr(z.cls); wr(z.x); wr(z.y); wr(z.h); wr(z.L); wr(z.W);
   for (auto& row : z.cov)
     for (double x : row) wr(x);
-  wr(z.age); wr(z.p_exist); wr(z.t_body);
-  std::memcpy(out, wr.out.data(), 19 * sizeof(double));
+  wr(z.age); wr(z.p_exist); wr(z.t_body); wr(z.both);
+  std::memcpy(out, wr.out.data(), 20 * sizeof(double));
   return h->w.near_zone(*k);
 }
 // World::row (world_step.cpp) for track `id`: -> 1 and *heading, 0 none, -1 no such track

@@ -42,6 +42,12 @@ class ZoneRules:
   # ---- 6  free only after the conditions have held this long; no free from an old state
   free_dwell_s: float = 0.2              # 0.2 = three consecutive 10 Hz cycles (SR-01)
   free_max_age_s: float | None = 0.3     # publish(): newest picture older than this against the reference time: no free
+  # ---- 7  a long vehicle that is held is not let go just because its track went elsewhere (off in both sets; vehicle class is not asked)
+  long_hold: bool = False
+  long_hold_length: float = 5.5          # long: a tracked rectangle of at least this length, m ...
+  long_hold_both_s: float = 0.5          # ... or seen by both cameras of one pod within this long
+  long_hold_share: float = 0.7           # it is let go once this share of the sample points (whatever an edge says) was seen empty ...
+  long_hold_window_s: float = 1.0        # ... within this long, and after its last moment in the zone
 
   @staticmethod
   def as_ported():

@@ -109,6 +109,6 @@ struct Track {                                         // tracker.py Track; the 
 
 struct Held { int cls = 0; double pos[2], h = 0, L = 0, W = 0, cov[2][2], l = 0; bool car = false; };    // tracker.py self.held
 
-struct ZoneTrack { int64_t id; int cls; double x, y, h, L, W, cov[3][3], age, p_exist, t_body; };
+struct ZoneTrack { int64_t id; int cls; double x, y, h, L, W, cov[3][3], age, p_exist, t_body; bool both = false; };
 struct ZoneAnswer { int state = PW_UNKNOWN, cause = PW_CAUSE_NONE, reason = 0; bool narrow = false; double share = 0, probability = 0; std::vector<int64_t> ids; int block = PW_BLOCK_NONE; };
 }  // namespace ptw

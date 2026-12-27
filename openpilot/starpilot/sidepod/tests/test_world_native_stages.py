@@ -122,7 +122,7 @@ def check_zones(trk, nat, pic, w, step, seen):
   tracks = c._zone_tracks(c.pose)
   args = [len(tracks)]
   for k in tracks:
-    args += [k.id, k.cls, k.x, k.y, k.heading, k.length, k.width, *np.asarray(k.cov, float).ravel(), k.age, k.p_exist, k.t_body]
+    args += [k.id, k.cls, k.x, k.y, k.heading, k.length, k.width, *np.asarray(k.cov, float).ravel(), k.age, k.p_exist, k.t_body, k.both]
 
   def reference():
     for side in c.sides:
@@ -202,7 +202,7 @@ def test_shared_helpers_equal_reference(name):
     for k in trk.tracks:
       for age, ahead in ((0.0, 0.0), (0.4, 0.2)):
         z = trk._zone_track(k, trk.pose, age, ahead)
-        want = [z.id, z.cls, z.x, z.y, z.heading, z.length, z.width, *np.asarray(z.cov, float).ravel(), z.age, z.p_exist, z.t_body]
+        want = [z.id, z.cls, z.x, z.y, z.heading, z.length, z.width, *np.asarray(z.cov, float).ravel(), z.age, z.p_exist, z.t_body, z.both]
         near, got = nat.near(k.id, age, ahead)
         assert not WS.differences([float(v) for v in want], got.tolist(), 1e-9, "zone_track"), (n, k.id)
         assert near == trk._near_zone(k), (n, k.id)

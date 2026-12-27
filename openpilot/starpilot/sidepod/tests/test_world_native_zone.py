@@ -12,6 +12,8 @@ import warnings
 import numpy as np
 import pytest
 
+from openpilot.starpilot.sidepod.tests import test_world_zone_rules as ZR
+from openpilot.starpilot.sidepod.tests import world_state as WS
 from openpilot.starpilot.sidepod.tests.native_api import has_test_api, needs_test_api
 from openpilot.starpilot.sidepod.track import native as N
 from openpilot.starpilot.sidepod.track.world.config import WorldConfig
@@ -94,7 +96,7 @@ def edge_values(e):
 def track_arrays(tracks):
   vals = []
   for k in tracks:
-    vals += [k.x, k.y, k.heading, k.length, k.width, *np.asarray(k.cov, float).ravel(), k.age, k.p_exist, k.t_body]
+    vals += [k.x, k.y, k.heading, k.length, k.width, *np.asarray(k.cov, float).ravel(), k.age, k.p_exist, k.t_body, k.both]
   return arr(I64, [k.id for k in tracks]), arr(I, [k.cls for k in tracks]), arr(D, vals)
 
 
@@ -192,7 +194,10 @@ class Pair:
     for i, v in since:
       out += [i, v]
     x = p.empty_since.get("expired")
-    return [float(v) for v in [*out, x is not None, x or 0.0, p.expired is not None, p.expired or 0.0]]
+    out += [x is not None, x or 0.0, p.expired is not None, p.expired or 0.0, len(p.went)]
+    for i, v in sorted(p.went.items()):
+      out += [i, v]
+    return [float(v) for v in out]
 
   def check_state(self):
     cap = 4096
@@ -425,6 +430,7 @@ class World:
     self.rng, self.side, self.z = np.random.default_rng(seed), side, Pair(side, cfg, rules=rules)
     self.against = rules is not None and rules != ZoneRules.as_ported()
     self.extra = np.random.default_rng([seed, 3])      # tentative tracks and box counts: their own stream, the rest stays as it was
+    self.cams = np.random.default_rng([seed, 4])       # long_hold: which tracks both cameras saw; again its own stream
     self.users, self.next_id, self.t = {}, 1, 100.0
 
   def spawn(self):
@@ -434,6 +440,8 @@ class World:
                                     vx=float(r.choice([0.0, r.uniform(-8, 8)])), vy=float(r.choice([0.0, 0.0, r.uniform(-1, 1)])),
                                     h=float(r.normal(0, 0.15)), L=float(r.uniform(0.6, 12)), W=float(r.uniform(0.6, 2.5)),
                                     last=self.t, body=-math.inf, sig=float(r.choice([0.05, 0.3, 1.0])), lost=0.0)
+    if self.z.rules.long_hold:
+      self.users[self.next_id]["both"] = bool(self.cams.random() < 0.3)
     self.next_id += 1
 
   def run(self, steps, count):
@@ -473,7 +481,7 @@ class World:
         cov = np.diag([u["sig"] ** 2, u["sig"] ** 2, math.radians(10.0) ** 2])
         cov[0, 1] = cov[1, 0] = 0.3 * u["sig"] ** 2
         tracks.append(ZoneTrack(i, u["cls"], u["x"], u["y"], u["h"], u["L"], u["W"], cov, max(0.0, self.t - u["last"]),
-                                float(r.choice([0.3, 0.9, 0.99])), u["body"]))
+                                float(r.choice([0.3, 0.9, 0.99])), u["body"], u.get("both", False)))
       cam = int(r.integers(2))
       u = r.random()
       if u < 0.45:                                        # a good look at the zone, or a part of it
@@ -769,6 +777,9 @@ GROUPS = dict(free=("free_share", "free_window_s"), release=("release_share", "r
 ALONE = {k: dataclasses.replace(PORTED, **{f: getattr(STRICT, f) for f in v}) for k, v in GROUPS.items()}
 WITHOUT = {k: dataclasses.replace(STRICT, **{f: getattr(PORTED, f) for f in v}) for k, v in GROUPS.items()}
 SETS = {"strict": STRICT, **{f"alone_{k}": v for k, v in ALONE.items() if k != "age"}, **{f"without_{k}": v for k, v in WITHOUT.items() if k != "age"}}
+LONG_HOLD = {"long_hold_strict": dataclasses.replace(STRICT, long_hold=True), "long_hold_alone": dataclasses.replace(PORTED, long_hold=True),
+             "long_hold_other_values": dataclasses.replace(STRICT, long_hold=True, long_hold_length=2.0, long_hold_both_s=0.2, long_hold_share=0.35,
+                                                           long_hold_window_s=2.5)}
 
 
 @pytest.mark.parametrize("name", list(SETS))
@@ -779,6 +790,76 @@ def test_long_random_sequences_with_the_rules(name):
   World(2000 + seed, 1 if seed % 2 else -1, WorldConfig(latch_s=1.5), SETS[name]).run(700, count)
   World(3000 + seed, -1 if seed % 2 else 1, WorldConfig(no_lane=True), SETS[name]).run(700, count)
   assert count.get(("occupied", "hold"), 0) > 20, count
+
+
+@pytest.mark.parametrize("name", list(LONG_HOLD))
+def test_long_random_sequences_with_long_hold(name, monkeypatch):
+  """rule on, both pods' sides: lock step, state (the list of kept vehicles too) and answer after every step; the rule must have acted."""
+  asked, stays = [], SideZone.stays
+
+  def counted(self, t, tk):
+    r = stays(self, t, tk)
+    asked.append(r)
+    return r
+
+  monkeypatch.setattr(SideZone, "stays", counted)
+  seed = list(LONG_HOLD).index(name)
+  count = {}
+  for k in range(3):
+    World(4000 + 10 * seed + k, 1 if k % 2 else -1, WorldConfig(latch_s=1.5 if k else 10.0), LONG_HOLD[name]).run(1500, count)
+  assert sum(asked) > 20 and len(asked) - sum(asked) > 20, (sum(asked), len(asked), count)
+
+
+@pytest.mark.parametrize("side", [1, -1])
+@pytest.mark.parametrize("scene", ZR.SCENES_7, ids=lambda f: f.__name__[6:])
+def test_long_hold_scenes_on_both(scene, side):
+  scene(native_zone, side=side)
+
+
+@pytest.mark.parametrize("cls", [0, 1, 2, 4])
+def test_long_hold_scenes_do_not_ask_the_class_on_both(cls):
+  scene_class = ZR.scene_the_class_is_not_asked
+  scene_class(native_zone, cls)
+
+
+@pytest.mark.parametrize("cams, both", ZR.CAMS)
+def test_long_hold_both_cameras_on_both(cams, both):
+  """world_life.cpp zone_track answers as tracker.py for the same held state."""
+  for rules, want in ((ZR.LONG, both), (ZR.NEW, False)):
+    trk, k = ZR.tracked(rules, cams)
+    nat = WS.NativeWorld(ZR.ZCFG, None, trk.sides, rules=rules)
+    nat.set(WS.state_of(trk))
+    assert nat.near(k.id)[1].tolist()[-1] == float(want)
+
+
+@pytest.mark.parametrize("went", [False, True])
+def test_long_hold_does_not_keep_the_track_alive_on_both(went):
+  """world_life.cpp: zone tracks, tentative tracks and pruning as tracker.py, for a kept hold and for an ordinary one."""
+  trk, k = ZR.tracked(ZR.LONG, {})
+  z = trk.zones["left"]
+  z.latch[k.id] = trk.t
+  if went:
+    z.went[k.id] = 1
+  k.l = -50.0
+  nat = WS.NativeWorld(ZR.ZCFG, None, trk.sides, rules=ZR.LONG)
+  nat.set(WS.state_of(trk))
+  trk._prune()
+  nat.stage("prune")
+  assert [q["id"] for q in nat.get()["tracks"]] == [q.id for q in trk.tracks] and (k in trk.tracks) is not went
+
+
+def native_zone(side, rules):
+  """test_world_zone_rules.reference_zone, on the reference and the C++ together."""
+  z = Pair(side, rules=rules)
+  z.py.t0 = -10.0
+
+  def see(t, n):
+    z.py.window.append((t, 0, np.arange(33) < n))
+
+  def step(t, tracks):
+    z.load()
+    return z.step(t, tracks)
+  return z, see, step
 
 
 def test_long_random_sequences_with_the_strict_set_reach_every_block():
@@ -805,6 +886,10 @@ def rules_state(rng, z, t):
       p.kind[i] = int(rng.integers(0, 5))
     if rng.random() < 0.5:
       p.empty_since[i] = t - float(rng.choice([0.0, 0.05, 0.1, 0.0999995, 0.099998, 0.3]))
+  if p.rules.long_hold:
+    for i in list(p.latch):
+      if rng.random() < 0.6:
+        p.went[i] = 1
   if rng.random() < 0.4:
     p.expired = t - float(rng.choice([0.0, 0.3, 1.0, 12.0]))
     if rng.random() < 0.6:
@@ -819,10 +904,10 @@ def rules_state(rng, z, t):
   p.t0 = t - float(rng.choice([0.0, 5.0, 5.0, 5.0]))
 
 
-@pytest.mark.parametrize("name", ["strict", "as_ported"])
+@pytest.mark.parametrize("name", ["strict", "as_ported", "long_hold"])
 def test_any_state_of_the_rules_then_one_step(name):
   rng = np.random.default_rng(16)
-  sets = [STRICT, *WITHOUT.values()] if name == "strict" else [PORTED]
+  sets = [STRICT, *WITHOUT.values()] if name == "strict" else [PORTED] if name == "as_ported" else list(LONG_HOLD.values())
   seen = set()
   for n in range(3000):
     side = 1 if n % 2 else -1
@@ -832,6 +917,8 @@ def test_any_state_of_the_rules_then_one_step(name):
     z.load()
     tracks = [random_track(rng, i, side, t) for i in range(int(rng.integers(0, 3)))]
     tentative = [random_track(rng, 10 + i, side, t) for i in range(int(rng.integers(0, 3)))] if rng.random() < 0.5 else []
+    if name == "long_hold":
+      tracks = [dataclasses.replace(k, both=bool(rng.random() < 0.5)) for k in tracks]
     with np.errstate(invalid="ignore", over="ignore"):
       a = z.step(t, tracks, random_edge(rng), None, tentative=tentative, copy=n % 5 == 0)
     seen.add((a.state, a.block))

@@ -54,12 +54,12 @@ void edge_out(const Edge& e, double* v) {
   std::memcpy(v, o, sizeof o);
 }
 ptw::Rays rays_of(int n, const double* az, const double* rng) { return ptw::Rays{std::vector<double>(az, az + n), std::vector<double>(rng, rng + n)}; }
-// 17 doubles per track: x, y, h, L, W, cov 3x3 row major, age, p_exist, t_body
+// 18 doubles per track: x, y, h, L, W, cov 3x3 row major, age, p_exist, t_body, both
 std::vector<ptw::ZoneTrack> tracks_of(int n, const int64_t* ids, const int* cls, const double* v) {
   std::vector<ptw::ZoneTrack> out(static_cast<size_t>(n));
-  for (int i = 0; i < n; i++, v += 17) {
+  for (int i = 0; i < n; i++, v += 18) {
     ptw::ZoneTrack& t = out[static_cast<size_t>(i)];
-    t = {ids[i], cls[i], v[0], v[1], v[2], v[3], v[4], {{v[5], v[6], v[7]}, {v[8], v[9], v[10]}, {v[11], v[12], v[13]}}, v[14], v[15], v[16]};
+    t = {ids[i], cls[i], v[0], v[1], v[2], v[3], v[4], {{v[5], v[6], v[7]}, {v[8], v[9], v[10]}, {v[11], v[12], v[13]}}, v[14], v[15], v[16], v[17] != 0};
   }
   return out;
 }
@@ -133,7 +133,7 @@ API void pt_test_world_zone_get_state(void* h, int cap, int* n3, double* wt, int
   times[0] = z.released_t; times[1] = z.t0; times[2] = z.nl_since; times[3] = z.nl_last;
 }
 
-// the rules' state, flat: n {t cam kind n}.. has_ok ok_since n {id class}.. n {id since}.. has_exp_since exp_since has_expired expired
+// the rules' state, flat: n {t cam kind n}.. has_ok ok_since n {id class}.. n {id since}.. has_exp_since exp_since has_expired expired n {id 1}..
 API int pt_test_world_zone_get_rules_state(void* h, double* out, int cap) {
   const ptw::SideZone& z = static_cast<Zone*>(h)->z;
   std::vector<double> v;
@@ -145,12 +145,14 @@ API int pt_test_world_zone_get_rules_state(void* h, double* out, int cap) {
   v.push_back(static_cast<double>(z.empty_since.v.size()));
   for (const auto& e : z.empty_since.v) v.insert(v.end(), {static_cast<double>(e.first), e.second});
   v.insert(v.end(), {static_cast<double>(z.has_exp_since), z.has_exp_since ? z.exp_since : 0.0, static_cast<double>(z.has_expired), z.has_expired ? z.expired : 0.0});
+  v.push_back(static_cast<double>(z.went.v.size()));
+  for (const auto& e : z.went.v) v.insert(v.end(), {static_cast<double>(e.first), static_cast<double>(e.second)});
   if (out && cap >= static_cast<int>(v.size())) std::memcpy(out, v.data(), v.size() * sizeof(double));
   return static_cast<int>(v.size());
 }
 API void pt_test_world_zone_set_rules_state(void* h, const double* v) {
   ptw::SideZone& z = static_cast<Zone*>(h)->z;
-  z.against.clear(); z.kind.v.clear(); z.empty_since.v.clear();
+  z.against.clear(); z.kind.v.clear(); z.empty_since.v.clear(); z.went.v.clear();
   int i = 0;
   for (int n = static_cast<int>(v[i++]); n > 0; n--, i += 4)
     z.against.push_back({v[i], static_cast<int>(v[i + 1]), static_cast<int>(v[i + 2]), static_cast<int>(v[i + 3])});
@@ -159,6 +161,7 @@ API void pt_test_world_zone_set_rules_state(void* h, const double* v) {
   for (int n = static_cast<int>(v[i++]); n > 0; n--, i += 2) z.empty_since.set(static_cast<int64_t>(v[i]), v[i + 1]);
   z.has_exp_since = v[i++] != 0; z.exp_since = v[i++];
   z.has_expired = v[i++] != 0; z.expired = v[i++];
+  for (int n = static_cast<int>(v[i++]); n > 0; n--, i += 2) z.went.set(static_cast<int64_t>(v[i]), static_cast<int>(v[i + 1]));
 }
 
 API void* pt_test_world_zone_edge_new(int sgn, double half_width, const double* cfg) {

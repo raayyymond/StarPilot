@@ -57,7 +57,7 @@ FIELDS = {
                       "PS", "xM", "PM", "cam", "last_cam_t", "l", "rate", "n_opp", "score_mean", "hits", "hist", "h", "L", "vL", "W", "vW",
                       "n_shape", "ov", "twin", "distinct"}, "config": set(), "output": set()},
   "SideZone": {"state": {"window", "latch", "body", "released_t", "t0", "nl_since", "nl_last", "against", "kind", "empty_since", "expired",
-                        "ok_since"}, "config": {"side", "cfg", "zone", "cells", "rules"}, "output": set()},
+                        "ok_since", "went"}, "config": {"side", "cfg", "zone", "cells", "rules"}, "output": set()},
   "EdgeFilter": {"state": {"since", "last"}, "config": {"side", "half_width", "cfg"}, "output": set()},
   "NearEdge": {"state": {"valid", "dist", "sigma", "x_from", "x_to", "age", "line_id", "source"}, "config": set(), "output": set()},
   "ZoneAnswer": {"state": {"state", "cause", "narrow", "share", "ids", "probability", "block"}, "config": set(), "output": set()},
@@ -160,7 +160,7 @@ def track_state(k):
 
 def _side_state(trk, side):
   out = dict(window=[], latch={}, body={}, released_t=None, t0=None, nl_since=None, nl_last=None, against=[], ok_since=None, kind={},
-             empty_since={}, expired_since=None, expired=None, filter_since=None, filter_last=None,
+             empty_since={}, expired_since=None, expired=None, went={}, filter_since=None, filter_last=None,
              edge=edge_of(NearEdge()), map=None, reason=0, answer=None)
   if side not in trk.zones:
     return out
@@ -171,7 +171,8 @@ def _side_state(trk, side):
              against=[dict(t=float(t), cam=cam_code(c), kind=AGAINST.index(k), n=int(n)) for t, c, k, n in z.against], ok_since=_f(z.ok_since),
              kind={int(i): int(v) for i, v in sorted(z.kind.items())},
              empty_since={int(i): float(v) for i, v in sorted((i, v) for i, v in z.empty_since.items() if i != "expired")},
-             expired_since=_f(z.empty_since.get("expired")), expired=_f(z.expired), filter_since=_f(f.since),
+             expired_since=_f(z.empty_since.get("expired")), expired=_f(z.expired),
+             went={int(i): int(v) for i, v in sorted(z.went.items())}, filter_since=_f(f.since),
              filter_last=None if f.last is None else [float(v) for v in f.last], edge=edge_of(trk.edges[side]),
              reason=reason_code(trk.reason.get(side)), answer=answer_of(trk.answers[side]) if side in trk.answers else None)
   m = trk._map_edge.get(side)
@@ -223,6 +224,7 @@ def restore(s, zone_cfg, cfg=None, sides=("left",), meas_cfg=None, rules=None):
     z.released_t, z.t0, z.nl_since, z.nl_last = d["released_t"], d["t0"], d["nl_since"], d["nl_last"]
     z.against = collections.deque((a["t"], cam_name(a["cam"]), AGAINST[a["kind"]], a["n"]) for a in d["against"])
     z.ok_since, z.expired, z.kind, z.empty_since = d["ok_since"], d["expired"], dict(d["kind"]), dict(d["empty_since"])
+    z.went = dict(d["went"])
     if d["expired_since"] is not None:
       z.empty_since["expired"] = d["expired_since"]
     f.since, f.last = d["filter_since"], None if d["filter_last"] is None else tuple(d["filter_last"])
@@ -279,7 +281,9 @@ def flat(s):
     o.append(_opt(d["ok_since"]))
     o.map(d["kind"])
     o.map(d["empty_since"])
-    o += [_opt(d["expired_since"]), _opt(d["expired"]), _opt(d["filter_since"])]
+    o += [_opt(d["expired_since"]), _opt(d["expired"])]
+    o.map(d["went"])
+    o.append(_opt(d["filter_since"]))
     o += [math.nan, 0, 0, 0, 0] if d["filter_last"] is None else d["filter_last"]
     o.edge(d["edge"])
     o.append(math.nan if d["map"] is None else d["map"]["t"])
@@ -350,7 +354,7 @@ def unflat(v):
     d = dict(window=[dict(t=r.f(), cam=r.n(), seen=r.n()) for _ in range(r.n())], latch=r.map(float), body=r.map(float), released_t=r.opt(),
              t0=r.opt(), nl_since=r.opt(), nl_last=r.opt())
     d["against"] = [dict(t=r.f(), cam=r.n(), kind=r.n(), n=r.n()) for _ in range(r.n())]
-    d.update(ok_since=r.opt(), kind=r.map(int), empty_since=r.map(float), expired_since=r.opt(), expired=r.opt(), filter_since=r.opt())
+    d.update(ok_since=r.opt(), kind=r.map(int), empty_since=r.map(float), expired_since=r.opt(), expired=r.opt(), went=r.map(int), filter_since=r.opt())
     last = r.fs(5)
     d["filter_last"] = None if math.isnan(last[0]) else last
     d["edge"] = r.edge()
@@ -428,6 +432,8 @@ def named(trk):
         put(f"{p}.against[{i}].{n}", v)
     for i, v in z.kind.items():
       put(f"{p}.kind{{{i}}}", v)
+    for i, v in z.went.items():
+      put(f"{p}.went{{{i}}}", v)
     for i, v in z.empty_since.items():
       put(p + ".exp_since" if i == "expired" else f"{p}.empty_since{{{i}}}", v)
     if f.since is not None:
@@ -786,11 +792,11 @@ class NativeWorld:
     return r == 0
 
   def near(self, tid, age=0.0, ahead=0.0):
-    """find + zone_track + near_zone of the track `tid` held -> (near, the 19 numbers of the ZoneTrack)."""
+    """find + zone_track + near_zone of the track `tid` held -> (near, the 20 numbers of the ZoneTrack)."""
     require_test_api("pt_test_world_state_near")
     fn = self.lib.pt_test_world_state_near
     fn.restype, fn.argtypes = C.c_int, [C.c_void_p, C.c_int64, C.c_double, C.c_double, C.POINTER(C.c_double)]
-    out = np.zeros(19)
+    out = np.zeros(20)
     r = fn(self.h, tid, float(age), float(ahead), self._ptr(out))
     if r < 0:
       raise ValueError(f"no track {tid}")

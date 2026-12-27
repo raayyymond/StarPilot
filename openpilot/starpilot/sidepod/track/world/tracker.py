@@ -532,7 +532,13 @@ class WorldTracker:
     cov = np.zeros((3, 3))
     cov[:2, :2] = R @ k.cov() @ R.T
     cov[2, 2] = math.radians(self.cfg.head_sigma_deg) ** 2
-    return ZoneTrack(k.id, k.cls, float(x), float(y), h, k.L, k.W, cov, age, 1 - math.exp(-max(k.l, self.cfg.pd_min)), k.t_body)
+    return ZoneTrack(k.id, k.cls, float(x), float(y), h, k.L, k.W, cov, age, 1 - math.exp(-max(k.l, self.cfg.pd_min)), k.t_body,
+                     self.rules.long_hold and self._both_cameras(k))
+
+  def _both_cameras(self, k):
+    """seen by two cameras of one pod (a camera id is (side, view)) within ZoneRules.long_hold_both_s."""
+    pods = [cam[0] if isinstance(cam, tuple) else None for cam, tc in k.last_cam_t.items() if tc > self.t - self.rules.long_hold_both_s]
+    return len(pods) > len(set(pods))
 
   def _near_zone(self, k, pose=None):
     """the footprint is within zone_margin of a side's zone."""
@@ -674,9 +680,7 @@ class WorldTracker:
 
   def _prune(self):
     cfg, t, pose = self.cfg, self.t, self.pose
-    held = set()
-    for z in self.zones.values():
-      held.update(z.latch)
+    held = self._kept_alive()
     keep = []
     for k in self.tracks:
       p = k.pos()
@@ -748,13 +752,18 @@ class WorldTracker:
   def _latched(self):
     return {i for z in self.zones.values() for i in z.latch}
 
+  def _kept_alive(self):
+    """the ids whose hold also keeps their TRACK: not those long_hold keeps although the track went elsewhere.  The tracks are so the same
+    with the rule on and off, and the rule only ever adds to the zone's answer."""
+    return {i for z in self.zones.values() for i in z.latch if i not in z.went}
+
   def _zone_tracks(self, pose, ahead=0.0):
-    held = self._latched()
+    held = self._kept_alive()
     return [self._zone_track(k, pose, self.t - k.t_seen, ahead) for k in self.tracks if k.conf and (k.l >= 0 or k.id in held)]
 
   def _tentative(self, pose, ahead=0.0):
     """what the zone needs of the tracks that are not confirmed (or confirmed with an existence under one half and not held)."""
-    held = self._latched()
+    held = self._kept_alive()
     return [self._zone_track(k, pose, self.t - k.t_seen, ahead) for k in self.tracks if not (k.conf and (k.l >= 0 or k.id in held))]
 
   def _box_in_zone(self, m, side, margin=0.0):
