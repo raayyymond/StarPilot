@@ -92,8 +92,11 @@ ruled (2026-12-13): "Its about not adding more uploaded data. Changed paths and 
 messages are allowed; the test keeps asserting that no field and no message type is added (`test_no_pod_state_adds_a_field_or_a_frame...`, and the
 world's event-type sets).
 
-- Preference off (any pod verdict), preference on with a free zone, an unmeasured calibration, or a stale message: every stock output is
-  content-identical to the stock fork's (pod package absent).
+- Preference off (any pod verdict), preference on with a free zone, with no pod on the side (`disconnected`, not calibrated), or with nothing but
+  stale messages: every stock output is content-identical to the stock fork's (pod package absent).
+- Preference on, a pod on the left whose calibration is not measured (NO_VIEW: the automatic lane change is held back; one the driver steers goes
+  ahead): exactly these outputs differ (frames of 160): `modelV2.meta.laneChangeState` (130), `modelV2.meta.laneChangeDirection` (60), the
+  `laneChangeAssistWire` bytes (149) and `desire` (70). Before this rule an uncalibrated pod left every stock output identical.
 - Preference on, left zone occupied and measured: exactly these outputs differ (frames of 160 in which they differ): `modelV2.meta.laneChangeState`
   (130), `modelV2.meta.laneChangeDirection` (60), the `laneChangeAssistWire` bytes, i.e. the phase blindspotBlocked instead of waitingForDelay (149),
   and `desire`, an INPUT of the driving model (70). Downstream, not replayed because the driving model and the controls are not in the scene: the

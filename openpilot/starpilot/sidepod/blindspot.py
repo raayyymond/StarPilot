@@ -43,7 +43,7 @@ class HookRules:
 
 def pod_present(zone, before=False):
   """is there a pod on this side?  podtrackd says `disconnected` when none is set up (or a never calibrated one is unplugged).  `fault` can be the whole
-  daemon and says nothing about the side: what was known `before` stays.  An old message without a reason: no pod."""
+  daemon and says nothing about the side: what was known `before` stays.  A zone whose reason was never set reads `none` (the schema's first value): a pod."""
   if bool(zone.calibrationMeasured):
     return True
   reason = str(getattr(zone, "reason", ""))
