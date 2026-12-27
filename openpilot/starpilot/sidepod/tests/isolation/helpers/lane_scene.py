@@ -4,6 +4,7 @@ modeld writes from it (modelV2.meta.laneChangeState / laneChangeDirection, the l
 driving model). usage: lane_scene.py <mode> <out.json>
   stock          the pod package is not importable (the stock fork)
   off            package present, preference blockLaneChange false, the pod reports an occupied zone
+  off_unmeasured the same with a pod on the left whose calibration is not measured
   on_occupied    preference on, the pod reports the left zone occupied from a measured calibration
   on_free        preference on, the pod reports every zone free
   on_unmeasured  preference on, a pod on the left whose calibration is not measured (its zone says occupied)
@@ -36,7 +37,7 @@ msg = messaging.new_message("podTracks")
 pt = msg.podTracks
 pt.left.state = "free" if mode == "on_free" else "occupied"
 pt.right.state = "free"
-pt.left.calibrationMeasured = mode not in ("on_unmeasured", "on_no_pod")
+pt.left.calibrationMeasured = mode not in ("off_unmeasured", "on_unmeasured", "on_no_pod")
 if mode == "on_no_pod":
   pt.left.state, pt.left.reason = "unknown", "disconnected"
 pt.right.calibrationMeasured = True

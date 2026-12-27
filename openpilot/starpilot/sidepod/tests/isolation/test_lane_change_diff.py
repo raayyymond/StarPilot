@@ -41,7 +41,7 @@ def differing_fields(a, b):
   return {k for fa, fb in zip(a, b) for k in fa if fa[k] != fb[k]}
 
 
-@pytest.mark.parametrize("mode", ["off", "on_occupied", "on_free", "on_unmeasured", "on_no_pod", "on_stale"])
+@pytest.mark.parametrize("mode", ["off", "off_unmeasured", "on_occupied", "on_free", "on_unmeasured", "on_no_pod", "on_stale"])
 def test_no_pod_state_adds_a_field_or_a_frame_to_the_stock_outputs(scenes, mode):
   """Value changes are allowed (owner, 2026-12-13); a new field or a missing / extra frame is added data and fails."""
   assert len(scenes[mode]) == len(scenes["stock"])
@@ -51,7 +51,7 @@ def test_no_pod_state_adds_a_field_or_a_frame_to_the_stock_outputs(scenes, mode)
 @pytest.fixture(scope="module")
 def scenes(tmp_path_factory):
   tmp = tmp_path_factory.mktemp("lane")
-  return {m: scene(tmp, m) for m in ("stock", "off", "on_occupied", "on_free", "on_unmeasured", "on_no_pod", "on_stale")}
+  return {m: scene(tmp, m) for m in ("stock", "off", "off_unmeasured", "on_occupied", "on_free", "on_unmeasured", "on_no_pod", "on_stale")}
 
 
 def test_the_scene_really_makes_a_lane_change_in_the_stock_fork(scenes):
@@ -60,7 +60,7 @@ def test_the_scene_really_makes_a_lane_change_in_the_stock_fork(scenes):
   assert any(f["desire (driving model input)"] != 0 for f in scenes["stock"])
 
 
-@pytest.mark.parametrize("mode", ["off", "on_free", "on_no_pod", "on_stale"])
+@pytest.mark.parametrize("mode", ["off", "off_unmeasured", "on_free", "on_no_pod", "on_stale"])
 def test_without_a_pod_block_every_stock_output_is_content_identical_to_the_stock_fork(scenes, mode):
   assert scenes[mode] == scenes["stock"], differing_fields(scenes[mode], scenes["stock"])
 
