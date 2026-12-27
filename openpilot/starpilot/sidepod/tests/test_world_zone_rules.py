@@ -489,12 +489,54 @@ def scene_merged(make, side=1):
     assert (a.ids == ()) == kept_by_rule_only, (other_held, a)
 
 
+def on_body(t, track):
+  """a box partly on our own body tied to this track at `t`; with no other box of it the track grows old."""
+  return dataclasses.replace(track, t_body=t)
+
+
+def scene_body_boxes_do_not_renew_a_kept_hold(make, side=1):
+  """its track is elsewhere and boxes partly on our body keep coming: the time limit stays a limit ..."""
+  v = Held(make, side)
+  for i in range(1, 100):
+    assert held(v.step(i / 10, [on_body(i / 10, v.track(9.0))])), i
+  for i in range(100, 200):
+    a = v.step(i / 10, [on_body(i / 10, v.track(9.0))])
+    if i >= 103:
+      assert a.ids == () and a.state == "unknown", (i, a)
+
+
+def scene_body_boxes_do_not_cancel_the_seen_road(make, side=1):
+  """... and road seen empty lets a kept vehicle go although they keep coming."""
+  v = Held(make, side)
+  v.see(0.1, 10)
+  assert held(v.step(0.1, [on_body(0.1, v.track(9.0))]))
+  v.see(0.2, ENOUGH)
+  a = v.step(0.2, [on_body(0.2, v.track(9.0))])
+  assert a.ids == (), a
+  a = v.step(0.7, [on_body(0.7, v.track(9.0))])
+  assert a.state == "unknown" and a.ids == (), a
+
+
+def scene_a_vehicle_half_hidden_by_our_body_stays(make, side=1):
+  """only boxes on our body and its footprint in the zone: held for as long as they come, however much road is seen."""
+  for went_first in (False, True):
+    v = Held(make, side)
+    if went_first:                                  # its track was elsewhere once and the rule kept it
+      v.see(0.1, 10)
+      assert held(v.out(0.1))
+    for i in range(2, 300):
+      v.see(i / 10, 33)
+      a = v.step(i / 10, [on_body(i / 10, v.track(2.8, age=1.0))])
+      assert held(a), (went_first, i, a)
+
+
 Held.merged = lambda self, a, b: self.z.merged(a, b)
 
 SCENES_7 = [scene_jump_out_while_road_unseen, scene_leaves_and_the_road_is_seen, scene_the_track_dies_while_held, scene_length_and_both_cameras,
             scene_kept_stays_kept, scene_old_and_early_views_do_not_count, scene_back_in_the_zone_it_is_an_ordinary_hold,
             scene_a_track_that_dies_inside_asks_for_every_point, scene_the_time_limit_is_unchanged, scene_a_longer_window_is_kept,
-            scene_off_it_goes_at_once, scene_merged]
+            scene_off_it_goes_at_once, scene_merged, scene_body_boxes_do_not_renew_a_kept_hold, scene_body_boxes_do_not_cancel_the_seen_road,
+            scene_a_vehicle_half_hidden_by_our_body_stays]
 
 
 def test_long_hold_is_off_in_both_sets_with_these_values():

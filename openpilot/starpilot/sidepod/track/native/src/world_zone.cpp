@@ -293,7 +293,9 @@ ZoneAnswer SideZone::step(double t, const std::vector<ZoneTrack>& tracks, const 
   for (const ZoneTrack& tk : tracks) {
     const double po = zone_overlap_p(tk, zone, sgn);
     const bool inside = po >= c->p_on;
-    if (vehicle_class(tk.cls) && t - tk.t_body <= c->zone_seen_s + 1e-6 && (inside || latch.find(tk.id))) {
+    // a hold long_hold keeps is renewed only by a footprint in the zone: else boxes on our body would lift its time limit
+    if (vehicle_class(tk.cls) && t - tk.t_body <= c->zone_seen_s + 1e-6 && (inside || (latch.find(tk.id) && !went.find(tk.id)))) {
+      went.erase(tk.id);                             // in the zone again: an ordinary hold
       const double* l = latch.find(tk.id);
       latch.set(tk.id, py_max(tk.t_body, l ? *l : -INF));
       const double* b = body.find(tk.id);

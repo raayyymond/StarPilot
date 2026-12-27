@@ -12,6 +12,7 @@ Order of the answer:
   6. clear_share of the cells seen empty              free               (rules.py: stricter numbers and what else must not be there)
   7. otherwise                                        unknown / noEvidence
 A vehicle still detected only by a box partly on our body (its centre on the body) renews its hold and cannot be released as "seen empty".
+(Not one that long_hold keeps although its track is outside the zone.)
 The release of a held vehicle always asks for all sample cells, whatever an edge says.
 `narrow` (edge_no_lane <= edge < edge_narrow) is a flag beside any answer; it never blocks."""
 import collections
@@ -265,7 +266,9 @@ class SideZone:
     for tk in tracks:
       po = overlap_p(tk, self.zone, self.side)
       inside = po >= c.p_on
-      if tk.cls in VEHICLE_CLASSES and t - tk.t_body <= c.zone_seen_s + 1e-6 and (inside or tk.id in self.latch):
+      # a hold long_hold keeps is renewed only by a footprint in the zone: else boxes on our body would lift its time limit
+      if tk.cls in VEHICLE_CLASSES and t - tk.t_body <= c.zone_seen_s + 1e-6 and (inside or (tk.id in self.latch and tk.id not in self.went)):
+        self.went.pop(tk.id, None)     # in the zone again: an ordinary hold
         self.latch[tk.id] = max(tk.t_body, self.latch.get(tk.id, -math.inf))
         self.body[tk.id] = max(tk.t_body, self.body.get(tk.id, -math.inf))
       if po > 0:
