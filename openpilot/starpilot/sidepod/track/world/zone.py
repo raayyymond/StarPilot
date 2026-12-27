@@ -78,8 +78,10 @@ def quad_in_rect(quad, rect, n=8):
 def overlap_p(tk: ZoneTrack, cfg_zone, side):
   """probability that the track's footprint overlaps the zone, position uncertainty included (zone.p_overlap of the product)."""
   # the right side is asked as the mirrored left side: p_overlap's sample offsets are not symmetric, so a mirrored scene would else differ
-  m = np.diag([1.0, side, side])
-  o = dict(x=np.array([tk.x, side * tk.y]), rect=np.array([tk.x, side * tk.y, side * tk.heading, tk.length, tk.width]), rect_P=m @ tk.cov @ m)
+  # Element by element, as the C++ does: a matrix product would turn a covariance with an infinite entry into NaNs (0 x inf, a RuntimeWarning).
+  # A covariance that is not finite is kept as it is and p_overlap's own guard answers it: overlapping when near, not when far.
+  m = np.array([1.0, side, side])
+  o = dict(x=np.array([tk.x, side * tk.y]), rect=np.array([tk.x, side * tk.y, side * tk.heading, tk.length, tk.width]), rect_P=tk.cov * np.outer(m, m))
   return p_overlap(o, rect_zone(cfg_zone, 1), 1.0)
 
 

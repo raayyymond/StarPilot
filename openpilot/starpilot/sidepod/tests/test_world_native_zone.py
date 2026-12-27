@@ -7,6 +7,7 @@ import ctypes as C
 import dataclasses
 import math
 import time
+import warnings
 
 import numpy as np
 import pytest
@@ -512,6 +513,21 @@ def test_long_random_sequences():
   for key in (("occupied", "vehicle"), ("occupied", "hold"), ("occupied", "noLane"), ("free", ""), ("unknown", "noEvidence"),
               ("unknown", "warmup"), ("unknown", "calibration")):
     assert count.get(key, 0) >= 20, (key, count)
+
+
+@pytest.mark.parametrize("bad", [np.inf, -np.inf, np.nan])
+@pytest.mark.parametrize("entry", [(0, 0), (1, 1), (2, 2), (0, 1), (1, 2)])
+@pytest.mark.parametrize("side", [1, -1])
+def test_a_covariance_that_is_not_finite_overlaps_when_near_on_both(side, entry, bad):
+  """a track whose uncertainty is not a number is no evidence that the zone is empty: probability 1 within reach, 0 far away, no warning."""
+  cov = car().cov.copy()
+  cov[entry] = cov[entry[::-1]] = bad
+  for x, want in ((0.0, 1.0), (-40.0, 0.0)):
+    k = dataclasses.replace(car(1, x, side * 2.6), cov=cov)
+    with warnings.catch_warnings():
+      warnings.simplefilter("error")
+      ids, cls, vals = track_arrays([k])
+      assert (overlap_p(k, ZCFG, side), native("overlap")(ids, cls, vals, zone_values(ZCFG), side)) == (want, want), x
 
 
 # ------------------------------------------------------------------ the rules, on both
