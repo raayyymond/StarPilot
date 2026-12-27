@@ -732,12 +732,20 @@ def scene_a_merge_does_not_carry_the_dwell_of_a_kept_hold(make, side=1):
   """a kept hold that takes over an ordinary one becomes ordinary: its release dwell starts anew."""
   v = Held(make, side, rules=dataclasses.replace(LONG, long_hold_window_s=0.2))
   assert held(v.out(0.1))
-  v.see(0.2, 33)
-  v.step(0.35, [v.track(2.8, tid=2)])
-  assert v.step(0.5, [v.track(9.0)]).ids == (1, 2)    # every point seen since vehicle 1 left the zone: its dwell starts
+  v.see(0.1, 33)
+  assert v.step(0.35, [v.track(2.8, tid=2)]).ids == (1, 2)    # every point seen, not lately enough for long_hold: vehicle 1's dwell starts
   v.merged(2, 1)
-  v.see(0.6, 33)
-  assert held(v.step(0.6))
+  v.see(0.4, 33)
+  assert held(v.step(0.5))
 
 
+def scene_a_kept_hold_starts_its_own_dwell(make, side=1):
+  """its release dwell had started when its track turned up elsewhere and the rule kept it: the dwell starts anew."""
+  v = Held(make, side, rules=dataclasses.replace(LONG, long_hold_window_s=0.2))
+  v.see(0.1, 33)
+  assert held(v.step(0.35))
+  assert held(v.out(0.5))
+
+
+SCENES_7.append(scene_a_kept_hold_starts_its_own_dwell)
 SCENES_7.append(scene_a_merge_does_not_carry_the_dwell_of_a_kept_hold)
