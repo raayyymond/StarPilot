@@ -256,7 +256,7 @@ def test_off_holds_as_before():
 
 
 # ---------------------------------------------------------------- never a `free` that the zone without the rule would not give
-def cap_never_more_free(make, preset, long_hold, seeds=4):
+def cap_never_more_free(make, preset, long_hold, seeds=6):
   """the same story with the rule off and on: the answer is the same, or `occupied` without it and `unknown` with it.  -> (free, capped steps)."""
   base = dataclasses.replace(ZoneRules() if preset == "default" else ZoneRules.as_ported(), long_hold=long_hold)
   on_rules = dataclasses.replace(base, body_cap=True, body_cap_s=0.3)
