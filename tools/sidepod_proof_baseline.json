@@ -128,10 +128,12 @@
    "openpilot/starpilot/sidepod/tests/test_usbparse.py",
    "openpilot/starpilot/sidepod/tests/test_withheld.py",
    "openpilot/starpilot/sidepod/tests/test_world_adapter.py",
+   "openpilot/starpilot/sidepod/tests/test_world_body_cap.py",
    "openpilot/starpilot/sidepod/tests/test_world_edge.py",
    "openpilot/starpilot/sidepod/tests/test_world_fixes.py",
    "openpilot/starpilot/sidepod/tests/test_world_gate.py",
    "openpilot/starpilot/sidepod/tests/test_world_native_abi.py",
+   "openpilot/starpilot/sidepod/tests/test_world_native_body_cap.py",
    "openpilot/starpilot/sidepod/tests/test_world_native_config.py",
    "openpilot/starpilot/sidepod/tests/test_world_native_filters.py",
    "openpilot/starpilot/sidepod/tests/test_world_native_front.py",
@@ -160,7 +162,7 @@
    "openpilot/starpilot/ui/tests/test_pod_identity_base_tree.py",
    "openpilot/starpilot/ui/tests/test_sidepod_settings.py"
   ],
-  "min_tests": 4376
+  "min_tests": 4468
  },
  "gate": {
   "files": [],
