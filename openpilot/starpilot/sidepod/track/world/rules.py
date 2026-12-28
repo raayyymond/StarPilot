@@ -48,6 +48,10 @@ class ZoneRules:
   long_hold_both_s: float = 0.5          # ... or seen by both cameras of one pod within this long
   long_hold_share: float = 0.7           # it is let go once this share of the sample points (whatever an edge says) was seen empty ...
   long_hold_window_s: float = 1.0        # ... within this long, and after its last moment in the zone
+  # ---- 8  a hold that only boxes partly on our own body carry is not `occupied` for ever (off in both sets)
+  body_cap: bool = False
+  body_cap_s: float = 30.0               # after this much body-only renewal time, counted only while we move, the hold answers `unknown` instead ...
+  body_cap_speed: float = 1.0            # ... moving: faster than this, m/s.  Standing time is not counted and clears nothing
 
   @staticmethod
   def as_ported():

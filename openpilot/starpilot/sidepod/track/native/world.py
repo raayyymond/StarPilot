@@ -35,7 +35,7 @@ EDGE_NONE, EDGE_SLOT, EDGE_NEAR = 0, 1, 2
 STATES = ("unknown", "free", "occupied")
 CAUSES = ("", "vehicle", "hold", "noLane", "noEvidence", "warmup")     # 6 = external: the cause is the reason string
 EXTERNAL = 6
-BLOCKS = ("", "tentative", "maybe", "weakBox", "withheld", "large", "expired", "dwell", "stale")     # PW_BLOCK_*: ZoneAnswer.block
+BLOCKS = ("", "tentative", "maybe", "weakBox", "withheld", "large", "expired", "dwell", "stale", "bodyCap")     # PW_BLOCK_*: ZoneAnswer.block
 ERR_ARG, ERR_RANGE, ERR_INTERNAL = -1, -2, -3
 STAT_NAMES = ("restart", "refused_time", "refused_future", "refused_ahead", "refused_late", "reattached", "start_inside_ego", "duplicate_start",
               "non_finite_dropped", "capacity", "bad_input")

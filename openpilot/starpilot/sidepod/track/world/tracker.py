@@ -730,7 +730,10 @@ class WorldTracker:
                                                          self._box_in_zone(m, side) for m in pic.boxes), pic.cam)
       if self.rules.withheld_n:
         self.zones[side].add_against(self.t, "withheld", (pic.withheld or {}).get(side, 0), pic.cam)
-      self.answers[side] = self.zones[side].step(self.t, tracks, self.edges[side], reason.get(side), tentative)
+      if self.rules.body_cap and any(m.own == CLEAR and m.cls in VEHICLE_CLASSES and m.score >= self.rules.weak_score and self._box_in_zone(m, side)
+                                     for m in pic.boxes):
+        self.zones[side].note_clear(self.t)
+      self.answers[side] = self.zones[side].step(self.t, tracks, self.edges[side], reason.get(side), tentative, self.speed)
     self._remember_held()
 
   def _edge(self, side, e):
@@ -816,7 +819,7 @@ class WorldTracker:
     z = self.zone_cfg
     reason = self.reason if reason is None else reason
     ztracks, tentative = self._zone_tracks(pose, ahead), self._tentative(pose, ahead)
-    self.published = {s: self.zones[s].copy().step(self.t, ztracks, self.edges[s], reason.get(s), tentative) for s in self.sides if s in self.answers}
+    self.published = {s: self.zones[s].copy().step(self.t, ztracks, self.edges[s], reason.get(s), tentative, self.speed) for s in self.sides if s in self.answers}
     if old:                            # no picture was accepted for too long: what was seen empty then says nothing now
       self.published = {s: replace(a, state="unknown", cause="noEvidence", probability=0.0, block="stale") if a.state == "free" else a
                         for s, a in self.published.items()}

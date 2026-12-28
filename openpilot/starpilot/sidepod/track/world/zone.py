@@ -121,6 +121,10 @@ class SideZone:
     self.went = {}                          # rule long_hold: track id -> 1, a long vehicle held although its track went elsewhere (while latched)
     self.empty_since = {}                   # rule release_dwell_s: track id -> since when the release condition holds
     self.expired = None                     # rule expired_unknown: last sighting of a hold that ended by the time cap
+    self.body_s = {}                        # rule body_cap: track id -> s of body-only renewal while we moved (while latched)
+    self.capped = {}                        # rule body_cap: track id -> 1, the cap was reached: the hold no longer makes the zone `occupied`
+    self.t_prev = None                      # rule body_cap: time of the step before
+    self.clear_t = None                     # rule body_cap: last picture with a box clear of our body that reaches into the zone
     self.released_t = None
     self.t0 = None
     self.nl_since = self.nl_last = None     # noLane condition: true since / last true
@@ -139,6 +143,10 @@ class SideZone:
     if n:
       self.against.append((t, cam, kind, n))
 
+  def note_clear(self, t):
+    """rule body_cap: a picture has a vehicle box, clear of our body, whose road outline reaches into the zone."""
+    self.clear_t = t
+
   def add_view(self, t, origin, az, rng, cam=None):
     self.window.append((t, cam, seen_through(self.cells, origin, az, rng, self.cfg)))
 
@@ -155,12 +163,14 @@ class SideZone:
     self.body, self.released_t, self.t0, self.empty_since = {}, None, None, {}
     self.expired = None if self.expired is None else t
     self.nl_since = self.nl_last = None
+    self.t_prev = self.clear_t = None       # what body_cap has counted stays: it is an amount, not a clock reading
 
   def copy(self):
     c = copy.copy(self)
     c.window, c.latch, c.body = collections.deque(self.window), dict(self.latch), dict(self.body)
     c.against, c.kind, c.empty_since = collections.deque(self.against), dict(self.kind), dict(self.empty_since)
     c.went = dict(self.went)
+    c.body_s, c.capped = dict(self.body_s), dict(self.capped)
     return c
 
   def merged(self, old_id, new_id):
@@ -173,6 +183,16 @@ class SideZone:
     self.went.pop(new_id, None)
     if went:
       self.went[new_id] = 1
+    # body_cap: the joint hold has counted as little as either of the two, and is capped only if every hold in it was
+    counted = min((self.body_s.get(i, 0.0) for i in held), default=0.0)
+    capped = bool(held) and all(i in self.capped for i in held)
+    for i in (old_id, new_id):
+      self.body_s.pop(i, None)
+      self.capped.pop(i, None)
+    if counted > 0:
+      self.body_s[new_id] = counted
+    if capped:
+      self.capped[new_id] = 1
     for d in (self.latch, self.body):
       if old_id in d:
         d[new_id] = max(d.pop(old_id), d.get(new_id, -math.inf))
@@ -268,7 +288,27 @@ class SideZone:
           return "large"
     return ""
 
-  def step(self, t, tracks, edge=None, reason=None, tentative=()):
+  def body_cap(self, t, speed, evidence):
+    """rule body_cap.  A hold whose last renewal was a box partly on our body collects the time in which we move; at body_cap_s it is marked.
+    Its entry stays as it is (so `free` comes no sooner than without the rule); only the answer changes.  Real evidence in the zone clears every count.
+    A hold long_hold keeps is not counted: body boxes do not renew it."""
+    c, r = self.cfg, self.rules
+    dt = 0.0 if self.t_prev is None else min(max(t - self.t_prev, 0.0), c.zone_seen_s)     # a longer gap counts as one step only
+    self.t_prev = t
+    if evidence or (self.clear_t is not None and t - self.clear_t <= c.zone_seen_s + 1e-6):
+      self.body_s, self.capped = {}, {}
+      return
+    moving = abs(speed) > r.body_cap_speed
+    for i, t_in in self.latch.items():
+      if i in self.went:
+        self.body_s.pop(i, None)
+        self.capped.pop(i, None)
+      elif moving and self.body.get(i, -math.inf) >= t_in - 1e-6:
+        self.body_s[i] = self.body_s.get(i, 0.0) + dt
+        if self.body_s[i] >= r.body_cap_s - 1e-6:
+          self.capped[i] = 1
+
+  def step(self, t, tracks, edge=None, reason=None, tentative=(), speed=0.0):
     """tracks: ZoneTrack of the confirmed tracks; tentative: of the unconfirmed ones (used by the safety rules only)."""
     c = self.cfg
     if self.t0 is None:
@@ -327,7 +367,14 @@ class SideZone:
     if self.expired is not None and self.release_ok("expired", t, self.expired):
       self.expired = None
     self.empty_since = {i: v for i, v in self.empty_since.items() if i in self.latch or (i == "expired" and self.expired is not None)}
-    ids = tuple(sorted(set(seen) | set(self.latch)))
+    if r.body_cap:
+      evidence = any(classes[i] in VEHICLE_CLASSES for i in seen) or any(
+        k.cls in VEHICLE_CLASSES and k.age <= c.zone_seen_s + 1e-6 and overlap_p(k, self.zone, self.side) >= c.p_on for k in tentative)
+      self.body_cap(t, speed, evidence)
+    self.body_s = {i: v for i, v in self.body_s.items() if i in self.latch}
+    self.capped = {i: v for i, v in self.capped.items() if i in self.latch}
+    held = [i for i in self.latch if i not in self.capped]
+    ids = tuple(sorted(set(seen) | set(held)))
 
     empty = share >= (c.clear_share if r.free_share is None else r.free_share) - 1e-9
     why = "expired" if self.expired is not None else self.why_not_free(t, tracks, tentative)
@@ -348,10 +395,12 @@ class SideZone:
       return ans("unknown", "warmup")
     if seen:
       return ans("occupied", "vehicle")
-    if self.latch or (self.released_t is not None and t - self.released_t < c.rel_s):
+    if held or (self.released_t is not None and t - self.released_t < c.rel_s):
       return ans("occupied", "hold")
     if no_lane:
       return ans("occupied", "noLane")
+    if self.capped:                  # the cap: not `occupied` any more, and not `free` either while the entry is there
+      return ans("unknown", "noEvidence", "bodyCap")
     if empty and not why:
       return ans("free", "")
     return ans("unknown", "noEvidence", why if empty else "")

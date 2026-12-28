@@ -25,7 +25,7 @@ namespace {
   { [[maybe_unused]] auto& [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26,
                             a27, a28, a29, a30, a31, a32, a33] = v; }
   { [[maybe_unused]] auto& [N8] = e_; }
-  { [[maybe_unused]] auto& [N8, i, j, k, l, m, n, o, q, r_, s_, t_, u_, v_, w_, x_, y_, z_] = z; }
+  { [[maybe_unused]] auto& [N8, i, j, k, l, m, n, o, q, r_, s_, t_, u_, v_, w_, x_, y_, z_, za0, za1, za2, za3, za4, za5] = z; }
   { [[maybe_unused]] auto& [N3, d, e, f] = f_; }
   { [[maybe_unused]] auto& [N3, d, e] = f_.last; }
   { [[maybe_unused]] auto& [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25,

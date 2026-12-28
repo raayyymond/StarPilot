@@ -207,8 +207,12 @@ def random_state(rng):
     d["expired_since"] = None if d["expired"] is None or y.random() < 0.5 else ago()
     w = np.random.default_rng([int(t * 1e6), len(sides), 1])       # holds long_hold keeps: they do not keep their track (also its own stream)
     d["went"] = {i: 1 for i in latch if w.random() < 0.3}
+    u = np.random.default_rng([int(t * 1e6), len(sides), 2])       # body_cap's state (its own stream)
+    d["body_s"] = {i: float(u.choice([0.1, 5.0, 29.99])) for i in latch if u.random() < 0.3}
+    d["capped"] = {i: 1 for i in latch if u.random() < 0.2}
+    d["t_prev"], d["clear_t"] = (None if u.random() < 0.5 else t - float(u.choice([0.0, 0.1, 1.0])) for _ in range(2))
     if y.random() < 0.6:                                           # everything seen empty, nothing against it: `free` under the strict set too
-      d.update(window=[dict(t=t - 0.01, cam=0, seen=(1 << 33) - 1)], latch={}, body={}, against=[], ok_since=t - 1.0, kind={}, empty_since={}, went={},
+      d.update(window=[dict(t=t - 0.01, cam=0, seen=(1 << 33) - 1)], latch={}, body={}, against=[], ok_since=t - 1.0, kind={}, empty_since={}, went={}, body_s={}, capped={},
                expired=None, expired_since=None, released_t=None, t0=t - 50.0, reason=0)
     sides.append(d)
   for i in sorted({i for d in sides for i in d["latch"]}):

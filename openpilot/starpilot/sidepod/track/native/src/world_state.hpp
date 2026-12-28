@@ -26,6 +26,7 @@ template <class A> void visit(A& a, SideZone& z) {
   a.against(z.against); a.opt(z.has_ok, z.ok_since); visit(a, z.kind); visit(a, z.empty_since);
   a.opt(z.has_exp_since, z.exp_since); a.opt(z.has_expired, z.expired);
   visit(a, z.went);
+  visit(a, z.body_s); visit(a, z.capped); a.opt(z.has_prev, z.t_prev); a.opt(z.has_clear, z.clear_t);
 }
 template <class A> void visit(A& a, EdgeFilter& f) {
   a.opt(f.has_since, f.since); a.opt(f.has_last, f.last.t); a(f.last.dist); a(f.last.sigma); a(f.last.x0); a(f.last.x1);

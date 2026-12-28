@@ -30,7 +30,7 @@ STATE = {"unknown": 0, "free": 1, "occupied": 2}
 CAUSE = {"": 0, "vehicle": 1, "hold": 2, "noLane": 3, "noEvidence": 4, "warmup": 5}
 REASONS = {"link": 1, "calibration": 2}
 EXTERNAL, EDGE_SLOT = 6, 1
-BLOCKS = ("", "tentative", "maybe", "weakBox", "withheld", "large", "expired", "dwell", "stale")
+BLOCKS = ("", "tentative", "maybe", "weakBox", "withheld", "large", "expired", "dwell", "stale", "bodyCap")
 ZCFG = ZoneConfig(ego_front=3.8, ego_rear=-1.0, ego_half_width=0.9)
 _SIGS = {
   "overlap": (D, [C.POINTER(I64), C.POINTER(I), C.POINTER(D), C.POINTER(D), I]),
@@ -49,7 +49,8 @@ _SIGS = {
   "get_rules_state": (I, [C.c_void_p, C.POINTER(D), I]),
   "set_rules_state": (None, [C.c_void_p, C.POINTER(D)]),
   "step": (None, [C.c_void_p, D, I, C.POINTER(I64), C.POINTER(I), C.POINTER(D), C.POINTER(D), I, I, I, C.POINTER(I64), C.POINTER(I), C.POINTER(D),
-                  C.POINTER(I), C.POINTER(D), C.POINTER(I64)]),
+                  C.POINTER(I), C.POINTER(D), C.POINTER(I64), D]),
+  "note_clear": (None, [C.c_void_p, D]),
   "set_state": (None, [C.c_void_p, I, C.POINTER(D), C.POINTER(I), C.POINTER(U64), I, C.POINTER(I64), C.POINTER(D), I, C.POINTER(I64), C.POINTER(D),
                        C.POINTER(I), C.POINTER(D)]),
   "get_state": (None, [C.c_void_p, I, C.POINTER(I), C.POINTER(D), C.POINTER(I), C.POINTER(U64), C.POINTER(I64), C.POINTER(D), C.POINTER(I64),
@@ -162,6 +163,11 @@ class Pair:
     native("add_against")(self.h, t, ("weak", "withheld").index(kind), n, cam)
     self.check_state()
 
+  def note_clear(self, t):
+    self.py.note_clear(t)
+    native("note_clear")(self.h, t)
+    self.check_state()
+
   def seen_share(self, t, edge=None, after=None, within=None):
     p = self.py.seen_share(t, edge, after, within)
     n = native("seen_share")(self.h, t, None if edge is None else edge_values(edge), after is not None, after or 0.0,
@@ -194,9 +200,12 @@ class Pair:
     for i, v in since:
       out += [i, v]
     x = p.empty_since.get("expired")
-    out += [x is not None, x or 0.0, p.expired is not None, p.expired or 0.0, len(p.went)]
-    for i, v in sorted(p.went.items()):
-      out += [i, v]
+    out += [x is not None, x or 0.0, p.expired is not None, p.expired or 0.0]
+    for d in (p.went, p.body_s, p.capped):
+      out.append(len(d))
+      for i, v in sorted(d.items()):
+        out += [i, v]
+    out += [p.t_prev is not None, p.t_prev or 0.0, p.clear_t is not None, p.clear_t or 0.0]
     return [float(v) for v in out]
 
   def check_state(self):
@@ -216,15 +225,15 @@ class Pair:
     n = native("get_rules_state")(self.h, got, len(got))
     assert list(got[:n]) == self.rules_state()
 
-  def step(self, t, tracks=(), edge=None, reason=None, tentative=(), copy=False):
+  def step(self, t, tracks=(), edge=None, reason=None, tentative=(), copy=False, speed=0.0):
     """-> the reference's answer; the native one must be the same.  copy: asked as publish() asks, on a copy."""
     py = self.py.copy() if copy else self.py
-    a = py.step(t, list(tracks), edge, reason, list(tentative))
+    a = py.step(t, list(tracks), edge, reason, list(tentative), speed)
     ids, cls, vals = track_arrays(tracks)
     tids, tcls, tvals = track_arrays(tentative)
     oi, od, oid = (I * 6)(), (D * 2)(), (I64 * 512)()
     native("step")(self.h, t, len(tracks), ids, cls, vals, edge_values(edge), REASONS[reason] if reason else 0, copy, len(tentative), tids, tcls, tvals,
-                   oi, od, oid)
+                   oi, od, oid, speed)
     want = (STATE[a.state], EXTERNAL if reason else CAUSE[a.cause], REASONS.get(reason, 0), int(a.narrow), a.ids, BLOCKS.index(a.block))
     got = (oi[0], oi[1], oi[2], oi[3], tuple(oid[i] for i in range(oi[4])), oi[5])
     assert want == got, (t, want, got, a)
@@ -863,9 +872,9 @@ def native_zone(side, rules):
   def see(t, n):
     z.py.window.append((t, 0, np.arange(33) < n))
 
-  def step(t, tracks):
+  def step(t, tracks, **kw):
     z.load()
-    return z.step(t, tracks)
+    return z.step(t, tracks, **kw)
   return z, see, step
 
 
@@ -874,7 +883,7 @@ def test_long_random_sequences_with_the_strict_set_reach_every_block():
   for seed in range(8):
     World(1000 + seed, 1 if seed % 2 else -1, WorldConfig(latch_s=0.6) if seed % 4 > 1 else WorldConfig(latch_s=1.5), STRICT).run(1000, count)
   print(sorted((str(k), v) for k, v in count.items()))
-  for block in BLOCKS[1:-1]:                       # "stale" is publish()'s, not the zone's
+  for block in BLOCKS[1:-2]:                       # "stale" is publish()'s, not the zone's; "bodyCap" needs its rule (off here)
     assert count.get(block, 0) > (0 if block == "expired" else 5), (block, count)      # "expired" shows only for release_dwell_s per expiry
   assert count.get(("free", ""), 0) > 100
 
@@ -897,6 +906,18 @@ def rules_state(rng, z, t):
     for i in list(p.latch):
       if rng.random() < 0.6:
         p.went[i] = 1
+  if p.rules.body_cap:
+    for i in list(p.latch):
+      if rng.random() < 0.5:
+        p.body[i] = p.latch[i]
+      if rng.random() < 0.5:
+        p.body_s[i] = float(rng.choice([0.05, 1.0, 29.9, 29.999999, 30.0, 31.0]))
+      if rng.random() < 0.2:
+        p.capped[i] = 1
+    if rng.random() < 0.7:
+      p.t_prev = t - float(rng.choice([0.0, 0.05, 0.1, 0.3, 2.0]))
+    if rng.random() < 0.5:
+      p.clear_t = t - float(rng.choice([0.0, 0.3, 0.300002, 1.0]))
   if rng.random() < 0.4:
     p.expired = t - float(rng.choice([0.0, 0.3, 1.0, 12.0]))
     if rng.random() < 0.6:
@@ -911,10 +932,12 @@ def rules_state(rng, z, t):
   p.t0 = t - float(rng.choice([0.0, 5.0, 5.0, 5.0]))
 
 
-@pytest.mark.parametrize("name", ["strict", "as_ported", "long_hold"])
+@pytest.mark.parametrize("name", ["strict", "as_ported", "long_hold", "body_cap"])
 def test_any_state_of_the_rules_then_one_step(name):
   rng = np.random.default_rng(16)
   sets = [STRICT, *WITHOUT.values()] if name == "strict" else [PORTED] if name == "as_ported" else list(LONG_HOLD.values())
+  if name == "body_cap":
+    sets = [dataclasses.replace(r, body_cap=True) for r in (STRICT, PORTED, *LONG_HOLD.values())]
   seen = set()
   for n in range(3000):
     side = 1 if n % 2 else -1
@@ -927,10 +950,13 @@ def test_any_state_of_the_rules_then_one_step(name):
     if name == "long_hold":
       tracks = [dataclasses.replace(k, both=bool(rng.random() < 0.5)) for k in tracks]
     with np.errstate(invalid="ignore", over="ignore"):
-      a = z.step(t, tracks, random_edge(rng), None, tentative=tentative, copy=n % 5 == 0)
+      speed = float(rng.choice([0.0, 1.0, 1.000001, -2.0, 20.0])) if name == "body_cap" else 0.0
+      a = z.step(t, tracks, random_edge(rng), None, tentative=tentative, copy=n % 5 == 0, speed=speed)
     seen.add((a.state, a.block))
+  if name == "body_cap":
+    assert ("unknown", "bodyCap") in seen, seen
   if name == "strict":
-    assert {b for _, b in seen} >= set(BLOCKS[:-1]), seen
+    assert {b for _, b in seen} >= set(BLOCKS[:-2]), seen
 
 
 def test_quad_in_rect_equals_the_reference():

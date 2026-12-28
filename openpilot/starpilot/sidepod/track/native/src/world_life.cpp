@@ -521,7 +521,13 @@ void World::stage_zones(const Pic& p, Work& w) {
       zones[s].add_against(t, AGAINST_WEAK, n, p.cam.bit());
     }
     if (rules.withheld_n != 0) zones[s].add_against(t, AGAINST_WITHHELD, p.withheld[s], p.cam.bit());
-    answers[s] = zones[s].step(t, asked, edges[s], reason[s], tentative);
+    if (rules.body_cap)
+      for (const BoxMeas& m : p.boxes)
+        if (m.own == CLEAR && (m.cls == 0 || m.cls == 1 || m.cls == 2 || m.cls == 4) && m.score >= rules.weak_score && box_in_zone(m, s)) {
+          zones[s].note_clear(t);
+          break;
+        }
+    answers[s] = zones[s].step(t, asked, edges[s], reason[s], tentative, speed);
     has_answer[s] = true;
   }
   remember_held(*this);
@@ -592,7 +598,7 @@ void World::publish(double t_ref, const double pose_[3], const int* reason_, pw_
   for (int s = 0; s < 2; s++) {
     if (!(sides >> s & 1) || !has_answer[s]) continue;
     SideZone copy = zones[s];
-    ZoneAnswer a = copy.step(t, asked, edges[s], why[s], tentative);
+    ZoneAnswer a = copy.step(t, asked, edges[s], why[s], tentative, speed);
     if (old && a.state == PW_FREE) {
       a.state = PW_UNKNOWN; a.cause = PW_CAUSE_NO_EVIDENCE; a.probability = 0.0; a.block = PW_BLOCK_STALE;
     }

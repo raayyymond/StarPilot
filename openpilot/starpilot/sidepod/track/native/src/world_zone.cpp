@@ -181,6 +181,8 @@ void SideZone::restart(double t) {
   if (has_expired) expired = t;
   for (auto& e : latch.v) e.second = t;
   body.v.clear();
+  has_prev = has_clear = false;       // body_cap: what it has counted stays
+  t_prev = clear_t = 0;
   has_released = has_t0 = has_nl = false;
   released_t = t0 = nl_since = nl_last = 0;
 }
@@ -197,6 +199,18 @@ void SideZone::merged(int64_t old_id, int64_t new_id) {
   went.erase(old_id);
   went.erase(new_id);
   if (any && all) went.set(new_id, 1);
+  // body_cap: the joint hold has counted as little as either of the two, and is capped only if every hold in it was
+  double counted = INF;
+  bool every = true;
+  for (const int64_t i : {old_id, new_id})
+    if (latch.find(i)) {
+      const double* s = body_s.find(i);
+      counted = std::min(counted, s ? *s : 0.0);
+      every = every && capped.find(i);
+    }
+  for (const int64_t i : {old_id, new_id}) { body_s.erase(i); capped.erase(i); }
+  if (any && counted > 0) body_s.set(new_id, counted);
+  if (any && every) capped.set(new_id, 1);
   for (IdMap<double>* d : {&latch, &body}) {
     const double* found = d->find(old_id);
     if (found == nullptr) continue;
@@ -288,7 +302,31 @@ int SideZone::why_not_free(double t, const std::vector<ZoneTrack>& tracks, const
   return PW_BLOCK_NONE;
 }
 
-ZoneAnswer SideZone::step(double t, const std::vector<ZoneTrack>& tracks, const Edge& e, int reason, const std::vector<ZoneTrack>& tentative) {
+// rule body_cap (zone.py SideZone.body_cap)
+void SideZone::body_cap(double t, double speed, bool evidence) {
+  const double dt = has_prev ? std::min(std::max(t - t_prev, 0.0), c->zone_seen_s) : 0.0;
+  t_prev = t;
+  has_prev = true;
+  if (evidence || (has_clear && t - clear_t <= c->zone_seen_s + 1e-6)) {
+    body_s.v.clear();
+    capped.v.clear();
+    return;
+  }
+  const bool moving = std::fabs(speed) > rules->body_cap_speed;
+  for (const auto& x : latch.v) {
+    const double* b = body.find(x.first);
+    if (went.find(x.first)) {
+      body_s.erase(x.first);
+      capped.erase(x.first);
+    } else if (moving && b && *b >= x.second - 1e-6) {
+      double& s = body_s.at(x.first, 0.0);
+      s += dt;
+      if (s >= rules->body_cap_s - 1e-6) capped.set(x.first, 1);
+    }
+  }
+}
+
+ZoneAnswer SideZone::step(double t, const std::vector<ZoneTrack>& tracks, const Edge& e, int reason, const std::vector<ZoneTrack>& tentative, double speed) {
   if (!has_t0) { t0 = t; has_t0 = true; }
   const bool narrow = e.valid && c->edge_no_lane <= e.dist && e.dist < c->edge_narrow;
   // no_lane(): switch on, today's edge slot, near enough with its uncertainty, steady
@@ -391,16 +429,28 @@ ZoneAnswer SideZone::step(double t, const std::vector<ZoneTrack>& tracks, const 
   if (!empty || why || any_seen || !latch.v.empty()) has_ok = false;
   else if (!has_ok) { ok_since = t; has_ok = true; }
   if (empty && !why && has_ok && t - ok_since < rules->free_dwell_s - 1e-6) why = PW_BLOCK_DWELL;
+  if (rules->body_cap) {
+    bool evidence = false;
+    for (const ZoneTrack& tk : tracks) evidence = evidence || (vehicle_class(tk.cls) && std::find(seen.begin(), seen.end(), tk.id) != seen.end());
+    for (const ZoneTrack& k : tentative)
+      evidence = evidence || (vehicle_class(k.cls) && k.age <= c->zone_seen_s + 1e-6 && zone_overlap_p(k, zone, sgn) >= c->p_on);
+    body_cap(t, speed, evidence);
+  }
+  body_s.v.erase(std::remove_if(body_s.v.begin(), body_s.v.end(), [this](const std::pair<int64_t, double>& x) { return !latch.find(x.first); }), body_s.v.end());
+  capped.v.erase(std::remove_if(capped.v.begin(), capped.v.end(), [this](const std::pair<int64_t, int>& x) { return !latch.find(x.first); }), capped.v.end());
   a.ids = std::move(seen);
-  for (const auto& x : latch.v) a.ids.push_back(x.first);
+  bool held = false;
+  for (const auto& x : latch.v)
+    if (!capped.find(x.first)) { a.ids.push_back(x.first); held = true; }
   std::sort(a.ids.begin(), a.ids.end());
   a.ids.erase(std::unique(a.ids.begin(), a.ids.end()), a.ids.end());
 
   if (reason != 0) { a.state = PW_UNKNOWN; a.cause = PW_CAUSE_EXTERNAL; a.reason = reason; }
   else if (t - t0 < c->warmup_s) { a.state = PW_UNKNOWN; a.cause = PW_CAUSE_WARMUP; }
   else if (any_seen) { a.state = PW_OCCUPIED; a.cause = PW_CAUSE_VEHICLE; }
-  else if (!latch.v.empty() || (has_released && t - released_t < c->rel_s)) { a.state = PW_OCCUPIED; a.cause = PW_CAUSE_HOLD; }
+  else if (held || (has_released && t - released_t < c->rel_s)) { a.state = PW_OCCUPIED; a.cause = PW_CAUSE_HOLD; }
   else if (no_lane) { a.state = PW_OCCUPIED; a.cause = PW_CAUSE_NO_LANE; }
+  else if (!capped.v.empty()) { a.state = PW_UNKNOWN; a.cause = PW_CAUSE_NO_EVIDENCE; a.block = PW_BLOCK_BODY_CAP; }
   else if (empty && !why) { a.state = PW_FREE; a.cause = PW_CAUSE_NONE; }
   else { a.state = PW_UNKNOWN; a.cause = PW_CAUSE_NO_EVIDENCE; a.block = empty ? why : PW_BLOCK_NONE; }
   a.probability = a.state == PW_UNKNOWN ? 0.0 : a.state == PW_OCCUPIED ? py_max(1.0 - q, c->p_on) : 1.0 - q;

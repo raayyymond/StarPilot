@@ -30,7 +30,7 @@ STATES = ("unknown", "free", "occupied")        # PW_UNKNOWN ...
 CAUSES = ("", "vehicle", "hold", "noLane", "noEvidence", "warmup")     # 6 = external: the reason string is the cause
 EXTERNAL = 6
 REASONS = [None, "link", "calibration", "podMoved", "off"]             # external reason strings <-> the caller's codes
-BLOCKS = ("", "tentative", "maybe", "weakBox", "withheld", "large", "expired", "dwell", "stale")     # PW_BLOCK_*
+BLOCKS = ("", "tentative", "maybe", "weakBox", "withheld", "large", "expired", "dwell", "stale", "bodyCap")     # PW_BLOCK_*
 AGAINST = ("weak", "withheld")                  # AGAINST_*
 PRESETS = {"as_ported": ZoneRules.as_ported(), "default": ZoneRules()}      # every rule off / the strict set: the C++ has both
 RULES = PRESETS["as_ported"]                    # the set in force for `restore` and `NativeWorld`; `use_rules` changes it per test
@@ -57,7 +57,8 @@ FIELDS = {
                       "PS", "xM", "PM", "cam", "last_cam_t", "l", "rate", "n_opp", "score_mean", "hits", "hist", "h", "L", "vL", "W", "vW",
                       "n_shape", "ov", "twin", "distinct"}, "config": set(), "output": set()},
   "SideZone": {"state": {"window", "latch", "body", "released_t", "t0", "nl_since", "nl_last", "against", "kind", "empty_since", "expired",
-                        "ok_since", "went"}, "config": {"side", "cfg", "zone", "cells", "rules"}, "output": set()},
+                        "ok_since", "went",
+                        "body_s", "capped", "t_prev", "clear_t"}, "config": {"side", "cfg", "zone", "cells", "rules"}, "output": set()},
   "EdgeFilter": {"state": {"since", "last"}, "config": {"side", "half_width", "cfg"}, "output": set()},
   "NearEdge": {"state": {"valid", "dist", "sigma", "x_from", "x_to", "age", "line_id", "source"}, "config": set(), "output": set()},
   "ZoneAnswer": {"state": {"state", "cause", "narrow", "share", "ids", "probability", "block"}, "config": set(), "output": set()},
@@ -160,7 +161,7 @@ def track_state(k):
 
 def _side_state(trk, side):
   out = dict(window=[], latch={}, body={}, released_t=None, t0=None, nl_since=None, nl_last=None, against=[], ok_since=None, kind={},
-             empty_since={}, expired_since=None, expired=None, went={}, filter_since=None, filter_last=None,
+             empty_since={}, expired_since=None, expired=None, went={}, body_s={}, capped={}, t_prev=None, clear_t=None, filter_since=None, filter_last=None,
              edge=edge_of(NearEdge()), map=None, reason=0, answer=None)
   if side not in trk.zones:
     return out
@@ -172,7 +173,8 @@ def _side_state(trk, side):
              kind={int(i): int(v) for i, v in sorted(z.kind.items())},
              empty_since={int(i): float(v) for i, v in sorted((i, v) for i, v in z.empty_since.items() if i != "expired")},
              expired_since=_f(z.empty_since.get("expired")), expired=_f(z.expired),
-             went={int(i): int(v) for i, v in sorted(z.went.items())}, filter_since=_f(f.since),
+             went={int(i): int(v) for i, v in sorted(z.went.items())}, body_s={int(i): float(v) for i, v in sorted(z.body_s.items())},
+             capped={int(i): int(v) for i, v in sorted(z.capped.items())}, t_prev=_f(z.t_prev), clear_t=_f(z.clear_t), filter_since=_f(f.since),
              filter_last=None if f.last is None else [float(v) for v in f.last], edge=edge_of(trk.edges[side]),
              reason=reason_code(trk.reason.get(side)), answer=answer_of(trk.answers[side]) if side in trk.answers else None)
   m = trk._map_edge.get(side)
@@ -225,6 +227,7 @@ def restore(s, zone_cfg, cfg=None, sides=("left",), meas_cfg=None, rules=None):
     z.against = collections.deque((a["t"], cam_name(a["cam"]), AGAINST[a["kind"]], a["n"]) for a in d["against"])
     z.ok_since, z.expired, z.kind, z.empty_since = d["ok_since"], d["expired"], dict(d["kind"]), dict(d["empty_since"])
     z.went = dict(d["went"])
+    z.body_s, z.capped, z.t_prev, z.clear_t = dict(d["body_s"]), dict(d["capped"]), d["t_prev"], d["clear_t"]
     if d["expired_since"] is not None:
       z.empty_since["expired"] = d["expired_since"]
     f.since, f.last = d["filter_since"], None if d["filter_last"] is None else tuple(d["filter_last"])
@@ -283,6 +286,9 @@ def flat(s):
     o.map(d["empty_since"])
     o += [_opt(d["expired_since"]), _opt(d["expired"])]
     o.map(d["went"])
+    o.map(d["body_s"])
+    o.map(d["capped"])
+    o += [_opt(d["t_prev"]), _opt(d["clear_t"])]
     o.append(_opt(d["filter_since"]))
     o += [math.nan, 0, 0, 0, 0] if d["filter_last"] is None else d["filter_last"]
     o.edge(d["edge"])
@@ -354,7 +360,8 @@ def unflat(v):
     d = dict(window=[dict(t=r.f(), cam=r.n(), seen=r.n()) for _ in range(r.n())], latch=r.map(float), body=r.map(float), released_t=r.opt(),
              t0=r.opt(), nl_since=r.opt(), nl_last=r.opt())
     d["against"] = [dict(t=r.f(), cam=r.n(), kind=r.n(), n=r.n()) for _ in range(r.n())]
-    d.update(ok_since=r.opt(), kind=r.map(int), empty_since=r.map(float), expired_since=r.opt(), expired=r.opt(), went=r.map(int), filter_since=r.opt())
+    d.update(ok_since=r.opt(), kind=r.map(int), empty_since=r.map(float), expired_since=r.opt(), expired=r.opt(), went=r.map(int), body_s=r.map(float), capped=r.map(int), t_prev=r.opt(), clear_t=r.opt(),
+             filter_since=r.opt())
     last = r.fs(5)
     d["filter_last"] = None if math.isnan(last[0]) else last
     d["edge"] = r.edge()
@@ -434,6 +441,12 @@ def named(trk):
       put(f"{p}.kind{{{i}}}", v)
     for i, v in z.went.items():
       put(f"{p}.went{{{i}}}", v)
+    for n, d in (("body_s", z.body_s), ("capped", z.capped)):
+      for i, v in d.items():
+        put(f"{p}.{n}{{{i}}}", v)
+    for n in ("t_prev", "clear_t"):
+      if getattr(z, n) is not None:
+        put(f"{p}.{n}", getattr(z, n))
     for i, v in z.empty_since.items():
       put(p + ".exp_since" if i == "expired" else f"{p}.empty_since{{{i}}}", v)
     if f.since is not None:

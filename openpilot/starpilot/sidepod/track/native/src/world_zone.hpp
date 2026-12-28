@@ -28,6 +28,9 @@ struct SideZone {
   bool has_ok = false; double ok_since = 0;                                     // free_dwell_s
   IdMap<int> kind;                                                              // class of a latched track
   IdMap<int> went;                                                              // long_hold: held although its track went elsewhere
+  IdMap<double> body_s;                                                         // body_cap: s of body-only renewal while we moved
+  IdMap<int> capped;                                                            // body_cap: the cap was reached
+  bool has_prev = false, has_clear = false; double t_prev = 0, clear_t = 0;     // body_cap: the step before; last clear box in the zone
   IdMap<double> empty_since;                                                    // release_dwell_s, per latched track
   bool has_exp_since = false; double exp_since = 0;                             // the same for the expired hold
   bool has_expired = false; double expired = 0;                                 // expired_unknown
@@ -38,14 +41,16 @@ struct SideZone {
   void add_view(double t, const double origin[2], const Rays& r, int cam);
   void drop_camera(int cam);
   void restart(double t);
+  void note_clear(double t) { has_clear = true; clear_t = t; }                  // body_cap
   void merged(int64_t old_id, int64_t new_id);
   double seen_share(double t, const Edge* e, bool has_after, double after, double within);   // within NaN: no age test (None)
   ZoneAnswer step(double t, const std::vector<ZoneTrack>& tracks, const Edge& e, int reason,
-                  const std::vector<ZoneTrack>& tentative = {});               // publish() calls it on a copy
+                  const std::vector<ZoneTrack>& tentative = {}, double speed = 0);      // publish() calls it on a copy
  private:
   int release_state(bool has_since, double& since, double t, double t_in);   // -1 not seen empty, 0 not long enough, 1 let go
   bool seen_enough_to_go(double t, double t_in);                              // long_hold
   bool stays(double t, const ZoneTrack& tk, double t_in);                     // long_hold: a held vehicle whose track is elsewhere
+  void body_cap(double t, double speed, bool evidence);                       // rule body_cap
   void ordinary_again(int64_t id);                                            // long_hold: a kept hold no longer is one
   int why_not_free(double t, const std::vector<ZoneTrack>& tracks, const std::vector<ZoneTrack>& tentative);
  public:
