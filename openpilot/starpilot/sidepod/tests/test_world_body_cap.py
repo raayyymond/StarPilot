@@ -175,24 +175,38 @@ def scene_long_hold_on_an_ordinary_hold_is_capped(make, side=1):
   assert 3.2 <= g.fired_after() <= 3.6
 
 
-def scene_merged(make, side=1):
-  """the joint hold has counted as little as either; it is capped only if every hold in it was."""
+def two(g, age1, body1, age2, body2):
+  """one step with vehicles 1 and 2, each with or without a box partly on our body."""
+  g.t = round(g.t + 0.1, 6)
+  k1, k2 = g.track(age=round(g.t - age1, 6)), g.track(tid=2, age=round(g.t - age2, 6))
+  return g.step_at(g.t, [ZR.on_body(g.t, k1) if body1 else k1, ZR.on_body(g.t, k2) if body2 else k2])
+
+
+def scene_merged_counts_the_lesser(make, side=1):
   g = Ghost(make, side)
-  g.run(2.0)
-  g.t = 2.1
-  g.step_at(2.1, [g.track(tid=2), ZR.on_body(2.1, g.track(age=2.1))])       # vehicle 2 seen: every count goes
-  pair = lambda: [ZR.on_body(g.t, g.track(tid=2, age=g.t - 2.1))]
+  g.step_at(0.0, [g.track(tid=2)])
   for _ in range(20):
-    g.t = round(g.t + 0.1, 6)
-    g.step_at(g.t, [ZR.on_body(g.t, g.track(age=g.t - 2.1)), *pair()])
+    two(g, 0.0, True, 0.0, False)               # only vehicle 1 collects time
+  for _ in range(5):
+    two(g, 0.0, True, 0.0, True)                # vehicle 2: half a second
   g.z.merged(1, 2)
   t = g.t
   while g.t < t + 5.0:
     g.t = round(g.t + 0.1, 6)
-    a = g.step_at(g.t, pair())
+    a = g.step_at(g.t, [ZR.on_body(g.t, g.track(tid=2, age=g.t))])
     if a.state != "occupied":
       break
-  assert capped(a) and 1.0 <= g.t - t <= 1.7, (g.t - t, a)
+  assert capped(a) and 2.2 <= g.t - t <= 2.9, (g.t - t, a)
+
+
+def scene_merged_is_capped_only_if_all_were(make, side=1):
+  g = Ghost(make, side)
+  g.step_at(0.0, [g.track(tid=2)])
+  out = [two(g, 0.0, True, 0.0, False) for _ in range(40)]
+  assert (out[-1].state, out[-1].ids) == ("occupied", (2,)), out[-1]      # vehicle 1 is capped, vehicle 2 is not
+  g.z.merged(1, 2)
+  a = g.step_at(round(g.t + 0.1, 6), [ZR.on_body(round(g.t + 0.1, 6), g.track(tid=2, age=round(g.t + 0.1, 6)))])
+  assert (a.state, a.ids) == ("occupied", (2,)), a
 
 
 def scene_a_clock_restart_keeps_the_count(make, side=1):

@@ -598,7 +598,7 @@ void World::publish(double t_ref, const double pose_[3], const int* reason_, pw_
   for (int s = 0; s < 2; s++) {
     if (!(sides >> s & 1) || !has_answer[s]) continue;
     SideZone copy = zones[s];
-    ZoneAnswer a = copy.step(t, asked, edges[s], why[s], tentative, speed);
+    ZoneAnswer a = copy.step(t, asked, edges[s], why[s], tentative);
     if (old && a.state == PW_FREE) {
       a.state = PW_UNKNOWN; a.cause = PW_CAUSE_NO_EVIDENCE; a.probability = 0.0; a.block = PW_BLOCK_STALE;
     }
