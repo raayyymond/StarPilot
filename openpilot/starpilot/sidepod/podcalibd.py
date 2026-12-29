@@ -336,12 +336,13 @@ class _Pod:
 
 class PodCalibDaemon:
   def __init__(self, params, read_prefs=None, clock_ns=boot_ns, car_table=None, factory_of=None, redo_state_path=None, now_ns=None,
-               shadow=None, shadow_off_path=None, read_record=None, log=None):
+               shadow=None, shadow_off_path=None, read_record=None, log=None, warn=None):
     """params: get(key) -> bytes | str | None and put(key, value) (the real `Params`, or a fake).  read_prefs() -> Preferences.
     redo_state_path: where the last handled redo generation is kept (so a restarted daemon does not repeat it); None = in memory only.
     shadow: a `podcal.shadow.HeightShadow` (the height estimator in shadow mode: it only logs) or None = off; shadow_off_path: when this file exists the
     shadow is switched off (polled at 1 Hz)
-    read_record: `file_record_reader()` or None = no calibration file is read (every pod then has the built-in values); log(text) or None"""
+    read_record: `file_record_reader()` or None = no calibration file is read (every pod then has the built-in values); log(text) or None;
+    warn(text): for what needs attention, None = log"""
     self.params, self.read_prefs, self.clock_ns = params, read_prefs, clock_ns
     self.factory_pending_since = {}        # serial -> now_ns when its record's bytes were first awaited (a pod with no calibrator yet)
     self.factory_held = {}               # serial -> (crc, label) of the last record that verified (podlinkd re-sends the bytes only when new / every 10 s)
@@ -350,6 +351,7 @@ class PodCalibDaemon:
     self.redo_state_path = redo_state_path
     self.shadow, self.shadow_off_path = shadow, shadow_off_path
     self.read_record, self.log = read_record, log
+    self.warn = warn or log
     self.record_files = {}               # serial -> (stamp, PodCalibration | None, reason) of the file its preference entry names
     self.flips = {}                      # serial -> [camera order in use, the one the last link state said (None: it did not say), confirmed yet]
     self.sizes = {}                      # serial -> {wire camera: (width, height)} last announced
@@ -380,6 +382,15 @@ class PodCalibDaemon:
   # ---------------------------------------------------------------- bookkeeping
   def count(self, key, n=1):
     self.stats[key] = self.stats.get(key, 0) + n
+
+  def _report_lane_check(self, p):
+    """one warning per lane contradiction: nothing in the published message shows it when the motion sensors have confirmed the side"""
+    n = p.cal.take_lane_contradictions()
+    if not n:
+      return
+    self.count("laneContradiction", n)
+    if self.warn:
+      self.warn(f"podcalibd pod {p.slot}: the lane lines disagree with the side (motion sensors confirmed it: {p.cal.lever.passed})")
 
   def _shadow(self, name, *args):
     """the real-time side of the shadow estimator: an enqueue.  Whatever it raises disables the shadow for the session; it never reaches the caller.
@@ -1098,6 +1109,7 @@ class PodCalibDaemon:
       try:
         p.cal.set_synced(p.link_synced and not stalled)
         outs[p.serial] = p.cal.step(t)
+        self._report_lane_check(p)
       except Exception:
         self._fault(p, now_ns, "step", rebuild=True)
     if len(outs) == 2:
@@ -1212,7 +1224,7 @@ def main():  # pragma: no cover - needs sockets
   except Exception:
     shadow = None
   daemon = PodCalibDaemon(params, read_prefs=lambda: preferences_module.effective(params), redo_state_path=os.path.join(root, "podcalibd_redo.txt"),
-                          shadow=shadow, shadow_off_path=off_path, read_record=file_record_reader(), log=podlog.info)
+                          shadow=shadow, shadow_off_path=off_path, read_record=file_record_reader(), log=podlog.info, warn=podlog.warning)
   socks = {n: messaging.sub_sock(n, conflate=False) for n in HANDLERS if n != SHADOW_SUB}
   sub = lambda n: messaging.sub_sock(n, conflate=False)
   pub = messaging.PubMaster(["podCalibration"])

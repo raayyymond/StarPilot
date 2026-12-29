@@ -16,6 +16,7 @@ from openpilot.starpilot.sidepod.tests.test_podcal_odd_pod import TRUE
 D = np.pi / 180.0
 
 
+# Not a product setting: the product runs with facade.LANE_BLOCKS_USE_COMMA off; this exercises the switch turned on.
 @pytest.fixture(autouse=True, scope="module")
 def comma_lane_blocks():
   """these drives were made with the lane blocks using the comma's lines (off in the product: facade.LANE_BLOCKS_USE_COMMA); module-wide

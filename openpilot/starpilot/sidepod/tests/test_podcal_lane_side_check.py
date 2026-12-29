@@ -13,13 +13,15 @@ from openpilot.starpilot.sidepod.tests import podcalibd_util as u
 
 class Watch(facade.PodCalibrator):
   """records what the side check was given.  drop_own: share of forward pictures without our own lane's line; wrong: the pod's line is
-  mirrored and compared with the comma's line of the OTHER side (what a pod on the other side than decided would give)"""
+  mirrored and compared with the comma's line of the OTHER side (what a pod on the other side than decided would give); mirror_from:
+  from this time the pod's line is mirrored (moves against the comma's); unrelated: the pod's line moves slowly on its own, whatever
+  the comma's does (lines drawn on something else)"""
 
-  def __init__(self, *a, drop_own=0.0, wrong=False, **kw):
+  def __init__(self, *a, drop_own=0.0, wrong=False, mirror_from=None, unrelated=False, **kw):
     super().__init__(*a, **kw)
-    self.drop_own, self.wrong = drop_own, wrong
+    self.drop_own, self.wrong, self.mirror_from, self.unrelated = drop_own, wrong, mirror_from, unrelated
     self.matched, self.gaps, self.fed = 0, [], []
-    self.rng = np.random.default_rng(5)
+    self.rng, self.slow = np.random.default_rng(5), 0.0
 
   def _side_check_frame(self, t, side, lines, r_vc, pos, cl, lens):
     self.gaps.append(None if cl is None else abs(cl[0] - t))
@@ -32,6 +34,11 @@ class Watch(facade.PodCalibrator):
       if self.wrong and pod is not None:
         other = cl[3] if side == frames.LEFT else cl[1]
         pod, comma = -pod, other
+      if self.mirror_from is not None and tt >= self.mirror_from and pod is not None:
+        pod = -pod
+      if self.unrelated and pod is not None:
+        self.slow = 0.984 * self.slow + 0.018 * self.rng.normal()           # 0.1 m rms, changing over about 3 s
+        pod = (1.8 if side == frames.LEFT else -1.8) + self.slow
       feed(tt, pod, comma)
     self.check.feed = spy
     try:
@@ -41,24 +48,35 @@ class Watch(facade.PodCalibrator):
 
 
 @functools.cache
-def drive(drop_own=0.0, wrong=False, form2=True):
-  scn = ps.Scenario(profile="straight", duration_s=360, seed=1, pods=(ps.PodSpec("P0", "right", dev_deg=(2.0, -3.0, 4.0)),))
-  cal = Watch("P0", drop_own=drop_own, wrong=wrong)
-  add = sd.LeverFitFast.add_bin
+def drive(drop_own=0.0, wrong=False, form2=True, mirror_from=None, unrelated=False, invalidates=False, form2_from=0.0, duration=360, phase=None):
+  scn = ps.Scenario(profile="straight", duration_s=duration, seed=1, pods=(ps.PodSpec("P0", "right", dev_deg=(2.0, -3.0, 4.0)),))
+  cal = Watch("P0", drop_own=drop_own, wrong=wrong, mirror_from=mirror_from, unrelated=unrelated)
+  add, switch, pod_phase = sd.LeverFitFast.add_bin, facade.LANE_CONTRADICTION_INVALIDATES, ps.pod_phase
   if not form2:
     sd.LeverFitFast.add_bin = lambda self, *a: None
+  elif form2_from:
+    sd.LeverFitFast.add_bin = lambda self, t, *a: add(self, t, *a) if t >= form2_from else None
+  facade.LANE_CONTRADICTION_INVALIDATES = invalidates
+  if phase is not None:
+    ps.pod_phase = lambda seed, index: phase
   try:
     res = ps.drive(scn, {"P0": cal})
   finally:
-    sd.LeverFitFast.add_bin = add
+    sd.LeverFitFast.add_bin, facade.LANE_CONTRADICTION_INVALIDATES, ps.pod_phase = add, switch, pod_phase
   return cal, res
 
 
-def test_pictures_that_arrive_late_are_matched_by_the_time_they_were_taken():
-  cal, _ = drive()
+def published(res):
+  return [(t, o["P0"].status, o["P0"].progress, o["P0"].side, o["P0"].sideConfirmed, [r.name for r in o["P0"].reasons],
+           [c.trustedRangeM for c in o["P0"].cameras]) for t, o in res.steps]
+
+
+@pytest.mark.parametrize("phase", [None, 3, 9])                                          # physics steps of 4.8 ms after the comma's picture
+def test_pictures_that_arrive_late_are_matched_by_the_time_they_were_taken(phase):
+  cal, _ = drive(phase=phase)
   hit = [g for g in cal.gaps if g is not None]
   assert len(cal.gaps) > 1000 and len(hit) > 0.95 * len(cal.gaps)
-  assert max(hit) <= facade.COMMA_LANE_MAX_GAP_S and np.median(hit) < 0.01                # the line of the same moment, not the newest one
+  assert max(hit) <= 0.05              # the nearest of those that have arrived: the next one may not have yet, but never one older than that
 
 
 def test_the_lane_check_passes_alone_without_the_motion_sensor_form():
@@ -79,6 +97,83 @@ def test_a_pod_on_the_wrong_side_never_passes():
   cal, res = drive(wrong=True, form2=False)
   assert not cal.check.passed and cal.check.contradicted
   assert not any(out["P0"].sideConfirmed for _, out in res.steps)
+  end = res.steps[-1][1]["P0"]                                # no confirmation by the motion sensors: the contradiction blocks
+  assert end.status.name == "invalid" and "sideContradicted" in [r.name for r in end.reasons]
+  assert cal.lane_disagrees and cal.stats["laneContradiction"] >= 1
+
+
+def calibrated_from(res, t0):
+  return all(o["P0"].status.name == "calibrated" and min(c.trustedRangeM for c in o["P0"].cameras) > 0 for t, o in res.steps if t >= t0)
+
+
+def test_a_contradiction_after_the_motion_sensors_confirmed_changes_nothing_published():
+  _, clean = drive()
+  cal, res = drive(mirror_from=250.0)
+  assert calibrated_from(clean, 250.0) and cal.lever.passed              # the motion sensors had confirmed it before
+  assert cal.check.contradicted and cal.lane_disagrees and cal.stats["laneContradiction"] == 1
+  assert cal.take_lane_contradictions() == 1 and cal.take_lane_contradictions() == 0
+  assert published(res) == published(clean)
+
+
+def test_the_switch_brings_back_the_latched_invalidation():
+  cal, res = drive(mirror_from=250.0, invalidates=True)
+  assert cal.lever.passed
+  end = res.steps[-1][1]["P0"]
+  assert end.status.name == "invalid" and "sideContradicted" in [r.name for r in end.reasons] and not end.sideConfirmed
+  assert all(c.trustedRangeM == 0 for c in end.cameras)
+
+
+def test_a_contradiction_before_the_motion_sensors_blocks_until_they_confirm():
+  cal, res = drive(mirror_from=0.0, form2_from=200.0)
+  early = [o["P0"] for t, o in res.steps if t < 200.0]
+  assert any("sideContradicted" in [r.name for r in p.reasons] for p in early) and not any(p.sideConfirmed for p in early)
+  assert cal.lever.passed and calibrated_from(res, 340.0) and res.steps[-1][1]["P0"].side == "right"
+  assert cal.check.contradicted and cal.stats["laneContradiction"] >= 1
+
+
+def test_pod_lines_that_wander_on_their_own_for_ten_minutes_keep_the_calibration():
+  cal, res = drive(unrelated=True, duration=600)
+  assert cal.stats.get("laneContradiction", 0) >= 1                       # the case really occurs
+  t_cal = next(t for t, o in res.steps if o["P0"].status.name == "calibrated")
+  assert t_cal < 300.0 and calibrated_from(res, t_cal)
+
+
+def test_a_contradiction_is_counted_once_however_long_it_lasts():
+  chk = sd.SideCheck()
+
+  def feed(t0, n, sign):
+    for k in range(n):
+      w = 0.3 * np.sin(2 * np.pi * 0.1 * 0.5 * (t0 + k))
+      chk.feed(0.5 * (t0 + k), sign * w, w)
+
+  feed(0, 200, -1.0)
+  assert chk.contradictions == 1 and chk.against
+  feed(200, 200, 1.0)
+  assert chk.contradictions == 1 and not chk.against and chk.contradicted
+  feed(400, 200, -1.0)
+  assert chk.contradictions == 2 and chk.against
+
+
+def test_the_daemon_warns_once_for_a_lane_contradiction():
+  warned = []
+  d = u.new_daemon(t0=0)
+  d.warn = warned.append
+  d.ingest(d.on_link_state, u.link_msg([{"serial": "P0", "slot": 0, "connected": True, "up": 0, "applied": None}]), 0)
+  (pod,) = d.pods.values()
+  d._report_lane_check(pod)
+  pod.cal._lane_new = 1
+  d._report_lane_check(pod)
+  d._report_lane_check(pod)
+  assert len(warned) == 1 and d.stats["laneContradiction"] == 1
+
+
+def test_a_clock_restart_forgets_the_commas_lines():
+  cal = facade.PodCalibrator("P0")
+  cal.step(1000.0)
+  cal.feed_comma_lanes(1000.0, 1.8, 0.9, -1.8, 0.9, 0.0)
+  assert cal._comma_at(1000.0) is not None
+  cal.step(100.0)                                             # the clock starts again, far back
+  assert not cal.comma_lanes and cal._comma_at(1000.0) is None
 
 
 def test_a_missed_own_line_leaves_no_near_line(monkeypatch):

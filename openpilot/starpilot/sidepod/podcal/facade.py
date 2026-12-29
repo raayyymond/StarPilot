@@ -67,6 +67,10 @@ COMMA_LANE_HISTORY = 20              # 1 s of the comma's lane lines at 20 Hz
 # had never run on a real drive (its lines were never matched), and switching it on changes calibration results, so that is its own
 # decision.  The left / right check from lane lines uses the matched lines either way.
 LANE_BLOCKS_USE_COMMA = False
+# A contradiction by the lane check once the motion sensors have confirmed the side.  Off: it is counted and reported (`lane_disagrees`,
+# stats "laneContradiction") and changes nothing, because real lane lines can be wrong for long stretches and this has not been judged on real
+# footage.  On: it latches and invalidates the pod until the next counted link-up.  Without the motion sensors' confirmation it always blocks.
+LANE_CONTRADICTION_INVALIDATES = False
 CHECK_MIN_SPEED = 5.0
 MOVING_SPEED = 0.3
 LANE_MAX_DV = 0.6                    # m/s over 2 s (0.3 m/s^2): lane frames in harder acceleration are not used
@@ -163,6 +167,7 @@ class PodCalibrator:
     self.rest_since = None
     self.bias_c, self.bias_p = deque(maxlen=BIAS_BINS), deque(maxlen=BIAS_BINS)      # rest bins of the comma gyro (device frame) and of the pod gyro (B)
     self.comma_lanes = deque(maxlen=COMMA_LANE_HISTORY)      # (picture time, y_left, p_left, y_right, p_right, chi)
+    self._lane_new = 0                              # lane contradictions begun and not yet taken (`take_lane_contradictions`)
     self.last_pod_imu_t = None
     self.fresh_blocks, self.lines_seen_since_link = 0, False
     self.rm_bad, self.rm_good, self.role_mismatch = 0, 0, False
@@ -985,7 +990,21 @@ class PodCalibrator:
         comma = y_c
         if pod is not None and (pod * sign < 0.2):          # the nearest line must be on the pod's own side
           pod = None
+    before = self.check.contradictions
     self.check.feed(t, pod, comma if pod is not None else None)
+    if self.check.contradictions > before:
+      self._count("laneContradiction")
+      self._lane_new += 1
+
+  @property
+  def lane_disagrees(self):
+    """the lane check says the other side at present (whether or not that invalidates the pod)"""
+    return self.check.against
+
+  def take_lane_contradictions(self):
+    """-> how many lane contradictions began since the last call (for the caller's log)"""
+    n, self._lane_new = self._lane_new, 0
+    return n
 
   # ================================================================== outputs
   def _position(self):
@@ -1074,7 +1093,8 @@ class PodCalibrator:
     invalid = set()
     if bad == Reason.upsideDown:
       invalid.add(Reason.upsideDown)
-    contradicted = self.check.contradicted_any or self.lever.contradicted
+    lane_blocks = self.check.contradicted_any and (LANE_CONTRADICTION_INVALIDATES or not self.lever.passed)
+    contradicted = lane_blocks or self.lever.contradicted
     if contradicted:
       invalid.add(Reason.sideContradicted)
     c = sd.conflict_reason(detected, self.peer_side, self.preference)
@@ -1092,7 +1112,7 @@ class PodCalibrator:
     a_agree = self.psi_a1 is not None and len(self.a2_recent) >= 1 and abs(wrap(self.psi_a1 - self._a2_medoid())) <= HEADING_AGREE_DEG * D
     a_agree = a_agree or self.a_held                      # [4.4 E3] (a) is a gross check of the gyro chain against the accelerometer chain: judged until `calibrated`, then held
     self.a_agree = a_agree
-    self.side_confirmed = sd.confirmation(detected, a_agree, self.check.passed, self.lever.passed, self.fresh_blocks, self.lines_seen_since_link,
+    self.side_confirmed = sd.confirmation(detected, a_agree, self.check.confirmed, self.lever.passed, self.fresh_blocks, self.lines_seen_since_link,
                                           est.vision_disagrees or self.vision_block_bad, contradicted, bad) and not invalid
     if self.not_mounted or bad == Reason.notMounted:
       reasons.add(Reason.notMounted)

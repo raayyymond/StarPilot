@@ -120,7 +120,9 @@ class SideCheck:
     self.corr = None
     self.excursion = 0.0             # rms of the comma's changes
     self.relabels = 0
-    self.passed = self.contradicted = False
+    self.passed = self.contradicted = False             # both latch until reset
+    self.against = False             # the comma's and the pod's line move AGAINST each other now (an episode; ends at correlation 0)
+    self.contradictions = 0          # episodes begun since reset
 
   def feed(self, t, pod_offset, comma_offset):
     if not isinstance(t, (int, float)) or not math.isfinite(t):
@@ -163,11 +165,16 @@ class SideCheck:
       self.corr = 0.0
       return
     self.corr = float(np.corrcoef(s[:, 0], s[:, 1])[0, 1])
+    if self.corr >= 0.0:
+      self.against = False
     if self.excursion >= CHECK_MIN_DIFF_RMS_M:
       if self.corr >= CHECK_MIN_CORR:
         self.passed = True
       elif self.corr <= -CHECK_MIN_CORR:
         self.contradicted = True
+        if not self.against:
+          self.against = True
+          self.contradictions += 1
 
   # ---- results
   @property

@@ -770,6 +770,11 @@ class Result:
 COMMA_DELAY_S, POD_DELAY_S, DELAY_JITTER_S = 0.055, 0.065, 0.004
 
 
+def pod_phase(seed, index):
+  """a pod's cameras run on their own clock: its pictures are this many physics steps after the comma's (less than one comma period)"""
+  return int(np.random.default_rng([seed, 910, index]).integers(0, BASE_HZ // 20))
+
+
 def _events(world, specs, lanes=True):
   """all input events as (time, order, kind, payload) sorted by time"""
   inj = world.scn.inject
@@ -794,9 +799,11 @@ def _events(world, specs, lanes=True):
     ev.append((world.t[k], 0, "car", k))
     ev.append((world.t[k] + 0.001 + late(COMMA_DELAY_S), 0, "comma_lane", k))
     if lanes:
-      for sp in specs:
+      for i, sp in enumerate(specs):
+        kp = k + pod_phase(world.scn.seed, i)
         for phys in (0, 1):
-          ev.append((world.t[k] + 0.002 + late(POD_DELAY_S), 3, ("lane", sp.serial, phys), k))
+          if kp < world.n:
+            ev.append((world.t[kp] + 0.002 + late(POD_DELAY_S), 3, ("lane", sp.serial, phys), kp))
   orng = np.random.default_rng(world.scn.seed + 606)
   if inj.object_rate_hz > 0:
     for sp in specs:
