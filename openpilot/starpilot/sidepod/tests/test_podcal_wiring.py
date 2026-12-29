@@ -56,7 +56,7 @@ def run_main(monkeypatch, folder, passes=8):
   monkeypatch.setattr(pod_isolation, "pod_root", lambda: str(folder))
   monkeypatch.setattr(preferences, "effective", lambda params: listed())
   monkeypatch.setattr(preferences, "calibration_dir", lambda: str(folder))
-  monkeypatch.setattr(podlog_module, "podlog", SimpleNamespace(info=lines.append))
+  monkeypatch.setattr(podlog_module, "podlog", SimpleNamespace(info=lines.append, warning=lines.append))
   podcalibd.main()
   return made[0], lines
 

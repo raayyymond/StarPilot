@@ -136,9 +136,10 @@ def test_the_watches_only_lower_the_range(knock):
 
 
 @pytest.mark.parametrize("turn", [2.5, -2.5], ids=["left", "right"])
-def test_a_turn_while_the_sources_disagree_never_raises_the_range(turn):
+def test_a_turn_while_the_sources_disagree_never_raises_the_range(turn, monkeypatch):
   """a slow yaw creep no watch sees, until a measured yaw step holds the range down; then a quick turn that opens W1.  When W1 closes, the step
   must still hold the range: no new heading has been measured"""
+  monkeypatch.setattr(ps, "pod_phase", lambda *a: 0)      # the moment the sources disagree at was found with the pods' pictures in phase
   kw = dict(tk=295.95, duration_s=340.95, limit_s=320.0, creep=(200.0, 8.0, (0.0, 0.0, -4.0)))
   rows, cal = drive(4, (0.0, 0.0, turn), **kw)
   plain, _ = drive(4, (0.0, 0.0, turn), watches=False, **kw)
