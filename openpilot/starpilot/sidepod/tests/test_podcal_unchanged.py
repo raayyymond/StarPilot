@@ -3,7 +3,12 @@ tree of the commit before that work (podcal_fingerprint.py on the same scenarios
 
 One value was re-taken for a decided change of behaviour: the published output of the right-hand drive, with the static lean limit of 20 deg
 and the roll of a preliminary estimate judged without its sigma.  Compared field by field with the value before: only `mountBand` (reduced ->
-full) and the reason `rolled` (gone) differ, in the preliminary phase of that drive; what is stored is the same."""
+full) and the reason `rolled` (gone) differ, in the preliminary phase of that drive; what is stored is the same.
+
+All four values were re-taken again when the left / right check from lane lines was repaired (it had never run on a car): the
+simulator now delivers lane lines late, as a car does, and the check compares the lines of the same moment.  The new delivery times alone
+change what is published and stored.  Compared field by field with the calibrator before the repair on the SAME late deliveries: what is
+stored is the same, and in what is published only the `sideCheck` row's counts differ (the lane check now counts)."""
 import platform
 
 import pytest
@@ -11,7 +16,7 @@ import pytest
 from openpilot.starpilot.sidepod.tests import podcal_fingerprint as fp
 
 INPUTS = {"left": "a12e2a47cdac1d7d", "right": "22d374ccfaa80ef8"}
-DAEMON = {"left": ("5ab9e92457c34553", "688e26b97aaec778"), "right": ("671ab118101e1544", "0ad108079982d0de")}
+DAEMON = {"left": ("5686a59138bcf8da", "9eddbad26ca33499"), "right": ("38acbbc475f846a9", "8197ef18eb440752")}
 
 # the simulated drives branch on floating point comparisons, so the values hold for the architecture they were taken on
 pytestmark = pytest.mark.skipif(platform.machine() != "x86_64", reason="fingerprints were taken on x86_64")

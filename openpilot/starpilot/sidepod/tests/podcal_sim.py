@@ -764,6 +764,12 @@ class Result:
   removal_log: list = field(default_factory=list)    # [(kind, t_down, t_up)]
 
 
+# Lane lines are stamped with the time their PICTURE was taken and ARRIVE later, as on a car: the comma publishes its lines some tens of
+# ms after its picture, a pod's lines reach the comma about 65 ms after its picture, both with jitter.  So the newest comma line at hand
+# when a pod's picture arrives has always been published AFTER that picture was taken.
+COMMA_DELAY_S, POD_DELAY_S, DELAY_JITTER_S = 0.055, 0.065, 0.004
+
+
 def _events(world, specs, lanes=True):
   """all input events as (time, order, kind, payload) sorted by time"""
   inj = world.scn.inject
@@ -781,13 +787,16 @@ def _events(world, specs, lanes=True):
   for i in range(len(dt_)):
     ev.append((float(dt_[i]) + 0.0005, 0, "comma_rate", i))
   fr = np.arange(0, world.n, BASE_HZ // 20)
+  delay = np.random.default_rng(world.scn.seed + 909)
+  def late(mean):
+    return mean + float(delay.uniform(-DELAY_JITTER_S, DELAY_JITTER_S))
   for j, k in enumerate(fr):
     ev.append((world.t[k], 0, "car", k))
-    ev.append((world.t[k] + 0.001, 0, "comma_lane", k))
+    ev.append((world.t[k] + 0.001 + late(COMMA_DELAY_S), 0, "comma_lane", k))
     if lanes:
       for sp in specs:
         for phys in (0, 1):
-          ev.append((world.t[k] + 0.002, 3, ("lane", sp.serial, phys), k))
+          ev.append((world.t[k] + 0.002 + late(POD_DELAY_S), 3, ("lane", sp.serial, phys), k))
   orng = np.random.default_rng(world.scn.seed + 606)
   if inj.object_rate_hz > 0:
     for sp in specs:
@@ -882,7 +891,7 @@ def drive(scn, calibrators, step_hook=None, peers=True, limit_s=None, lanes=True
       noise = cal_noise.normal(0, 0.02, 2)
       p = 0.9 if world.marked else 0.15
       for c in calibrators.values():
-        c.feed_comma_lanes(t, lc + LANE_WIDTH / 2 - y + noise[0], p, lc - LANE_WIDTH / 2 - y + noise[1], p,
+        c.feed_comma_lanes(world.t[k] + 0.001, lc + LANE_WIDTH / 2 - y + noise[0], p, lc - LANE_WIDTH / 2 - y + noise[1], p,
                            float(world.chi[k] + cal_noise.normal(0, 0.1 * DEG)))
     elif kind == "glitch":                                       # a stamp 10 s ahead / 30 s behind on one feed: the library must ignore it
       for c in calibrators.values():
@@ -933,10 +942,11 @@ def drive(scn, calibrators, step_hook=None, peers=True, limit_s=None, lanes=True
       lines = lane_frame(world, sp, kind[2], payload, states[kind[1]])
       dr = declared_role(sp, kind[2], told)
       cal = calibrators[kind[1]]
+      taken = world.t[payload] + 0.002                           # the picture's time, not the arrival
       if api[kind[1]]["new"]:
-        cal.feed_pod_lanes(t, kind[2], lines, dr)
+        cal.feed_pod_lanes(taken, kind[2], lines, dr)
       elif dr is not None:
-        cal.feed_pod_lanes(t, dr, kind[2], lines)
+        cal.feed_pod_lanes(taken, dr, kind[2], lines)
     elif kind[0] == "object":
       sp = by_serial[kind[1]]
       told = told_side(kind[1], t)

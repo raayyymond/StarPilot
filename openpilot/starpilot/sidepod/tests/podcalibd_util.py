@@ -139,20 +139,23 @@ def extrinsics_msg(rpy=(0.0, 0.0, 0.0), status="calibrated", real=False):
   return NS(extrinsicsCalibration=NS(calStatus=status, rpyCalib=list(rpy)))
 
 
-def model_msg(t_ns, y_left=1.8, p_left=0.9, y_right=-1.8, p_right=0.9, chi=0.0, real=False, xs=(0.0, 30.0, 100.0)):
-  """modelV2 with straight inner lines: the library's V frame has y LEFT, the model's y RIGHT; chi = the heading of the car against the lane"""
+def model_msg(t_ns, y_left=1.8, p_left=0.9, y_right=-1.8, p_right=0.9, chi=0.0, real=False, xs=(0.0, 30.0, 100.0), eof_ns=None):
+  """modelV2 with straight inner lines: the library's V frame has y LEFT, the model's y RIGHT; chi = the heading of the car against the lane.
+  t_ns: when the message was sent; eof_ns: when its picture was taken (None: the same)"""
+  eof = t_ns if eof_ns is None else eof_ns
   s = float(np.tan(chi))
   def line(y0): return (list(xs), [y0 + s * x for x in xs])      # noqa: E704
   rows = [line(0.0), line(-y_left), line(-y_right), line(0.0)]
   if real:
     m = _real("modelV2")
     m.logMonoTime = t_ns
+    m.modelV2.timestampEof = eof
     ll = m.modelV2.init("laneLines", 4)
     for o, (x, y) in zip(ll, rows, strict=True):
       o.x, o.y = x, y
     m.modelV2.laneLineProbs = [0.0, p_left, p_right, 0.0]
     return m
-  return NS(logMonoTime=t_ns, modelV2=NS(laneLines=[NS(x=x, y=y) for x, y in rows], laneLineProbs=[0.0, p_left, p_right, 0.0]))
+  return NS(logMonoTime=t_ns, modelV2=NS(laneLines=[NS(x=x, y=y) for x, y in rows], laneLineProbs=[0.0, p_left, p_right, 0.0], timestampEof=eof))
 
 
 def motion_msg(t_ns, w=(0.0, 0.0, 0.0), valid=True, real=False):
@@ -408,7 +411,7 @@ def replay_daemon(log, serials, daemon=None, real=False, on_step=None, factory=N
       d.ingest(d.on_car_state, car_msg(n, ev[2], ev[3], ev[4], ev[5], ev[6], real), now)
     elif k == "comma_lanes":
       n = ns_of(ev[1])
-      d.ingest(d.on_model, model_msg(n, ev[2], ev[3], ev[4], ev[5], ev[6], real), now)
+      d.ingest(d.on_model, model_msg(max(n, now), ev[2], ev[3], ev[4], ev[5], ev[6], real, eof_ns=n), now)
     elif k == "calib":
       d.ingest(d.on_extrinsics, extrinsics_msg(ev[1], "calibrated" if ev[2] else "uncalibrated", real), now)
     elif k == "pod_imu":

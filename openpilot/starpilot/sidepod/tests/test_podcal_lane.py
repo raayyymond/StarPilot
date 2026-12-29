@@ -7,7 +7,7 @@ import math
 import numpy as np
 import pytest
 
-from openpilot.starpilot.sidepod.podcal import lane_direction as ld
+from openpilot.starpilot.sidepod.podcal import facade, lane_direction as ld
 from openpilot.starpilot.sidepod.podcal.facade import PodCalibrator
 from openpilot.starpilot.sidepod.podcal.lens import Lens
 from openpilot.starpilot.sidepod.tests import podcal_sim as ps
@@ -81,10 +81,11 @@ def test_L1_straight_lines_are_not_rejected_whatever_the_mount_attitude():
   assert "spacing" not in cam.reasons
 
 
-def test_L1b_clean_straight_drive_has_few_geometric_rejections_in_both_cameras():
+def test_L1b_clean_straight_drive_has_few_geometric_rejections_in_both_cameras(monkeypatch):
   """design 10.1: geometric rejections <= 15 % (mean per camera, pooled over drives); front / rear gap <= 5 points (MEDIAN over drives;
   Monte-Carlo: median 0.7 points, max 25).  R4c-patch T1: the original drive (seed 21) keeps its per-drive 15 % ceiling; the gap rule and the
   pooled 15 % are applied to a set of 5 drives (seeds 21-25)"""
+  monkeypatch.setattr(facade, "LANE_BLOCKS_USE_COMMA", True)      # short sub-blocks, so there are enough to take shares of
   gaps, pooled = [], [[0, 0], [0, 0]]
   for seed in (21, 22, 23, 24, 25):
     scn = ps.Scenario(profile="straight", duration_s=150, seed=seed, inject=ps.Inject(taper_share=0.0),

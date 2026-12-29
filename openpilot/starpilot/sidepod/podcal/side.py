@@ -2,9 +2,9 @@
 
 `SideDecider`   heading of B's x axis in V over 360 deg: within 35 deg of 0 = left, of 180 deg = right; hysteresis by the 35 / 145 deg
                 dead zone, two consecutive qualifying evaluations, a flip only when A1 and A2 both say so over a full heading block.
-`SideCheck`     form 1: the sign of the correlation between 0.5 s CHANGES of the pod's near-line lateral offset and of the comma's
+`SideCheck`     form 1: the sign of the correlation between 1.5 s CHANGES (one every 0.5 s) of the pod's near-line lateral offset and of the comma's
                 same-side lane line (lane wander and lane changes are the signal; needs no height, only the sign).  A change of more
-                than 1 m in 0.5 s is a lane-change relabel (the line labels jump) and is dropped; the excursion condition is on the
+                than 1 m in 1.5 s is a lane-change relabel (the line labels jump) and is dropped; the excursion condition is on the
                 differences, not on the levels.  Tracked objects neither confirm nor contradict (design 6.4).
 `confirmation`  the rule (a) + (b) + (c) of design 6.4 as one pure function.
 """
@@ -22,9 +22,12 @@ SIGMA_MAX = math.radians(15.0)
 TILT_NOT_MOUNTED_DEG, TILT_UPSIDE_DOWN_DEG = 25.0, 90.0
 DEAD_BLOCKS_NOT_MOUNTED = 3
 CHECK_BIN_S = 0.5
-CHECK_NEED = 40                       # samples of 0.5 s differences = 20 s
-CHECK_MIN_DIFF_RMS_M = 0.03           # rms of the comma's 0.5 s changes (a 0.15 m rms wander at 0.1 Hz gives 0.047 m; comma noise 0.009 m)
-CHECK_RELABEL_JUMP_M = 1.0            # a 0.5 s change above this in either series is a lane-change relabel: dropped
+# A change is taken over this many bins (1.5 s): over 0.5 s the true wander is about as large as the noise of the two lines.  Chosen on
+# four drives of one car.
+CHECK_STEP_BINS = 3
+CHECK_NEED = 40                       # changes, one per bin = 20 s
+CHECK_MIN_DIFF_RMS_M = 0.03           # rms of the comma's changes (a 0.15 m rms wander at 0.1 Hz gives about 0.1 m over 1.5 s; comma noise 0.009 m)
+CHECK_RELABEL_JUMP_M = 1.0            # a change above this in either series is a lane-change relabel: dropped
 CHECK_MIN_CORR = 0.6
 
 
@@ -112,10 +115,10 @@ class SideCheck:
 
   def reset(self):
     self.bin = None                  # (index, sum_p, sum_c, n_p, n_c)
-    self.prev = None                 # (p, c) of the previous complete bin or None
-    self.samples = deque(maxlen=CHECK_NEED)       # (dp, dc): changes over 0.5 s
+    self.bins = deque(maxlen=CHECK_STEP_BINS + 1)      # (p, c) of the last consecutive complete bins, None where one side was missing
+    self.samples = deque(maxlen=CHECK_NEED)       # (dp, dc): changes over CHECK_STEP_BINS bins
     self.corr = None
-    self.excursion = 0.0             # rms of the comma's 0.5 s changes
+    self.excursion = 0.0             # rms of the comma's changes
     self.relabels = 0
     self.passed = self.contradicted = False
 
@@ -140,14 +143,16 @@ class SideCheck:
     _, sp, sc, npod, ncom = self.bin
     self.bin = None
     cur = (sp / npod, sc / ncom) if npod and ncom else None
-    if cur is not None and self.prev is not None and not gap:
-      dp, dc = cur[0] - self.prev[0], cur[1] - self.prev[1]
+    self.bins.append(cur)
+    if len(self.bins) == self.bins.maxlen and all(v is not None for v in self.bins):
+      dp, dc = cur[0] - self.bins[0][0], cur[1] - self.bins[0][1]
       if abs(dp) > CHECK_RELABEL_JUMP_M or abs(dc) > CHECK_RELABEL_JUMP_M:
-        self.relabels += 1                                       # lane-change relabel: not a wander
+        self.relabels += 1                                         # lane-change relabel: not a wander
       else:
         self.samples.append((dp, dc))
         self._evaluate()
-    self.prev = cur
+    if gap:
+      self.bins.clear()                                            # bins were skipped: no change is taken across them
 
   def _evaluate(self):
     if len(self.samples) < CHECK_NEED:

@@ -74,6 +74,9 @@ MAX_LINES = 16
 RANGE_MAX_M = 15.0
 PERSIST_BLOCKS, PERSIST_MIN_S = 5, 5.0   # write after this many new blocks (A1 + A2) and on any status change, at most every PERSIST_MIN_S; at exit
 MODEL_NEAR_X_M, MODEL_SLOPE_X_M = 0.0, 30.0   # modelV2 line: lateral offset read at x = 0, heading from the slope over 30 m
+# modelV2 states when its picture was taken (`timestampEof`).  A statement later than the message or more than the maximum before it is not
+# believed, and the picture is then taken to be about one model frame older than the message.
+MODEL_DELAY_NS, MODEL_MAX_DELAY_NS = 50_000_000, 500_000_000
 FORWARD_GEARS = ("drive", "sport", "low", "eco", "manumatic")
 KNOWN_GEARS = FORWARD_GEARS + ("unknown", "park", "neutral", "reverse", "brake")
 _SERIAL = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -731,11 +734,16 @@ class PodCalibDaemon:
     self._each(now_ns, lambda p: p.cal.feed_car(t, v, standstill, forward, steer, blinker), "feed")
 
   def on_model(self, msg, now_ns=None):
-    """modelV2 -> `feed_comma_lanes`: the two inner lines (index 1 left, 2 right) in the model frame (y RIGHT) turned to the library's V frame
-    (y left): offset at x = 0, probabilities, heading of the car against the lane = the mean slope of the two lines over 30 m (lines that run off
-    to the right as x grows mean the car points left of the lane: positive).  An unapproved reading of the signal, judged on the first drive."""
+    """modelV2 -> `feed_comma_lanes`: the two inner lines (index 1 left, 2 right) in the model frame (y RIGHT) turned to the library's V
+    frame (y left), stamped with the time of the PICTURE (the pod pictures are matched to it): offset at x = 0, probabilities, heading of
+    the car against the lane = the mean slope of the two lines over 30 m (lines that run off to the right as x grows mean the car points
+    left of the lane: positive).  An unapproved reading of the signal, judged on the first drive."""
     m = msg.modelV2
-    t_ns = self._boot(msg.logMonoTime)
+    sent_ns = self._boot(msg.logMonoTime)
+    t_ns = int(getattr(m, "timestampEof", 0))              # the camera's clock is the boot clock already
+    if not 0 <= sent_ns - t_ns <= MODEL_MAX_DELAY_NS:
+      t_ns = sent_ns - MODEL_DELAY_NS
+      self.count("modelPictureTimeAssumed")
     now_ns = self._now(now_ns)
     lines, probs = m.laneLines, m.laneLineProbs
     if len(lines) != 4 or len(probs) != 4:

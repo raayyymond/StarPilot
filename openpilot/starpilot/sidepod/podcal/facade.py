@@ -59,7 +59,14 @@ W3_STALE_S, W3_MOVING_SPEED = 30.0, 1.0          # W3: this long on the move wit
 COARSE_MIN_SPEED, COARSE_CURV, COARSE_CHI_DEG, COARSE_SUBS, VISION_AGREE_DEG = 2.0, 0.005, 5.0, 5, 12.0   # the coarse lane block of 6.4 (b)
 PEER_SAME_DEG = 0.3                  # both pods show the same tilt change: the comma moved
 HEADING_AGREE_DEG = 20.0             # A1 against A2 for sideConfirmed
-COMMA_LANE_MAX_AGE_S = 0.5
+# The comma's lane lines and a pod picture are compared by the time their PICTURES were taken (a pod picture arrives later than the comma
+# publishes, so publish times never match).  A short history is kept and the line nearest in time is used, at most this far away.
+COMMA_LANE_MAX_GAP_S = 0.1
+COMMA_LANE_HISTORY = 20              # 1 s of the comma's lane lines at 20 Hz
+# The lane blocks' use of the comma's lines (the car's heading in the lane: gate and correction; with it, sub-blocks half as long).  Off: it
+# had never run on a real drive (its lines were never matched), and switching it on changes calibration results, so that is its own
+# decision.  The left / right check from lane lines uses the matched lines either way.
+LANE_BLOCKS_USE_COMMA = False
 CHECK_MIN_SPEED = 5.0
 MOVING_SPEED = 0.3
 LANE_MAX_DV = 0.6                    # m/s over 2 s (0.3 m/s^2): lane frames in harder acceleration are not used
@@ -155,7 +162,7 @@ class PodCalibrator:
     self.dm = deque(maxlen=40)                      # (t, w_device) of `deviceMotion.angularVelocityDevice` while valid, 20 Hz
     self.rest_since = None
     self.bias_c, self.bias_p = deque(maxlen=BIAS_BINS), deque(maxlen=BIAS_BINS)      # rest bins of the comma gyro (device frame) and of the pod gyro (B)
-    self.comma_lane = None                        # (t, y_left, p_left, y_right, p_right, chi)
+    self.comma_lanes = deque(maxlen=COMMA_LANE_HISTORY)      # (picture time, y_left, p_left, y_right, p_right, chi)
     self.last_pod_imu_t = None
     self.fresh_blocks, self.lines_seen_since_link = 0, False
     self.rm_bad, self.rm_good, self.role_mismatch = 0, 0, False
@@ -345,7 +352,7 @@ class PodCalibrator:
 
   def feed_comma_lanes(self, t, y_left, p_left, y_right, p_right, heading_in_lane):
     """`modelV2` lane lines: lateral offsets (m, V frame; left positive), line probabilities, heading of the car against the lane (rad,
-    positive = the car points left of the lane)"""
+    positive = the car points left of the lane); t = when the picture they come from was taken"""
     if not _finite(t, y_left, p_left, y_right, p_right, heading_in_lane):
       self._count("garbage")
       return
@@ -354,7 +361,15 @@ class PodCalibrator:
       return
     if not self._accept(t):
       return
-    self.comma_lane = (t, y_left, p_left, y_right, p_right, heading_in_lane)
+    self.comma_lanes.append((t, y_left, p_left, y_right, p_right, heading_in_lane))
+
+  def _comma_at(self, t):
+    """the comma's lane lines of the picture taken nearest to `t`, or None when none is within COMMA_LANE_MAX_GAP_S"""
+    cl = min(self.comma_lanes, key=lambda c: abs(c[0] - t), default=None)
+    if cl is None or abs(cl[0] - t) > COMMA_LANE_MAX_GAP_S:
+      self._count("noCommaLane")
+      return None
+    return cl
 
   def _imu_ok(self, t, accel, gyro):
     """False (counted) for a stamp outside the clock rules or an absurd magnitude; shapes and NaN are handled by the aligner"""
@@ -836,8 +851,8 @@ class PodCalibrator:
     if lines:
       self.lines_seen_t = t
       self.lines_seen_since_link = True
-    cl = self.comma_lane
-    have_comma = cl is not None and 0.0 <= t - cl[0] <= COMMA_LANE_MAX_AGE_S
+    cl = self._comma_at(t)
+    have_comma = cl is not None and LANE_BLOCKS_USE_COMMA
     chi = cl[5] if have_comma else 0.0
     blinker_clear = 0.0 if t - self.blinker_t < 0 else t - self.blinker_t
     why = ld.gate_reason(self.v, self.yaw_rate, self.pitch_rate_2s, blinker_clear, chi)
@@ -870,7 +885,7 @@ class PodCalibrator:
         self._count("laneStep")
     # side check, form 1: the camera the DECIDED side makes the forward one, every frame, whatever the pod calls it
     if role == frames.ROLE_FORWARD:
-      self._side_check_frame(t, side, lines, r_vc, pos, have_comma, lens)
+      self._side_check_frame(t, side, lines, r_vc, pos, cl, lens)
 
   def _block_direction_deg(self, d_cam, slot, est):
     """angle in deg between a lane block's direction (camera frame; its sign is unknown) and the car's x axis, with the CURRENT rotation;
@@ -959,13 +974,13 @@ class PodCalibrator:
       if self.rm_good >= ROLE_OK_FRAMES:
         self.role_mismatch = False
 
-  def _side_check_frame(self, t, side, lines, r_vc, pos, have_comma, lens):
-    cl = self.comma_lane
+  def _side_check_frame(self, t, side, lines, r_vc, pos, cl, lens):
+    """`cl`: the comma's lane lines of the same moment (`_comma_at`) or None"""
     pod = comma = None
-    if have_comma and self.gear_forward and self.v > CHECK_MIN_SPEED and t - self.blinker_t > 1.0:
+    if cl is not None and self.gear_forward and self.v > CHECK_MIN_SPEED and t - self.blinker_t > 1.0:
       sign = 1.0 if side == frames.LEFT else -1.0
       y_c, p_c = (cl[1], cl[2]) if side == frames.LEFT else (cl[3], cl[4])
-      if p_c >= 0.5:
+      if p_c >= 0.5 and abs(y_c) <= ld.NEAR_LINE_MAX_SIDE_M:
         pod = ld.near_line_offset(lens, lines, r_vc, sign * abs(pos[1]), pos[2])
         comma = y_c
         if pod is not None and (pod * sign < 0.2):          # the nearest line must be on the pod's own side
@@ -1024,7 +1039,7 @@ class PodCalibrator:
     self.al.reset_clock()
     self.v_hist.clear()
     self.blinker_t = -1e9
-    self.comma_lane = None
+    self.comma_lanes.clear()
     self.lane_why, self.lines_seen_t = (-1e9, ""), -1e9
     self.last_pod_imu_t = None
     self.tilt_since = None

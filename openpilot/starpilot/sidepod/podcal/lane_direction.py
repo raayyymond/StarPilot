@@ -104,11 +104,15 @@ def _ground_xy(rays, r_vc, height):
 
 NEAR_LINE_X_M = (2.0, 15.0)          # ground window (m along the car from the camera) of the near-line offset
 NEAR_LINE_AT_M = 6.0
+# Lines further than this to the side of the car's middle are not used by the side check: where our own lane's line is missed, the next
+# one (a lane further out) would be compared with the comma's.  Chosen on four drives of one car.
+NEAR_LINE_MAX_SIDE_M = 2.6
 
 
 def near_line_offset(lens, lines, r_vc, camera_y, height):
   """Lateral position (m, V frame, left positive) of the line nearest to the car, at 6 m from the camera, from its ground points with the
-  prior height and the current attitude; None when no line qualifies.  Only changes of it are used (design 6.4 form 1): a wrong height
+  prior height and the current attitude; None when no line within NEAR_LINE_MAX_SIDE_M qualifies.
+  Only changes of it are used (design 6.4 form 1): a wrong height
   scales it, a wrong rotation shifts it, neither flips the sign of a change.  Never used for B."""
   best = None
   for ln in lines:
@@ -121,6 +125,8 @@ def near_line_offset(lens, lines, r_vc, camera_y, height):
       continue
     b, a = np.polyfit(xy[:, 0], xy[:, 1], 1)
     y = camera_y + a + b * NEAR_LINE_AT_M
+    if abs(y) > NEAR_LINE_MAX_SIDE_M:
+      continue
     if best is None or abs(y) < abs(best):
       best = y
   return best

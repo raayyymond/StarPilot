@@ -282,6 +282,6 @@ def test_the_real_wire_messages_reach_the_library():
   d.ingest(d.on_model, u.model_msg(f.t, 1.8, 0.9, -1.8, 0.9, 0.01, real=True), f.t)
   d.ingest(d.on_device_motion, u.motion_msg(f.t, (0.0, 0.0, 0.01), real=True), f.t)
   d.ingest(d.on_lanes, u.lanes_msg(0, 1, f.t, [("lane", 0.5, [100.0, 200.0], [300.0, 310.0])], side="left", real=True), f.t)
-  assert d.stats.get("fault:handler", 0) == 0 and cal.comma_lane is not None and abs(cal.comma_lane[5] - 0.01) < 1e-6 and cal.comma_lane[1] == pytest.approx(1.8, abs=1e-5)
+  assert d.stats.get("fault:handler", 0) == 0 and cal.comma_lanes and abs(cal.comma_lanes[-1][5] - 0.01) < 1e-6 and cal.comma_lanes[-1][1] == pytest.approx(1.8, abs=1e-5)
   d.ingest(d.on_car_params, u.car_params_msg("HONDA ACCORD", 2.83, real=True), f.t)
   assert d.fingerprint == "HONDA ACCORD" and d.stats["carChanged"] == 1

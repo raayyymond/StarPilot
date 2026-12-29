@@ -16,6 +16,15 @@ from openpilot.starpilot.sidepod.tests.test_podcal_odd_pod import TRUE
 D = np.pi / 180.0
 
 
+@pytest.fixture(autouse=True, scope="module")
+def comma_lane_blocks():
+  """these drives were made with the lane blocks using the comma's lines (off in the product: facade.LANE_BLOCKS_USE_COMMA); module-wide
+  because the drives are cached"""
+  with pytest.MonkeyPatch.context() as m:
+    m.setattr(facade, "LANE_BLOCKS_USE_COMMA", True)
+    yield
+
+
 def one_pod(inject, duration_s=20.0, seed=1):
   return ps.Scenario(profile="town", duration_s=duration_s, seed=seed, pods=(ps.PodSpec("P0", "left"),), inject=inject)
 

@@ -107,7 +107,8 @@ def test_the_side_check_reads_the_forward_camera_with_its_own_lens(monkeypatch, 
   cal = facade.PodCalibrator("P0", lenses=LENSES, flip=flip)
   cal.decider.side = side
   cal.step(10.0)
-  cal.v, cal.gear_forward, cal.comma_lane = 10.0, True, (10.0, 1.8, 0.9, -1.8, 0.9, 0.0)
+  cal.v, cal.gear_forward = 10.0, True
+  cal.feed_comma_lanes(10.0, 1.8, 0.9, -1.8, 0.9, 0.0)
   forward = frames.physical_of_role(side, frames.ROLE_FORWARD) ^ flip
   for wire in (0, 1):
     cal.feed_pod_lanes(10.0, wire, [LaneLine(0, 0.9, np.array([[10.0, 10.0], [20.0, 20.0]]))])
