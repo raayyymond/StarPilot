@@ -35,6 +35,7 @@
    "openpilot/starpilot/sidepod/tests/test_podcal_iface.py",
    "openpilot/starpilot/sidepod/tests/test_podcal_knock_watch.py",
    "openpilot/starpilot/sidepod/tests/test_podcal_lane.py",
+   "openpilot/starpilot/sidepod/tests/test_podcal_lane_side_check.py",
    "openpilot/starpilot/sidepod/tests/test_podcal_lever.py",
    "openpilot/starpilot/sidepod/tests/test_podcal_limits.py",
    "openpilot/starpilot/sidepod/tests/test_podcal_mc_sets.py",
@@ -162,7 +163,7 @@
    "openpilot/starpilot/ui/tests/test_pod_identity_base_tree.py",
    "openpilot/starpilot/ui/tests/test_sidepod_settings.py"
   ],
-  "min_tests": 4468
+  "min_tests": 4504
  },
  "gate": {
   "files": [],
