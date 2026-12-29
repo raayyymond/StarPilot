@@ -48,7 +48,7 @@ class Watch(facade.PodCalibrator):
 
 
 @functools.cache
-def drive(drop_own=0.0, wrong=False, form2=True, mirror_from=None, unrelated=False, invalidates=False, form2_from=0.0, duration=360, phase=None):
+def drive(drop_own=0.0, wrong=False, form2=True, mirror_from=None, unrelated=False, invalidates=None, form2_from=0.0, duration=360, phase=None):
   scn = ps.Scenario(profile="straight", duration_s=duration, seed=1, pods=(ps.PodSpec("P0", "right", dev_deg=(2.0, -3.0, 4.0)),))
   cal = Watch("P0", drop_own=drop_own, wrong=wrong, mirror_from=mirror_from, unrelated=unrelated)
   add, switch, pod_phase = sd.LeverFitFast.add_bin, facade.LANE_CONTRADICTION_INVALIDATES, ps.pod_phase
@@ -56,7 +56,8 @@ def drive(drop_own=0.0, wrong=False, form2=True, mirror_from=None, unrelated=Fal
     sd.LeverFitFast.add_bin = lambda self, *a: None
   elif form2_from:
     sd.LeverFitFast.add_bin = lambda self, t, *a: add(self, t, *a) if t >= form2_from else None
-  facade.LANE_CONTRADICTION_INVALIDATES = invalidates
+  if invalidates is not None:                                   # None: as the product has it
+    facade.LANE_CONTRADICTION_INVALIDATES = invalidates
   if phase is not None:
     ps.pod_phase = lambda seed, index: phase
   try:
