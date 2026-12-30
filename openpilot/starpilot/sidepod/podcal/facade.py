@@ -1273,8 +1273,11 @@ class PodCalibrator:
     for role, slot, band, dx, dy, ddy in cams:
       comp, comp_c = base_range, ceil_range
       comp_nr = base_range_nr
-      if band == MOUNT_REDUCED:
-        comp, comp_c, comp_nr = min(comp, mount.REDUCED_RANGE_CAP_M), min(comp_c, mount.REDUCED_RANGE_CAP_M), min(comp_nr, mount.REDUCED_RANGE_CAP_M)
+      # a reduced band alone costs no range (the sigmas say how good the angles are).  With a clipped crop window of either camera the
+      # models may not see all of the target: capped.  Field coverage of the zone is judged where the zone is known (`calsnap.build`
+      # withholds the whole side when it fails, whatever the range).
+      if band == MOUNT_REDUCED and self.window_clip:
+        comp, comp_c, comp_nr = min(comp, mount.CLIPPED_RANGE_CAP_M), min(comp_c, mount.CLIPPED_RANGE_CAP_M), min(comp_nr, mount.CLIPPED_RANGE_CAP_M)
       if self.height_suspect:
         comp, comp_c, comp_nr = min(comp, SUSPECT_RANGE_CAP_M), min(comp_c, SUSPECT_RANGE_CAP_M), min(comp_nr, SUSPECT_RANGE_CAP_M)
       ceiling = self.limiter[role].update(t, comp_c if has_attitude else None, armed=detected is not None)

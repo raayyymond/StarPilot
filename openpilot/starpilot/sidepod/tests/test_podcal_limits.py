@@ -8,7 +8,7 @@ import pytest
 from openpilot.starpilot.sidepod import calibration, podcalibd
 from openpilot.starpilot.sidepod.podcal import budget, facade, frames, fusion, limits, mount, record, rot, side
 from openpilot.starpilot.sidepod.podcal import msg as pm
-from openpilot.starpilot.sidepod.podcal.msg import MOUNT_FULL, MOUNT_INVALID, Reason
+from openpilot.starpilot.sidepod.podcal.msg import MOUNT_FULL, MOUNT_INVALID, MOUNT_REDUCED, Reason
 from openpilot.starpilot.sidepod.tests import podcal_odd as odd
 from openpilot.starpilot.sidepod.tests import factory_util as fu
 from openpilot.starpilot.sidepod.tests import podcal_sim as ps
@@ -174,6 +174,25 @@ def test_the_trusted_range_is_the_formula_and_never_above_8_5(monkeypatch, formu
   res = ps.drive(scenario(0.0), {"P0": cal})
   assert [c.trustedRangeM for c in pods(res)[-1].cameras] == [published, published]
   assert set(cal.range_noresid.values()) == {published}
+
+
+# ---------------------------------------------------------------------------------------------------------------- the range in the reduced band
+@pytest.mark.parametrize("dev,formula,band,published", [
+  ((0.0, 2.0, 16.0), 8.0, MOUNT_REDUCED, 8.0),         # turned: reduced by the angle, no window clipped
+  ((0.0, 2.0, 16.0), 12.0, MOUNT_REDUCED, 8.5),        # never above the ceiling
+  ((0.0, 14.0, 3.0), 8.0, MOUNT_REDUCED, 6.0),         # tipped: reduced and the detector window clipped
+  ((0.0, 8.0, 3.0), 8.0, MOUNT_REDUCED, 6.0),          # inside the full pitch limit, reduced by the clipped window alone
+  ((0.0, 14.0, 3.0), 5.5, MOUNT_REDUCED, 5.5),
+  ((0.0, 2.0, 3.0), 8.0, MOUNT_FULL, 8.0)])
+def test_a_reduced_band_is_capped_only_while_a_window_is_clipped(monkeypatch, dev, formula, band, published):
+  monkeypatch.setattr(budget, "trusted_range", lambda *a, **kw: formula)
+  monkeypatch.setattr(budget, "RISE_M_PER_S", 100.0)
+  cal = facade.PodCalibrator("P0", **TRUE)
+  scn = ps.Scenario(profile="town", duration_s=odd.DRIVE_S, seed=3, pods=(odd.spec("left", dev_deg=dev),))
+  last = ps.drive(scn, {"P0": cal}).steps[-1][1]["P0"]
+  assert last.status.name == "calibrated"
+  assert [(c.mountBand, c.trustedRangeM) for c in last.cameras] == [(band, published)] * 2
+  assert bool(cal.window_clip) == (dev[1] > 5.0) and set(cal.range_noresid.values()) == {published}
 
 
 # ---------------------------------------------------------------------------------------------------------------- stated optics uncertainties

@@ -15,7 +15,7 @@ from .msg import MOUNT_FULL, MOUNT_INVALID, MOUNT_REDUCED, Reason
 # value); roll (the static lean) has no reduced step and comes from limits.py.  One place, change there or here only.
 LIMITS_DEG = {"pitch": (10.0, 18.0), "yaw": (12.0, 20.0), "roll": (limits.STATIC_LEAN_LIMIT_DEG, limits.STATIC_LEAN_LIMIT_DEG)}
 HYSTERESIS_DEG = 0.5                  # on every boundary
-REDUCED_RANGE_CAP_M = 6.0             # [A] to be measured with shims on the first drive
+CLIPPED_RANGE_CAP_M = 6.0             # [A] a reduced band while a crop window is clipped; unclipped, the range is what the sigmas allow
 
 # ---- window steering
 QUANT_PX = 8
