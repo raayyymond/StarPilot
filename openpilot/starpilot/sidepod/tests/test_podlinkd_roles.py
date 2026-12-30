@@ -275,3 +275,83 @@ def test_an_unmarked_file_is_appended_to_as_before(make_bench, rolepod_bin):
   b.wait_for(lambda: (d0 / "pod_lf.hevc").stat().st_size > 100000, 20.0, "camera 0 writing")
   _stop(b)
   assert (d0 / "pod_lf.hevc").read_bytes().startswith(b"from before") and MARK not in os.listxattr(d0 / "pod_lf.hevc")
+
+
+def _marked_file(path, data, mark):
+  path.write_bytes(data)
+  os.setxattr(path, MARK, mark)
+
+
+def _units_after(b, path, segment, cam, start):
+  """the bytes of `path` from `start` on are this camera's units of this segment, one after the other, to the end"""
+  data = path.read_bytes()
+  lengths = {e.podEncodeIdx.fileOffset: e.podEncodeIdx.length for _, e in b.collector.events("podEncodeIdx")
+             if e.podEncodeIdx.written and e.podEncodeIdx.segmentNum == segment and e.podEncodeIdx.cam == cam}
+  pos = start
+  while pos in lengths and data[pos + lengths[pos] - 1] == 0xC0 | cam:
+    pos += lengths[pos]
+  return pos == len(data) > start
+
+
+def _size(path):
+  return path.stat().st_size if path.is_file() else 0
+
+
+def test_both_names_marked_for_the_other_camera_leave_it_without_video_until_the_next_segment(make_bench, rolepod_bin):
+  """camera 0 finds both names of segment 1 marked for camera 1: it writes neither, shows as a disk error, and records again from segment 2.
+  The wait for the longest back-off (30 s) is real: the delay has no test setting."""
+  b, d0 = _bench(make_bench, rolepod_bin, "left")
+  b.wait_for(lambda: _size(d0 / "pod_lf.hevc") and _size(d0 / "pod_lr.hevc"), 20.0, "both cameras recording")
+  staged = b.logroot / "staged"                             # made aside and renamed: the recorder sees the files with their marks
+  staged.mkdir()
+  for name in ("pod_lf.hevc", "pod_lr.hevc"):
+    _marked_file(staged / name, b"other", b"1")
+  d1 = b.logroot / f"{ROUTE}--1"
+  staged.rename(d1)
+  rec = lambda: b.pod_state("PA").recording                 # noqa: E731
+  b.wait_for(lambda: rec().diskErrors >= 1, 10.0, "the failure in the link state")
+  assert rec().backingOff and list(rec().files)[0] == "" and list(rec().files)[1] == "pod_lr.hevc"
+  dropped, size = rec().dropped, _size(d1 / "pod_lr.hevc")
+  b.wait_for(lambda: rec().diskErrors >= 6, 45.0, "the back-off at its longest")        # after 1, 2, 4, 8 and 16 s
+  assert rec().diskErrors == 6 and rec().dropped > dropped and _size(d1 / "pod_lr.hevc") > size
+  d2 = seg_dir(b.logroot, ROUTE, 2)                         # the worst moment: just after a failed try
+  t0 = time.monotonic()
+  b.wait_for(lambda: _size(d2 / "pod_lr.hevc"), 5.0, "camera 1 in the next segment at once")
+  b.wait_for(lambda: _size(d2 / "pod_lf.hevc"), 40.0, "camera 0 again")
+  gap = time.monotonic() - t0
+  print(f"camera 0 without video for {gap:.1f} s into the next segment")
+  assert 25.0 < gap < 31.5, gap                             # the rest of the segment, then up to the 30 s back-off
+  time.sleep(1.0)
+  assert rec().diskErrors == 6 and not rec().backingOff and list(rec().files) == ["pod_lf.hevc", "pod_lr.hevc"]
+  _stop(b)
+  other = [e.podEncodeIdx for _, e in b.collector.events("podEncodeIdx") if e.podEncodeIdx.cam == 1]
+  first = next(i for i, x in enumerate(other) if x.written)
+  assert all(x.written for x in other[first:]) and {x.segmentNum for x in other[first:]} == {0, 1, 2}     # the other camera lost nothing
+  assert (d1 / "pod_lf.hevc").read_bytes() == b"other" and [os.getxattr(d1 / n, MARK) for n in ("pod_lf.hevc", "pod_lr.hevc")] == [b"1", b"1"]
+  assert (d1 / "pod_lr.hevc").read_bytes().startswith(b"other") and _units_after(b, d1 / "pod_lr.hevc", 1, 1, 5)
+  assert _files(b, d2, 2) == {"pod_lf.hevc": 0, "pod_lr.hevc": 1}
+  assert [os.getxattr(d2 / n, MARK) for n in ("pod_lf.hevc", "pod_lr.hevc")] == [b"0", b"1"]
+
+
+def test_a_name_marked_for_the_other_camera_is_left_for_the_free_one(make_bench, rolepod_bin):
+  b, d0 = _bench(make_bench, rolepod_bin, "left", before_start=lambda _, d: _marked_file(d / "pod_lf.hevc", b"other", b"1"))
+  b.wait_for(lambda: _size(d0 / "pod_lr.hevc") > 100000 and _size(d0 / "pod_lf.hevc") > 100000, 20.0, "both cameras writing")
+  assert b.pod_state("PA").recording.diskErrors == 0
+  _stop(b)
+  assert [os.getxattr(d0 / n, MARK) for n in ("pod_lf.hevc", "pod_lr.hevc")] == [b"1", b"0"]
+  assert _units_after(b, d0 / "pod_lr.hevc", 0, 0, 0)       # camera 0 took the free name
+  assert (d0 / "pod_lf.hevc").read_bytes().startswith(b"other") and _units_after(b, d0 / "pod_lf.hevc", 0, 1, 5)     # camera 1: its own mark
+
+
+def test_a_mark_that_is_no_camera_number_counts_as_no_mark(make_bench, rolepod_bin):
+  """anything but the one byte "0" or "1" is read as unmarked: the file is appended to under its name, and the value is left as it is"""
+  def before(_, d):
+    _marked_file(d / "pod_lf.hevc", b"other", b"7")
+    _marked_file(d / "pod_lr.hevc", b"other", b"10")
+  b, d0 = _bench(make_bench, rolepod_bin, "left", before_start=before)
+  b.wait_for(lambda: _size(d0 / "pod_lr.hevc") > 100000 and _size(d0 / "pod_lf.hevc") > 100000, 20.0, "both cameras writing")
+  assert b.pod_state("PA").recording.diskErrors == 0
+  _stop(b)
+  assert [os.getxattr(d0 / n, MARK) for n in ("pod_lf.hevc", "pod_lr.hevc")] == [b"7", b"10"]
+  for cam, name in enumerate(("pod_lf.hevc", "pod_lr.hevc")):
+    assert (d0 / name).read_bytes().startswith(b"other") and _units_after(b, d0 / name, 0, cam, 5)
