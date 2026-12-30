@@ -8,7 +8,7 @@ from functools import lru_cache
 import numpy as np
 import pytest
 
-from openpilot.starpilot.sidepod import ownmask
+from openpilot.starpilot.sidepod import calibration, ownmask
 from openpilot.starpilot.sidepod.bodylearn.cut import LineCut, allowed_mask, cut_mask
 from openpilot.starpilot.sidepod.bodylearn.learner import Gate, Learner, Prior, edge_map, outward_bump, path, picture_evidence, region
 from openpilot.starpilot.sidepod.bodylearn.params import PARAMS
@@ -535,3 +535,76 @@ def test_43_covered_and_noisy_scenes():
   some, most = drive_with(role="rear", cover=0.5, noise=6.0)[1], drive_with(role="rear", cover=0.75, noise=6.0)[1]
   assert some.state == "learned" and PARAMS.support < some.latest.support < 0.7, some.latest
   assert most.state == "learning" and most.columns is None, most.latest
+
+
+def halves_apart(cells):
+  """two halves that agree but for 19 rows (under a tenth of them), there `cells` cells apart."""
+  other = maps()
+  other[0, 180:199] = 0
+  other[0, 180:199, LINE + cells] = 1.0
+  lr = fresh()
+  lr.halves[0], lr.halves[1] = maps(), other
+  lr.n, lr.metres, lr.stretches = [60, 60], 1500.0, {1, 2, 3, 4}
+  lr._judge()
+  lr._judge()
+  return lr
+
+
+def test_44_the_largest_difference_of_the_halves():
+  near, far = halves_apart(11), halves_apart(13)                 # 44 px and 52 px
+  assert near.latest.halfMax == 44.0 and near.state == "learned"
+  assert far.latest.halfMax == 52.0 and far.latest.half90 <= PARAMS.half_p90_px and far.state == "learning"
+
+
+@pytest.mark.parametrize("each,learns", [(29, False), (30, True)])
+def test_45_sixty_pictures(each, learns):
+  lr = fresh()
+  lr.halves[0], lr.halves[1] = maps(), maps()
+  lr.n, lr.metres, lr.stretches = [each, each], 1500.0, {1, 2, 3, 4}
+  lr._judge()
+  lr._judge()
+  assert (lr.state == "learned") == learns, lr.latest
+
+
+def test_46_contradictions_must_be_in_a_row():
+  lr = learned_field()
+  against = maps(270)
+  block(lr, against)
+  block(lr, against)
+  assert len(lr.off) == 2
+  block(lr, maps())                                              # one block that fits
+  assert lr.off == []
+  block(lr, against)
+  assert len(lr.off) == 1 and lr.state == "learned"
+
+
+def test_47_a_learner_that_once_learned_never_gives_up():
+  lr = learned_field()
+  g = np.zeros((270, 480), np.uint8)
+  lr.gate.d = PARAMS.give_up_m + 1.0
+  lr.picture(1.0, 15.0, g)
+  assert lr.state == "learned"
+  lr.state = "learning"                                          # lost again
+  lr.picture(2.0, 15.0, g)
+  assert lr.state == "learning"
+
+
+def test_48_pictures_are_0_9_s_apart_also_when_fast():
+  got, _ = gate_pictures(Gate(), False, 2000.0, 0.0, speed=50.0)
+  assert len(got) > 20 and np.diff(got).min() >= 45.0 - 1e-6     # 8 m of road would pass after 0.16 s
+
+
+def test_49_cells_the_lens_model_cannot_describe_are_rim():
+  m = S.model()
+  m.lens = calibration.Lens(560.0, 560.0, 959.5, 539.5, (-0.1, 0.0, 0.0, 0.0), 80.0)     # no angle for the far corners
+  prior = Prior(m, "left")
+  assert prior.bad.sum() > 100 and prior.rim[prior.bad].all()
+
+
+def test_49b_edges_on_the_lens_rim_are_no_evidence():
+  prior = field()
+  edge = maps(262)
+  assert path(edge, prior)[1][61:].min() > 0.9
+  prior.rim = prior.rim.copy()
+  prior.rim[:, 255:270] = True
+  assert path(edge, prior)[1].max() == 0.0

@@ -213,7 +213,8 @@ def _rotation_of(model):
     R = np.asarray(model.rotation(), float)
   except (AttributeError, TypeError, ValueError, ArithmeticError):
     return None
-  ok = position.shape == (3,) and np.isfinite(position).all() and position[2] > 0 and np.isfinite(numbers).all() and (numbers[:2] > 0).all()
+  ok = (position.shape == (3,) and np.isfinite(position).all() and position[2] > 0 and numbers.shape == (8,) and    # fx fy cx cy and 4 k
+        np.isfinite(numbers).all() and (numbers[:2] > 0).all())
   return R if ok and R.shape == (3, 3) else None
 
 
@@ -258,7 +259,7 @@ def validate(entry, role, context, params=PARAMS):
     return 0, "share"
   if not outward_bump(columns, prior, params) <= params.max_bump_deg:
     return 0, "bump"
-  road = prior.road_rows(columns)
-  if not (prior.a[prior.rows, columns][road] <= params.max_outside_deg).all():
+  down = prior.el[prior.rows, columns] < 0             # every row that shows road, the top ones too: roll and pitch bring road up there
+  if not (prior.a[prior.rows, columns][down] <= params.max_outside_deg).all():
     return 0, "outside"
   return outline_id(entry, role), ""

@@ -39,8 +39,9 @@ class Params:
   # farther off the optical axis than this is the lens rim, taken from the lens model, so it follows the camera.  The value is what the
   # development learner's fixed radius in pixels amounts to with the pod lens
   rim_deg: float = 78.3
-  # road rows are below the horizon (from the angles) and below this row of cells.  Kept as in the development learner; it is not derived
-  # from the camera model.  On the 1080-line pod camera pitched about 30 degrees down it lies near the horizon in the middle of the picture
+  # the rows the learner JUDGES are below the horizon (from the angles) and below this row of cells.  Kept as in the development learner; it
+  # is not derived from the camera model and it is not the horizon: in the middle column that lies near row (cy - fy * pitch) / 4 (pitch
+  # down in radians, distortion left out), and roll or a steeper pod shows road above row 60.  The refusal of a stored outline does not use it
   road_row: int = 60
   horizontal_cost: float = 0.55
   prior_out: float = 0.10

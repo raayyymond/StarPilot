@@ -345,6 +345,31 @@ def test_31h_stored_numbers_that_are_not_finite():
   assert record.validate(e, "front", context()) == (0, "turned")
 
 
+@pytest.mark.parametrize("kw", [{"roll": 10.0}, {"roll": -10.0}, {"pitch": 40.0}])
+def test_31j_outside_is_tested_in_every_row_that_shows_road(kw):
+  """with roll or a steeper pod the road reaches the top rows, which the learner does not judge."""
+  m = S.model(**kw)
+  prior = Prior(m, "left")
+  far = np.where((prior.el < 0) & ~prior.bad, prior.a, -1e9)
+  rows = [r for r in range(prior.road_row + 1) if far[r].max() > 5.0][:8]
+  if not rows:
+    pytest.skip("no road in the top rows at this mounting")
+  e = pod()
+  cam = e["cams"][0]
+  cam["rotation"], cam["columns"] = [float(x) for x in m.rotation().ravel()], columns_of(m, "left")
+  assert record.validate(e, "front", context(model=m)) != (0, "outside")
+  for r in rows:
+    cam["columns"][r] = int(far[r].argmax())
+  assert record.validate(e, "front", context(model=m)) == (0, "outside"), (rows, kw)
+
+
+@pytest.mark.parametrize("k", [(), (0.0,), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0, 0.0), None])
+def test_31k_a_lens_without_four_distortion_numbers(k):
+  m = S.model()
+  m.lens = replace(m.lens, k=k)
+  assert record.validate(pod(), "front", context(model=m)) == (0, "model")
+
+
 def at_degrees(model, side, degrees):
   """the line that lies `degrees` outside the body plane in every row."""
   prior = Prior(model, side)
