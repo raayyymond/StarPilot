@@ -32,13 +32,18 @@ def attitude_error_deg(r_vc, r_vc_design):
 
 
 class BandState:
-  """band of one camera with hysteresis: worse when an angle passes a limit, better only 0.5 deg inside it"""
+  """band of one camera: worse when an angle passes a limit, better only 0.5 deg inside it.  The 0.5 deg holds from the first `calibrated`
+  evaluation on (`settle`): before that the estimate and its sigma are still moving, and what an early one passed must not be remembered"""
 
   def __init__(self):
-    self.level = {"pitch": 0, "yaw": 0, "roll": 0}      # 0 full, 1 reduced, 2 invalid
+    self.reset()
 
   def reset(self):
-    self.level = dict.fromkeys(self.level, 0)
+    self.level = {"pitch": 0, "yaw": 0, "roll": 0}      # 0 full, 1 reduced, 2 invalid
+    self.settled = False
+
+  def settle(self):
+    self.settled = True
 
   def update(self, angles_deg, side, roll_sigma_deg=0.0):
     """angles_deg = (roll, pitch, yaw).  -> (band, [Reason]).  The roll limits are limits on the TRUE roll while the estimate is known
@@ -52,7 +57,7 @@ class BandState:
       if axis == "roll" and math.isfinite(roll_sigma_deg):
         m += abs(roll_sigma_deg)
       want = 0 if m <= full else 1 if m <= reduced else 2
-      if want > lvl:
+      if want > lvl or not self.settled:
         lvl = want
       else:                                   # improve one level at a time, only when 0.5 deg inside the limit
         while lvl > 0 and m <= LIMITS_DEG[axis][lvl - 1] - HYSTERESIS_DEG:

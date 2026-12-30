@@ -79,6 +79,7 @@ def test_range_garbage_and_limiter():
 
 def test_bands_and_hysteresis():
   b = mount.BandState()
+  b.settle()
   assert b.update((0, 9.9, 0), frames.LEFT)[0] == MOUNT_FULL
   band, reasons = b.update((0, 11.0, 0), frames.LEFT)
   assert band == MOUNT_REDUCED and Reason.tiltedDown in reasons

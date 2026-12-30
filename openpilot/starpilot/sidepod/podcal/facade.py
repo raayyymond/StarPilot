@@ -248,6 +248,8 @@ class PodCalibrator:
       a.reset()
     self.a2_recent.clear()
     self.a_held = False
+    for b in self.bands.values():                     # learned anew: not settled again until `calibrated`
+      b.reset()
     self.r_pub, self.prev_out = None, None
     self.vision_block_bad = False
     for s_ in self.steer.values():
@@ -1218,6 +1220,9 @@ class PodCalibrator:
       status = Status.calibrating
     if status != self.status:
       self.status, self.status_since = status, t
+    if status == Status.calibrated:                       # this evaluation is the one the 0.5 deg of the bands counts from
+      for b in self.bands.values():
+        b.settle()
     if status != Status.calibrating:
       reasons.discard(Reason.none)
     if status == Status.calibrated:                       # both clear exactly when the status is calibrated (this very message)

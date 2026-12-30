@@ -66,11 +66,63 @@ def test_the_lean_is_tested_on_estimate_plus_sigma_against_20_with_hysteresis():
   assert limits.STATIC_LEAN_LIMIT_DEG == 20.0 and mount.LIMITS_DEG["roll"] == (20.0, 20.0)
   for sign in (1.0, -1.0):
     band = mount.BandState()
+    band.settle()
     assert band.update((sign * 15.0, 0, 0), frames.LEFT, 5.0) == (MOUNT_FULL, [])
     assert band.update((sign * 18.5, 0, 0), frames.LEFT, 1.5) == (MOUNT_FULL, [])
     assert band.update((sign * 18.6, 0, 0), frames.LEFT, 1.5) == (MOUNT_INVALID, [Reason.rolled])
     assert band.update((sign * 18.1, 0, 0), frames.LEFT, 1.5)[0] == MOUNT_INVALID          # back only 0.5 deg inside
     assert band.update((sign * 18.0, 0, 0), frames.LEFT, 1.5) == (MOUNT_FULL, [])
+
+
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_nothing_is_latched_before_the_pod_is_calibrated(sign):
+  """18.2 deg of lean: refused with the large early sigma, inside the limit with the later one -- the same answer on both sides"""
+  band = mount.BandState()
+  assert band.update((sign * 18.2, 0, 0), frames.LEFT, 1.9)[0] == MOUNT_INVALID
+  assert band.update((sign * 18.2, 0, 0), frames.LEFT, 1.67)[0] == MOUNT_FULL
+  band.settle()                                                                          # calibrated: from here on 0.5 deg to come back
+  assert band.update((sign * 18.2, 0, 0), frames.LEFT, 1.9)[0] == MOUNT_INVALID
+  assert band.update((sign * 18.2, 0, 0), frames.LEFT, 1.67)[0] == MOUNT_INVALID
+  assert band.update((sign * 17.8, 0, 0), frames.LEFT, 1.67)[0] == MOUNT_FULL
+  assert band.update((sign * 19.0, 0, 0), frames.LEFT, 1.67)[0] == MOUNT_INVALID          # above the usable limit: refused
+  band.reset()
+  assert not band.settled
+
+
+def angle_steps(cal, monkeypatch, leans, sigma_deg):
+  """the calibrator over made-up estimates, one step per entry -> [(status, mount bands)]"""
+  cal.decider.side = "left"
+  now = {}
+  monkeypatch.setattr(cal, "_estimate", lambda: now["est"])
+  monkeypatch.setattr(cal.fusion, "counts", lambda: {"a1": 3, "a2": 1, "pairs": 0, "b": 0, "singles": 0})
+  out = []
+  for k, (lean, sigma) in enumerate(zip(leans, sigma_deg, strict=True)):
+    est = now["est"] = fusion.Estimate()
+    est.r_vb = est.r_wb = rot.rot_x(lean * D) @ frames.vehicle_from_body_nominal("left")
+    est.source = "a1"
+    est.sigma = est.sigma_rss = est.sigma_settled = est.sigma_settled_rss = np.full(3, sigma * D)
+    est.bias = est.bias_settled = np.zeros(3)
+    step = cal.step(10.0 + k)
+    out.append(sorted({c.mountBand for c in step.cameras}))
+  return out
+
+
+@pytest.mark.parametrize("lean", [18.2, -18.2])
+def test_the_calibrator_settles_its_bands_only_when_calibrated_and_again_after_a_move(monkeypatch, lean):
+  cal = facade.PodCalibrator("P0")
+  assert angle_steps(cal, monkeypatch, [lean, lean], [1.9, 1.67]) == [[MOUNT_INVALID], [MOUNT_FULL]]
+  assert not any(b.settled for b in cal.bands.values())                                   # never `calibrated`: still no memory
+  for b in cal.bands.values():
+    b.settle()
+  cal._moved(20.0, "M2tilt")
+  assert not any(b.settled or max(b.level.values()) for b in cal.bands.values())
+
+
+def test_no_flicker_once_calibrated(monkeypatch):
+  monkeypatch.setattr(budget, "trusted_range", lambda *a, **kw: 8.0)
+  cal = facade.PodCalibrator("P0", **TRUE)
+  ps.drive(scenario(0.0), {"P0": cal})
+  assert cal.status.name == "calibrated" and all(b.settled for b in cal.bands.values())
 
 
 def test_pitch_yaw_and_the_movement_checks_keep_their_values():
