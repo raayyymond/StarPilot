@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from openpilot.starpilot.sidepod.podlog import podlogd
-from openpilot.starpilot.sidepod.tests.isolation import test_world, world
+from openpilot.starpilot.sidepod.tests.isolation import test_world, world, worldpool
 
 
 def pod_world(tmp_path):
@@ -24,7 +24,7 @@ def pod_world(tmp_path):
 
 
 def test_setup_fails_and_names_the_disk_figures_when_podlogd_gives_no_write_permission(tmp_path):
-  with pytest.raises(AssertionError, match=r"SETUP: podlogd gave no write permission .*free space [\d.]+ GiB is (below|above) podlogd's floor [\d.]+ GiB"):
+  with pytest.raises(AssertionError, match=worldpool.NO_GRANT_FAILURE + r" .*free space [\d.]+ GiB is (below|above) podlogd's floor [\d.]+ GiB"):
     pod_world(tmp_path)._wait_pod_log_grant(timeout=0.3)
 
 
@@ -36,6 +36,49 @@ def test_setup_goes_on_once_the_write_permission_appears(tmp_path):
     w._wait_pod_log_grant(timeout=30)
   finally:
     grant.cancel()
+
+
+def test_the_teardown_fails_only_when_the_write_permission_was_not_renewed_lately(tmp_path):
+  w = pod_world(tmp_path)
+  grant = Path(w.pod_root) / ".grant"
+  grant.touch()
+  w._check_pod_log_grant_fresh()
+  old = time.time() - world.POD_LOG_GRANT_MAX_PASSES * podlogd.RETENTION_S - 1
+  os.utime(grant, (old, old))
+  with pytest.raises(AssertionError, match=worldpool.STALE_GRANT_FAILURE):
+    w._check_pod_log_grant_fresh()
+
+
+def test_a_world_run_waits_for_the_permission_before_the_fake_pods_and_checks_it_before_the_teardown(tmp_path, monkeypatch):
+  """`World.run` itself, with everything that starts a process replaced: only the order of the calls is looked at."""
+  class Done(Exception):
+    pass
+
+  calls = []
+  w = world.World(tmp_path, pods=True, duration=0, prebuilt={"bins": {"loggerd": "x", "bootlog": "x"}})
+  w.pod_root, w.cpp_canary = str(tmp_path / "pod_tree"), "x"
+  (tmp_path / "pod_tree" / "log").mkdir(parents=True)
+  (tmp_path / "pod_tree" / "log" / "podlog.txt").write_bytes(b"cpp canary")
+  monkeypatch.setenv("PARAMS_ROOT", str(tmp_path / "params"))
+  monkeypatch.setattr(world, "make_stock_root", lambda *a, **kw: tmp_path)
+  monkeypatch.setattr(world, "Params", lambda: types.SimpleNamespace(get=lambda key: "route", get_bool=lambda key: False))
+  for name in ("_build_pod_binaries", "make_params", "make_sysfs", "write_apport", "helper", "wait", "_crashes", "_check_fakepods_alive"):
+    monkeypatch.setattr(w, name, lambda *a, **kw: None)
+  monkeypatch.setattr(w, "_manager_process_names", lambda: [])
+  monkeypatch.setattr(w, "helpers_dir", lambda: tmp_path)
+  monkeypatch.setattr(w, "popen", lambda *a, **kw: types.SimpleNamespace(pid=os.getpid()))
+  monkeypatch.setattr(w, "_wait_pod_log_grant", lambda: calls.append("grant"))
+  monkeypatch.setattr(w, "_start_fakepods", lambda: calls.append("fakepods"))
+  monkeypatch.setattr(w, "_wait_pods_linked", lambda: calls.append("linked"))
+
+  def stop_here():
+    calls.append("fresh")
+    raise Done
+
+  monkeypatch.setattr(w, "_check_pod_log_grant_fresh", stop_here)
+  with pytest.raises(Done):
+    w.run()
+  assert calls == ["grant", "fakepods", "linked", "fresh"]
 
 
 def test_the_disk_is_named_as_the_cause_only_below_podlogds_own_floor():

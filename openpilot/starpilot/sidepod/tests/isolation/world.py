@@ -24,6 +24,7 @@ from openpilot.common.prefix import OpenpilotPrefix
 from openpilot.starpilot.sidepod.tests.isolation import hostbin
 from openpilot.starpilot.sidepod.tests.isolation.stockroot import make_stock_root
 from openpilot.starpilot.sidepod.tests.isolation.tokens import SERIALS, STOCK_CANARY, USB_PRODUCT, USB_VENDOR, VALUE_MARK
+from openpilot.starpilot.sidepod.tests.isolation.worldpool import NO_GRANT_FAILURE, STALE_GRANT_FAILURE
 
 class DirtyTree(AssertionError):
     pass
@@ -208,6 +209,7 @@ def shows_itself(pid: int) -> bool:
 
 
 POD_LOG_GRANT_TIMEOUT_S = 120.0      # podlogd decides the permission in its first step, right after it binds the pod log socket
+POD_LOG_GRANT_MAX_PASSES = 15        # podlogd renews the permission every RETENTION_S; this many missed renewals means it is gone (generous for a loaded machine)
 
 
 def pod_log_disk_cause(free: int, total: int) -> str:
@@ -451,6 +453,8 @@ class World:
     self.ps_snapshot = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout
     if self.pods:
       self._check_fakepods_alive()
+    if self.pods:
+      self._check_pod_log_grant_fresh()
     self.mark("live hook done, SIGTERM next")
     self.t_sigterm_ns = time.monotonic_ns()               # CLOCK_MONOTONIC like the logMonoTime of the procLog samples: what follows is the manager's teardown
     manager.send_signal(signal.SIGTERM)
@@ -483,8 +487,15 @@ class World:
         cause = pod_log_disk_cause(st.f_bavail * st.f_frsize, st.f_blocks * st.f_frsize)
       except OSError as e:
         cause = f"free space unknown ({e})"
-      raise AssertionError(f"SETUP: podlogd gave no write permission (no {grant}) within {timeout:.0f} s, so the pod log would not be recorded: {cause}. "
+      raise AssertionError(f"{NO_GRANT_FAILURE} (no {grant}) within {timeout:.0f} s, so the pod log would not be recorded: {cause}. "
                            f"podlogd's messages: {self.pod_root}/log/podlog.txt") from None
+
+  def _check_pod_log_grant_fresh(self):
+    """Before the teardown: podlogd still renewed the permission lately (the file itself is never deleted), so the disk did not fill during the run."""
+    from openpilot.starpilot.sidepod.podlog.podlogd import GRANT_NAME, RETENTION_S
+    age, limit = time.time() - (Path(self.pod_root) / GRANT_NAME).stat().st_mtime, POD_LOG_GRANT_MAX_PASSES * RETENTION_S
+    if age > limit:
+      raise AssertionError(f"{STALE_GRANT_FAILURE}: last renewed {age:.0f} s ago (limit {limit:.0f} s); the disk filled, or podlogd stopped")
 
   def _start_fakepods(self):
     self.fakepods = []

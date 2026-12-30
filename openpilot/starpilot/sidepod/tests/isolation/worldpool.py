@@ -29,6 +29,11 @@ SLOT_DIR = Path("/tmp/sidepod_world_slots")
 HERE = Path(__file__).parent
 WORLD_TIMEOUT_S = 1500
 
+# The two failures of a world in which podlogd may not write (world.py raises them): they come from the machine (above all a full disk), not from the code under
+# test, so the mutation gate counts them as a gate error, never as a caught mutation.
+NO_GRANT_FAILURE = "SETUP: podlogd gave no write permission"
+STALE_GRANT_FAILURE = "podlogd's write permission went stale during the run"
+
 #     name: World arguments (the five session fixtures of test_world.py)
 CONFIGS: dict[str, dict] = {
   "pods": dict(pods=True),

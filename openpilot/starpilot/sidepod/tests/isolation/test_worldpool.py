@@ -132,3 +132,12 @@ def test_scratch_folders_of_dead_gates_are_cleared_at_the_start_and_those_of_a_l
       (tmp_path / name / "pid").write_text(pid)
   mutations.clear_stale_runs()
   assert sorted(p.name for p in tmp_path.iterdir()) == ["gate-live"]
+
+
+def test_a_world_without_the_pod_log_permission_is_a_gate_error_and_another_setup_failure_is_still_caught(monkeypatch):
+  case = mutations.M("T1", "a case with no edit", [], ["x"])
+  for text, result in ((worldpool.NO_GRANT_FAILURE, mutations.GATE_ERROR), (worldpool.STALE_GRANT_FAILURE, mutations.GATE_ERROR),
+                       ("SETUP: fake pod 0 exited with code -9", "CAUGHT")):
+    monkeypatch.setattr(mutations, "run_tests", lambda args, timeout, text=text: (1, f"E   AssertionError: world 'pods' failed: {text}\n"))
+    v = mutations.run_case(case, 10)
+    assert (v["result"], v["caught"]) == (result, result == "CAUGHT"), text

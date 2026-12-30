@@ -8,7 +8,7 @@
 # this one.  What a namespace does not isolate is CPU: the timing-sensitive steps (review_fixes, link files) run FIRST and ALONE, after a load check whose
 # figure is written to the proof.
 # Disk: podlogd records nothing below its free-space floor, so the proof does not start, and no step that writes much or runs worlds starts, with less than
-# that floor + 10 GiB free (exit 4 at the start).
+# that floor + 10 GiB free (exit 4 at the start; the result file then says PROOF REFUSED, so an older PASS of the commit does not stay).
 set -u
 SELF="$(readlink -f "$0")"
 REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
@@ -37,11 +37,18 @@ print(f"free {free / 2**30:.1f} GiB, podlogd floor {floor / 2**30:.1f} GiB, need
 sys.exit(not ok)
 PY
 }
-DISK_START="$(diskcheck)" || { echo "PROOF REFUSED: $DISK_START" >&2; exit 4; }
 PROOF_DIR="${PROOF_DIR:-$(dirname "$REPO")/sidepod_proofs}"
 WORK="$PROOF_DIR/work_$HEAD_SHA"; OUT="$PROOF_DIR/proof_$HEAD_SHA.txt"
+DISK_START="$(diskcheck)" || {
+  echo "PROOF REFUSED: $DISK_START" >&2
+  mkdir -p "$PROOF_DIR"; printf '%s\nPROOF REFUSED %s disk\n' "$DISK_START" "$HEAD_SHA" > "$OUT"; exit 4; }
 rm -rf "$WORK"; mkdir -p "$WORK"
-trap 'rm -rf "$WORK/disktmp"' EXIT      # the dry build's /tmp: several GB
+STEP=""
+cleanup() {   # the dry build's /tmp (several GB); a dry build still running is killed first (its process group is timeout's; the namespace dies with unshare)
+  [ -n "$STEP" ] && { kill -KILL -- "-$STEP" "$STEP" 2>/dev/null; wait "$STEP" 2>/dev/null; }
+  chmod -R u+w "$WORK/disktmp" 2>/dev/null; rm -rf "$WORK/disktmp"
+}
+trap cleanup EXIT
 NS="$REPO/tools/sidepod_test_ns.sh"
 T=openpilot/starpilot/sidepod/tests
 U=openpilot/starpilot/ui/tests
@@ -103,9 +110,16 @@ runstep() {   # runstep <name> <timeout s>
     fi ;;
   esac
   c="$(stepcmd "$n")"
-  timeout "$to" bash -c "$c" > "$WORK/$n.log" 2>&1; echo $? > "$WORK/$n.rc"
+  if [ "$n" = drybuild ]; then     # in the background: TERM / INT reach the script at once, and cleanup ends the step before it removes what the step writes
+    trap 'exit 130' INT; trap 'exit 143' TERM
+    timeout "$to" bash -c "$c" > "$WORK/$n.log" 2>&1 & STEP=$!
+    wait "$STEP"; echo $? > "$WORK/$n.rc"; STEP=""
+    trap - INT TERM
+  else
+    timeout "$to" bash -c "$c" > "$WORK/$n.log" 2>&1; echo $? > "$WORK/$n.rc"
+  fi
   echo $(( $(date +%s) - t0 )) > "$WORK/$n.wall"
-  [ "$n" = drybuild ] && rm -rf "$WORK/disktmp"
+  [ "$n" = drybuild ] && cleanup
   case "$n" in
     build) grep -q '^built' "$WORK/$n.log" && echo built > "$WORK/$n.count" || echo "no build" > "$WORK/$n.count" ;;
     gate) grep -E 'behave as expected' "$WORK/$n.log" | tail -1 > "$WORK/$n.count" ;;

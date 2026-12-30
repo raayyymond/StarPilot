@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from openpilot.common.basedir import BASEDIR
+from openpilot.starpilot.sidepod.tests.isolation.worldpool import NO_GRANT_FAILURE, STALE_GRANT_FAILURE
 
 OP = Path(BASEDIR) / "openpilot"
 S = "openpilot/starpilot/sidepod/tests/isolation/"
@@ -287,7 +288,8 @@ def run_case(m: M, timeout: int) -> dict:
       (OP / rel).write_bytes(data)
   caught = code == 1 if m.expect == "fail" else code == 0
   broken = m.expect == "fail" and code not in (0, 1)
-  result = GATE_ERROR if out.startswith("gate error") else "CAUGHT" if caught else ("BROKEN-BY-MUTATION (not a proof)" if broken else "SURVIVED" if m.expect == "fail" else "FAILED")
+  no_verdict = out.startswith("gate error") or NO_GRANT_FAILURE in out or STALE_GRANT_FAILURE in out   # a test that failed for a full disk proves nothing
+  result = GATE_ERROR if no_verdict else "CAUGHT" if caught else ("BROKEN-BY-MUTATION (not a proof)" if broken else "SURVIVED" if m.expect == "fail" else "FAILED")
   if result == GATE_ERROR:
     caught = False
   return {"id": m.id, "result": result, "caught": caught, "code": code, "seconds": time.monotonic() - t0, "by": first_failure(out), "tail": out[-1500:]}

@@ -14,6 +14,7 @@ export PATH
 UID_NOW=$(id -u); GID_NOW=$(id -g)
 inner='
 if [ -n "${NSWRAP_DISKTMP:-}" ]; then mount --bind "$NSWRAP_DISKTMP" /tmp; else mount -t tmpfs -o mode=1777 tmpfs /tmp; fi && mount -t tmpfs -o mode=1777 tmpfs /dev/shm || { echo "sidepod_test_ns: cannot mount private /tmp and /dev/shm" >&2; exit 125; }
+unset NSWRAP_DISKTMP    # a wrapper started inside this one gets a private /tmp of its own
 if [ "${NSWRAP_ROOT:-0}" = 1 ]; then exec "$@"; fi
 exec unshare --user --map-user="$NSWRAP_UID" --map-group="$NSWRAP_GID" -- "$@"
 '
