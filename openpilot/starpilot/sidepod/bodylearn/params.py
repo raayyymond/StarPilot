@@ -78,8 +78,8 @@ class Params:
   give_up_m: float = 10000.0
   # use: the gate on the stated angle uncertainty (one standard deviation).  It is separate from the cutting limits below, which have shrunk
   # to nothing outward at 1 degree of error whatever the gate lets through
-  # roll and yaw: chosen so that a calibrated estimate without the gravity source and without lane pairs passes (the tests take such estimates
-  # from `podcal.fusion`); a single block or two blocks do not
+  # read only from here (the tests too), so that they can be widened without touching logic.  Roll and yaw: chosen so that a calibrated
+  # estimate without the gravity source and without lane pairs passes (the tests take such estimates from `podcal.fusion`)
   gate_roll_std_deg: float = 1.75     # the calibration's published roll error is never below about 1 degree
   gate_yaw_std_deg: float = 1.5
   gate_pitch_std_deg: float = 1.5

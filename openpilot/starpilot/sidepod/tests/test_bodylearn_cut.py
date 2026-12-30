@@ -1,4 +1,5 @@
 """What a learned outline may cut: the two limits, the margin inside them, line points only."""
+from dataclasses import replace
 import math
 
 import numpy as np
@@ -11,6 +12,14 @@ from openpilot.starpilot.sidepod.bodylearn.params import PARAMS
 from openpilot.starpilot.sidepod.tests import bodylearn_scene as S
 
 HALF = S.HALF_WIDTH
+MOST = max(PARAMS.gate_roll_std_deg, PARAMS.gate_yaw_std_deg)      # the largest stated error the cut takes
+
+
+def test_42_the_cut_takes_the_error_the_gates_let_through():
+  wider = replace(PARAMS, gate_roll_std_deg=MOST + 1.0)
+  assert rounded_error(MOST + 1.0, wider) == pytest.approx(MOST + 1.0, abs=0.1)
+  with pytest.raises(ValueError):
+    rounded_error(MOST + 1.0)
 
 
 def independent(model, side, half, error, cells):
@@ -216,7 +225,7 @@ def test_26b_cut_outside_without_a_usable_error_knows_nothing():
   cut = LineCut(np.ones((270, 480), bool), m, "left", HALF)
   us, vs = zip(*road_line(m, "left", -0.3, "front")[:10], strict=True)
   none = LineCut(np.zeros((270, 480), bool), m, "left", HALF)
-  for error in (None, float("nan"), float("inf"), -0.1, 1.76, "1"):
+  for error in (None, float("nan"), float("inf"), -0.1, MOST + 0.01, "1"):
     assert outside_of(cut, us, vs, error) == (list(range(10)), True), error
     assert outside_of(none, us, vs, error) == ([], True), error
     assert [list(x) for x in none.cut(us, vs, error).pieces] == [list(range(10))]
@@ -265,7 +274,7 @@ def test_41_the_wider_gates_add_no_cell():
   for side, role in (("left", "front"), ("right", "rear")):
     m = S.model(role, side)
     at_one = allowed_mask(m, side, HALF, 1.0)
-    for error in (1.5, 1.75):
+    for error in (PARAMS.gate_yaw_std_deg, PARAMS.gate_roll_std_deg):
       assert not (allowed_mask(m, side, HALF, error) & ~at_one).any()
   assert PARAMS.limit_deg == 1.0 and PARAMS.limit_m == 0.10
 
@@ -283,7 +292,7 @@ def test_27_bad_inputs():
   for columns in (c[:269], c.astype(float), np.full(270, 480), np.full(270, -1), np.zeros((270, 2), int), None):
     with pytest.raises(ValueError):
       cut_mask(columns, m, "left", HALF, 0.0)
-  for error in (float("nan"), float("inf"), -0.1, 1.76):
+  for error in (float("nan"), float("inf"), -0.1, MOST + 0.01):
     with pytest.raises(ValueError):
       cut_mask(c, m, "left", HALF, error)
   for bad in ({"side": "up"}, {"half_width": 0.0}, {"half_width": float("nan")}):

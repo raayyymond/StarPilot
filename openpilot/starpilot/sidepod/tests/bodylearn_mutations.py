@@ -141,12 +141,11 @@ MUTATIONS = [
   ("the excepted daemon names another module", "podcalibd.py", None, "\n# bodylearn.cut\n"),
   # ---- slice 1b: gates
   ("roll gate back to 1.5", PARAMS, "gate_roll_std_deg: float = 1.75", "gate_roll_std_deg: float = 1.5"),
-  ("roll gate 1.76", PARAMS, "gate_roll_std_deg: float = 1.75", "gate_roll_std_deg: float = 1.76"),
-  ("roll gate 1.74", PARAMS, "gate_roll_std_deg: float = 1.75", "gate_roll_std_deg: float = 1.74"),
   ("yaw gate back to 1.0", PARAMS, "gate_yaw_std_deg: float = 1.5", "gate_yaw_std_deg: float = 1.0"),
-  ("yaw gate 1.51", PARAMS, "gate_yaw_std_deg: float = 1.5", "gate_yaw_std_deg: float = 1.51"),
-  ("yaw gate 1.49", PARAMS, "gate_yaw_std_deg: float = 1.5", "gate_yaw_std_deg: float = 1.49"),
-  ("pitch gate 1.51", PARAMS, "gate_pitch_std_deg: float = 1.5", "gate_pitch_std_deg: float = 1.51"),
+  ("gate numbers written into the check", RECORD, "gates = (params.gate_roll_std_deg, params.gate_pitch_std_deg, params.gate_yaw_std_deg)",
+   "gates = (1.75, 1.5, 1.5)"),
+  ("a stated error at the gate refused", RECORD, "0 <= x <= gate", "0 <= x < gate"),
+  ("cut's largest error written into the code", CUT, "max(params.gate_roll_std_deg, params.gate_yaw_std_deg)", "1.75"),
   ("cutting limit moved with the gate", PARAMS, "limit_deg: float = 1.0 ", "limit_deg: float = 1.75"),
   # ---- slice 1b: cheap and geometry parts
   ("geometry before the cheap part", RECORD, "check_keys(entry, role, context, params) or check_geometry(entry, role, context, params)",

@@ -209,8 +209,9 @@ def evidence(key, value):
   ({"serial": "OTHER"}, "serial"), ({"factory_crc": 1}, "factory"), ({"basis": 6}, "basis"),
   ({"side": "right"}, "side"), ({"car": "OTHER"}, "car"), ({"redo": 3}, "redo"), ({"seat": 100}, "seat"),
   ({"model": S.model(lines=1280)}, "size"),
-  ({"rpy_std_deg": (1.76, 0.5, 0.5)}, "angleError"), ({"rpy_std_deg": (0.5, 1.51, 0.5)}, "angleError"),
-  ({"rpy_std_deg": (0.5, 0.5, 1.51)}, "angleError"), ({"rpy_std_deg": (float("nan"), 0.5, 0.5)}, "angleError"),
+  ({"rpy_std_deg": (PARAMS.gate_roll_std_deg + 0.01, 0.5, 0.5)}, "angleError"),
+  ({"rpy_std_deg": (0.5, PARAMS.gate_pitch_std_deg + 0.01, 0.5)}, "angleError"),
+  ({"rpy_std_deg": (0.5, 0.5, PARAMS.gate_yaw_std_deg + 0.01)}, "angleError"), ({"rpy_std_deg": (float("nan"), 0.5, 0.5)}, "angleError"),
   ({"rpy_std_deg": (0.5, 0.5, -0.1)}, "angleError"), ({"model": S.model(yaw=46.2)}, "turned"),
 ])
 def test_31b_one_reason_per_change(change, reason):
@@ -222,7 +223,8 @@ def test_31b2_angles_that_are_not_numbers():
 
 
 def test_31c_the_gate_at_its_boundaries():
-  assert record.validate(pod(), "front", context(rpy_std_deg=(1.75, 1.5, 1.5)))[1] == ""
+  at = (PARAMS.gate_roll_std_deg, PARAMS.gate_pitch_std_deg, PARAMS.gate_yaw_std_deg)
+  assert record.validate(pod(), "front", context(rpy_std_deg=at))[1] == ""
 
 
 @pytest.mark.parametrize("key,value", [("pictures", 59), ("metres", 999.0), ("stretches", 2), ("half90", 16.1), ("halfMax", 48.1), ("support", 0.34)])
@@ -297,7 +299,7 @@ def test_a_real_fusion_estimate_passes_the_gate():
   """without the gravity source and without lane pairs."""
   std = fusion_std(optics=0.7)
   roll, _, yaw = std
-  assert 1.5 < roll < 1.75 and 1.0 < yaw < 1.5                 # the earlier gates (1.5, 1.0) refused this
+  assert 1.5 < roll <= PARAMS.gate_roll_std_deg and 1.0 < yaw <= PARAMS.gate_yaw_std_deg
   assert record.validate(pod(), "front", context(rpy_std_deg=std))[1] == ""
   assert record.validate(pod(), "front", context(rpy_std_deg=std), replace(PARAMS, gate_roll_std_deg=1.5))[1] == "angleError"
   assert record.validate(pod(), "front", context(rpy_std_deg=std), replace(PARAMS, gate_yaw_std_deg=1.0))[1] == "angleError"
@@ -306,24 +308,30 @@ def test_a_real_fusion_estimate_passes_the_gate():
   assert mask.any() and not (mask & (prior.a > 0)).any()       # it cuts our car and nothing outward of the plane
 
 
-def test_a_real_fusion_estimate_that_is_refused():
-  one, two = fusion_std(blocks=1, optics=0.7), fusion_std(blocks=2, optics=0.7)
-  for std in (one, two, fusion_std(optics=0.9)):               # too few blocks; a lens file that states much closes the roll gate
-    assert std[0] > 1.75
-    assert record.validate(pod(), "front", context(rpy_std_deg=std)) == (0, "angleError")
+def test_a_single_block_is_refused():
+  std = fusion_std(blocks=1, optics=0.7)                       # the preliminary uncertainty, far above any gate
+  assert std[0] > PARAMS.gate_roll_std_deg
+  assert record.validate(pod(), "front", context(rpy_std_deg=std)) == (0, "angleError")
 
 
-@pytest.mark.parametrize("axis,gate", [(0, 1.75), (1, 1.5), (2, 1.5)])
-def test_a_stated_error_just_below_a_gate_passes_and_just_above_refuses(axis, gate):
-  """one axis of a real estimate at a time: the stated optics are solved for, so that the estimate itself lands beside the gate."""
+WIDER = replace(PARAMS, gate_roll_std_deg=PARAMS.gate_roll_std_deg + 1.0, gate_pitch_std_deg=PARAMS.gate_pitch_std_deg + 0.75,
+                gate_yaw_std_deg=PARAMS.gate_yaw_std_deg + 1.25)
+
+
+@pytest.mark.parametrize("params", [PARAMS, WIDER], ids=["as set", "widened"])
+@pytest.mark.parametrize("axis,name", [(0, "gate_roll_std_deg"), (1, "gate_pitch_std_deg"), (2, "gate_yaw_std_deg")])
+def test_a_stated_error_just_below_a_gate_passes_and_just_above_refuses(axis, name, params):
+  """one axis of a real estimate at a time: the stated optics are solved for, so that the estimate itself lands beside the gate, whatever
+  number the parameters hold."""
+  gate = getattr(params, name)
   low = {"gravity": True, "lane_pairs": 20}
   base, bare = fusion_std(**low), fusion_std(**low)[axis]
-  assert max(base) < 1.1 and bare < gate
+  assert all(x < getattr(params, n) for x, n in zip(base, ("gate_roll_std_deg", "gate_pitch_std_deg", "gate_yaw_std_deg"), strict=True))
   for off, reason in ((-0.005, ""), (0.005, "angleError")):
     value = fusion_std(**low, optics=math.sqrt((gate + off) ** 2 - bare ** 2))[axis]
     assert abs(value - (gate + off)) < 1e-6
     std = tuple(value if i == axis else x for i, x in enumerate(base))
-    assert record.validate(pod(), "front", context(rpy_std_deg=std))[1] == reason, (axis, value)
+    assert record.validate(pod(), "front", context(rpy_std_deg=std), params)[1] == reason, (axis, value)
 
 
 def test_the_gate_numbers_are_separate_from_the_cut():
