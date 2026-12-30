@@ -410,6 +410,7 @@ class PodCalibDaemon:
     self.seat_damaged = False              # a damaged seat file was counted (once)
     self.seat_used = set()                 # serials whose seat was used in this run (moved to the end of the file's list once)
     self.outline_why = {}                  # (serial, role) -> why there is no outline to use, counted when it changes
+    self.outline_reduced = {}              # (serial, role) -> the band was reduced at the last check
     self.seats.load()                      # before the first redo poll (in `poll_slow`), which ends seats
     self.poll_slow(self.start_ns)
 
@@ -764,17 +765,27 @@ class PodCalibDaemon:
     return ""
 
   def _outline_check(self, p, out):
-    """one reason per camera why there is no outline to use, counted when it changes.  Nothing here changes what is published"""
+    """one reason per camera why there is no outline to use, counted when it changes.  Nothing here changes what is published.
+    A reduced mount band is allowed (the angles are as good there; `outline:bandReduced` only says it): refused are an invalid band,
+    disagreeing sources and a suspect height"""
     car = self.fingerprint[:seat_mod.MAX_CAR] if self.car_key is not None else None
     for c in out.cameras:
-      if out.status != pm.Status.calibrated:
+      reduced = c.mountBand == pm.MOUNT_REDUCED
+      if reduced and self.outline_reduced.get((p.serial, c.role)) is not True:
+        self.count("outline:bandReduced")
+      self.outline_reduced[(p.serial, c.role)] = reduced
+      if c.mountBand == pm.MOUNT_INVALID:                   # before the status: an invalid band makes the pod `invalid`
+        why = "bandInvalid"
+      elif out.status != pm.Status.calibrated:
         why = "notCalibrated"
       elif out.sideConfirmed is not True:
         why = "sideNotConfirmed"
       elif p.cal.disturbed is not False:
         why = "disturbed"
-      elif c.mountBand != 0 or pm.Reason.sourcesDisagree in out.reasons or pm.Reason.heightSuspect in out.reasons:
-        why = "rangeReduced"
+      elif pm.Reason.sourcesDisagree in out.reasons:
+        why = "sourcesDisagree"
+      elif pm.Reason.heightSuspect in out.reasons:
+        why = "heightSuspect"
       else:
         why = self._seat_of(p, out, car) or "noOutline"
       self._note_outline(p.serial, c.role, why)

@@ -426,17 +426,26 @@ def test_the_reason_there_is_no_outline_is_counted_once_per_change(tmp_path):
   check()
   p.cal.factory_crc = 99
   check(confirmed=True, status=pm.Status.calibrated, n=1)                      # a new seat at once: calibrated under the new record
-  assert reasons_of(d) == {"outline:notCalibrated": 2, "outline:sideNotConfirmed": 2, "outline:disturbed": 2, "outline:rangeReduced": 2,
-                           "outline:noOutline": 2}
+  assert reasons_of(d) == {"outline:notCalibrated": 2, "outline:sideNotConfirmed": 2, "outline:disturbed": 2, "outline:sourcesDisagree": 2,
+                           "outline:heightSuspect": 2, "outline:noOutline": 2}
 
 
-def test_a_reduced_mount_band_is_that_cameras_reason_only(tmp_path):
+def test_a_reduced_band_is_allowed_and_an_invalid_one_is_that_cameras_reason_only(tmp_path):
   d = daemon(tmp_path)
   p = pod_of(d)
   d._seat_step(p, out_of())
   o = out_of()
-  d._outline_check(p, dataclasses.replace(o, cameras=[o.cameras[0], dataclasses.replace(o.cameras[1], mountBand=1)]))
-  assert d.outline_why == {("P0", 0): "noOutline", ("P0", 1): "rangeReduced"}
+
+  def bands(one, **kw):
+    for _ in range(3):
+      d._outline_check(p, dataclasses.replace(o, cameras=[o.cameras[0], dataclasses.replace(o.cameras[1], mountBand=one)], **kw))
+    return d.outline_why[("P0", 0)], d.outline_why[("P0", 1)]
+
+  assert bands(pm.MOUNT_REDUCED) == ("noOutline", "noOutline") and d.stats["outline:bandReduced"] == 1
+  assert bands(pm.MOUNT_INVALID) == ("noOutline", "bandInvalid")
+  assert bands(pm.MOUNT_INVALID, status=pm.Status.invalid) == ("notCalibrated", "bandInvalid")
+  assert bands(pm.MOUNT_REDUCED, reasons=[pm.Reason.sourcesDisagree]) == ("sourcesDisagree", "sourcesDisagree")
+  assert d.stats["outline:bandReduced"] == 2
 
 
 def test_a_fault_in_the_check_changes_nothing_published(tmp_path, monkeypatch):
