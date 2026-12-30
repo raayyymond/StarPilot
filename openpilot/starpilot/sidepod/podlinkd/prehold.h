@@ -45,6 +45,7 @@ class PreHold {
     size_t bytes() const { return bytes_; }
     size_t size() const { return units_.size(); }
     const Unit& front() const { return units_.front(); }
+    const Unit& back() const { return units_.back(); }
 
     // Takes one unit (key: a keyframe with parameter sets). Every held unit that is given up for it is passed to `drop`, oldest first.
     // Returns false when the unit itself is not taken: not a keyframe and nothing held, or its group does not fit (the camera then waits

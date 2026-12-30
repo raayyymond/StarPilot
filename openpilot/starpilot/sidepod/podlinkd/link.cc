@@ -493,6 +493,24 @@ void PodLink::set_factory_locked(const pl::HelloInfo& h) {
     }
 }
 
+static bool cameras_differ(const pl::HelloInfo& a, const pl::HelloInfo& b) {
+    if (a.n_sensors != b.n_sensors) return true;
+    for (unsigned i = 0; i < b.n_sensors && i < 2; i++)
+        if (memcmp(&a.sensors[i], &b.sensors[i], sizeof a.sensors[i]) != 0) return true;
+    return false;
+}
+
+// tmu_ held. The camera list of the session and everything copied from it: what is named, computed or published from now on uses it.
+void PodLink::set_cameras_locked(const pl::HelloInfo& h) {
+    Session& s = *s_;
+    s.pod.n_sensors = h.n_sensors;
+    memcpy(s.pod.sensors, h.sensors, sizeof s.pod.sensors);
+    s.caps.num_cams = static_cast<uint8_t>(h.n_sensors ? h.n_sensors : 2);
+    snap_.n_cams = h.n_sensors;
+    for (unsigned i = 0; i < h.n_sensors && i < 2; i++) snap_.sensors[i] = h.sensors[i];
+    LOGW("podlinkd[%d]: pod %s: camera list changed: camera 0 is %s", slot_, h.serial, h.n_sensors && h.sensors[0].position == 1 ? "rear" : "forward");
+}
+
 void PodLink::new_pod_session(const pl::HelloInfo& h, int64_t now) {
     Session& s = *s_;
     s.pod = h;
@@ -587,6 +605,8 @@ void PodLink::on_hello(const pl::RxMsg& m) {
     if (!fresh) {   // the same session announces itself again (a retry, or a side change): the factory record is read again, never assumed
         std::lock_guard<std::mutex> lk(tmu_);
         set_factory_locked(h);
+        // and so is the camera list: a right pod learns its side only when its streams start, and its camera positions change then
+        if (cameras_differ(s.pod, h)) set_cameras_locked(h);
     }
     // the pod announces itself again (its own restart or a retry): answer so it learns our session.  A new pod session is always answered; a
     // repeated HELLO of the same session only when our last HELLO is older than 200 ms.  The pod (podd, fakepod) answers EVERY HELLO with a

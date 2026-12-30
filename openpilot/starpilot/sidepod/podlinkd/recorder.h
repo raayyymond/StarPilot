@@ -81,6 +81,10 @@ class Recorder {
     std::unique_ptr<Ring> ring_[kMaxPods];
     std::unique_ptr<CamFile[]> cams_;     // [slot * 2 + cam]
     std::unique_ptr<DirLock[]> dirs_;
+    // Per camera [slot * 2 + cam]: the segment directory and name of the file it opened last (writer thread only). A pod's camera positions
+    // can change within a session: a segment keeps the names it has, and two cameras never write one file.
+    std::string named_dir_[kMaxPods * 2];
+    char named_[kMaxPods * 2][4] = {};
     std::atomic<uint32_t> hold_limit_[kMaxPods * 2];
     std::atomic<bool> hold_by_time_[kMaxPods * 2];
     std::unique_ptr<PreHold[]> pend_;     // [slot * 2 + cam]: the units held while no file is open (writer thread only)

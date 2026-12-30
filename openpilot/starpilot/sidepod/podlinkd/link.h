@@ -81,6 +81,7 @@ class PodLink {
     bool ladder(int64_t now);                       // false: step 3 done, leave the session
     void clock_violation(int64_t now);
     void new_pod_session(const pl::HelloInfo& h, int64_t now);
+    void set_cameras_locked(const pl::HelloInfo& h);       // tmu_ held
     void set_factory_locked(const pl::HelloInfo& h);   // tmu_ held: judge the HELLO's factory record into snap_
     void flush_pending_at_end();
 

@@ -495,8 +495,15 @@ void Recorder::try_open_pending(int slot, int ci, bool count_skip) {
         if (count_skip) backoff_skipped_[slot]++;      // a disk error is being waited out: no open at this keyframe
         return;
     }
-    const AuInfo& first = p.front().info;
+    AuInfo first = p.front().info;
+    // the position letter: what this camera's file in this segment already has; else what the pod says now (the newest held unit), and never
+    // the name the other camera of the pod has taken here
+    first.name[1] = p.back().info.name[1];
+    if (named_dir_[ci] == target_dir_) first.name[1] = named_[ci][1];
+    else if (named_dir_[ci ^ 1] == target_dir_ && strcmp(named_[ci ^ 1], first.name) == 0) first.name[1] = first.name[1] == 'r' ? 'f' : 'r';
     if (open_cam(slot, c, first)) {
+        named_dir_[ci] = target_dir_;
+        memcpy(named_[ci], first.name, sizeof named_[ci]);
         started_[ci] = true;                           // the camera's recording starts here: from now on an unwritten unit is a loss
         std::lock_guard<std::mutex> lk(smu_);
         char name[40];
