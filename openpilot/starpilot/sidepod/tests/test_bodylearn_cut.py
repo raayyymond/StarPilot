@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from openpilot.starpilot.sidepod import calibration, ownmask
-from openpilot.starpilot.sidepod.bodylearn.cut import LineCut, allowed_mask, cut_mask, grow, rounded_error, to_polygon
+from openpilot.starpilot.sidepod.bodylearn.cut import LineCut, UnlimitedOutline, allowed_mask, cut_mask, grow, rounded_error, to_polygon
 from openpilot.starpilot.sidepod.bodylearn.learner import Prior, geometry, region
 from openpilot.starpilot.sidepod.bodylearn.params import PARAMS
 from openpilot.starpilot.sidepod.tests import bodylearn_scene as S
@@ -79,7 +79,7 @@ def test_20b_a_lens_standing_out_of_our_side(out):
     # a curb 0.25 m from our side, whatever the line says
     cut = LineCut(cut_mask(np.full(270, 0 if side == "left" else 479), m, side, HALF, 0.0), m, side, HALF)
     for u, v in road_line(m, side, 0.25, "front"):
-      assert not cut.on_body(u, v)
+      assert not cut._on_body(u, v)
 
 
 def test_21_a_larger_error_never_allows_more():
@@ -126,7 +126,7 @@ def test_22_the_worst_possible_line_never_cuts_a_curb(side, role):
   cut = LineCut(cut_mask(everything, m, side, HALF, 0.0), m, side, HALF)
   for gap in (0.2, 0.3, 0.5):
     points = road_line(m, side, gap, role)
-    assert len(points) > 30 and not any(cut.on_body(u, v) for u, v in points), gap
+    assert len(points) > 30 and not any(cut._on_body(u, v) for u, v in points), gap
 
 
 def smooth_columns(car_right):
@@ -139,7 +139,7 @@ def smooth_columns(car_right):
 def test_23_grown_mask_against_the_polygon_mask(car_right):
   c = smooth_columns(car_right)
   grown = grow(region(c, car_right, 480), PARAMS.margin_px)
-  view = ownmask.OutlineView("left", "front", 1920, 1080, (tuple(to_polygon(c, car_right)),))
+  view = ownmask.OutlineView("left", "front", 1920, 1080, (to_polygon(c, car_right).corners,))
   poly = ownmask.BodyMask(view, PARAMS.margin_px, False).mask
   assert (grown != poly).sum() <= 0.001 * grown.size, (grown != poly).sum()
 
@@ -164,7 +164,7 @@ def test_23b_the_margin_lies_inside_the_limits():
 
 def test_24_pieces_as_the_own_car_filter():
   c = smooth_columns(True)
-  view = ownmask.OutlineView("left", "front", 1920, 1080, (tuple(to_polygon(c, True)),))
+  view = ownmask.OutlineView("left", "front", 1920, 1080, (to_polygon(c, True).corners,))
   m = S.model()
   own = ownmask.OwnCarFilter(view, m, None)
   cut = LineCut(own.line_body.mask, m, "left", HALF)
@@ -172,7 +172,7 @@ def test_24_pieces_as_the_own_car_filter():
   for _ in range(50):
     n = int(rng.integers(0, 40))
     us, vs = rng.uniform(-20, 1940, n), rng.uniform(-20, 1100, n)
-    a, b = cut.pieces(us, vs), own.line(us, vs)
+    a, b = cut.cut(us, vs, 0.0).pieces, own.line(us, vs)
     assert len(a) == len(b) and all(np.array_equal(x, y) for x, y in zip(a, b, strict=True))
   assert not hasattr(LineCut, "box") and not hasattr(LineCut, "ignores") and not hasattr(LineCut, "evidence_against_free")
 
@@ -180,16 +180,22 @@ def test_24_pieces_as_the_own_car_filter():
 def test_25_polygon():
   zigzag = np.array([300 if r % 2 else 340 for r in range(270)])
   for c, car_right in ((zigzag, True), (479 - zigzag, False)):
-    poly = to_polygon(c, car_right)
+    poly = to_polygon(c, car_right).corners
     assert 3 <= len(poly) <= 256
     doc = {"version": 1, "outlines": [{"side": "left", "view": "front", "width": 1920, "height": 1080, "polygons": [[list(p) for p in poly]]}]}
     assert ownmask.parse_outlines(doc).view("left", "front") is not None
   for car_right in (True, False):
     c = smooth_columns(car_right)
-    view = ownmask.OutlineView("left", "front", 1920, 1080, (tuple(to_polygon(c, car_right)),))
+    view = ownmask.OutlineView("left", "front", 1920, 1080, (to_polygon(c, car_right).corners,))
     mask = ownmask.BodyMask(view, 0.0, False).mask
     first = mask.argmax(1) if car_right else 479 - mask[:, ::-1].argmax(1)
     assert np.abs(first - c).max() <= 1
+
+
+def outside_of(cut, us, vs, *error):
+  """the two near-edge parts of one call."""
+  got = cut.cut(us, vs, *error)
+  return got.outside, got.near_edge_unknown
 
 
 def test_26_cut_outside_lists_only_points_outside_our_side():
@@ -197,12 +203,12 @@ def test_26_cut_outside_lists_only_points_outside_our_side():
   cut = LineCut(np.ones((270, 480), bool), m, "left", HALF)
   outside, inside = road_line(m, "left", 0.3, "front")[:10], road_line(m, "left", -0.3, "front")[:10]
   us, vs = zip(*(outside + inside), strict=True)
-  assert cut.cut_outside(us, vs, 0.0) == (list(range(len(outside))), True)
-  assert LineCut(np.zeros((270, 480), bool), m, "left", HALF).cut_outside(us, vs, 0.0) == ([], False)
+  assert outside_of(cut, us, vs, 0.0) == (list(range(len(outside))), True)
+  assert outside_of(LineCut(np.zeros((270, 480), bool), m, "left", HALF), us, vs, 0.0) == ([], False)
   # with a stated angle error a point computed just inside may be a curb outside
   near = road_line(m, "left", -0.05, "front")[16:28]
   us, vs = zip(*near, strict=True)
-  assert cut.cut_outside(us, vs, 0.0) == ([], False) and cut.cut_outside(us, vs, error_deg=1.0) == (list(range(len(near))), True)
+  assert outside_of(cut, us, vs, 0.0) == ([], False) and outside_of(cut, us, vs, 1.0) == (list(range(len(near))), True)
 
 
 def test_26b_cut_outside_without_a_usable_error_knows_nothing():
@@ -210,14 +216,58 @@ def test_26b_cut_outside_without_a_usable_error_knows_nothing():
   cut = LineCut(np.ones((270, 480), bool), m, "left", HALF)
   us, vs = zip(*road_line(m, "left", -0.3, "front")[:10], strict=True)
   none = LineCut(np.zeros((270, 480), bool), m, "left", HALF)
-  for error in (None, float("nan"), float("inf"), -0.1, 1.51, "1"):
-    assert cut.cut_outside(us, vs, error) == (list(range(10)), True), error
-    assert none.cut_outside(us, vs, error) == ([], True), error
+  for error in (None, float("nan"), float("inf"), -0.1, 1.76, "1"):
+    assert outside_of(cut, us, vs, error) == (list(range(10)), True), error
+    assert outside_of(none, us, vs, error) == ([], True), error
+    assert [list(x) for x in none.cut(us, vs, error).pieces] == [list(range(10))]
   with pytest.raises(TypeError):
-    cut.cut_outside(us, vs)
+    cut.cut(us, vs)
   near = road_line(m, "left", -0.0005, "front")[16:28]            # the error is rounded up, as in the mask
   us, vs = zip(*near, strict=True)
-  assert cut.cut_outside(us, vs, 0.0001).points == cut.cut_outside(us, vs, 0.1).points != cut.cut_outside(us, vs, 0.0).points
+  assert cut.cut(us, vs, 0.0001).outside == cut.cut(us, vs, 0.1).outside != cut.cut(us, vs, 0.0).outside
+
+
+def test_26c_one_call_gives_the_pieces_and_the_near_edge_flag():
+  """there is no way to the pieces without the flag."""
+  m = S.model()
+  mask = np.zeros((270, 480), bool)
+  points = road_line(m, "left", 0.3, "front")[:12]
+  us, vs = zip(*points, strict=True)
+  mask[ownmask.mask_cell(us[5], vs[5], 1920, 1080, mask.shape)] = True
+  cut = LineCut(mask, m, "left", HALF)
+  pieces, unknown, outside = cut.cut(us, vs, 0.0)                  # all three, or the unpacking fails
+  off = [i for i, (u, v) in enumerate(points) if not cut._on_body(u, v)]
+  assert [int(i) for x in pieces for i in x] == off and 5 not in off and len(pieces) == 2
+  assert unknown is True and 5 in outside and len(outside) == len(points) - len(off)
+  assert bool(cut.cut((), (), 0.0))                                 # never false as a value
+  again = cut.cut(iter(us), iter(vs), 0.0)                          # points that can be read only once
+  assert again.outside == outside and [list(x) for x in again.pieces] == [list(x) for x in pieces]
+  assert [n for n in dir(cut) if not n.startswith("_") and callable(getattr(cut, n)) and n != "model"] == ["cut"]
+
+
+def test_40_the_unlimited_outline_is_not_a_polygon_to_a_filter():
+  outline = to_polygon(smooth_columns(True), True)
+  assert isinstance(outline, UnlimitedOutline) and not isinstance(outline, (list, tuple))
+  with pytest.raises(TypeError):
+    len(outline)
+  with pytest.raises(TypeError):
+    iter(outline)
+  doc = {"version": 1, "outlines": [{"side": "left", "view": "front", "width": 1920, "height": 1080, "polygons": [outline]}]}
+  with pytest.raises(ValueError):
+    ownmask.load_outlines(doc)
+  with pytest.raises(TypeError):
+    ownmask.OwnCarFilter(ownmask.OutlineView("left", "front", 1920, 1080, (outline,)), S.model(), None)
+  with pytest.raises(TypeError):
+    ownmask.BodyMask(ownmask.OutlineView("left", "front", 1920, 1080, (outline,)))
+
+
+def test_41_the_wider_gates_add_no_cell():
+  for side, role in (("left", "front"), ("right", "rear")):
+    m = S.model(role, side)
+    at_one = allowed_mask(m, side, HALF, 1.0)
+    for error in (1.5, 1.75):
+      assert not (allowed_mask(m, side, HALF, error) & ~at_one).any()
+  assert PARAMS.limit_deg == 1.0 and PARAMS.limit_m == 0.10
 
 
 def test_20c_cells_without_a_ray_are_never_allowed():
@@ -233,7 +283,7 @@ def test_27_bad_inputs():
   for columns in (c[:269], c.astype(float), np.full(270, 480), np.full(270, -1), np.zeros((270, 2), int), None):
     with pytest.raises(ValueError):
       cut_mask(columns, m, "left", HALF, 0.0)
-  for error in (float("nan"), float("inf"), -0.1, 1.51):
+  for error in (float("nan"), float("inf"), -0.1, 1.76):
     with pytest.raises(ValueError):
       cut_mask(c, m, "left", HALF, error)
   for bad in ({"side": "up"}, {"half_width": 0.0}, {"half_width": float("nan")}):
@@ -260,6 +310,6 @@ def test_320_rows():
   mask = cut_mask(np.array(lr.columns), scene.model, "left", HALF, 0.0)
   assert mask.shape == (320, 480) and mask.any()
   cut = LineCut(mask, scene.model, "left", HALF)
-  assert cut.on_body(1900.0, 1000.0) and len(to_polygon(np.array(lr.columns), True)) <= 256
+  assert cut._on_body(1900.0, 1000.0) and len(to_polygon(np.array(lr.columns), True).corners) <= 256
   with pytest.raises(ValueError):
     cut_mask(np.full(270, 300), scene.model, "left", HALF, 0.0)

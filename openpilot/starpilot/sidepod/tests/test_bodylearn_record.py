@@ -12,6 +12,7 @@ import pytest
 from openpilot.starpilot.sidepod.bodylearn import record
 from openpilot.starpilot.sidepod.bodylearn.cut import allowed_mask, cut_mask
 from openpilot.starpilot.sidepod.bodylearn.learner import Prior
+from openpilot.starpilot.sidepod.bodylearn.params import PARAMS
 from openpilot.starpilot.sidepod.podcal import fusion as fu, rot
 from openpilot.starpilot.sidepod.tests import bodylearn_scene as S
 
@@ -208,8 +209,8 @@ def evidence(key, value):
   ({"serial": "OTHER"}, "serial"), ({"factory_crc": 1}, "factory"), ({"basis": 6}, "basis"),
   ({"side": "right"}, "side"), ({"car": "OTHER"}, "car"), ({"redo": 3}, "redo"), ({"seat": 100}, "seat"),
   ({"model": S.model(lines=1280)}, "size"),
-  ({"rpy_std_deg": (1.51, 0.5, 0.5)}, "angleError"), ({"rpy_std_deg": (0.5, 1.51, 0.5)}, "angleError"),
-  ({"rpy_std_deg": (0.5, 0.5, 1.01)}, "angleError"), ({"rpy_std_deg": (float("nan"), 0.5, 0.5)}, "angleError"),
+  ({"rpy_std_deg": (1.76, 0.5, 0.5)}, "angleError"), ({"rpy_std_deg": (0.5, 1.51, 0.5)}, "angleError"),
+  ({"rpy_std_deg": (0.5, 0.5, 1.51)}, "angleError"), ({"rpy_std_deg": (float("nan"), 0.5, 0.5)}, "angleError"),
   ({"rpy_std_deg": (0.5, 0.5, -0.1)}, "angleError"), ({"model": S.model(yaw=46.2)}, "turned"),
 ])
 def test_31b_one_reason_per_change(change, reason):
@@ -221,7 +222,7 @@ def test_31b2_angles_that_are_not_numbers():
 
 
 def test_31c_the_gate_at_its_boundaries():
-  assert record.validate(pod(), "front", context(rpy_std_deg=(1.5, 1.5, 1.0)))[1] == ""
+  assert record.validate(pod(), "front", context(rpy_std_deg=(1.75, 1.5, 1.5)))[1] == ""
 
 
 @pytest.mark.parametrize("key,value", [("pictures", 59), ("metres", 999.0), ("stretches", 2), ("half90", 16.1), ("halfMax", 48.1), ("support", 0.34)])
@@ -280,9 +281,10 @@ def test_34_a_stored_bump_is_refused():
   assert record.validate(e, "front", context()) == (0, "bump")
 
 
-def fusion_std(lane_pairs, blocks=15, gravity=True):
-  """the stated angle uncertainty of a real podcal estimate from made-up, noise-free blocks, degrees (roll, pitch, yaw)."""
-  f = fu.Fusion()
+def fusion_std(blocks=15, lane_pairs=0, gravity=False, optics=None):
+  """the stated angle uncertainty of a real podcal estimate from made-up, noise-free blocks, degrees (roll, pitch, yaw).  `optics`: a
+  made-up stated uncertainty of lens and camera angles, root-summed by the estimate into every axis."""
+  f = fu.Fusion(optics_sigma_deg=optics)
   for _ in range(blocks):
     f.add_a1(rot.from_euler(0, 0, 0), np.eye(3))
   for _ in range(lane_pairs):
@@ -292,20 +294,39 @@ def fusion_std(lane_pairs, blocks=15, gravity=True):
 
 
 def test_a_real_fusion_estimate_passes_the_gate():
-  std = fusion_std(lane_pairs=20)
+  """without the gravity source and without lane pairs."""
+  std = fusion_std(optics=0.7)
   roll, _, yaw = std
-  assert 1.0 < roll <= 1.5 and yaw < 1.0                       # the published roll error is never 1 degree or less
+  assert 1.5 < roll < 1.75 and 1.0 < yaw < 1.5                 # the earlier gates (1.5, 1.0) refused this
   assert record.validate(pod(), "front", context(rpy_std_deg=std))[1] == ""
+  assert record.validate(pod(), "front", context(rpy_std_deg=std), replace(PARAMS, gate_roll_std_deg=1.5))[1] == "angleError"
+  assert record.validate(pod(), "front", context(rpy_std_deg=std), replace(PARAMS, gate_yaw_std_deg=1.0))[1] == "angleError"
   prior = Prior(S.model(), "left")
   mask = cut_mask(np.array(columns_of(S.model(), "left")), S.model(), "left", S.HALF_WIDTH, max(roll, yaw))
   assert mask.any() and not (mask & (prior.a > 0)).any()       # it cuts our car and nothing outward of the plane
-  # without the gravity source or without lane pairs the estimate is refused (with the yaw placeholder)
-  assert record.validate(pod(), "front", context(rpy_std_deg=fusion_std(20, gravity=False))) == (0, "angleError")
-  assert record.validate(pod(), "front", context(rpy_std_deg=fusion_std(0))) == (0, "angleError")
+
+
+def test_a_real_fusion_estimate_that_is_refused():
+  one, two = fusion_std(blocks=1, optics=0.7), fusion_std(blocks=2, optics=0.7)
+  for std in (one, two, fusion_std(optics=0.9)):               # too few blocks; a lens file that states much closes the roll gate
+    assert std[0] > 1.75
+    assert record.validate(pod(), "front", context(rpy_std_deg=std)) == (0, "angleError")
+
+
+@pytest.mark.parametrize("axis,gate", [(0, 1.75), (1, 1.5), (2, 1.5)])
+def test_a_stated_error_just_below_a_gate_passes_and_just_above_refuses(axis, gate):
+  """one axis of a real estimate at a time: the stated optics are solved for, so that the estimate itself lands beside the gate."""
+  low = {"gravity": True, "lane_pairs": 20}
+  base, bare = fusion_std(**low), fusion_std(**low)[axis]
+  assert max(base) < 1.1 and bare < gate
+  for off, reason in ((-0.005, ""), (0.005, "angleError")):
+    value = fusion_std(**low, optics=math.sqrt((gate + off) ** 2 - bare ** 2))[axis]
+    assert abs(value - (gate + off)) < 1e-6
+    std = tuple(value if i == axis else x for i, x in enumerate(base))
+    assert record.validate(pod(), "front", context(rpy_std_deg=std))[1] == reason, (axis, value)
 
 
 def test_the_gate_numbers_are_separate_from_the_cut():
-  from openpilot.starpilot.sidepod.bodylearn.params import PARAMS
   strict = replace(PARAMS, gate_roll_std_deg=1.0)
   assert record.validate(pod(), "front", context(rpy_std_deg=(1.03, 0.5, 0.5)), strict) == (0, "angleError")
   assert record.validate(pod(), "front", context(rpy_std_deg=(1.03, 0.5, 0.5)))[1] == ""
@@ -384,3 +405,114 @@ def test_31i_an_outline_far_outside_the_body_plane_is_refused(role, degrees, rea
   cam = e["cams"][0 if role == "front" else 1]
   cam["columns"] = at_degrees(S.model(role), "left", degrees)
   assert record.validate(e, role, context(model=S.model(role)))[1] == reason
+
+
+CONTEXT_FIELDS = ["serial", "factory_crc", "basis", "side", "side_confirmed", "status", "car", "redo", "seat", "model", "rpy_std_deg",
+                  "disturbed", "range_reduced"]
+# the refusal each wrong field gives
+REFUSAL = dict(zip(CONTEXT_FIELDS, ["serial", "factory", "basis", "side", "sideNotConfirmed", "notCalibrated", "car", "redo", "seat", "model",
+                                    "angleError", "disturbed", "rangeReduced"], strict=True))
+
+
+def wrong_types(good):
+  """the right value in a wrong container or type: nothing here is the plain value."""
+  out = [np.array(good), np.array([good]), np.array([good, good]), [good], (good,), {good: 1} if good.__hash__ else None, None]
+  if isinstance(good, (bool, int, float, str)):
+    out.append(np.array(good)[()])                             # a numpy scalar, also one that compares equal (np.str_, np.int64)
+  return out
+
+
+def test_every_context_field_is_in_the_array_test():
+  assert CONTEXT_FIELDS == list(record.Context.__dataclass_fields__)
+
+
+@pytest.mark.parametrize("field", CONTEXT_FIELDS)
+def test_an_array_or_another_type_in_a_context_field_is_a_refusal_not_an_error(field):
+  c = context()
+  good = getattr(c, field)
+  for bad in wrong_types(good):
+    got = record.validate(pod(), "front", replace(c, **{field: bad}))
+    assert got == (0, REFUSAL[field]), (field, type(bad), got)
+    assert record.check_keys(pod(), "front", replace(c, **{field: bad})) == REFUSAL[field]
+    assert isinstance(record.check_geometry(pod(), "front", replace(c, **{field: bad})), str)
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2])
+def test_an_array_or_another_type_for_one_angle_is_a_refusal(axis):
+  for bad in (np.array(0.5), np.array([0.5]), np.array([0.5, 0.5]), np.float64(0.5), np.float32(0.5), np.int64(0), [0.5], (0.5,), {}):
+    std = [0.5, 0.5, 0.5]
+    std[axis] = bad
+    assert record.validate(pod(), "front", context(rpy_std_deg=std)) == (0, "angleError"), type(bad)
+  assert record.validate(pod(), "front", context(rpy_std_deg=[0.5, 0.5, 0.5]))[1] == ""          # three plain numbers in a list are fine
+
+
+def test_wrong_things_inside_the_camera_model_and_the_role():
+  for key in ("width", "height"):
+    for bad in (np.array(1920), np.array([1920]), np.array([1920, 1920]), [1920], None, "1920", 1920.0):
+      m = S.model()
+      setattr(m, key, bad)
+      assert record.validate(pod(), "front", context(model=m)) == (0, "model"), (key, type(bad))
+      assert record.check_geometry(pod(), "front", context(model=m)) == "model"
+  for bad in (np.array("front"), np.array(["front", "rear"]), ["front"], None, 0):
+    assert record.validate(pod(), bad, context()) == (0, "role")
+    assert record.check_geometry(pod(), bad, context()) == "role"
+
+
+class NoModel:
+  """a camera model that fails only in the geometry."""
+
+  def __getattr__(self, name):
+    raise RuntimeError(name)
+
+
+def test_the_cheap_part_does_no_geometry(monkeypatch):
+  def never(*a, **kw):
+    raise AssertionError("geometry in the cheap part")
+  for name in ("Prior", "region", "outward_bump"):
+    monkeypatch.setattr(record, name, never)
+  assert record.check_keys(pod(), "front", context()) == ""
+  assert record.check_keys(pod(), "front", context(seat=1)) == "seat"
+  assert record.check_keys(pod(), "front", context(model=S.model(lines=1280))) == "size"    # on its own, not only behind the geometry
+  assert record.validate(pod(), "front", context(seat=1)) == (0, "seat")     # a cheap refusal never reaches the geometry
+
+
+def outline_at(degrees):
+  e = pod()
+  e["cams"][0]["columns"] = at_degrees(S.model("front"), "left", degrees)
+  return e
+
+
+def bumped():
+  e = pod()
+  prior = Prior(S.model(), "left")
+  c = np.array(e["cams"][0]["columns"])
+  c[150:158] -= int(round(2.5 / np.abs(np.diff(prior.a[150, 300:400])).mean()))
+  e["cams"][0]["columns"] = [int(x) for x in c]
+  return e
+
+
+def test_the_geometry_part_alone_and_the_order_of_the_two():
+  share = pod()
+  share["cams"][0]["columns"] = [100] * 270
+  cases = ((pod(), ""), (share, "share"), (bumped(), "bump"), (outline_at(8.0), "outside"))
+  for e, reason in cases:
+    assert record.check_geometry(e, "front", context()) == reason
+    assert record.check_keys(e, "front", context()) == ""      # the cheap part does not see it
+    assert record.validate(e, "front", context()) == ((0, reason) if reason else (record.outline_id(e, "front"), ""))
+    # a cheap refusal comes first
+    assert record.validate(e, "front", context(rpy_std_deg=(9.0, 0.5, 0.5))) == (0, "angleError")
+  # the geometry part alone says nothing about flags, keys or gates
+  assert record.check_geometry(pod(), "front", context(disturbed=True, seat=1, rpy_std_deg=(9.0, 9.0, 9.0))) == ""
+
+
+def test_the_geometry_part_alone_never_raises(monkeypatch):
+  assert record.check_geometry(pod(), "front", context(model=NoModel())) == "model"
+  assert record.check_geometry(pod(roles=("rear",)), "front", context()) == "role"
+  assert record.check_geometry(pod(), "front", context(model=S.model(lines=1280))) == "size"
+  assert record.check_geometry(pod(), "front", context(side="right")) == "side"
+
+  def broken(*a, **kw):
+    raise RuntimeError("geometry")
+  monkeypatch.setattr(record, "Prior", broken)
+  assert record.check_geometry(pod(), "front", context()) == "model"
+  assert record.validate(pod(), "front", context()) == (0, "model")

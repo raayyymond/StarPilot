@@ -179,7 +179,7 @@ def test_08_a_curb_close_beside_us_is_never_cut(gap):
         continue
       u, v = m.ray_to_pixel(ray / np.linalg.norm(ray))
       seen += ownmask.mask_cell(u, v, 1920, 1080, mask.shape) is not None
-      assert not cut.on_body(u, v), x
+      assert not cut._on_body(u, v), x
     assert seen > 20
 
 

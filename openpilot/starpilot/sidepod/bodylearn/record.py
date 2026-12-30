@@ -198,68 +198,105 @@ def _turn_deg(a, b):
 
 def _angles_ok(std, params):
   """three finite numbers (roll, pitch, yaw), each inside its gate."""
-  if not isinstance(std, (tuple, list)) or len(std) != 3 or not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in std):
+  if not isinstance(std, (tuple, list)) or len(std) != 3 or not all(type(x) in (int, float) for x in std):      # no numpy scalars
     return False
   gates = (params.gate_roll_std_deg, params.gate_pitch_std_deg, params.gate_yaw_std_deg)
   return all(0 <= x <= gate for x, gate in zip(std, gates, strict=True))          # False for NaN and infinities
 
 
 def _rotation_of(model):
-  """-> the rotation of a usable camera model, else None.  Lens position and lens numbers must be finite, the lens above the road."""
+  """-> the rotation of a usable camera model, else None.  Picture size in whole numbers, lens position and lens numbers finite, the lens
+  above the road."""
   try:
+    if not all(isinstance(x, (int, np.integer)) for x in (model.width, model.height)):
+      return None
     position = np.asarray(model.position, float)
     lens = model.lens
     numbers = np.array([lens.fx, lens.fy, lens.cx, lens.cy, *lens.k], float)
     R = np.asarray(model.rotation(), float)
-  except (AttributeError, TypeError, ValueError, ArithmeticError):
+  except Exception:                                          # whatever a wrong object raises: refuse
     return None
   ok = (position.shape == (3,) and np.isfinite(position).all() and position[2] > 0 and numbers.shape == (8,) and    # fx fy cx cy and 4 k
         np.isfinite(numbers).all() and (numbers[:2] > 0).all())
   return R if ok and R.shape == (3, 3) else None
 
 
-def validate(entry, role, context, params=PARAMS):
-  """-> (outline id, "") to use the camera's outline, else (0, reason).  `entry` is one parsed pod entry.  Anything unknown or not a number
-  refuses; a parsed entry never raises.
+def _differs(value, kind, stored):
+  """a context value against the stored one.  Any other type than `kind` (an array, a numpy scalar, a list) differs."""
+  return type(value) is not kind or value != stored
 
-  An accepted outline is NOT limited: it may lie up to `max_outside_deg` outside the body plane.  Only `cut_mask` limits what may be cut.
-  Never hand the columns or their polygon to a box / vehicle filter."""
+
+def check_keys(entry, role, context, params=PARAMS):
+  """The CHEAP part of `validate`: flags, keys, ids, seat and side, camera model, size, angle gates, turned, stored evidence.  No picture
+  geometry.  -> "" when nothing speaks against the outline, else the refusal reason.  "" alone does NOT permit use: `check_geometry` must
+  have passed as well.  Never raises for a parsed entry, whatever the context holds."""
   c = context
-  for bad, reason in ((c.status != "calibrated", "notCalibrated"), (c.side_confirmed is not True, "sideNotConfirmed"),
+  for bad, reason in ((type(c.status) is not str or c.status != "calibrated", "notCalibrated"),
+                      (c.side_confirmed is not True, "sideNotConfirmed"),
                       (c.disturbed is not False, "disturbed"), (c.range_reduced is not False, "rangeReduced"),
-                      (entry["serial"] != c.serial, "serial"), (entry["factoryCrc"] != c.factory_crc, "factory"),
-                      (entry["basis"] != c.basis, "basis"), (entry["side"] != c.side, "side"), (entry["car"] != c.car, "car"),
-                      (entry["redo"] != c.redo, "redo"), (entry["seat"] != c.seat, "seat")):
+                      (_differs(c.serial, str, entry["serial"]), "serial"), (_differs(c.factory_crc, int, entry["factoryCrc"]), "factory"),
+                      (_differs(c.basis, int, entry["basis"]), "basis"), (_differs(c.side, str, entry["side"]), "side"),
+                      (_differs(c.car, str, entry["car"]), "car"), (_differs(c.redo, int, entry["redo"]), "redo"),
+                      (_differs(c.seat, int, entry["seat"]), "seat")):
     if bad:
-      return 0, reason
-  cam = _camera_of(entry, role)
+      return reason
   R = _rotation_of(c.model)
   if R is None:
-    return 0, "model"
+    return "model"
+  cam = _camera_of(entry, role) if type(role) is str else None
   if cam is None or ("front" if R[0, 2] > 0 else "rear") != role:
-    return 0, "role"
+    return "role"
   if (cam["width"], cam["height"]) != (c.model.width, c.model.height):
-    return 0, "size"
+    return "size"
   if not _angles_ok(c.rpy_std_deg, params):
-    return 0, "angleError"
+    return "angleError"
   stored = np.array(cam["rotation"], float).reshape(3, 3)
   if not (np.isfinite(R).all() and np.isfinite(stored).all() and _turn_deg(stored, R) <= params.max_turn_deg):
-    return 0, "turned"
+    return "turned"
   e = cam["evidence"]
   if not (all(math.isfinite(e[k]) for k in _EVIDENCE) and
           e["pictures"] >= params.need_pictures and e["metres"] >= params.need_metres and e["stretches"] >= params.need_stretches and
           e["half90"] <= params.half_p90_px and e["halfMax"] <= params.half_max_px and e["support"] >= params.support):
-    return 0, "evidence"
+    return "evidence"
+  return ""
+
+
+def check_geometry(entry, role, context, params=PARAMS):
+  """The GEOMETRY part of `validate` (slow, tens of ms): the stored line against the body plane and the horizon of the camera model in force
+  (share, bump, outside).  -> "" or the refusal reason.  It depends on the entry's columns, `context.side` and `context.model` (lens,
+  position, rotation, size): run it again when one of them changes.  It does NOT look at the flags, keys or gates: "" alone never permits
+  use.  Never raises for a parsed entry."""
+  c = context
   try:
+    if _rotation_of(c.model) is None:
+      return "model"
+    cam = _camera_of(entry, role) if type(role) is str else None
+    if cam is None:
+      return "role"
+    if (cam["width"], cam["height"]) != (c.model.width, c.model.height):
+      return "size"
+    if _differs(c.side, str, entry["side"]):
+      return "side"
     prior = Prior(c.model, c.side, params)
-  except ValueError:
-    return 0, "model"
-  columns = np.array(cam["columns"], int)
-  if region(columns, prior.car_right, prior.width).mean() > params.max_share:
-    return 0, "share"
-  if not outward_bump(columns, prior, params) <= params.max_bump_deg:
-    return 0, "bump"
-  down = prior.el[prior.rows, columns] < 0             # every row that shows road, the top ones too: roll and pitch bring road up there
-  if not (prior.a[prior.rows, columns][down] <= params.max_outside_deg).all():
-    return 0, "outside"
-  return outline_id(entry, role), ""
+    columns = np.array(cam["columns"], int)
+    if region(columns, prior.car_right, prior.width).mean() > params.max_share:
+      return "share"
+    if not outward_bump(columns, prior, params) <= params.max_bump_deg:
+      return "bump"
+    down = prior.el[prior.rows, columns] < 0           # every row that shows road, the top ones too: roll and pitch bring road up there
+    if not (prior.a[prior.rows, columns][down] <= params.max_outside_deg).all():
+      return "outside"
+  except Exception:                                    # a camera model the geometry cannot work with
+    return "model"
+  return ""
+
+
+def validate(entry, role, context, params=PARAMS):
+  """-> (outline id, "") to use the camera's outline, else (0, reason).  `entry` is one parsed pod entry.  Anything unknown, not a number or
+  not of the plain type (str, int, bool, float) refuses; a parsed entry never raises.  It is `check_keys`, then `check_geometry`; a caller
+  that runs them apart must use the outline only when both returned "" for what is in force now, and takes the id from `outline_id`.
+
+  An accepted outline is NOT limited: it may lie up to `max_outside_deg` outside the body plane.  Only `cut_mask` limits what may be cut.
+  Never hand the columns or their polygon to a box / vehicle filter."""
+  reason = check_keys(entry, role, context, params) or check_geometry(entry, role, context, params)
+  return (0, reason) if reason else (outline_id(entry, role), "")

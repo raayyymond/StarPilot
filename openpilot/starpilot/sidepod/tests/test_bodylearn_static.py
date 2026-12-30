@@ -3,6 +3,7 @@ import ast
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -34,14 +35,39 @@ def imported(path):
   return names
 
 
+# the only product files that may name the learner package, and the only modules of it they may use.  A new user is a new line here
+MAY_USE = {"openpilot/starpilot/sidepod/podcalibd.py": ("record",)}
+
+
+def beyond(text, modules):
+  """the places where `text` names the package other than as `bodylearn.<allowed module>` or `bodylearn import <allowed module>`."""
+  ok = "|".join(modules) or "(?!)"
+  allowed = rf"\.(?:{ok})\b|[ \t]+import[ \t]+(?:{ok})\b(?![ \t]*,)"
+  return [m.start() for m in re.finditer(rf"bodylearn(?!{allowed})", text)]
+
+
 def test_35_no_product_module_imports_the_learner():
   users = []
   for p in files("*.py", "*.cc", "*.h", "*.cpp", "*.pyx", "*.sh", "SConstruct", "*SConscript"):
     if p.startswith("openpilot/starpilot/sidepod/bodylearn/") or "/tests/" in p:
       continue
-    if "bodylearn" in (ROOT / p).read_text(errors="replace"):
+    text = (ROOT / p).read_text(errors="replace")
+    if "bodylearn" in text and (p not in MAY_USE or beyond(text, MAY_USE[p])):
       users.append(p)
   assert users == []
+
+
+def test_35b_what_the_exception_lets_through():
+  pkg = f"{PREFIX}.bodylearn"
+  for text in (f"from {pkg} import record\n", f"  from {pkg} import record  # noqa\n", f"import {pkg}.record\n",
+               f"from {pkg}.record import validate\n", f"m = importlib.import_module('{pkg}.record')\n"):
+    assert beyond(text, ("record",)) == [], text
+  for text in (f"from {pkg} import cut\n", f"from {pkg} import record, learner\n", f"from {pkg} import (record, cut)\n", f"import {pkg}\n",
+               f"from {pkg}.cut import LineCut\n", f"from {pkg} import records\n", "# bodylearn\n", "x = 'bodylearn.learner'\n",
+               f"from {pkg} import record\nfrom {pkg} import learner\n"):
+    assert beyond(text, ("record",)), text
+  assert beyond(f"from {pkg} import record\n", ())
+  assert all(p.startswith("openpilot/starpilot/sidepod/") and m == ("record",) for p, m in MAY_USE.items())
 
 
 def test_36_the_package_imports_only_the_allowed():

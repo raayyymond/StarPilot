@@ -3,6 +3,7 @@
 A cell is cut when it lies on the learned region grown by the margin AND is allowed by the two limits below, which are computed from the
 mounting angles in force, never from those the line was learned with: a real curb close beside us must not be absorbed.
 """
+from dataclasses import dataclass
 import math
 from typing import NamedTuple
 
@@ -16,11 +17,20 @@ POLYGON_CORNERS = 256
 POLYGON_TOLERANCE_PX = 2.0
 
 
-class CutOutside(NamedTuple):
-  """`points`: indices of the cut points that may be outside our side.  `near_edge_unknown`: True -> the near edge of that side must not be
-  taken as known (as a tuple the result is always true, so it cannot pass for "nothing cut")."""
-  points: list
+class Cut(NamedTuple):
+  """what one line gives after the cut, always together.  `pieces`: index arrays, each a run of at least 2 points that are not cut.
+  `near_edge_unknown`: True -> the near edge of that side must not be taken as known.  `outside`: indices of the cut points that may be
+  outside our side.  (As a tuple the result is always true, so it cannot pass for "nothing cut".)"""
+  pieces: list
   near_edge_unknown: bool
+  outside: list
+
+
+@dataclass(frozen=True)
+class UnlimitedOutline:
+  """the learned outline as one polygon, NOT limited by the mounting angles.  A type of its own on purpose: it is not a sequence, so the
+  outline readers of `ownmask` (and with them the box / vehicle filters) refuse it as a polygon."""
+  corners: tuple      # ((u, v), ...), sensor pixels
 
 
 def checked_columns(columns, width, rows=None):
@@ -97,15 +107,26 @@ class LineCut:
     self.mask, self.model, self.side, self.half_width, self.params = mask.copy(), model, side, half_width, params
     self.R, self.p = np.asarray(model.rotation(), float), np.asarray(model.position, float)
 
-  def on_body(self, u, v):
+  def cut(self, us, vs, error_deg):
+    """line points (sensor pixels, the decoder's order) -> `Cut`.  The only way to cut: the pieces never come without the near-edge flag.
+
+    `outside` lists the cut points whose road point lies outside our car's side, counted from `range sin(error)` inside it (with an angle
+    error a real curb outside can be computed as inside); any listed point makes the near edge unknown.  `error_deg`: the stated angle
+    error, as for the mask.  When it is missing (None), not a number or above the gate, every cut point is listed and the near edge is
+    unknown, also when no point was cut."""
+    us, vs = list(us), list(vs)
+    on = [self._on_body(u, v) for u, v in zip(us, vs, strict=True)]
+    outside, unknown = self._outside(us, vs, [i for i, b in enumerate(on) if b], error_deg)
+    return Cut(self._pieces(on), unknown, outside)
+
+  def _on_body(self, u, v):
     c = ownmask.mask_cell(u, v, self.model.width, self.model.height, self.mask.shape)
     return c is not None and bool(self.mask[c])
 
-  def pieces(self, us, vs):
-    """line points in the decoder's order -> list of index arrays, each a run of at least 2 points that are not cut."""
-    off = [not self.on_body(u, v) for u, v in zip(us, vs, strict=True)]
+  @staticmethod
+  def _pieces(on):
     pieces, start = [], None
-    for i, ok in enumerate([*off, False]):
+    for i, ok in enumerate([*(not b for b in on), False]):
       if ok and start is None:
         start = i
       elif not ok and start is not None:
@@ -114,23 +135,19 @@ class LineCut:
         start = None
     return pieces
 
-  def cut_outside(self, us, vs, error_deg):
-    """-> `CutOutside`.  Lists the cut points whose road point lies outside our car's side, counted from `range sin(error)` inside it (with an
-    angle error a real curb outside can be computed as inside); any listed point makes the near edge unknown.  `error_deg`: the stated angle
-    error, as for the mask.  When it is missing (None), not a number or above the gate, every cut point is listed and the near edge is
-    unknown, also when no point was cut."""
-    cut = [i for i, (u, v) in enumerate(zip(us, vs, strict=True)) if self.on_body(u, v)]
+  def _outside(self, us, vs, cut, error_deg):
+    """-> (indices, near edge unknown)."""
     try:
       slack = math.sin(math.radians(rounded_error(error_deg, self.params)))
     except (TypeError, ValueError):
-      return CutOutside(cut, True)
+      return cut, True
     sign = 1.0 if self.side == "left" else -1.0
     out = []
     for i in cut:
       g = ownmask.road_point(self.model, self.R, self.p, us[i], vs[i])
       if g is not None and sign * g[1] - self.half_width > -slack * math.hypot(g[0] - self.p[0], g[1] - self.p[1], self.p[2]):
         out.append(i)
-    return CutOutside(out, bool(out))
+    return out, bool(out)
 
 
 def _simplify(points, tolerance):
@@ -153,8 +170,8 @@ def _simplify(points, tolerance):
 
 
 def to_polygon(columns, car_right, width=1920):
-  """the learned region as one polygon in sensor pixels, at most 256 corners (the outline file format of `ownmask`).  `width`: of the
-  sensor; the height follows from the number of rows.
+  """-> `UnlimitedOutline`: the learned region as one polygon in sensor pixels, at most 256 corners (as the outline file of `ownmask` takes
+  them).  `width`: of the sensor; the height follows from the number of rows.
 
   WARNING: the polygon is the learned outline as it is, NOT limited by the mounting angles.  Only `cut_mask` limits what may be cut.  Never
   give this polygon to a box / vehicle filter or to anything else that drops detections with it: a filter would cut all of it, and grow it
@@ -173,4 +190,4 @@ def to_polygon(columns, car_right, width=1920):
     if len(kept) + 2 <= POLYGON_CORNERS:
       break
     tolerance *= 2
-  return [(float(x), float(y)) for x, y in [(edge, -0.5), *kept, (edge, height - 0.5)]]
+  return UnlimitedOutline(tuple((float(x), float(y)) for x, y in [(edge, -0.5), *kept, (edge, height - 0.5)]))

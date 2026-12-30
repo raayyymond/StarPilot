@@ -37,12 +37,12 @@ MUTATIONS = [
   ("margin wider", CUT, "if SCALE * math.hypot(i, j) <= margin_px:", "if SCALE * math.hypot(i, j) <= margin_px + 4:"),
   ("polygon one cell off", CUT, "u = (columns + (0 if car_right else 1)) * SCALE - 0.5", "u = (columns + (1 if car_right else 0)) * SCALE - 0.5"),
   ("runs of one point kept", CUT, "if i - start >= 2:", "if i - start >= 1:"),
-  ("a box method", CUT, "  def on_body(self, u, v):", "  def box(self):\n    return None\n\n  def on_body(self, u, v):"),
+  ("a box method", CUT, "  def _on_body(self, u, v):", "  def box(self):\n    return None\n\n  def _on_body(self, u, v):"),
   ("polygon not reduced", CUT, "if len(kept) + 2 <= POLYGON_CORNERS:", "if True:"),
   ("cut_outside lists inside points", CUT, "if g is not None and sign * g[1] - self.half_width >", "if g is not None and 1e9 >"),
   ("cut_outside ignores the angle error", CUT, "slack = math.sin(math.radians(rounded_error(error_deg, self.params)))", "slack = 0.0"),
   ("cut_outside takes the error as given", CUT, "math.radians(rounded_error(error_deg, self.params))", "math.radians(error_deg)"),
-  ("cut_outside: unusable error lists nothing", CUT, "return CutOutside(cut, True)", "return CutOutside([], False)"),
+  ("cut_outside: unusable error lists nothing", CUT, "return cut, True", "return [], False"),
   ("cells without a ray may be cut", CUT, "return (car_side | beyond) & ~bad", "return car_side | beyond"),
   ("columns not checked", CUT, "raise ValueError(\"columns: one integer per row, inside the picture, expected\")", "pass"),
   # ---- geometry
@@ -81,24 +81,24 @@ MUTATIONS = [
   ("never gives up", LEARNER, 'self.state = "gaveUp"\n', "pass\n"),
   ("picture not checked", LEARNER, 'raise ValueError(f"picture: uint8 {shape} expected")', "pass"),
   # ---- file and validate
-  ("angle-error gate removed", RECORD, 'return 0, "angleError"', "pass"),
+  ("angle-error gate removed", RECORD, 'return "angleError"', "pass"),
   ("gate taken from the cut limit", RECORD, "gates = (params.gate_roll_std_deg,", "gates = (params.limit_deg,"),
   ("pitch gate removed", RECORD, "params.gate_pitch_std_deg, params.gate_yaw_std_deg)", "1e9, params.gate_yaw_std_deg)"),
-  ("turned check removed", RECORD, 'return 0, "turned"', "pass"),
+  ("turned check removed", RECORD, 'return "turned"', "pass"),
   ("angles that are not numbers accepted", RECORD, "np.isfinite(R).all() and ", ""),
-  ("bump check removed from validate", RECORD, 'return 0, "bump"', "pass"),
-  ("evidence check removed", RECORD, 'return 0, "evidence"', "pass"),
-  ("share check removed", RECORD, 'return 0, "share"', "pass"),
-  ("role check removed", RECORD, 'return 0, "role"', "pass"),
-  ("size check removed", RECORD, 'return 0, "size"', "pass"),
+  ("bump check removed from validate", RECORD, 'return "bump"', "pass"),
+  ("evidence check removed", RECORD, 'return "evidence"', "pass"),
+  ("share check removed", RECORD, 'return "share"', "pass"),
+  ("role check removed", RECORD, '"rear") != role:\n    return "role"', '"rear") != role:\n    pass'),
+  ("size check removed", RECORD, 'c.model.height):\n    return "size"\n  if not _angles_ok', 'c.model.height):\n    pass\n  if not _angles_ok'),
   ("checksum not compared", RECORD, 'return [], "crc"', "pass"),
   ("canonical form not required", RECORD, 'return [], "not canonical"', "pass"),
   ("unknown camera keys allowed", RECORD, "set(c) != _CAM_KEYS or", "not _CAM_KEYS <= set(c) or"),
   ("rotation not checked", RECORD, 'raise ValueError("rotation")', "pass"),
   ("not only regular files", RECORD, 'return [], "not a regular file"', "pass"),
   ("file readable by all", RECORD, "      os.fsync(f.fileno())\n", "      os.fsync(f.fileno())\n      os.fchmod(f.fileno(), 0o644)\n"),
-  ("seat not compared", RECORD, '(entry["seat"] != c.seat, "seat")', '(False, "seat")'),
-  ("redo not compared", RECORD, '(entry["redo"] != c.redo, "redo")', '(False, "redo")'),
+  ("seat not compared", RECORD, '(_differs(c.seat, int, entry["seat"]), "seat")', '(False, "seat")'),
+  ("redo not compared", RECORD, '(_differs(c.redo, int, entry["redo"]), "redo")', '(False, "redo")'),
   ("disturbed ignored", RECORD, '(c.disturbed is not False, "disturbed")', '(False, "disturbed")'),
   ("range_reduced ignored", RECORD, '(c.range_reduced is not False, "rangeReduced")', '(False, "rangeReduced")'),
   ("disturbed by truth value", RECORD, "c.disturbed is not False", "c.disturbed"),
@@ -108,7 +108,7 @@ MUTATIONS = [
   ("camera model numbers not checked", RECORD, "return R if ok and R.shape == (3, 3) else None", "return R"),
   ("stored numbers not checked", RECORD, "all(math.isfinite(e[k]) for k in _EVIDENCE) and", "True and"),
   ("stored rotation not checked for numbers", RECORD, "np.isfinite(stored).all() and ", ""),
-  ("outside refusal removed", RECORD, 'return 0, "outside"', "pass"),
+  ("outside refusal removed", RECORD, 'return "outside"', "pass"),
   # ---- each condition of the gate and of losing the line
   ("front check not required", LEARNER, "share <= p.max_share and fits and", "share <= p.max_share and"),
   ("front check searches no farther", LEARNER, "path(T, self.prior, p, p.wide_deg)[0]", "path(T, self.prior, p)[0]"),
@@ -135,7 +135,42 @@ MUTATIONS = [
   ("outline_id may be 0", RECORD, ".encode()) or 1", ".encode())"),
   ("direct write instead of rename", RECORD, "  raw = dumps(entries)\n", "  raw = dumps(entries)\n  return open(path, \"wb\").write(raw)\n"),
   # ---- what may be in the repository and what is imported
-  ("a daemon mentions the package", "podcalibd.py", None, "\n# bodylearn\n"),
+  ("a daemon mentions the package", "podtrackd.py", None, "\n# bodylearn\n"),
+  ("the excepted daemon imports more than the record", "podcalibd.py", None,
+   "\nif False:\n  from openpilot.starpilot.sidepod.bodylearn import record, learner  # noqa\n"),
+  ("the excepted daemon names another module", "podcalibd.py", None, "\n# bodylearn.cut\n"),
+  # ---- slice 1b: gates
+  ("roll gate back to 1.5", PARAMS, "gate_roll_std_deg: float = 1.75", "gate_roll_std_deg: float = 1.5"),
+  ("roll gate 1.76", PARAMS, "gate_roll_std_deg: float = 1.75", "gate_roll_std_deg: float = 1.76"),
+  ("roll gate 1.74", PARAMS, "gate_roll_std_deg: float = 1.75", "gate_roll_std_deg: float = 1.74"),
+  ("yaw gate back to 1.0", PARAMS, "gate_yaw_std_deg: float = 1.5", "gate_yaw_std_deg: float = 1.0"),
+  ("yaw gate 1.51", PARAMS, "gate_yaw_std_deg: float = 1.5", "gate_yaw_std_deg: float = 1.51"),
+  ("yaw gate 1.49", PARAMS, "gate_yaw_std_deg: float = 1.5", "gate_yaw_std_deg: float = 1.49"),
+  ("pitch gate 1.51", PARAMS, "gate_pitch_std_deg: float = 1.5", "gate_pitch_std_deg: float = 1.51"),
+  ("cutting limit moved with the gate", PARAMS, "limit_deg: float = 1.0 ", "limit_deg: float = 1.75"),
+  # ---- slice 1b: cheap and geometry parts
+  ("geometry before the cheap part", RECORD, "check_keys(entry, role, context, params) or check_geometry(entry, role, context, params)",
+   "check_geometry(entry, role, context, params) or check_keys(entry, role, context, params)"),
+  ("geometry part not called", RECORD, " or check_geometry(entry, role, context, params)\n", "\n"),
+  ("cheap part not called", RECORD, "reason = check_keys(entry, role, context, params) or ", "reason = "),
+  ("geometry done in the cheap part", RECORD, '    return "evidence"\n  return ""', '    return "evidence"\n  return check_geometry(entry, role, context, params)'),
+  ("geometry alone ignores the side", RECORD, '    if _differs(c.side, str, entry["side"]):\n      return "side"\n', ""),
+  ("geometry alone ignores the size", RECORD, '      return "size"\n    if _differs', '      pass\n    if _differs'),
+  ("geometry errors raise", RECORD, "  except Exception:                                    # a camera model", "  except ValueError:                                    # a camera model"),
+  # ---- slice 1b: plain types
+  ("any type taken in a context value", RECORD, "return type(value) is not kind or value != stored", "return value != stored"),
+  ("subclasses of the plain types taken", RECORD, "return type(value) is not kind or value != stored",
+   "return not isinstance(value, kind) or value != stored"),
+  ("status of any type", RECORD, "type(c.status) is not str or ", ""),
+  ("numpy scalars as angles", RECORD, "all(type(x) in (int, float) for x in std)", "all(isinstance(x, (int, float)) for x in std)"),
+  ("picture size of any type", RECORD, "    if not all(isinstance(x, (int, np.integer)) for x in (model.width, model.height)):\n      return None\n", ""),
+  ("role of any type", RECORD, 'cam = _camera_of(entry, role) if type(role) is str else None\n  if cam is None or (', 'cam = _camera_of(entry, role)\n  if cam is None or ('),
+  # ---- slice 1b: one call, unlimited outline
+  ("flag dropped from the one call", CUT, "return Cut(self._pieces(on), unknown, outside)", "return Cut(self._pieces(on), False, outside)"),
+  ("pieces offered without the flag", CUT, "  def _on_body(self, u, v):", "  def pieces(self, us, vs):\n    return self._pieces([self._on_body(u, v) for u, v in zip(us, vs)])\n\n  def _on_body(self, u, v):"),
+  ("points read twice", CUT, "us, vs = list(us), list(vs)", "pass"),
+  ("unlimited outline is a sequence again", CUT, "return UnlimitedOutline(tuple((float(x), float(y)) for x, y in [(edge, -0.5), *kept, (edge, height - 0.5)]))",
+   "return [(float(x), float(y)) for x, y in [(edge, -0.5), *kept, (edge, height - 0.5)]]"),
   ("imports a daemon", RECORD, "import zlib\n", "import zlib\nfrom openpilot.starpilot.sidepod import podtrackd  # noqa\n"),
   ("imports calibration, which loads the tracker and preferences", RECORD, "import zlib\n",
    "import zlib\nfrom openpilot.starpilot.sidepod import calibration  # noqa\n"),
@@ -155,6 +190,11 @@ def main(wanted):
     base = tmp / "openpilot/common/basedir.py"                # it follows links: a real copy, so that the tests read this tree
     base.unlink()
     shutil.copyfile(ROOT / "openpilot/common/basedir.py", base)
+    # git does not read a `.gitignore` that is a link: real copies, or a built tree shows its build output as new files
+    for rel in subprocess.run(["git", "ls-files", "-z", "--", ".gitignore", "*/.gitignore"], cwd=ROOT, capture_output=True, check=True).stdout.decode().split("\0"):
+      if rel and (ROOT / rel).is_file():
+        (tmp / rel).unlink()
+        shutil.copyfile(ROOT / rel, tmp / rel)
     run = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-n", "0", "--tb=no", "-rf"]
     listed = subprocess.run([*run, *TESTS, "--collect-only"], cwd=tmp, env=env, capture_output=True, text=True, check=True).stdout
     every = {re.sub(r"\[.*", "", line.split("::")[1]) for line in listed.splitlines() if "::" in line}
