@@ -84,11 +84,20 @@ def test_bands_and_hysteresis():
   assert band == MOUNT_REDUCED and Reason.tiltedDown in reasons
   assert b.update((0, 9.8, 0), frames.LEFT)[0] == MOUNT_REDUCED          # inside the limit but not by 0.5 deg
   assert b.update((0, 9.4, 0), frames.LEFT)[0] == MOUNT_FULL
-  assert b.update((0, 0, 16.0), frames.LEFT)[0] == MOUNT_INVALID
+  assert b.update((0, 0, 20.5), frames.LEFT)[0] == MOUNT_INVALID
   b = mount.BandState()
   assert b.update((19.9, 0, 0), frames.LEFT)[0] == MOUNT_FULL              # roll: the static lean limit of 20 deg, no reduced step
   assert b.update((20.1, 0, 0), frames.LEFT)[0] == MOUNT_INVALID
   assert b.update((float("nan"), 0, 0), frames.LEFT)[0] == MOUNT_INVALID
+
+
+@pytest.mark.parametrize("axis,full,reduced", [(1, 10.0, 18.0), (2, 12.0, 20.0)])
+def test_the_pitch_and_yaw_bands_at_their_limits(axis, full, reduced):
+  for sign in (1.0, -1.0):
+    for angle, band in ((full - 0.1, MOUNT_FULL), (full + 0.1, MOUNT_REDUCED), (reduced - 0.1, MOUNT_REDUCED), (reduced + 0.1, MOUNT_INVALID)):
+      ang = [0.0, 0.0, 0.0]
+      ang[axis] = sign * angle
+      assert mount.BandState().update(ang, frames.LEFT)[0] == band, (angle, sign)
 
 
 def test_lens_rays_cover_the_whole_picture_of_the_wide_lens():

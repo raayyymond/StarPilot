@@ -74,7 +74,7 @@ def test_the_lean_is_tested_on_estimate_plus_sigma_against_20_with_hysteresis():
 
 
 def test_pitch_yaw_and_the_movement_checks_keep_their_values():
-  assert mount.LIMITS_DEG["pitch"] == mount.LIMITS_DEG["yaw"] == (10.0, 15.0)
+  assert (mount.LIMITS_DEG["pitch"], mount.LIMITS_DEG["yaw"]) == ((10.0, 18.0), (12.0, 20.0))
   assert (mount.HYSTERESIS_DEG, side.TILT_NOT_MOUNTED_DEG) == (0.5, 25.0)
   want = {"LINK_GAP_S": 3.0, "LINK_TILT_MOVED_DEG": 1.5, "TILT_APPLY_DEG": 0.2, "TILT_MOVED_DEG": 3.0, "HANDLING_MOVED_DEG": 5.0,
           "S1_OPEN_DEG": 1.0, "PEER_SAME_DEG": 0.3, "SLEW_DEG": 0.2}
