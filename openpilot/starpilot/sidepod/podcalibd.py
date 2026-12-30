@@ -11,6 +11,10 @@ Inputs (subscribed in `main`; rates are the services' nominal rates)
 Output: `podCalibration` at 4 Hz (one message, every pod), never logged by loggerd (a pod service; podlogd records it).
 Params: reads `SidePodPreferences` (side preference), `SidePodCalibrationReset` ("<generation>:<serial or all>", polled at 1 Hz), reads and
   writes `SidePodCalibration` (the library's store, atomic through Params).  Nothing stock is written.
+Files under the pod root: the redo generation last handled, the height shadow's, and `podcalibd_seat.json` (`podcal/seat.py`): a random seat
+number per pod, ended at once by a "moved" event, a redo, another confirmed side or another car, and given anew only while the pod is
+calibrated with its side confirmed and its camera order settled.  The redo file is written after the seat file.
+The outline fields of the message (`outlineState`, `outlineProgress`, `outlineId`) are always off / 0 / 0: there is no learned outline yet.
 
 What is assumed about each pod (`podcal/record.py`): the camera order comes from the camera positions the pod announces in
 `podLinkState` (two consecutive messages must agree), the chip axes and lenses from the optional `podRecord` of the calibration file
@@ -48,6 +52,7 @@ from openpilot.starpilot.sidepod.podcal import car as car_mod
 from openpilot.starpilot.sidepod.podcal import factory as fac
 from openpilot.starpilot.sidepod.podcal import msg as pm
 from openpilot.starpilot.sidepod.podcal import record as record_mod
+from openpilot.starpilot.sidepod.podcal import seat as seat_mod
 from openpilot.starpilot.sidepod.podcal import shadow as shadow_mod
 from openpilot.starpilot.sidepod.podcal import store as store_mod
 from openpilot.starpilot.sidepod.podcal.facade import PodCalibrator
@@ -258,6 +263,10 @@ def validate_pod(p):
       if not _finite(c.trustedRangeM) or not 0.0 <= c.trustedRangeM <= RANGE_MAX_M or c.role not in (0, 1) or c.physical not in (0, 1) \
          or c.mountBand not in (0, 1, 2) or not all(-32768 <= x <= 32767 for x in (c.laneWindowDx, c.laneWindowDy, c.detWindowDy)):
         return "cameraValue"
+      if not isinstance(c.outlineState, pm.OutlineState) or not 0 <= c.outlineProgress <= 100 or not 0 <= c.outlineId < 2 ** 32 \
+         or (c.outlineProgress == 100 and c.outlineState != pm.OutlineState.learned) \
+         or (c.outlineId and not (c.outlineState == pm.OutlineState.learned and p.status == pm.Status.calibrated and p.sideConfirmed is True)):
+        return "outline"
     for r in p.requirements:
       if not isinstance(r.kind, pm.Req) or not (0 <= r.have < 65536 and 0 < r.need < 65536 and r.group in (0, 1)):
         return "requirement"
@@ -292,6 +301,7 @@ def fill_message(b, cal):
       co.trustedRangeM, co.mountBand = float(c.trustedRangeM), int(c.mountBand)
       co.laneWindowDx, co.laneWindowDy, co.detWindowDy = int(c.laneWindowDx), int(c.laneWindowDy), int(c.detWindowDy)
       co.framesUsed, co.framesRejected = int(c.framesUsed) & 0xFFFFFFFF, int(c.framesRejected) & 0xFFFFFFFF
+      co.outlineState, co.outlineProgress, co.outlineId = c.outlineState.name, int(c.outlineProgress), int(c.outlineId)
     reqs = o.init("requirements", len(p.requirements))
     for ro, r in zip(reqs, p.requirements, strict=True):
       ro.kind, ro.have, ro.need, ro.group = r.kind.name, int(r.have), int(r.need), int(r.group)
@@ -301,13 +311,23 @@ def fill_message(b, cal):
     o.m1ReadingDeg, o.turnsApplied, o.restTurnMax = float(p.m1ReadingDeg), int(p.turnsApplied), float(p.restTurnMax)
 
 
+def _read_outline(c):
+  """-> (state, progress, id) of one capnp camera.  A state this code does not know (a newer writer) reads as off and nothing to use: only
+  `.raw` can be read then, every other access to the value raises"""
+  try:
+    state = pm.OutlineState(c.outlineState.raw)
+  except ValueError:
+    return pm.OutlineState.off, 0, 0
+  return state, int(c.outlineProgress), int(c.outlineId)
+
+
 def read_message(r):
   """a capnp `PodCalibration` reader -> msg.PodCalibration (the inverse of `fill_message`; the round-trip test and offline tools use it)"""
   side = {"left": "left", "right": "right", "unassigned": "unknown"}
   pods = []
   for o in r.pods:
     cams = [pm.Camera(int(c.role), int(c.physical), tuple(c.vehicleFromCamera), tuple(c.rpyStd), float(c.trustedRangeM), int(c.mountBand), int(c.laneWindowDx),
-                      int(c.laneWindowDy), int(c.detWindowDy), int(c.framesUsed), int(c.framesRejected)) for c in o.cameras]
+                      int(c.laneWindowDy), int(c.detWindowDy), int(c.framesUsed), int(c.framesRejected), *_read_outline(c)) for c in o.cameras]
     reqs = [pm.Requirement(pm.Req[str(q.kind)], int(q.have), int(q.need), int(q.group)) for q in o.requirements]
     pods.append(pm.Pod(str(o.serial), int(o.slot), bool(o.connected), pm.Status[str(o.status)], int(o.progress), [pm.Reason[str(x)] for x in o.reasons],
                        side[str(o.side)], pm.SideSource[str(o.sideSource)], bool(o.sideConfirmed), tuple(o.rpy), tuple(o.rpyStd), tuple(o.position),
@@ -332,17 +352,19 @@ class _Pod:
     self.out = None
     self.blocks_written = 0
     self.physical = (cal.flip, 1 - cal.flip)          # wire camera of role 0 / 1 while the side is unknown
+    self.events_of, self.events = cal, 0              # the calibrator whose "moved" events are counted, and how many were seen (0: none yet)
 
 
 class PodCalibDaemon:
   def __init__(self, params, read_prefs=None, clock_ns=boot_ns, car_table=None, factory_of=None, redo_state_path=None, now_ns=None,
-               shadow=None, shadow_off_path=None, read_record=None, log=None, warn=None):
+               shadow=None, shadow_off_path=None, read_record=None, log=None, warn=None, seat_path=None):
     """params: get(key) -> bytes | str | None and put(key, value) (the real `Params`, or a fake).  read_prefs() -> Preferences.
     redo_state_path: where the last handled redo generation is kept (so a restarted daemon does not repeat it); None = in memory only.
     shadow: a `podcal.shadow.HeightShadow` (the height estimator in shadow mode: it only logs) or None = off; shadow_off_path: when this file exists the
     shadow is switched off (polled at 1 Hz)
     read_record: `file_record_reader()` or None = no calibration file is read (every pod then has the built-in values); log(text) or None;
-    warn(text): for what needs attention, None = log"""
+    warn(text): for what needs attention, None = log
+    seat_path: the file of the pods' seat numbers (`podcal/seat.py`); None = in memory only"""
     self.params, self.read_prefs, self.clock_ns = params, read_prefs, clock_ns
     self.factory_pending_since = {}        # serial -> now_ns when its record's bytes were first awaited (a pod with no calibrator yet)
     self.factory_held = {}               # serial -> (crc, label) of the last record that verified (podlinkd re-sends the bytes only when new / every 10 s)
@@ -377,6 +399,13 @@ class PodCalibDaemon:
     self.write_failed = False
     self.prefs = None
     self.handled_generation = self._read_handled()
+    self.redo_unwritten = None             # a handled redo generation that is not in its file yet: written after the seat file
+    self.seats = seat_mod.SeatFile(seat_path)
+    self.seat_trouble = ""                 # "" / "seatUnreadable" / "seatUnwritable": counted when it changes
+    self.seat_damaged = False              # a damaged seat file was counted (once)
+    self.seat_used = set()                 # serials whose seat was used in this run (moved to the end of the file's list once)
+    self.outline_why = {}                  # (serial, role) -> why there is no outline to use, counted when it changes
+    self.seats.load()                      # before the first redo poll (in `poll_slow`), which ends seats
     self.poll_slow(self.start_ns)
 
   # ---------------------------------------------------------------- bookkeeping
@@ -591,6 +620,7 @@ class PodCalibDaemon:
       self._poll_redo(now_ns)
     except Exception:
       self.count("redoError")
+    self._flush_seats()                    # once a second: a file that could not be read or written is tried again
 
   def _read_handled(self):
     if not self.redo_state_path:
@@ -646,8 +676,103 @@ class PodCalibDaemon:
       self.count("redoNoPod")
     self.count("redo")
     self.reset_generation = gen
-    self._write_handled(gen)
+    self.handled_generation, self.redo_unwritten = gen, gen          # handled now; its file only after the seats are on disk
+    crc = seat_mod.redo_crc(gen)
+    for serial in ([target] if target != "all" else list(self.pods)):      # also a pod that is not connected: its entry in the file
+      self.seats.end(serial, crc)
+    if target == "all":
+      self.seats.end_all(crc)
+    self._flush_seats()
     self.persist(now_ns, force=True)
+
+  # ---------------------------------------------------------------- the seat of each pod and what follows from it
+  def _flush_seats(self):
+    """the seat file, then the redo file.  Never raises"""
+    try:
+      ok = self.seats.save()
+      if self.seats.damaged and not self.seat_damaged:
+        self.seat_damaged = True
+        self.count("seatDamaged")
+      why = "" if ok else "seatUnwritable" if self.seats.loaded else "seatUnreadable"
+      if why != self.seat_trouble:
+        self.seat_trouble = why
+        if why:
+          self.count(why)
+      if ok and self.redo_unwritten is not None:
+        gen, self.redo_unwritten = self.redo_unwritten, None
+        self._write_handled(gen)
+    except Exception:
+      self.count("seatError")
+
+  def _note_events(self, p):
+    """a "moved" event ends the seat at once.  Counted on the calibrator object (the published count reads 0 while a pod is faulted), from 0
+    for every new object; call it before an object is replaced"""
+    try:
+      if p.events_of is not p.cal:
+        p.events_of, p.events = p.cal, 0
+      n = len(p.cal.moved_log)
+      if n > p.events:
+        p.events = n
+        self.seats.end(p.serial)
+        self._flush_seats()
+    except Exception:
+      self.count("seatError")
+
+  def _seat_step(self, p, out):
+    """keep the seat of one pod and say why its outline may not be used ("" never in this version: there is none to use).  `out`: the
+    library's checked output of this step"""
+    confirmed = out.sideConfirmed is True and out.side in ("left", "right")
+    car = self.fingerprint[:seat_mod.MAX_CAR] if self.car_key is not None else None       # None: no real car parameters yet
+    crc, basis = int(p.cal.factory_crc), int(p.cal.basis)
+    have = self.seats.get(p.serial)
+    if have is not None and have.seat and ((confirmed and have.side != out.side) or (car is not None and have.car != car)):
+      self.seats.end(p.serial)                                             # another side or car: moving back does not revive it
+      have = self.seats.get(p.serial)
+    same = have is not None and have.seat != 0 and (have.factory_crc, have.basis, have.car) == (crc, basis, car) and (not confirmed or have.side == out.side)
+    if not same and confirmed and car is not None and out.status == pm.Status.calibrated and self._order_settled(p.serial) and self.seats.loaded:
+      before = 0 if have is None else have.seat
+      self.seats.put(seat_mod.Seat(p.serial, seat_mod.new_number(before), out.side, crc, basis, car, 0 if have is None else have.redo))
+    elif same and confirmed and p.serial not in self.seat_used:
+      self.seat_used.add(p.serial)
+      self.seats.used(p.serial)
+    if not self.seat_trouble:                                              # a failing file is tried again by the 1 Hz poll, not at 4 Hz
+      self._flush_seats()
+
+  def _seat_of(self, p, out, car):
+    """-> "" when the seat of this pod holds under what is in force now, else why not"""
+    if not self.seats.loaded:
+      return "seatUnreadable"
+    if car is None:
+      return "noCar"
+    s = self.seats.usable(p.serial)
+    if s is None:
+      return "noSeat"
+    for why, differs in (("factory", s.factory_crc != int(p.cal.factory_crc)), ("basis", s.basis != int(p.cal.basis)), ("car", s.car != car),
+                         ("side", s.side != out.side)):
+      if differs:
+        return why
+    return ""
+
+  def _outline_check(self, p, out):
+    """one reason per camera why there is no outline to use, counted when it changes.  Nothing here changes what is published"""
+    car = self.fingerprint[:seat_mod.MAX_CAR] if self.car_key is not None else None
+    for c in out.cameras:
+      if out.status != pm.Status.calibrated:
+        why = "notCalibrated"
+      elif out.sideConfirmed is not True:
+        why = "sideNotConfirmed"
+      elif p.cal.disturbed is not False:
+        why = "disturbed"
+      elif c.mountBand != 0 or pm.Reason.sourcesDisagree in out.reasons or pm.Reason.heightSuspect in out.reasons:
+        why = "rangeReduced"
+      else:
+        why = self._seat_of(p, out, car) or "noOutline"
+      self._note_outline(p.serial, c.role, why)
+
+  def _note_outline(self, serial, role, why):
+    if self.outline_why.get((serial, role)) != why:
+      self.outline_why[(serial, role)] = why
+      self.count("outline:" + why)
 
   def persist(self, now_ns, force=False):
     """write the library's store into Params (atomic there).  Entries of pods that are not here now are kept."""
@@ -684,6 +809,7 @@ class PodCalibDaemon:
     """going offroad / exit: the last write (nothing when no pod was ever seen and nothing was redone)"""
     if self.pods or self.deleted or self.deleted_all:
       self.persist(self._now(now_ns), force=True)
+    self._flush_seats()
     if self.shadow is not None:
       try:
         self.shadow.stop()
@@ -705,6 +831,7 @@ class PodCalibDaemon:
       # is read again against the new fingerprint
       self.count("carChanged")
       for p in self.pods.values():
+        self._note_events(p)
         p.cal = self._make_cal(p.serial, p.slot, self.factory_by_serial.get(p.serial, (None, 0)))
         p.fault_until_ns, p.rebuild, p.last_imu_t = 0, False, None
 
@@ -898,6 +1025,7 @@ class PodCalibDaemon:
   def _rebuild_for_assumptions(self, p, factory, now_ns):
     """the pod is assumed to be something else now: what was learned is void (the stored record is judged again by its `basis`)"""
     self.count("assumptionsChanged")
+    self._note_events(p)
     try:
       self.factory_by_serial[p.serial] = factory
       p.cal = self._make_cal(p.serial, p.slot, factory)
@@ -1096,6 +1224,7 @@ class PodCalibDaemon:
     order = sorted(self.pods.values(), key=lambda q: (q.slot, q.serial))
     outs = {}
     for p in order:
+      self._note_events(p)                                   # also of a faulted pod, before its calibrator is replaced
       if p.rebuild and now_ns >= p.fault_until_ns:
         try:
           p.cal = self._make_cal(p.serial, p.slot, self.factory_by_serial.get(p.serial, (None, 0)))
@@ -1110,6 +1239,7 @@ class PodCalibDaemon:
         p.cal.set_synced(p.link_synced and not stalled)
         outs[p.serial] = p.cal.step(t)
         self._report_lane_check(p)
+        self._note_events(p)
       except Exception:
         self._fault(p, now_ns, "step", rebuild=True)
     if len(outs) == 2:
@@ -1129,6 +1259,13 @@ class PodCalibDaemon:
       else:
         p.physical = tuple(c.physical for c in sorted(out.cameras, key=lambda c: c.role))
         out = dataclasses.replace(out, factorySource=self.factory_by_serial.get(p.serial, (None, 0))[0] or "")   # what was received, not the library's interim label
+      try:
+        if real:
+          self._seat_step(p, out)
+        self._outline_check(p, out)
+      except Exception:
+        for role in (0, 1):
+          self._note_outline(p.serial, role, "checkError")
       p.out = out
       pods.append(out)
       if self.shadow is not None:
@@ -1224,7 +1361,8 @@ def main():  # pragma: no cover - needs sockets
   except Exception:
     shadow = None
   daemon = PodCalibDaemon(params, read_prefs=lambda: preferences_module.effective(params), redo_state_path=os.path.join(root, "podcalibd_redo.txt"),
-                          shadow=shadow, shadow_off_path=off_path, read_record=file_record_reader(), log=podlog.info, warn=podlog.warning)
+                          shadow=shadow, shadow_off_path=off_path, read_record=file_record_reader(), log=podlog.info, warn=podlog.warning,
+                          seat_path=os.path.join(root, "podcalibd_seat.json"))
   socks = {n: messaging.sub_sock(n, conflate=False) for n in HANDLERS if n != SHADOW_SUB}
   sub = lambda n: messaging.sub_sock(n, conflate=False)
   pub = messaging.PubMaster(["podCalibration"])

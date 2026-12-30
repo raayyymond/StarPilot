@@ -2,6 +2,9 @@
 them.  `test_podcal_unchanged.py` holds the values taken before the calibrator learned to read a pod record; they must not move.
 
 Numbers are rounded to 6 decimals before hashing, so a last-bit difference of another maths library is not a failure.
+
+The outline fields of a published camera came after the values were taken: they are left out of the digest, and must be at their defaults
+(there is no learned outline yet).
 """
 import dataclasses
 import enum
@@ -15,11 +18,17 @@ from openpilot.starpilot.sidepod.tests import podcal_sim as ps
 from openpilot.starpilot.sidepod.tests import podcalibd_util as u
 
 
+OUTLINE = {"outlineState": "off", "outlineProgress": 0, "outlineId": 0}
+
+
 def _plain(x):
   if isinstance(x, enum.Enum):
     return x.name
   if dataclasses.is_dataclass(x):
-    return {f.name: _plain(getattr(x, f.name)) for f in dataclasses.fields(x)}
+    d = {f.name: _plain(getattr(x, f.name)) for f in dataclasses.fields(x)}
+    for name, value in OUTLINE.items():
+      assert d.pop(name, value) == value
+    return d
   if isinstance(x, dict):
     return {str(k): _plain(v) for k, v in x.items()}
   if isinstance(x, (list, tuple, np.ndarray)):

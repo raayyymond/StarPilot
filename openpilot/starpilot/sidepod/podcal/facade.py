@@ -77,6 +77,7 @@ LANE_MAX_DV = 0.6                    # m/s over 2 s (0.3 m/s^2): lane frames in 
 STEADY_LAT = 0.2                    # m/s^2: speed x turn rate (centripetal) that still counts as steady
 STEADY_DV = 0.3                     # m/s: speed spread over 2 s that still counts as steady for the gravity direction
 SUSPECT_RANGE_CAP_M = 5.0
+DISTURBED_TILT_DEG = 0.5             # `disturbed`: a tilt seen and not applied counts above this (smaller ones are within the stated error)
 IMU_DEAD_S = 1.0
 LANE_WHY_S = 5.0
 CLOCK_AHEAD_S, CLOCK_BACK_S = 2.0, 5.0
@@ -191,6 +192,12 @@ class PodCalibrator:
     self.side_confirmed = False
     self.flipped = 0
     self._event_flag = False
+
+  @property
+  def disturbed(self):
+    """a knock or disturbance is open: S1, W1 or W2 (while its angle is in the sigmas), W3 stale, or a tilt seen and not applied"""
+    return bool(self.s1_open or self.fusion.s1_phi > 0 or self.w1_open or self.w1_phi > 0 or self.w2_phi > 0 or self.w3_s >= W3_STALE_S
+                or self.fusion.pending_tilt > math.radians(DISTURBED_TILT_DEG))
 
   def redo(self, generation):
     """'Redo calibration': deletes this pod's state (the caller deletes the stored entry); works while driving"""

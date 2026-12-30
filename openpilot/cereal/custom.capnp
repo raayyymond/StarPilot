@@ -2387,6 +2387,17 @@ struct PodCalibration @0x94fc195041b90f22 {
     detWindowDy @8 :Int16;
     framesUsed @9 :UInt32;
     framesRejected @10 :UInt32;
+    outlineState @11 :OutlineState;      # the pod's learned outline of our own car in this camera
+    outlineProgress @12 :UInt8;          # 0-100; 100 only when learned
+    outlineId @13 :UInt32;               # checksum of the accepted outline; 0 = use none
+  }
+
+  enum OutlineState {
+    off @0;
+    learning @1;
+    learned @2;
+    rejected @3;
+    gaveUp @4;
   }
 
   struct Requirement {

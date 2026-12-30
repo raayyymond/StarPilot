@@ -14,7 +14,7 @@ from openpilot.starpilot.sidepod.tests.test_podcalibd_parity import same
 
 def populated():
   """a message in which EVERY field of the schema has a value other than its default, and every enum value appears"""
-  cams = [pm.Camera(r, 1 - r, tuple(float(x) for x in (0.0, -1.0, 0.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0)), (0.01, 0.02, 0.03), 6.5 + r, 1 + r, 5 - r, -7, 9, 123456 + r, 78 + r) for r in (0, 1)]
+  cams = [pm.Camera(r, 1 - r, tuple(float(x) for x in (0.0, -1.0, 0.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0)), (0.01, 0.02, 0.03), 6.5 + r, 1 + r, 5 - r, -7, 9, 123456 + r, 78 + r, pm.OutlineState.learned, 100, 4242 + r) for r in (0, 1)]
   reqs = [pm.Requirement(k, 3 + int(k), 7 + int(k), int(k) % 2) for k in pm.Req]
   pods = []
   for i, s in enumerate(("S0", "S1")):
@@ -99,7 +99,7 @@ def test_library_output_from_a_quiet_world_publishes_and_validates():
 ])
 def test_validate_pod_refuses_each_kind_of_bad_output(why, edit):
   good = populated().pods[0]
-  good = dataclasses.replace(good, status=pm.Status.calibrating, progress=77)
+  good = dataclasses.replace(good, status=pm.Status.calibrating, progress=77, cameras=[dataclasses.replace(c, outlineId=0) for c in good.cameras])
   assert podcalibd.validate_pod(good) == ""
   assert podcalibd.validate_pod(edit(good)) == why
 

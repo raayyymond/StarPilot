@@ -65,6 +65,14 @@ class Reason(IntEnum):
   sourcesDisagree = 25
 
 
+class OutlineState(IntEnum):
+  off = 0
+  learning = 1
+  learned = 2
+  rejected = 3
+  gaveUp = 4
+
+
 MOUNT_FULL, MOUNT_REDUCED, MOUNT_INVALID = 0, 1, 2
 
 
@@ -89,6 +97,9 @@ class Camera:
   detWindowDy: int
   framesUsed: int
   framesRejected: int
+  outlineState: OutlineState = OutlineState.off
+  outlineProgress: int = 0           # 0-100; 100 only when learned
+  outlineId: int = 0                 # checksum of the accepted outline; 0 = use none
 
 
 @dataclass
