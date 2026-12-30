@@ -85,7 +85,7 @@ stepcmd() {
     release)  echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n $W3 -rs --junitxml=$WORK/release.xml $T/isolation/test_release_content.py $T/isolation/test_release_switch.py tools/release/tests" ;;
     drybuild) echo "mkdir -m 1777 $WORK/disktmp && NSWRAP_DISKTMP=$WORK/disktmp $NS env OPENPILOT_PREFIX=$PFX FORK_BASE=$FORK_BASE REPO=$REPO bash $REPO/tools/sidepod_proof_drybuild.sh" ;;
     isolation) echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n 0 -rs --junitxml=$WORK/isolation.xml $T/isolation --ignore=$T/isolation/test_world.py" ;;
-    world1|world2) echo "$LOCKED env OPENPILOT_PREFIX=$PFX ./dev shell -c 'cd $T/isolation && python -m pytest test_world.py -q -p no:cacheprovider -rs --junitxml=$WORK/$1.xml'" ;;
+    world1|world2) echo "$LOCKED env OPENPILOT_PREFIX=$PFX ./dev shell -c 'cd $T/isolation && python -m pytest test_world.py -q -p no:cacheprovider -rs --junitxml=$WORK/$1.xml --basetemp=$WORK/bt_$1'" ;;
     gate)     echo "$LOCKED env OPENPILOT_PREFIX=$PFX ./dev python -m openpilot.starpilot.sidepod.tests.isolation.mutations --jobs $W" ;;
   esac
 }
@@ -129,6 +129,12 @@ runstep() {   # runstep <name> <timeout s>
   fi
   echo $(( $(date +%s) - t0 )) > "$WORK/$n.wall"
   [ "$n" = drybuild ] && cleanup
+  case "$n" in world1|world2)     # a world run counts only when the factory record reached the pod log in every world with pods
+    python3 -I "$REPO/tools/sidepod_proof_worldcheck.py" "$WORK/bt_$n" > "$WORK/$n.podlog" 2>&1 || echo 1 > "$WORK/$n.rc"
+    local w
+    for w in "$WORK/bt_$n"/world_*; do [ -f "$w/worker.log" ] && mkdir -p "$WORK/keep_$n/$(basename "$w")" && cp "$w/worker.log" "$WORK/keep_$n/$(basename "$w")/"; done
+    [ "$(cat "$WORK/$n.rc")" = 0 ] && rm -rf "$WORK/bt_$n" ;;     # hundreds of MB; kept when the step failed
+  esac
   case "$n" in
     build) grep -q '^built' "$WORK/$n.log" && echo built > "$WORK/$n.count" || echo "no build" > "$WORK/$n.count" ;;
     gate) grep -E 'behave as expected' "$WORK/$n.log" | tail -1 > "$WORK/$n.count" ;;
@@ -204,6 +210,7 @@ for n in $ORDER; do
   [ "$rc" = 0 ] || FAILED="$FAILED $n"
   say "$(printf '%-10s' $n) rc=$rc wall $(printf '%5s' "$(cat "$WORK/$n.wall")") s  load@start $(cat "$WORK/$n.load" 2>/dev/null)  $(cat "$WORK/$n.count" 2>/dev/null)  [set: $(cat "$WORK/$n.set" 2>/dev/null)]"
   [ -f "$WORK/$n.disk" ] && sed 's/^/    disk before the step: /' "$WORK/$n.disk" >> "$OUT"
+  [ -f "$WORK/$n.podlog" ] && sed 's/^/    /' "$WORK/$n.podlog" >> "$OUT"
   if [ -f "$WORK/$n.setfail" ]; then FAILED="$FAILED $n:set"; sed 's/^/    SET SHRUNK: /' "$WORK/$n.setbad" >> "$OUT"; fi
 done
 [ -f "$WORK/tree.note" ] && cat "$WORK/tree.note" >> "$OUT"
