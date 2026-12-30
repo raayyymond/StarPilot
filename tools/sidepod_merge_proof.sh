@@ -7,6 +7,7 @@
 # Every step runs inside tools/sidepod_test_ns.sh (own user+PID+mount namespace, private /tmp and /dev/shm): NO lock is taken, other agents' runs do not see
 # this one.  What a namespace does not isolate is CPU: the timing-sensitive steps (review_fixes, link files) run FIRST and ALONE, after a load check whose
 # figure is written to the proof.
+# TERM / INT stop the running step (its whole process group) and end the result file with `PROOF FAIL <head> interrupted`.
 # Disk: podlogd records nothing below its free-space floor, so the proof does not start, and no step that writes much or runs worlds starts, with less than
 # that floor + 10 GiB free (exit 4 at the start).
 # A refused start (dirty tree: exit 3; disk: exit 4) writes PROOF REFUSED into the result file, so an older PASS of the commit does not stay.
@@ -46,13 +47,23 @@ PY
 DISK_START="$(diskcheck)" || {
   echo "PROOF REFUSED: $DISK_START" >&2
   refuse_file "$DISK_START" "PROOF REFUSED $HEAD_SHA disk"; exit 4; }
-rm -rf "$WORK"; mkdir -p "$WORK"
+mkdir -p "$PROOF_DIR"; : > "$OUT"       # from here on the result file is this run's
+say() { echo "$*" >> "$OUT"; }
 STEP=""
-cleanup() {   # the dry build's /tmp (several GB); a dry build still running is killed first (its process group is timeout's; the namespace dies with unshare)
-  [ -n "$STEP" ] && { kill -KILL -- "-$STEP" "$STEP" 2>/dev/null; wait "$STEP" 2>/dev/null; }
+# a step still running is killed: its process group is timeout's, and the namespaces of a step die with their unshare. Then the dry build's /tmp (several GB).
+cleanup() {
+  [ -n "$STEP" ] && { kill -KILL -- "-$STEP" "$STEP" 2>/dev/null; wait "$STEP" 2>/dev/null; STEP=""; }
   chmod -R u+w "$WORK/disktmp" 2>/dev/null; rm -rf "$WORK/disktmp"
 }
+interrupted() {   # interrupted <exit status>
+  trap '' INT TERM
+  cleanup
+  say ""; say "PROOF FAIL $HEAD_SHA interrupted"
+  exit "$1"
+}
 trap cleanup EXIT
+trap 'interrupted 130' INT; trap 'interrupted 143' TERM
+rm -rf "$WORK"; mkdir -p "$WORK"
 NS="$REPO/tools/sidepod_test_ns.sh"
 T=openpilot/starpilot/sidepod/tests
 U=openpilot/starpilot/ui/tests
@@ -71,8 +82,6 @@ T0=$(date +%s)
 # worker counts: ONE place. Default min(6, cores this process may use per nproc), so a CPU pinning is followed and a lifted limit goes back to 6.
 NC=$(nproc); W=${PROOF_WORKERS:-$(( NC < 6 ? NC : 6 ))}; [ "$W" -ge 1 ] || W=1
 W3=$(( W < 3 ? W : 3 ))
-: > "$OUT"
-say() { echo "$*" >> "$OUT"; }
 loadnow() { cut -d' ' -f1 /proc/loadavg; }
 
 # ---- steps: each writes $WORK/<name>.{log,rc,wall,count,load}
@@ -123,14 +132,8 @@ runstep() {   # runstep <name> <timeout s>
     fi ;;
   esac
   c="$(stepcmd "$n")"
-  if [ "$n" = drybuild ]; then     # in the background: TERM / INT reach the script at once, and cleanup ends the step before it removes what the step writes
-    trap 'exit 130' INT; trap 'exit 143' TERM
-    timeout "$to" bash -c "$c" > "$WORK/$n.log" 2>&1 & STEP=$!
-    wait "$STEP"; echo $? > "$WORK/$n.rc"; STEP=""
-    trap - INT TERM
-  else
-    timeout "$to" bash -c "$c" > "$WORK/$n.log" 2>&1; echo $? > "$WORK/$n.rc"
-  fi
+  timeout "$to" bash -c "$c" > "$WORK/$n.log" 2>&1 & STEP=$!    # in the background: TERM / INT reach the script at once (see interrupted)
+  wait "$STEP"; echo $? > "$WORK/$n.rc"; STEP=""
   echo $(( $(date +%s) - t0 )) > "$WORK/$n.wall"
   [ "$n" = drybuild ] && cleanup
   case "$n" in world1|world2)     # a world run counts only when the factory record reached the pod log in every world with pods
