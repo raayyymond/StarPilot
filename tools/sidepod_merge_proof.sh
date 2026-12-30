@@ -8,7 +8,8 @@
 # this one.  What a namespace does not isolate is CPU: the timing-sensitive steps (review_fixes, link files) run FIRST and ALONE, after a load check whose
 # figure is written to the proof.
 # Disk: podlogd records nothing below its free-space floor, so the proof does not start, and no step that writes much or runs worlds starts, with less than
-# that floor + 10 GiB free (exit 4 at the start; the result file then says PROOF REFUSED, so an older PASS of the commit does not stay).
+# that floor + 10 GiB free (exit 4 at the start).
+# A refused start (dirty tree: exit 3; disk: exit 4) writes PROOF REFUSED into the result file, so an older PASS of the commit does not stay.
 set -u
 SELF="$(readlink -f "$0")"
 REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
@@ -18,10 +19,15 @@ if [ -z "${MPROOF_CLEAN:-}" ]; then            # no debug variable of the caller
     PROOF_DIR="${PROOF_DIR:-}" PROOF_STEPS="${PROOF_STEPS:-}" PROOF_WORKERS="${PROOF_WORKERS:-}" MPROOF_CLEAN=1 bash "$SELF" "$@"
 fi
 cd "$REPO" || exit 2
-if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
-  echo "PROOF REFUSED: the working tree is not clean (commit or remove):" >&2; git status --short | head -20 >&2; exit 3
-fi
 HEAD_SHA="$(git rev-parse --short=10 HEAD)"
+PROOF_DIR="${PROOF_DIR:-$(dirname "$REPO")/sidepod_proofs}"
+WORK="$PROOF_DIR/work_$HEAD_SHA"; OUT="$PROOF_DIR/proof_$HEAD_SHA.txt"
+# a refused start replaces the result file of this commit: an older PASS must not be found there
+refuse_file() { mkdir -p "$PROOF_DIR"; printf '%s\n' "$@" > "$OUT"; }
+if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
+  echo "PROOF REFUSED: the working tree is not clean (commit or remove):" >&2; git status --short | head -20 >&2
+  refuse_file "PROOF REFUSED $HEAD_SHA dirty"; exit 3
+fi
 # free space of the disk of $HOME (the worlds' pod logs) against podlogd's own yield_floor() and constants, parsed out of the checked-out podlogd.py (no build needed)
 diskcheck() {
   python3 -I - "$REPO/openpilot/starpilot/sidepod/podlog/podlogd.py" 2>&1 <<'PY'
@@ -37,11 +43,9 @@ print(f"free {free / 2**30:.1f} GiB, podlogd floor {floor / 2**30:.1f} GiB, need
 sys.exit(not ok)
 PY
 }
-PROOF_DIR="${PROOF_DIR:-$(dirname "$REPO")/sidepod_proofs}"
-WORK="$PROOF_DIR/work_$HEAD_SHA"; OUT="$PROOF_DIR/proof_$HEAD_SHA.txt"
 DISK_START="$(diskcheck)" || {
   echo "PROOF REFUSED: $DISK_START" >&2
-  mkdir -p "$PROOF_DIR"; printf '%s\nPROOF REFUSED %s disk\n' "$DISK_START" "$HEAD_SHA" > "$OUT"; exit 4; }
+  refuse_file "$DISK_START" "PROOF REFUSED $HEAD_SHA disk"; exit 4; }
 rm -rf "$WORK"; mkdir -p "$WORK"
 STEP=""
 cleanup() {   # the dry build's /tmp (several GB); a dry build still running is killed first (its process group is timeout's; the namespace dies with unshare)
