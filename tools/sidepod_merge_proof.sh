@@ -56,7 +56,12 @@ PFX="prf$$"
 # world and gate bring their own namespaces and share ~/.cache/sidepod_gate with every other gate of the user, whose stale-run sweep (mutations.clear_stale_runs) deletes the folder of a gate whose pid it cannot see in its own PID namespace: so they run OUTSIDE the wrapper, under the old locks
 LOCKED="flock /tmp/sidepod_link.lock flock /tmp/sidepod_world.lock"
 LINKS="$(ls $T/test_podlinkd_*.py | grep -v test_podlinkd_review_fixes | grep -v test_podlinkd_util | tr '\n' ' ')"
-FULLARGS="$T --ignore=$T/isolation --ignore-glob=*test_podlinkd_* $U/test_pod_gateway.py $U/test_pod_gateway_faults.py $U/test_sidepod_settings.py $U/test_onroad_pod_calibration.py $U/test_pod_identity.py $U/test_pod_identity_base_tree.py openpilot/starpilot/system/starport/tests/test_birds_eye_hud_pods.py"
+# step `full` runs as two parts, one after the other, both cut from this ONE list of test files (so no file can fall between them): part 1 = the world
+# test files, part 2 = every other one. The set check counts both parts together against the baseline of `full`.
+FULL="$(find $T -path $T/isolation -prune -o \( -name 'test_*.py' -o -name '*_test.py' \) -print | grep -v test_podlinkd_ | sort
+  printf '%s\n' $U/test_pod_gateway.py $U/test_pod_gateway_faults.py $U/test_sidepod_settings.py $U/test_onroad_pod_calibration.py $U/test_pod_identity.py $U/test_pod_identity_base_tree.py openpilot/starpilot/system/starport/tests/test_birds_eye_hud_pods.py)"
+PART1="$(grep '/test_world[^/]*$' <<< "$FULL" | tr '\n' ' ')"
+PART2="$(grep -v '/test_world[^/]*$' <<< "$FULL" | tr '\n' ' ')"
 FORK_BASE="$(git rev-parse origin/dev 2>/dev/null || git rev-parse HEAD~0)"
 T0=$(date +%s)
 # worker counts: ONE place. Default min(6, cores this process may use per nproc), so a CPU pinning is followed and a lifted limit goes back to 6.
@@ -70,7 +75,10 @@ loadnow() { cut -d' ' -f1 /proc/loadavg; }
 stepcmd() {
   case "$1" in
     build)    echo "$NS env OPENPILOT_PREFIX=$PFX ./dev python -c 'print(\"built\")'" ;;
-    full)     echo "$NS env OPENPILOT_PREFIX=$PFX PODTRACK_SLOW=1 ./dev pytest -p no:cacheprovider -q -n $W -rs --junitxml=$WORK/full.xml $FULLARGS" ;;
+    full1|full2)
+      local files="$PART1"; [ "$1" = full2 ] && files="$PART2"
+      if [ -n "$files" ]; then echo "$NS env OPENPILOT_PREFIX=$PFX PODTRACK_SLOW=1 ./dev pytest -p no:cacheprovider -q -n $W -rs --junitxml=$WORK/$1.xml $files"
+      else echo "echo 'error: no test file for $1'; false"; fi ;;      # pytest without a file argument would collect the whole tree
     link)     echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n $W3 -rs --junitxml=$WORK/link.xml $LINKS" ;;
     clink)    echo "$NS bash $REPO/tools/sidepod_link_cpp.sh" ;;
     rf)       echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n 0 -rs --junitxml=$WORK/rf.xml $T/test_podlinkd_review_fixes.py" ;;
@@ -101,8 +109,9 @@ setcheck() {
   esac
 }
 runstep() {   # runstep <name> <timeout s>
-  local n=$1 to=$2 t0 c
-  want "$n" || return 0
+  local n=$1 to=$2 t0 c step=$1
+  case "$n" in full1|full2) step=full ;; esac
+  want "$step" || return 0
   echo "$(loadnow)" > "$WORK/$n.load"; t0=$(date +%s)
   case "$n" in drybuild|world1|world2|gate)
     if ! diskcheck > "$WORK/$n.disk"; then
@@ -128,7 +137,30 @@ runstep() {   # runstep <name> <timeout s>
   esac
   [ "$(cat "$WORK/$n.rc")" = 0 ] && setcheck "$n"
 }
-phase_wait() { wait; }
+runfull() {   # runfull <time limit of each part, s>: `full` passes only when both parts pass
+  want full || return 0
+  local a b
+  runstep full1 "$1"; runstep full2 "$1"
+  a=$(cat "$WORK/full1.rc"); b=$(cat "$WORK/full2.rc")
+  cp "$WORK/full1.load" "$WORK/full.load"
+  cat "$WORK/full1.log" "$WORK/full2.log" > "$WORK/full.log"
+  echo $(( $(cat "$WORK/full1.wall") + $(cat "$WORK/full2.wall") )) > "$WORK/full.wall"
+  echo "part 1 (rc $a, $(cat "$WORK/full1.wall") s): $(cat "$WORK/full1.count") | part 2 (rc $b, $(cat "$WORK/full2.wall") s): $(cat "$WORK/full2.count")" > "$WORK/full.count"
+  if [ "$a" != 0 ] || [ "$b" != 0 ]; then echo 1 > "$WORK/full.rc"; return 0; fi
+  echo 0 > "$WORK/full.rc"
+  python3 -I - "$WORK" <<'PY'    # one result file of both parts, for the set check
+import sys, xml.etree.ElementTree as ET
+out = ET.Element("testsuites")
+for part in ("full1", "full2"):
+  try:
+    root = ET.parse(f"{sys.argv[1]}/{part}.xml").getroot()
+  except (OSError, ET.ParseError) as e:
+    sys.exit(f"{part}: no result file ({e})")     # no full.xml: the set check fails
+  out.extend([root] if root.tag == "testsuite" else list(root))
+ET.ElementTree(out).write(sys.argv[1] + "/full.xml")
+PY
+  setcheck full
+}
 
 # ---- load check before the timing-sensitive steps: wait (at most 180 s) until the machine is quiet, record the figure either way
 LOAD_START=$(loadnow); QUIET=yes
@@ -143,7 +175,7 @@ if [ "$(cat "$WORK/build.rc" 2>/dev/null || echo 0)" = 0 ]; then
   runstep clink 1800   # the link program's own C++ tests, normal and sanitiser builds (tools/sidepod_link_cpp.sh)
   # phase 2, one after the other 
   # one CPU job at a time (owner rule 2026-12-16: 2 cores); steps run one after the other
-  runstep full 7200; runstep release 1800; runstep drybuild 1800
+  runfull 7200; runstep release 1800; runstep drybuild 1800
   # phase 3, alone: isolation tests are timing-sensitive too (two named flaky tests under load)
   runstep isolation 1800
   runstep world1 3000
