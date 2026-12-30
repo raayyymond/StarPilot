@@ -362,7 +362,7 @@ def test_a_seat_that_is_not_on_disk_is_not_used(tmp_path, monkeypatch, broken):
   assert step(d) is None and step(d) is None
   monkeypatch.setattr(os, broken, real)
   assert on_disk(tmp_path)["P0"] == old                                      # the old file is whole
-  d.poll_slow(u.T0)
+  d.poll_slow(u.T0 + 10 ** 9)                                                 # the first wait
   assert d.seats.usable("P0").seat not in (0, old.seat) and d.stats["seatUnwritable"] == 1
 
 
@@ -450,3 +450,126 @@ def test_a_fault_in_the_check_changes_nothing_published(tmp_path, monkeypatch):
   monkeypatch.setattr(podcalibd.PodCalibDaemon, "_outline_check", lambda self, p, out: 1 / 0)
   d, doc = run()
   assert repr(doc) == repr(good) and d.stats["outline:checkError"] == 2
+
+
+# ---------------------------------------------------------------------------------------------------------------- the loop is not held up
+def test_a_failing_file_is_tried_less_and_less_often_and_from_the_start_again_after_a_success(tmp_path, monkeypatch):
+  d = daemon(tmp_path)
+  real_replace, real_fsync, broken, tries, syncs = os.replace, os.fsync, [True], [], []
+  now = [0.0]
+
+  def replace(a, b):
+    if str(b).endswith("seat.json"):
+      tries.append(now[0])
+      if broken[0]:
+        raise OSError(28, "disk full")
+    real_replace(a, b)
+
+  monkeypatch.setattr(os, "replace", replace)
+  monkeypatch.setattr(os, "fsync", lambda fd: syncs.append(now[0]) or real_fsync(fd))
+
+  def run(start, seconds):
+    for k in range(4 * start, 4 * (start + seconds)):                 # the loop: a step at 4 Hz, the slow poll at 1 Hz
+      now[0] = k / 4
+      t = u.T0 + k * 250_000_000
+      if k % 4 == 0:
+        d.poll_slow(t)
+      d.loop_ns = t
+      step(d)
+
+  run(0, 200)
+  assert tries == [0, 1, 3, 7, 15, 31, 63, 123, 183] and syncs == tries
+  broken[0] = False
+  run(200, 100)
+  assert tries[9:] == [243] and d.seats.usable("P0") is not None
+  broken[0] = True
+  del tries[:]
+  pod_of(d).cal.moved_log.append((1.0, "M2"))
+  run(300, 8)
+  assert tries == [300, 301, 303, 307]
+
+
+def test_the_last_write_at_exit_does_not_wait(tmp_path, monkeypatch):
+  d = daemon(tmp_path)
+  monkeypatch.setattr(os, "replace", lambda a, b: (_ for _ in ()).throw(OSError(28, "full")))
+  step(d)
+  monkeypatch.undo()
+  d.shutdown(u.T0)
+  assert on_disk(tmp_path)["P0"].seat
+
+
+def test_no_more_than_the_size_limit_is_read(tmp_path, monkeypatch):
+  (tmp_path / "seat.json").write_bytes(b"x" * 100_000)
+  got = []
+
+  def spy(path, mode):
+    f = open(path, mode)
+    real = f.read
+    f.read = lambda *n: got.append(len(out := real(*n))) or out
+    return f
+
+  monkeypatch.setattr(seat_mod, "open", spy, raising=False)
+  daemon(tmp_path)
+  assert got == [seat_mod.MAX_BYTES + 1]
+
+
+def test_a_short_write_is_not_a_success(tmp_path, monkeypatch):
+  old = step(daemon(tmp_path))
+  d = daemon(tmp_path)
+  real = os.write
+  monkeypatch.setattr(os, "write", lambda fd, data: real(fd, data[:len(data) // 2]))
+  pod_of(d).cal.moved_log.append((1.0, "M2"))
+  assert step(d) is None and d.stats["seatUnwritable"] == 1 and on_disk(tmp_path)["P0"] == old
+
+
+def seated_pod(tmp_path):
+  """a daemon with a real calibrator for P0, and a seat for it on disk"""
+  d = daemon(tmp_path, car=None)
+  u.Feeder(d, ("P0",)).run(1.0)
+  d.seats.put(seat_mod.Seat("P0", 77, "left", 0, 0, "", 0))
+  d.seats.save()
+  return d, d.pods["P0"]
+
+
+def test_an_event_inside_a_step_is_noted_in_that_step(tmp_path, monkeypatch):
+  d, p = seated_pod(tmp_path)
+  real = p.cal.step
+
+  def moving(t):
+    p.cal._moved(t, "M2tilt")
+    return real(t)
+
+  monkeypatch.setattr(p.cal, "step", moving)
+  d.step_pods(u.T0 + 2 * 10 ** 9)
+  assert on_disk(tmp_path)["P0"].seat == 0
+
+
+def test_an_event_is_not_lost_when_a_fault_replaces_the_calibrator(tmp_path, monkeypatch):
+  d, p = seated_pod(tmp_path)
+
+  def moving_then_failing(t):
+    p.cal._moved(t, "M2tilt")
+    raise RuntimeError("handler")
+
+  old = p.cal
+  monkeypatch.setattr(p.cal, "step", moving_then_failing)
+  d.step_pods(u.T0 + 2 * 10 ** 9)
+  d.step_pods(p.fault_until_ns)
+  assert p.cal is not old and on_disk(tmp_path)["P0"].seat == 0
+
+
+def test_an_event_is_not_lost_when_the_car_parameters_change(tmp_path):
+  d, p = seated_pod(tmp_path)
+  old = p.cal
+  p.cal._moved(1.0, "M2tilt")
+  d.on_car_params(u.car_params_msg("CAR B", 2.8))
+  assert p.cal is not old and on_disk(tmp_path)["P0"].seat == 0
+
+
+def test_a_damaged_file_is_counted_once(tmp_path):
+  (tmp_path / "seat.json").write_bytes(b"{")
+  d = daemon(tmp_path)
+  for k in range(1, 6):
+    d.poll_slow(u.T0 + k * 10 ** 9)
+    step(d)
+  assert d.stats["seatDamaged"] == 1

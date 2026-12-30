@@ -63,6 +63,7 @@ VERSION = 2
 STEP_PERIOD_NS = 250_000_000          # 4 Hz
 STEP_SLACK_NS = 1_000_000             # a pass this early still steps (grid jitter of the caller)
 SLOW_PERIOD_S = 1.0                   # preferences and redo key
+SEAT_RETRY_S, SEAT_RETRY_MAX_S = 1.0, 60.0      # the wait before a failed seat file access is tried again: first, longest
 FAULT_HOLD_NS = 2_000_000_000         # a pod reads invalid this long after its handler / the library raised (podtrackd: 2 publish periods; here 2 s)
 PAST_NS = 1_000_000_000               # a sample stamp more than this behind its arrival is refused
 FUTURE_NS = 100_000_000               # ... or this far ahead of it
@@ -402,6 +403,8 @@ class PodCalibDaemon:
     self.redo_unwritten = None             # a handled redo generation that is not in its file yet: written after the seat file
     self.seats = seat_mod.SeatFile(seat_path)
     self.seat_trouble = ""                 # "" / "seatUnreadable" / "seatUnwritable": counted when it changes
+    self.loop_ns = self.start_ns           # the time of the last step or 1 Hz poll
+    self.seat_retry_ns, self.seat_wait_s = 0, 0.0      # after a failure: not before then; the wait doubles up to the cap
     self.seat_damaged = False              # a damaged seat file was counted (once)
     self.seat_used = set()                 # serials whose seat was used in this run (moved to the end of the file's list once)
     self.outline_why = {}                  # (serial, role) -> why there is no outline to use, counted when it changes
@@ -597,6 +600,7 @@ class PodCalibDaemon:
   def poll_slow(self, now_ns):
     """preferences (the side per serial) and the redo key, once per SLOW_PERIOD_S; a failure keeps what is running"""
     self.next_slow_s = now_ns / 1e9 + SLOW_PERIOD_S
+    self.loop_ns = now_ns
     if self.shadow is not None and self.shadow_off_path:
       try:
         self.shadow.enabled = not os.path.exists(self.shadow_off_path)
@@ -620,7 +624,7 @@ class PodCalibDaemon:
       self._poll_redo(now_ns)
     except Exception:
       self.count("redoError")
-    self._flush_seats()                    # once a second: a file that could not be read or written is tried again
+    self._flush_seats()                    # a file that could not be read or written is tried again, less and less often
 
   def _read_handled(self):
     if not self.redo_state_path:
@@ -686,10 +690,15 @@ class PodCalibDaemon:
     self.persist(now_ns, force=True)
 
   # ---------------------------------------------------------------- the seat of each pod and what follows from it
-  def _flush_seats(self):
-    """the seat file, then the redo file.  Never raises"""
+  def _flush_seats(self, last=False):
+    """the seat file, then the redo file.  Never raises.  After a failure nothing is touched until SEAT_RETRY_S has passed, doubled with
+    every further failure up to SEAT_RETRY_MAX_S (the write and its fsync run in the calibration loop); `last`: try now (exit)"""
+    if self.seat_trouble and not last and self.loop_ns < self.seat_retry_ns:
+      return
     try:
       ok = self.seats.save()
+      self.seat_wait_s = 0.0 if ok else min(max(SEAT_RETRY_S, 2 * self.seat_wait_s), SEAT_RETRY_MAX_S)
+      self.seat_retry_ns = self.loop_ns + int(self.seat_wait_s * 1e9)
       if self.seats.damaged and not self.seat_damaged:
         self.seat_damaged = True
         self.count("seatDamaged")
@@ -735,8 +744,7 @@ class PodCalibDaemon:
     elif same and confirmed and p.serial not in self.seat_used:
       self.seat_used.add(p.serial)
       self.seats.used(p.serial)
-    if not self.seat_trouble:                                              # a failing file is tried again by the 1 Hz poll, not at 4 Hz
-      self._flush_seats()
+    self._flush_seats()
 
   def _seat_of(self, p, out, car):
     """-> "" when the seat of this pod holds under what is in force now, else why not"""
@@ -809,7 +817,7 @@ class PodCalibDaemon:
     """going offroad / exit: the last write (nothing when no pod was ever seen and nothing was redone)"""
     if self.pods or self.deleted or self.deleted_all:
       self.persist(self._now(now_ns), force=True)
-    self._flush_seats()
+    self._flush_seats(last=True)
     if self.shadow is not None:
       try:
         self.shadow.stop()
@@ -1218,6 +1226,7 @@ class PodCalibDaemon:
   def step_pods(self, now_ns):
     """step every pod once at `now_ns` and return the validated `msg.PodCalibration`"""
     t = now_ns / 1e9
+    self.loop_ns = now_ns
     stalled = self._stalled(now_ns)
     if stalled:
       self.count("stalledStep")
