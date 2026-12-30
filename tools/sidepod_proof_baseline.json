@@ -67,6 +67,7 @@
    "openpilot/starpilot/sidepod/tests/test_podcalibd_parity.py",
    "openpilot/starpilot/sidepod/tests/test_podcalibd_persist.py",
    "openpilot/starpilot/sidepod/tests/test_podcalibd_record.py",
+   "openpilot/starpilot/sidepod/tests/test_podcalibd_seat.py",
    "openpilot/starpilot/sidepod/tests/test_podlog_guard.py",
    "openpilot/starpilot/sidepod/tests/test_podlog_root_conftest.py",
    "openpilot/starpilot/sidepod/tests/test_podtrackd_calibration.py",
@@ -167,7 +168,7 @@
    "openpilot/starpilot/ui/tests/test_pod_identity_base_tree.py",
    "openpilot/starpilot/ui/tests/test_sidepod_settings.py"
   ],
-  "min_tests": 4673
+  "min_tests": 4720
  },
  "gate": {
   "files": [],
