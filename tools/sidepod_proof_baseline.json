@@ -178,6 +178,7 @@
    "openpilot/starpilot/sidepod/tests/isolation/test_binary_guard.py",
    "openpilot/starpilot/sidepod/tests/isolation/test_bootlog.py",
    "openpilot/starpilot/sidepod/tests/isolation/test_lane_change_diff.py",
+   "openpilot/starpilot/sidepod/tests/isolation/test_merge_proof.py",
    "openpilot/starpilot/sidepod/tests/isolation/test_modeld_hook.py",
    "openpilot/starpilot/sidepod/tests/isolation/test_podlog_robust.py",
    "openpilot/starpilot/sidepod/tests/isolation/test_registry.py",
@@ -193,7 +194,7 @@
    "openpilot/starpilot/sidepod/tests/isolation/test_world_guard.py",
    "openpilot/starpilot/sidepod/tests/isolation/test_worldpool.py"
   ],
-  "min_tests": 460
+  "min_tests": 468
  },
  "link": {
   "files": [
