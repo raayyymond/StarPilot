@@ -2,6 +2,7 @@
 session corrects the camera list (podd.cpp: `send_hello` when the configured side differs).  The simulated pod is built here from a patched copy
 of the vendored fakepod.cpp (the vendored file itself is not changed): positions follow the learned side, it learns it from an ACTIVE
 configuration (FAKEPOD_ROLES_ON_START) or on the stdin command "roles N", and the last byte of every video unit names its camera."""
+import os
 import subprocess
 import time
 
@@ -12,6 +13,8 @@ from openpilot.starpilot.sidepod.tests.cxx import cxx_command
 from openpilot.starpilot.sidepod.tests.test_podlinkd_util import LINK_DIR, make_bench, podlinkd_bin, fakepod_bin, prefs_doc, seg_dir  # noqa: F401
 
 ROUTE = "2026-12-12--13-00-00"
+NO_MARKS = ("--fault-no-xattr",)                             # a filesystem without file attributes: only the recorder's memory is left
+MARK = "user.sidepod.cam"
 PATCHES = (
   ("    void send_hello(Session& s) {\n", "    static inline std::atomic<int> role_side{0};\n\n    void send_hello(Session& s) {\n"),
   ("h.sensors[i].position = static_cast<uint8_t>(i);", "h.sensors[i].position = static_cast<uint8_t>(role_side.load() == 2 ? 1 - i : i);"),
@@ -44,15 +47,16 @@ def rolepod_bin(tmp_path_factory):
   return str(d / "rolepod")
 
 
-def _bench(make_bench, rolepod_bin, side, before_start=None):
+def _bench(make_bench, rolepod_bin, side, before_start=None, args=(), video="record"):
   b = make_bench()
+  b.daemon_args = list(args)
   b.fakepod_bin = rolepod_bin
   b.add_pod("PA")
-  b.set_prefs(prefs_doc({"PA": side}, video="record"))
+  b.set_prefs(prefs_doc({"PA": side}, video=video))
   b.set_onroad(True, ROUTE)
   d0 = seg_dir(b.logroot, ROUTE, 0)
   if before_start:
-    before_start(d0)
+    before_start(b, d0)
   b.start()
   b.wait_active("PA")
   return b, d0
@@ -74,15 +78,14 @@ def _files(b, directory, segment):
   for f in sorted(p for p in directory.glob("pod_*.hevc") if p.is_file()):
     data = f.read_bytes()
     cams = []
-    for cam in (0, 1):
+    for cam in (0, 1):                                      # can this camera's entries, unit after unit, make up the whole file?
       mine = sorted((x.fileOffset, x.length) for x in recs if x.cam == cam and x.fileOffset + x.length <= len(data)
-                    and data[x.fileOffset + x.length - 1] == 0xC0 | cam)
-      end = 0
+                    and data[x.fileOffset + x.length - 1] == 0xC0 | cam and data[x.fileOffset:x.fileOffset + 3] in (b"\0\0\0", b"\0\0\1"))
+      reached = {0}
       for off, n in mine:
-        if off != end:
-          break
-        end += n
-      if end == len(data) and end:
+        if off in reached:
+          reached.add(off + n)
+      if data and len(data) in reached:
         cams.append(cam)
     assert len(cams) == 1, f"{f.name}: its {len(data)} bytes are not the units of one camera ({cams})"
     out[f.name] = cams[0]
@@ -132,7 +135,7 @@ def test_a_correction_after_the_files_are_open_renames_from_the_next_segment(mak
 
 def test_files_reopened_in_the_same_segment_keep_their_names(make_bench, rolepod_bin):
   """a lapsed space grant closes both files; reopened after the correction they must not append to each other's file"""
-  b, d0 = _bench(make_bench, rolepod_bin, "right")
+  b, d0 = _bench(make_bench, rolepod_bin, "right", args=NO_MARKS)
   time.sleep(2.5)
   b.grant.pause(age_s=60)
   time.sleep(2.0)
@@ -147,7 +150,7 @@ def test_files_reopened_in_the_same_segment_keep_their_names(make_bench, rolepod
 
 def test_a_camera_that_opens_late_does_not_take_the_other_ones_name(make_bench, rolepod_bin):
   """camera 1 cannot open its first file (a directory is in the way) until after the correction, which gives it camera 0's old name"""
-  b, d0 = _bench(make_bench, rolepod_bin, "right", before_start=lambda d: (d / "pod_rr.hevc").mkdir())
+  b, d0 = _bench(make_bench, rolepod_bin, "right", before_start=lambda _, d: (d / "pod_rr.hevc").mkdir(), args=NO_MARKS)
   time.sleep(2.0)
   b.pods[0].cmd("roles 2")
   _wait_positions(b, {0: "rear", 1: "forward"})
@@ -165,3 +168,110 @@ def test_left_pod_is_unchanged(make_bench, rolepod_bin, monkeypatch):
   assert _positions(b) == {0: "forward", 1: "rear"} and record.flip_from_link(b.pod_state("PA")) == 0
   _stop(b)
   assert _files(b, d0, 0) == {"pod_lf.hevc": 0, "pod_lr.hevc": 1}
+
+
+def test_a_reopened_camera_keeps_its_name_while_the_other_has_none(make_bench, rolepod_bin):
+  """camera 1 has not opened in the segment; after the correction and a grant lapse camera 0 still writes the file it began"""
+  b, d0 = _bench(make_bench, rolepod_bin, "right", before_start=lambda _, d: (d / "pod_rr.hevc").mkdir(), args=NO_MARKS)
+  time.sleep(2.0)
+  b.pods[0].cmd("roles 2")
+  _wait_positions(b, {0: "rear", 1: "forward"})
+  b.grant.pause(age_s=60)
+  time.sleep(2.5)
+  size = (d0 / "pod_rf.hevc").stat().st_size
+  b.grant.resume()
+  b.wait_for(lambda: (d0 / "pod_rf.hevc").stat().st_size > size, 10.0, "camera 0 writing its file again")
+  (d0 / "pod_rr.hevc").rmdir()
+  b.wait_for(lambda: (d0 / "pod_rr.hevc").is_file() and (d0 / "pod_rr.hevc").stat().st_size > 0, 40.0, "camera 1's file")
+  time.sleep(1.0)
+  _stop(b)
+  assert _files(b, d0, 0) == {"pod_rf.hevc": 0, "pod_rr.hevc": 1}
+
+
+def test_held_pictures_are_named_by_what_the_pod_says_now(make_bench, rolepod_bin):
+  """nothing is open yet (no grant) and every picture is a keyframe, so about one second is held: resumed just after the correction, the oldest
+  held picture dates from before it"""
+  b, d0 = _bench(make_bench, rolepod_bin, "right", before_start=lambda b, _: b.grant.pause(age_s=60), video="max")
+  time.sleep(2.0)
+  b.pods[0].cmd("roles 2")
+  time.sleep(0.3)
+  b.grant.resume()
+  time.sleep(2.0)
+  _stop(b)
+  assert _files(b, d0, 0) == {"pod_rr.hevc": 0, "pod_rf.hevc": 1}
+
+
+@pytest.mark.parametrize("args", [(), NO_MARKS], ids=["marks", "no_marks"])
+def test_a_side_change_within_a_segment_never_puts_both_cameras_in_one_file(make_bench, rolepod_bin, args):
+  """camera 1 cannot open (directories in the way) until the side setting has become right and the pod has corrected its list: it then asks for
+  "rf" while camera 0 still writes "lf"; then both files are reopened"""
+  b, d0 = _bench(make_bench, rolepod_bin, "left", before_start=lambda _, d: [(d / n).mkdir() for n in ("pod_lr.hevc", "pod_rr.hevc")], args=args)
+  time.sleep(2.0)
+  b.set_prefs(prefs_doc({"PA": "right"}, video="record"))
+  time.sleep(1.0)
+  b.pods[0].cmd("roles 2")
+  _wait_positions(b, {0: "rear", 1: "forward"})
+  (d0 / "pod_rr.hevc").rmdir()
+  b.wait_for(lambda: any(p.is_file() and p.stat().st_size > 0 for p in d0.glob("pod_r*.hevc")), 40.0, "camera 1's file")
+  b.grant.pause(age_s=60)
+  time.sleep(2.5)
+  b.grant.resume()
+  time.sleep(3.0)
+  (d0 / "pod_lr.hevc").rmdir()
+  _stop(b)
+  assert _files(b, d0, 0) == {"pod_lf.hevc": 0, "pod_rf.hevc": 0, "pod_rr.hevc": 1}
+
+
+def _swapped_segment(make_bench, rolepod_bin, args=()):
+  b, d0 = _bench(make_bench, rolepod_bin, "right", args=args)
+  time.sleep(2.5)
+  b.pods[0].cmd("roles 2")
+  _wait_positions(b, {0: "rear", 1: "forward"})
+  return b, d0
+
+
+def _restart(b):
+  b.daemon.stop()
+  time.sleep(0.5)
+  b.daemon.start()
+  time.sleep(1.0)
+  b.wait_active("PA", 30)
+  time.sleep(4.0)
+
+
+def test_a_restart_in_a_swapped_segment_keeps_the_cameras_apart(make_bench, rolepod_bin):
+  b, d0 = _swapped_segment(make_bench, rolepod_bin)
+  _restart(b)
+  _stop(b)
+  assert _files(b, d0, 0) == {"pod_rf.hevc": 0, "pod_rr.hevc": 1}     # each camera went on in the file marked for it
+  assert [os.getxattr(d0 / n, MARK) for n in ("pod_rf.hevc", "pod_rr.hevc")] == [b"0", b"1"]
+
+
+def test_a_replug_in_a_swapped_segment_keeps_the_cameras_apart(make_bench, rolepod_bin):
+  b, d0 = _swapped_segment(make_bench, rolepod_bin)
+  up = b.pod_state("PA").linkUpCount
+  b.pods[0].cmd("disconnect")
+  b.wait_for(lambda: b.pod_state("PA").linkUpCount > up and b.pod_state("PA").connected, 30, "the link up again")
+  b.wait_active("PA", 30)
+  time.sleep(3.0)
+  _stop(b)
+  assert _files(b, d0, 0) == {"pod_rf.hevc": 0, "pod_rr.hevc": 1}
+
+
+def test_without_file_attributes_recording_goes_on_as_before_and_says_so_once(make_bench, rolepod_bin):
+  b, d0 = _swapped_segment(make_bench, rolepod_bin, args=NO_MARKS)
+  _restart(b)                                               # the case only a mark covers: the names are not checked, nothing fails
+  sizes = {p.name: p.stat().st_size for p in d0.glob("pod_*.hevc")}
+  time.sleep(1.5)
+  assert all(p.stat().st_size > sizes[p.name] for p in d0.glob("pod_*.hevc")) and len(sizes) == 2
+  assert b.pod_state("PA").recording.diskErrors == 0
+  _stop(b)
+  assert not any(MARK in os.listxattr(p) for p in d0.glob("pod_*.hevc"))
+  assert 1 <= (b.dir / "daemon.log").read_text(errors="replace").count("cannot mark video files") <= 2     # once per daemon process
+
+
+def test_an_unmarked_file_is_appended_to_as_before(make_bench, rolepod_bin):
+  b, d0 = _bench(make_bench, rolepod_bin, "left", before_start=lambda _, d: (d / "pod_lf.hevc").write_bytes(b"from before"))
+  b.wait_for(lambda: (d0 / "pod_lf.hevc").stat().st_size > 100000, 20.0, "camera 0 writing")
+  _stop(b)
+  assert (d0 / "pod_lf.hevc").read_bytes().startswith(b"from before") and MARK not in os.listxattr(d0 / "pod_lf.hevc")

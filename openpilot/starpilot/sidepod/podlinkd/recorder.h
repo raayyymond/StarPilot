@@ -61,6 +61,8 @@ class Recorder {
     void drain_inotify();
     void note_segment(int seg, const std::string& dir);
     bool open_cam(int slot, CamFile& c, const AuInfo& info);
+    int marked_cam(const AuInfo& info) const;
+    void mark_cam(int fd, int cam);
     void close_cam(CamFile& c);
     void close_all();
     // Pre-roll (writer thread): while a camera has no file (no segment yet, route not known yet, directory locked, disk back-off) its units
@@ -85,6 +87,7 @@ class Recorder {
     // can change within a session: a segment keeps the names it has, and two cameras never write one file.
     std::string named_dir_[kMaxPods * 2];
     char named_[kMaxPods * 2][4] = {};
+    bool mark_failed_ = false;             // said once (writer thread only)
     std::atomic<uint32_t> hold_limit_[kMaxPods * 2];
     std::atomic<bool> hold_by_time_[kMaxPods * 2];
     std::unique_ptr<PreHold[]> pend_;     // [slot * 2 + cam]: the units held while no file is open (writer thread only)

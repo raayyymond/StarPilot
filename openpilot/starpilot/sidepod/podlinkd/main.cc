@@ -55,6 +55,7 @@ bool parse_args(int argc, char** argv, Options* o) {
         else if (a == "--fault-write-delay-ms") { if (!val(&v)) return false; o->test_write_delay_ms = atoi(v.c_str()); }
         else if (a == "--fault-hold-bytes") { if (!val(&v)) return false; o->test_hold_bytes = atoi(v.c_str()); }
         else if (a == "--fault-clear-sends") { if (!val(&v)) return false; o->fault_clear_sends = atoi(v.c_str()); }
+        else if (a == "--fault-no-xattr") o->test_no_xattr = true;
         else if (a == "--no-realtime") o->realtime = false;
         else if (a == "--usb-counters-ms") { if (!val(&v)) return false; o->usb_counters_ms = std::max(250, atoi(v.c_str())); }
         else if (a == "--test-overtemp-second-ms") { if (!val(&v)) return false; o->test_overtemp_second_ms = std::max(1, atoi(v.c_str())); }

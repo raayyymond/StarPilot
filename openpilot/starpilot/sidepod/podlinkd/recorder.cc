@@ -8,6 +8,7 @@
 #include <sys/file.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -24,6 +25,8 @@ constexpr size_t kRingBytes = 16u << 20;    // per pod: 32 MiB in all; an entry 
 constexpr uint32_t kRingEntries = 256;      // power of two
 constexpr int64_t kKeyRequestGapNs = 500000000;
 constexpr int64_t kGrantMaxAgeNs = 10000000000ll;     // video only while the grant file is younger than this
+// The camera (0 / 1) a video file was made for. Only the recorder's own guard on this device: a plain copy drops it.
+constexpr const char* kCamXattr = "user.sidepod.cam";
 constexpr int64_t kGrantCheckGapNs = 1000000000ll;    // the file is looked at once per second while the grant holds,
 constexpr int64_t kGrantWaitGapNs = 200000000ll;      // every 200 ms while it is missing (podlogd starts after podlinkd: the first grant comes late)
 
@@ -321,6 +324,26 @@ void Recorder::note_segment(int seg, const std::string& dir) {
     for (int s = 0; s < kMaxPods; s++) kf_[s] |= 3;   // every camera: switch within one GOP at the latest
 }
 
+// The camera the file of this name in the target directory is marked for; -1: no file, no mark, or a filesystem without attributes.
+int Recorder::marked_cam(const AuInfo& info) const {
+    if (opt_.test_no_xattr) return -1;
+    char v = 0;
+    const std::string path = target_dir_ + "/pod_" + info.name + (info.codec == PL_CODEC_H264 ? ".h264" : ".hevc");
+    if (getxattr(path.c_str(), kCamXattr, &v, 1) != 1 || (v != '0' && v != '1')) return -1;
+    return v - '0';
+}
+
+// A new (empty) file gets its camera's number. A filesystem that cannot take it changes nothing about the recording.
+void Recorder::mark_cam(int fd, int cam) {
+    const char v = static_cast<char>('0' + cam);
+    int err = ENOTSUP;
+    if (!opt_.test_no_xattr) err = fsetxattr(fd, kCamXattr, &v, 1, 0) == 0 ? 0 : errno;
+    if (err && !mark_failed_) {
+        mark_failed_ = true;
+        LOGW("podlinkd: cannot mark video files with their camera (%s): after a restart within a segment the two cameras' names are not checked", strerror(err));
+    }
+}
+
 bool Recorder::open_cam(int slot, CamFile& c, const AuInfo& info) {
     // directory lock: shared, so the deleter's LOCK_EX | LOCK_NB fails while a file of ours is open in it
     int di = -1;
@@ -346,6 +369,7 @@ bool Recorder::open_cam(int slot, CamFile& c, const AuInfo& info) {
     }
     struct stat st;
     c.pos = fstat(fd, &st) == 0 ? static_cast<uint64_t>(st.st_size) : 0;   // a restarted daemon appends
+    if (c.pos == 0) mark_cam(fd, info.cam & 1);
     c.fd = fd;
     c.seg = target_seg_;
     c.dir_path = target_dir_;
@@ -500,8 +524,17 @@ void Recorder::try_open_pending(int slot, int ci, bool count_skip) {
     // the name the other camera of the pod has taken here
     first.name[1] = p.back().info.name[1];
     if (named_dir_[ci] == target_dir_) first.name[1] = named_[ci][1];
-    else if (named_dir_[ci ^ 1] == target_dir_ && strcmp(named_[ci ^ 1], first.name) == 0) first.name[1] = first.name[1] == 'r' ? 'f' : 'r';
-    if (open_cam(slot, c, first)) {
+    else if (named_dir_[ci ^ 1] == target_dir_ && named_[ci ^ 1][1] == first.name[1]) first.name[1] = first.name[1] == 'r' ? 'f' : 'r';
+    // What the files themselves say (it outlives a restart and a new slot): a file marked for this camera is taken again, one marked for the
+    // other camera is never written; unmarked files are not looked at.
+    const int mine = first.cam & 1;
+    AuInfo alt = first;
+    alt.name[1] = first.name[1] == 'r' ? 'f' : 'r';
+    const int here = marked_cam(first), there = marked_cam(alt);
+    if (here != mine && (there == mine || here >= 0)) first = alt;
+    const bool taken = here == (mine ^ 1) && there == (mine ^ 1);      // both names hold the other camera: wait for the next segment
+    errno = EEXIST;
+    if (!taken && open_cam(slot, c, first)) {
         named_dir_[ci] = target_dir_;
         memcpy(named_[ci], first.name, sizeof named_[ci]);
         started_[ci] = true;                           // the camera's recording starts here: from now on an unwritten unit is a loss
