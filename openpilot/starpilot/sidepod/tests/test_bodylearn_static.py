@@ -56,7 +56,8 @@ def test_36b_a_fresh_process_loads_no_daemon_module():
   code = ("import sys\n"
           f"import {PREFIX}.bodylearn.cut, {PREFIX}.bodylearn.learner, {PREFIX}.bodylearn.record, {PREFIX}.bodylearn.params\n"
           "print('\\n'.join(sorted(sys.modules)))")
-  out = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env={**os.environ, "PYTHONPATH": str(ROOT)}, capture_output=True, text=True, check=True).stdout.split()
+  env = {**os.environ, "PYTHONPATH": str(ROOT)}
+  out = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=env, capture_output=True, text=True, check=True).stdout.split()
   ours = sorted(m for m in out if m.startswith("openpilot.") and m != "openpilot")
   allowed = {"openpilot.starpilot", PREFIX, f"{PREFIX}.ownmask", f"{PREFIX}.podcal", f"{PREFIX}.podcal.lens"}
   assert [m for m in ours if m not in allowed and not m.startswith(f"{PREFIX}.bodylearn")] == []

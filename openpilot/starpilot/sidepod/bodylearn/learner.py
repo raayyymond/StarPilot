@@ -56,9 +56,10 @@ class Prior:
     self.car_right = self.front == (side == "left")                # our car is on the right of the picture
     self.height, self.width = grid(model)
     self.rows = np.arange(self.height)
-    u = (np.arange(self.width) + 0.5) * SCALE - 0.5
-    v = (self.rows + 0.5) * SCALE - 0.5
-    self.rim = np.hypot(u[None] - model.lens.cx, v[:, None] - model.lens.cy) > params.rim_px
+    lens = model.lens
+    z = ownmask.lens_rays(model.width, model.height, lens.fx, lens.fy, lens.cx, lens.cy, tuple(lens.k))[..., 2]        # cos off the axis
+    with np.errstate(invalid="ignore"):
+      self.rim = ~(z >= math.cos(math.radians(params.rim_deg)))
     self.plane = self._plane_columns()
 
   def _plane_columns(self):

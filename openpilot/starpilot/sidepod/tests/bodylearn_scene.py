@@ -15,14 +15,16 @@ def model(role="front", side="left", yaw=None, pitch=30.0, roll=0.0, height=0.9,
   if yaw is None:
     yaw = 45.0 if role == "front" else 135.0
   lens = calibration.Lens(560.0, 560.0, 959.5, (lines - 1) / 2, (0.0, 0.0, 0.0, 0.0), 80.0)
-  return calibration.CameraModel((0 if role == "front" else 1) if cam is None else cam, 1920, lines, lens, 130.0, (2.0, s * lateral, height), s * yaw, pitch, s * roll)
+  cam = (0 if role == "front" else 1) if cam is None else cam
+  return calibration.CameraModel(cam, 1920, lines, lens, 130.0, (2.0, s * lateral, height), s * yaw, pitch, s * roll)
 
 
 class Scene:
   def __init__(self, role="front", side="left", seed=1, turn=0.0, mirrored=False, alternate=False, night=False, dirt=0, box=None, curb=None,
-               bump=None, lines=1080):
+               bump=None, lines=1080, cover=0.0, noise=1.5):
     """turn: the pod really stands this many degrees further out than told.  box: gap of a box-shaped object from our side, m.  curb: gap of
-    a curb, m.  bump: (first row, last row, degrees): the body edge stands out there."""
+    a curb, m.  bump: (first row, last row, degrees): the body edge stands out there.  cover: this share of the rows, in bands, is hidden behind
+    something flat that never changes.  noise: sensor noise, grey levels."""
     self.side, self.role, self.sign = side, role, 1.0 if side == "left" else -1.0
     self.model = model(role, side, lines=lines)
     self.h = lines // 4
@@ -54,7 +56,8 @@ class Scene:
         t0, t1 = (lo - o) / d, (hi - o) / d
       near, far = np.max(np.minimum(t0, t1), -1), np.min(np.maximum(t0, t1), -1)
       self.box = (far >= near) & (far > 0) & ~self.body
-    self.curb = curb
+    self.curb, self.noise = curb, noise
+    self.covered = np.arange(self.h) % 40 < cover * 40
     rng = np.random.default_rng(seed)
     self.table = rng.uniform(40.0, 140.0, (1024, 1024)).astype(np.float32)
     self.seed, self.mirrored, self.alternate, self.night = seed, mirrored, alternate, night
@@ -91,7 +94,8 @@ class Scene:
     g = np.where(self.body, paint, g)
     g[self.seam] = tone * 0.6
     g *= self.dirt
-    g += rng.normal(0.0, 1.5, g.shape).astype(np.float32)[:, ::1 if self.side == "left" else -1]
+    g[self.covered] = 120.0
+    g += rng.normal(0.0, self.noise, g.shape).astype(np.float32)[:, ::1 if self.side == "left" else -1]
     if self.night:
       g = 30.0 + (g - 90.0) / 6.0 + rng.normal(0.0, 1.0, g.shape).astype(np.float32)[:, ::1 if self.side == "left" else -1]
     return np.clip(g, 0, 255).astype(np.uint8)

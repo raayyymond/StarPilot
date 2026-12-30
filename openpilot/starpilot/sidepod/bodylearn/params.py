@@ -1,6 +1,9 @@
-"""Every number of the own-body outline learner.  All of them were chosen on development drives, frozen; judged once on a new drive.  A
-test that does not pass is not a reason to change one.  Picture space is the sensor in cells of 4 x 4 pixels; its size comes from the camera
-model (1920 x 1080: 480 x 270 cells)."""
+"""The named numbers of the own-body outline learner.  They were chosen on development drives, frozen; judged once on a new drive.  A test
+that does not pass is not a reason to change one.  Some small constants of the method stay as literals in `learner.py`: the ramp of the
+steeply-down weight (over 20 degrees), the power of the along-the-plane factor for road edges (8), the 3-cell lag of the outer-edge
+penalty, the +-2 cells around a line when its old edge is looked up and the every-7th-cell sample of the noise floor.
+
+Picture space is the sensor in cells of 4 x 4 pixels; its size comes from the camera model (1920 x 1080: 480 x 270 cells)."""
 from dataclasses import dataclass
 
 SCALE = 4                             # sensor pixels per cell
@@ -29,12 +32,16 @@ class Params:
   coherence_from: float = 0.30
   coherence_full: float = 0.60
   coherence_eps: float = 0.02
-  # search
+  # search (the weights from horizontal_cost on are the method's own; the design does not list them as parameters)
   search_deg: float = 1.0             # outside the body plane at most, every row
   wide_deg: float = 6.0               # the wide search of the front check
   up_deg: float = 5.0                 # the "above" region starts this far above the horizon
-  rim_px: float = 890.0               # farther than this from the optical centre is the lens rim
-  road_row: int = 60                  # road rows are below the horizon and below this row
+  # farther off the optical axis than this is the lens rim, taken from the lens model, so it follows the camera.  The value is what the
+  # development learner's fixed radius in pixels amounts to with the pod lens
+  rim_deg: float = 78.3
+  # road rows are below the horizon (from the angles) and below this row of cells.  Kept as in the development learner; it is not derived
+  # from the camera model.  On the 1080-line pod camera pitched about 30 degrees down it lies near the horizon in the middle of the picture
+  road_row: int = 60
   horizontal_cost: float = 0.55
   prior_out: float = 0.10
   prior_in: float = 0.004
@@ -75,6 +82,7 @@ class Params:
   gate_pitch_std_deg: float = 1.5
   error_step_deg: float = 0.1         # the cut takes the stated error rounded up to this, so that a mask is not rebuilt for every message
   max_turn_deg: float = 1.0           # current angles against those learned with
+  max_outside_deg: float = 2.0        # a stored outline with a road row farther outside the body plane is refused (1.0 search + 1.0 turn)
   # cut
   margin_px: float = 12.0             # around the learned line, inside the limits
   limit_deg: float = 1.0              # outside the body plane, less the stated angle error

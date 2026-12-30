@@ -202,7 +202,10 @@ def evidence(key, value):
 
 @pytest.mark.parametrize("change,reason", [
   ({"status": "recalibrating"}, "notCalibrated"), ({"side_confirmed": False}, "sideNotConfirmed"), ({"disturbed": True}, "disturbed"),
-  ({"range_reduced": True}, "rangeReduced"), ({"serial": "OTHER"}, "serial"), ({"factory_crc": 1}, "factory"), ({"basis": 6}, "basis"),
+  ({"range_reduced": True}, "rangeReduced"), ({"side_confirmed": 1}, "sideNotConfirmed"),
+  ({"disturbed": None}, "disturbed"), ({"disturbed": float("nan")}, "disturbed"), ({"disturbed": 0}, "disturbed"),
+  ({"range_reduced": None}, "rangeReduced"), ({"range_reduced": float("nan")}, "rangeReduced"), ({"range_reduced": 0}, "rangeReduced"),
+  ({"serial": "OTHER"}, "serial"), ({"factory_crc": 1}, "factory"), ({"basis": 6}, "basis"),
   ({"side": "right"}, "side"), ({"car": "OTHER"}, "car"), ({"redo": 3}, "redo"), ({"seat": 100}, "seat"),
   ({"model": S.model(lines=1280)}, "size"),
   ({"rpy_std_deg": (1.51, 0.5, 0.5)}, "angleError"), ({"rpy_std_deg": (0.5, 1.51, 0.5)}, "angleError"),
@@ -238,7 +241,6 @@ def test_31e_role_share_and_order():
 def test_32_a_small_refinement_keeps_the_entry_and_the_limits_follow():
   e = pod()
   old, new = S.model(), S.model(yaw=45.8)
-  e["cams"][0]["columns"] = [0] * 180 + columns_of(old, "left")[180:]
   e["cams"][0]["columns"] = columns_of(old, "left")
   assert record.validate(e, "front", context(model=new))[1] == ""
   everything = np.zeros(270, int)
@@ -308,3 +310,52 @@ def test_the_gate_numbers_are_separate_from_the_cut():
   assert record.validate(pod(), "front", context(rpy_std_deg=(1.03, 0.5, 0.5)), strict) == (0, "angleError")
   assert record.validate(pod(), "front", context(rpy_std_deg=(1.03, 0.5, 0.5)))[1] == ""
   assert PARAMS.limit_deg == 1.0
+
+
+@pytest.mark.parametrize("std", [None, 0.5, "abc", (), (0.5, 0.5), (0.5, 0.5, 0.5, 0.5), (0.5, None, 0.5), (0.5, 0.5, "0.5"),
+                                 (0.5, float("nan"), 0.5), (0.5, 0.5, float("nan")), (float("inf"), 0.5, 0.5), (True, 0.5, 0.5)])
+def test_31f_a_malformed_angle_uncertainty_is_a_refusal_not_an_error(std):
+  assert record.validate(pod(), "front", context(rpy_std_deg=std)) == (0, "angleError")
+
+
+def test_31g_a_camera_model_that_is_not_usable():
+  def broken(**kw):
+    m = S.model()
+    for k, v in kw.items():
+      setattr(m, k, v)
+    return m
+
+  nan = float("nan")
+  lens = S.model().lens
+  models = [None, broken(position=(2.0, 0.95, nan)), broken(position=(2.0, nan, 0.9)), broken(position=(nan, 0.95, 0.9)),
+            broken(position=(2.0, 0.95, float("inf"))), broken(position=(2.0, 0.95, 0.0)), broken(position=(2.0, 0.95, -0.9)),
+            broken(position=(2.0, 0.95)), broken(position=None), broken(lens=None), broken(pitch_down_deg=None),
+            broken(lens=replace(lens, fx=nan)), broken(lens=replace(lens, cy=float("inf"))), broken(lens=replace(lens, k=(nan, 0.0, 0.0, 0.0))),
+            broken(lens=replace(lens, fy=0.0))]
+  for i, m in enumerate(models):
+    assert record.validate(pod(), "front", context(model=m)) == (0, "model"), i
+
+
+def test_31h_stored_numbers_that_are_not_finite():
+  for key in ("pictures", "metres", "stretches", "half90", "halfMax", "support", "share"):
+    for value in (float("nan"), float("inf"), float("-inf")):
+      assert record.validate(evidence(key, value), "front", context()) == (0, "evidence"), (key, value)
+  e = pod()
+  e["cams"][0]["rotation"][4] = float("nan")
+  assert record.validate(e, "front", context()) == (0, "turned")
+
+
+def at_degrees(model, side, degrees):
+  """the line that lies `degrees` outside the body plane in every row."""
+  prior = Prior(model, side)
+  want = np.abs(prior.a - degrees) + np.where(prior.bad, 1e9, 0)
+  return [int(x) for x in want.argmin(1)]
+
+
+@pytest.mark.parametrize("degrees,reason", [(0.9, ""), (1.8, ""), (2.3, "outside"), (8.0, "outside")])
+@pytest.mark.parametrize("role", ["front", "rear"])
+def test_31i_an_outline_far_outside_the_body_plane_is_refused(role, degrees, reason):
+  e = pod()
+  cam = e["cams"][0 if role == "front" else 1]
+  cam["columns"] = at_degrees(S.model(role), "left", degrees)
+  assert record.validate(e, role, context(model=S.model(role)))[1] == reason

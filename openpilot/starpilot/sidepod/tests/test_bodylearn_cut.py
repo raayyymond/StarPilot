@@ -4,9 +4,9 @@ import math
 import numpy as np
 import pytest
 
-from openpilot.starpilot.sidepod import ownmask
+from openpilot.starpilot.sidepod import calibration, ownmask
 from openpilot.starpilot.sidepod.bodylearn.cut import LineCut, allowed_mask, cut_mask, grow, rounded_error, to_polygon
-from openpilot.starpilot.sidepod.bodylearn.learner import Prior, region
+from openpilot.starpilot.sidepod.bodylearn.learner import Prior, geometry, region
 from openpilot.starpilot.sidepod.bodylearn.params import PARAMS
 from openpilot.starpilot.sidepod.tests import bodylearn_scene as S
 
@@ -197,12 +197,34 @@ def test_26_cut_outside_lists_only_points_outside_our_side():
   cut = LineCut(np.ones((270, 480), bool), m, "left", HALF)
   outside, inside = road_line(m, "left", 0.3, "front")[:10], road_line(m, "left", -0.3, "front")[:10]
   us, vs = zip(*(outside + inside), strict=True)
-  assert cut.cut_outside(us, vs) == list(range(len(outside)))
-  assert LineCut(np.zeros((270, 480), bool), m, "left", HALF).cut_outside(us, vs) == []
+  assert cut.cut_outside(us, vs, 0.0) == (list(range(len(outside))), True)
+  assert LineCut(np.zeros((270, 480), bool), m, "left", HALF).cut_outside(us, vs, 0.0) == ([], False)
   # with a stated angle error a point computed just inside may be a curb outside
   near = road_line(m, "left", -0.05, "front")[16:28]
   us, vs = zip(*near, strict=True)
-  assert cut.cut_outside(us, vs) == [] and cut.cut_outside(us, vs, error_deg=1.0) == list(range(len(near)))
+  assert cut.cut_outside(us, vs, 0.0) == ([], False) and cut.cut_outside(us, vs, error_deg=1.0) == (list(range(len(near))), True)
+
+
+def test_26b_cut_outside_without_a_usable_error_knows_nothing():
+  m = S.model()
+  cut = LineCut(np.ones((270, 480), bool), m, "left", HALF)
+  us, vs = zip(*road_line(m, "left", -0.3, "front")[:10], strict=True)
+  none = LineCut(np.zeros((270, 480), bool), m, "left", HALF)
+  for error in (None, float("nan"), float("inf"), -0.1, 1.51, "1"):
+    assert cut.cut_outside(us, vs, error) == (list(range(10)), True), error
+    assert none.cut_outside(us, vs, error) == ([], True), error
+  with pytest.raises(TypeError):
+    cut.cut_outside(us, vs)
+  near = road_line(m, "left", -0.0005, "front")[16:28]            # the error is rounded up, as in the mask
+  us, vs = zip(*near, strict=True)
+  assert cut.cut_outside(us, vs, 0.0001).points == cut.cut_outside(us, vs, 0.1).points != cut.cut_outside(us, vs, 0.0).points
+
+
+def test_20c_cells_without_a_ray_are_never_allowed():
+  m = S.model()
+  m.lens = calibration.Lens(560.0, 560.0, 959.5, 539.5, (-0.1, 0.0, 0.0, 0.0), 80.0)      # no angle for the far corners
+  _, _, bad, _ = geometry(m, "left")
+  assert bad.sum() > 100 and not (allowed_mask(m, "left", HALF, 0.0) & bad).any()
 
 
 def test_27_bad_inputs():

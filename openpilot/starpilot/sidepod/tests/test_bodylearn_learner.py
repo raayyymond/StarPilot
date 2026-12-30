@@ -10,7 +10,7 @@ import pytest
 
 from openpilot.starpilot.sidepod import ownmask
 from openpilot.starpilot.sidepod.bodylearn.cut import LineCut, allowed_mask, cut_mask
-from openpilot.starpilot.sidepod.bodylearn.learner import Gate, Learner, Prior, edge_map, outward_bump, path, picture_evidence
+from openpilot.starpilot.sidepod.bodylearn.learner import Gate, Learner, Prior, edge_map, outward_bump, path, picture_evidence, region
 from openpilot.starpilot.sidepod.bodylearn.params import PARAMS
 from openpilot.starpilot.sidepod.tests import bodylearn_scene as S
 
@@ -384,3 +384,154 @@ def test_20_gives_up_after_ten_kilometres_without_learning():
   assert drive.learner.state == "gaveUp" and drive.learner.columns is None
   drive.learner.reset("redo")
   assert drive.learner.state == "learning" and drive.learner.gate.d == 0.0
+
+
+# ------------------------------------------------------------------------------------- each condition of the gate, on both sides of its number
+# The maps are written directly: a clean edge along a chosen line in a chosen share of the road rows, so that every number can be approached.
+PLANE = 260                  # column of the body plane in the made-up angle field, 0.1 degree a column, our car to the right
+LINE = 280                   # 2 degrees inside the plane
+
+
+def field(front=True):
+  prior = flat_prior()
+  prior.a = np.tile((PLANE - np.arange(480)) * 0.1, (270, 1))
+  prior.plane = np.full(270, float(PLANE))
+  prior.front = front
+  return prior
+
+
+def maps(column=LINE, visible=1.0, strength=1.0):
+  """averaged maps with one upright edge at `column` in the first `visible` share of the road rows."""
+  T = np.zeros((3, 270, 480), np.float32)
+  T[0, 61:61 + int(round(visible * 209)), column] = strength
+  return T
+
+
+def judge(lr, T, times=1):
+  lr.halves[0], lr.halves[1] = T, T
+  lr.n, lr.metres, lr.stretches = [60, 60], 1500.0, {1, 2, 3, 4}
+  for _ in range(times):
+    lr._judge()
+  return lr
+
+
+def fresh(front=True):
+  return Learner(field(front))
+
+
+def test_35_the_edge_must_be_visible_along_the_line():
+  poor, enough = judge(fresh(), maps(visible=0.30), 3), judge(fresh(), maps(visible=0.40), 2)
+  assert poor.latest.support == pytest.approx(0.30, abs=0.02) and poor.state == "learning" and poor.columns is None
+  assert enough.latest.support == pytest.approx(0.40, abs=0.02) and enough.state == "learned"
+
+
+def test_36_a_line_that_covers_too_much_is_not_learned():
+  much, fine = judge(fresh(), maps(255), 3), judge(fresh(), maps(270), 2)
+  assert much.latest.share > PARAMS.max_share and much.state == "learning" and much.latest.support > 0.9
+  assert fine.latest.share < PARAMS.max_share and fine.state == "learned"
+
+
+@pytest.mark.parametrize("column,fits", [(285, True), (295, False)])
+def test_37_the_front_line_must_lie_near_the_plane(column, fits):
+  lr = judge(fresh(), maps(column), 3)
+  assert (lr.state == "learned") == fits, (lr.fit, lr.latest)
+  assert lr.fit == pytest.approx((PLANE - column) * 0.1, abs=0.15)
+  assert judge(fresh(front=False), maps(column), 2).state == "learned"          # the rear camera has no such check
+
+
+def test_37b_the_front_check_looks_farther_out_than_the_search():
+  """a second edge beyond the search limit: the line in use has full support, only the wide search sees that it is not the outermost."""
+  prior = field()
+  prior.a = np.tile((PLANE - np.arange(480)) * 0.1, (270, 1)) + 1.0             # plane at column 270: the line has room on the world side
+  prior.plane = np.full(270, PLANE + 10.0)
+  params = replace(PARAMS, max_share=1.0)                                      # the share check is out of the way
+  alone, beyond = judge(Learner(prior, params), maps(265), 2), judge(Learner(prior, params), maps(265) + maps(255), 3)
+  assert alone.state == "learned" and alone.fit == pytest.approx(0.5, abs=0.15)
+  assert beyond.fit == pytest.approx(1.5, abs=0.15) and beyond.latest.support > 0.9
+  assert beyond.state == "learning" and beyond.columns is None
+
+
+def test_37c_a_real_scene_with_the_told_yaw_three_degrees_wrong():
+  right, wrong = drive_with(turn=0.0)[1], drive_with(turn=3.0)[1]
+  assert right.state == "learned" and wrong.state == "learning" and wrong.columns is None
+  assert wrong.fit < PARAMS.front_fit_min_deg < right.fit and wrong.latest.support > 0.9 and wrong.latest.half90 <= PARAMS.half_p90_px
+
+
+def test_38_two_good_judgements_in_a_row():
+  lr = judge(fresh(), maps())
+  assert lr.state == "learning" and lr.columns is None and lr.candidate is not None
+  assert judge(lr, maps()).state == "learned"
+  again = judge(judge(judge(fresh(), maps()), maps(visible=0.3)), maps())
+  assert again.state == "learning"                                             # the bad one in between starts the count again
+
+
+def test_39_leaving_learned_after_three_bad_judgements():
+  lr = judge(fresh(), maps(), 2)
+  line = lr.columns
+  weak = maps(285, visible=0.3)
+  judge(lr, weak, 2)
+  assert lr.state == "learned" and lr.columns == line and lr.used.support > 0.9          # a bad judgement moves nothing
+  judge(lr, maps(285))
+  assert lr.state == "learned" and lr.columns != line and lr.columns[200] == 285         # a good one is followed
+  judge(lr, weak, 2)
+  assert lr.state == "learned"                                                           # and starts the bad count again
+  judge(lr, weak)
+  assert lr.state == "learning" and lr.columns is None and lr.line is not None
+
+
+def test_40_old_pictures_fade_at_the_cap():
+  lr = fresh()
+  for _ in range(30):
+    lr._fold(maps(), 20, {1}, 100.0)
+  assert lr.n == [150, 150]
+  lr._fold(np.zeros_like(maps()), 20, {1}, 100.0)
+  assert lr.n == [150, 150] and float(lr.halves[0][0, 100, LINE]) == pytest.approx(130 / 150, abs=1e-4)
+
+
+def test_41_no_row_of_the_region_reaches_past_the_search_limit():
+  """an angle field where the cheapest path lies behind cells beyond the limit: the penalty of those cells is then never paid."""
+  prior = field()
+  prior.a[:, :200], prior.a[:, 200:240], prior.a[:, 240:] = 0.0, 5.0, -1.0
+  b, _ = path(maps(100), prior)
+  assert not (region(b, True, 480) & (prior.a > PARAMS.search_deg))[61:].any()
+
+
+def block(lr, T):
+  lr.cur, lr.k, lr.cur_stretches = T.copy(), 20, {9}
+  return lr._block()
+
+
+def learned_field():
+  lr = judge(fresh(), maps(), 2)
+  assert lr.state == "learned"
+  return lr
+
+
+@pytest.mark.parametrize("new,old,counted", [
+  ((270, 1.0), 0.2, True),                      # 40 px off and the old edge nearly gone
+  ((270, 1.0), 0.0, True),
+  ((270, 1.0), 1.0, False),                     # the old edge is still there
+  ((275, 1.0), 0.0, False),                     # 20 px is not far enough
+  ((272, 1.0), 0.0, True),                      # 32 px is
+  ((270, 0.37), 0.0, False),                    # too little of the new edge to speak against anything
+  ((270, 0.45), 0.0, True),
+])
+def test_42_what_contradicts_the_line_in_use(new, old, counted):
+  lr = learned_field()
+  T = maps(new[0], visible=new[1]) + maps(LINE, visible=new[1] * old)
+  block(lr, T)
+  assert len(lr.off) == int(counted), (lr.off and len(lr.off), lr.latest)
+
+
+@pytest.mark.parametrize("old,counted", [(0.4, True), (0.6, False)])
+def test_42b_less_than_half_the_old_support(old, counted):
+  lr = learned_field()
+  block(lr, maps(270) + maps(LINE, visible=old))
+  assert len(lr.off) == int(counted)
+
+
+def test_43_covered_and_noisy_scenes():
+  """half of the rows hidden behind something flat and three times the noise: learned, from far less evidence.  Three quarters: nothing."""
+  some, most = drive_with(role="rear", cover=0.5, noise=6.0)[1], drive_with(role="rear", cover=0.75, noise=6.0)[1]
+  assert some.state == "learned" and PARAMS.support < some.latest.support < 0.7, some.latest
+  assert most.state == "learning" and most.columns is None, most.latest

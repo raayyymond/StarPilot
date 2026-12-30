@@ -175,7 +175,7 @@ def outline_id(entry, role):
 
 @dataclass(frozen=True)
 class Context:
-  """what is true now (from the calibration daemon)."""
+  """what is true now (from the calibration daemon).  The three flags are plain bools: anything else, "not known yet" included, refuses."""
   serial: str
   factory_crc: int
   basis: int
@@ -196,29 +196,57 @@ def _turn_deg(a, b):
   return math.degrees(math.acos(max(-1.0, min(1.0, c))))
 
 
+def _angles_ok(std, params):
+  """three finite numbers (roll, pitch, yaw), each inside its gate."""
+  if not isinstance(std, (tuple, list)) or len(std) != 3 or not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in std):
+    return False
+  gates = (params.gate_roll_std_deg, params.gate_pitch_std_deg, params.gate_yaw_std_deg)
+  return all(0 <= x <= gate for x, gate in zip(std, gates, strict=True))          # False for NaN and infinities
+
+
+def _rotation_of(model):
+  """-> the rotation of a usable camera model, else None.  Lens position and lens numbers must be finite, the lens above the road."""
+  try:
+    position = np.asarray(model.position, float)
+    lens = model.lens
+    numbers = np.array([lens.fx, lens.fy, lens.cx, lens.cy, *lens.k], float)
+    R = np.asarray(model.rotation(), float)
+  except (AttributeError, TypeError, ValueError, ArithmeticError):
+    return None
+  ok = position.shape == (3,) and np.isfinite(position).all() and position[2] > 0 and np.isfinite(numbers).all() and (numbers[:2] > 0).all()
+  return R if ok and R.shape == (3, 3) else None
+
+
 def validate(entry, role, context, params=PARAMS):
-  """-> (outline id, "") to use the camera's outline, else (0, reason).  `entry` is one parsed pod entry."""
+  """-> (outline id, "") to use the camera's outline, else (0, reason).  `entry` is one parsed pod entry.  Anything unknown or not a number
+  refuses; a parsed entry never raises.
+
+  An accepted outline is NOT limited: it may lie up to `max_outside_deg` outside the body plane.  Only `cut_mask` limits what may be cut.
+  Never hand the columns or their polygon to a box / vehicle filter."""
   c = context
   for bad, reason in ((c.status != "calibrated", "notCalibrated"), (c.side_confirmed is not True, "sideNotConfirmed"),
-                      (c.disturbed, "disturbed"), (c.range_reduced, "rangeReduced"),
+                      (c.disturbed is not False, "disturbed"), (c.range_reduced is not False, "rangeReduced"),
                       (entry["serial"] != c.serial, "serial"), (entry["factoryCrc"] != c.factory_crc, "factory"),
                       (entry["basis"] != c.basis, "basis"), (entry["side"] != c.side, "side"), (entry["car"] != c.car, "car"),
                       (entry["redo"] != c.redo, "redo"), (entry["seat"] != c.seat, "seat")):
     if bad:
       return 0, reason
   cam = _camera_of(entry, role)
-  R = np.asarray(c.model.rotation(), float)
+  R = _rotation_of(c.model)
+  if R is None:
+    return 0, "model"
   if cam is None or ("front" if R[0, 2] > 0 else "rear") != role:
     return 0, "role"
   if (cam["width"], cam["height"]) != (c.model.width, c.model.height):
     return 0, "size"
-  roll, pitch, yaw = c.rpy_std_deg
-  if not (0 <= roll <= params.gate_roll_std_deg and 0 <= yaw <= params.gate_yaw_std_deg and 0 <= pitch <= params.gate_pitch_std_deg):
+  if not _angles_ok(c.rpy_std_deg, params):
     return 0, "angleError"
-  if not (np.isfinite(R).all() and _turn_deg(np.array(cam["rotation"], float).reshape(3, 3), R) <= params.max_turn_deg):
+  stored = np.array(cam["rotation"], float).reshape(3, 3)
+  if not (np.isfinite(R).all() and np.isfinite(stored).all() and _turn_deg(stored, R) <= params.max_turn_deg):
     return 0, "turned"
   e = cam["evidence"]
-  if not (e["pictures"] >= params.need_pictures and e["metres"] >= params.need_metres and e["stretches"] >= params.need_stretches and
+  if not (all(math.isfinite(e[k]) for k in _EVIDENCE) and
+          e["pictures"] >= params.need_pictures and e["metres"] >= params.need_metres and e["stretches"] >= params.need_stretches and
           e["half90"] <= params.half_p90_px and e["halfMax"] <= params.half_max_px and e["support"] >= params.support):
     return 0, "evidence"
   try:
@@ -230,4 +258,7 @@ def validate(entry, role, context, params=PARAMS):
     return 0, "share"
   if not outward_bump(columns, prior, params) <= params.max_bump_deg:
     return 0, "bump"
+  road = prior.road_rows(columns)
+  if not (prior.a[prior.rows, columns][road] <= params.max_outside_deg).all():
+    return 0, "outside"
   return outline_id(entry, role), ""

@@ -1,5 +1,6 @@
 """Break the outline learner on purpose, one change at a time, in a copy of the tree (symlinks; the mutated file is a real copy), run its
-tests there (those of the files that use the mutated module) and report which of them failed.  Exit status 1 when a mutation is not caught or a test never fails.
+tests there (those of the files that use the mutated module) and report which of them failed.  The unchanged tree is run first; when a test
+fails there, nothing else is run.  Exit status 1 when a mutation is not caught or a test never fails.
 
   python openpilot/starpilot/sidepod/tests/bodylearn_mutations.py [name part ...]
 """
@@ -39,7 +40,10 @@ MUTATIONS = [
   ("a box method", CUT, "  def on_body(self, u, v):", "  def box(self):\n    return None\n\n  def on_body(self, u, v):"),
   ("polygon not reduced", CUT, "if len(kept) + 2 <= POLYGON_CORNERS:", "if True:"),
   ("cut_outside lists inside points", CUT, "if g is not None and sign * g[1] - self.half_width >", "if g is not None and 1e9 >"),
-  ("cut_outside ignores the angle error", CUT, "slack = math.sin(math.radians(error_deg))", "slack = 0.0"),
+  ("cut_outside ignores the angle error", CUT, "slack = math.sin(math.radians(rounded_error(error_deg, self.params)))", "slack = 0.0"),
+  ("cut_outside takes the error as given", CUT, "math.radians(rounded_error(error_deg, self.params))", "math.radians(error_deg)"),
+  ("cut_outside: unusable error lists nothing", CUT, "return CutOutside(cut, True)", "return CutOutside([], False)"),
+  ("cells without a ray may be cut", CUT, "return (car_side | beyond) & ~bad", "return car_side | beyond"),
   ("columns not checked", CUT, "raise ValueError(\"columns: one integer per row, inside the picture, expected\")", "pass"),
   # ---- geometry
   ("sides swapped", LEARNER, 'sign = 1.0 if side == "left" else -1.0', 'sign = -1.0 if side == "left" else 1.0'),
@@ -78,7 +82,8 @@ MUTATIONS = [
   ("picture not checked", LEARNER, 'raise ValueError(f"picture: uint8 {shape} expected")', "pass"),
   # ---- file and validate
   ("angle-error gate removed", RECORD, 'return 0, "angleError"', "pass"),
-  ("gate taken from the cut limit", RECORD, "0 <= roll <= params.gate_roll_std_deg", "0 <= roll <= params.limit_deg"),
+  ("gate taken from the cut limit", RECORD, "gates = (params.gate_roll_std_deg,", "gates = (params.limit_deg,"),
+  ("pitch gate removed", RECORD, "params.gate_pitch_std_deg, params.gate_yaw_std_deg)", "1e9, params.gate_yaw_std_deg)"),
   ("turned check removed", RECORD, 'return 0, "turned"', "pass"),
   ("angles that are not numbers accepted", RECORD, "np.isfinite(R).all() and ", ""),
   ("bump check removed from validate", RECORD, 'return 0, "bump"', "pass"),
@@ -94,8 +99,29 @@ MUTATIONS = [
   ("file readable by all", RECORD, "      os.fsync(f.fileno())\n", "      os.fsync(f.fileno())\n      os.fchmod(f.fileno(), 0o644)\n"),
   ("seat not compared", RECORD, '(entry["seat"] != c.seat, "seat")', '(False, "seat")'),
   ("redo not compared", RECORD, '(entry["redo"] != c.redo, "redo")', '(False, "redo")'),
-  ("disturbed ignored", RECORD, '(c.disturbed, "disturbed")', '(False, "disturbed")'),
-  ("range_reduced ignored", RECORD, '(c.range_reduced, "rangeReduced")', '(False, "rangeReduced")'),
+  ("disturbed ignored", RECORD, '(c.disturbed is not False, "disturbed")', '(False, "disturbed")'),
+  ("range_reduced ignored", RECORD, '(c.range_reduced is not False, "rangeReduced")', '(False, "rangeReduced")'),
+  ("disturbed by truth value", RECORD, "c.disturbed is not False", "c.disturbed"),
+  ("range_reduced by truth value", RECORD, "c.range_reduced is not False", "c.range_reduced"),
+  ("side confirmed by truth value", RECORD, "c.side_confirmed is not True", "not c.side_confirmed"),
+  ("malformed angle uncertainty raises", RECORD, "  if not isinstance(std, (tuple, list))", "  if False and not isinstance(std, (tuple, list))"),
+  ("camera model numbers not checked", RECORD, "return R if ok and R.shape == (3, 3) else None", "return R"),
+  ("stored numbers not checked", RECORD, "all(math.isfinite(e[k]) for k in _EVIDENCE) and", "True and"),
+  ("stored rotation not checked for numbers", RECORD, "np.isfinite(stored).all() and ", ""),
+  ("outside refusal removed", RECORD, 'return 0, "outside"', "pass"),
+  # ---- each condition of the gate and of losing the line
+  ("front check not required", LEARNER, "share <= p.max_share and fits and", "share <= p.max_share and"),
+  ("front check searches no farther", LEARNER, "path(T, self.prior, p, p.wide_deg)[0]", "path(T, self.prior, p)[0]"),
+  ("visible edge not required", LEARNER, "seen >= p.support and", "True and"),
+  ("covered share not required", LEARNER, "share <= p.max_share and", "True and"),
+  ("one good judgement enough", LEARNER, "elif self.good >= p.hold:", "elif self.good >= 1:"),
+  ("never leaves learned", LEARNER, "elif self.bad >= p.bad_blocks:", "elif False:"),
+  ("line follows bad judgements", LEARNER, "      if good:\n        self.line, self.used", "      if True:\n        self.line, self.used"),
+  ("evidence cap removed", LEARNER, "m = min(self.n[i], self.params.max_pictures // 2 - n)", "m = self.n[i]"),
+  ("hard search limit removed", LEARNER, "b = np.minimum(np.maximum(b, limit), width - 1)", "b = np.minimum(b, width - 1)"),
+  ("old support not looked at", LEARNER, " and own < p.off_ratio * seen:", ":"),
+  ("all evidence in one half", LEARNER, "i = self.blocks % 2", "i = 0"),
+  ("wrong range in cut_outside", CUT, "math.hypot(g[0] - self.p[0], g[1] - self.p[1], self.p[2])", "1.0"),
   ("outline_id may be 0", RECORD, ".encode()) or 1", ".encode())"),
   ("direct write instead of rename", RECORD, "  raw = dumps(entries)\n", "  raw = dumps(entries)\n  return open(path, \"wb\").write(raw)\n"),
   # ---- what may be in the repository and what is imported
@@ -122,6 +148,9 @@ def main(wanted):
     run = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-n", "0", "--tb=no", "-rf"]
     listed = subprocess.run([*run, *TESTS, "--collect-only"], cwd=tmp, env=env, capture_output=True, text=True, check=True).stdout
     every = {re.sub(r"\[.*", "", line.split("::")[1]) for line in listed.splitlines() if "::" in line}
+    clean = subprocess.run([*run, *TESTS], cwd=tmp, env=env, capture_output=True, text=True, timeout=900)
+    if clean.returncode != 0:
+      raise SystemExit("the unchanged tree fails, no mutation was run:\n" + clean.stdout[-3000:])
     for name, rel, old, new in MUTATIONS:
       if wanted and not any(w in name for w in wanted):
         continue
