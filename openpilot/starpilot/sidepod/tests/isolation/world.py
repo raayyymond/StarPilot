@@ -207,6 +207,19 @@ def shows_itself(pid: int) -> bool:
     return True                                       # gone
 
 
+POD_LOG_GRANT_TIMEOUT_S = 120.0      # podlogd decides the permission in its first step, right after it binds the pod log socket
+
+
+def pod_log_disk_cause(free: int, total: int) -> str:
+  """What the disk has to do with a missing write permission, judged with podlogd's own floor and constants (the space condition of PodLog.retention)."""
+  from openpilot.starpilot.sidepod.podlog import podlogd
+  floor = max(podlogd.MIN_FREE_BYTES + podlogd.OVERSHOOT_BYTES, podlogd.yield_floor(total))
+  gib = lambda b: f"{b / 2**30:.1f} GiB"  # noqa: E731
+  if free < floor:
+    return f"the disk is too full: free space {gib(free)} is below podlogd's floor {gib(floor)}"
+  return f"free space {gib(free)} is above podlogd's floor {gib(floor)}, so the disk is not the cause"
+
+
 class World:
   """pods: a pod is attached and the pod stack is configured; branch / origin: the build identity; missing: the pod package cannot be imported;
   words: stock log lines that contain pod words (C-BRANCH)."""
@@ -399,6 +412,9 @@ class World:
       # loaded machine (podlogd started late) the canaries' lines never reached the pod log. Start them only once the socket exists.
       from openpilot.common import pod_isolation
       self.wait("the pod log socket (podlogd)", lambda: os.path.exists(pod_isolation.pod_log_ipc()), 240)
+      # The socket exists before podlogd's first space check. Without the permission it keeps nothing, and the factory record, which podlinkd sends at the
+      # link, is lost when the link beats that check: no fake pod starts until the permission is there.
+      self._wait_pod_log_grant()
       # The fake pods start only now. They carry the pod marker and are children of PID 1 here (pytest is PID 1 of the world's namespace), and the
       # supervisor's reap_orphans() kills every marked child of PID 1 once, at its start, BEFORE it starts podlogd: so by the time the pod log socket
       # exists the reap is over (supervisor.main(): reap_orphans() comes before ensure_running). Started earlier, a fake pod is killed whenever the
@@ -454,6 +470,21 @@ class World:
     self._collect_sdk()
     self.mark("bootlog and sdk collected")
     return self
+
+  def _wait_pod_log_grant(self, timeout: float = POD_LOG_GRANT_TIMEOUT_S):
+    """SETUP check: podlogd may write (it touches `<pod root>/.grant` when it grants). A world without it would pass most tests with an almost empty pod log."""
+    from openpilot.starpilot.sidepod.podlog.podlogd import GRANT_NAME
+    grant = Path(self.pod_root) / GRANT_NAME
+    try:
+      self.wait("podlogd's write permission", grant.exists, timeout)
+    except AssertionError:
+      try:
+        st = os.statvfs(self.pod_root)
+        cause = pod_log_disk_cause(st.f_bavail * st.f_frsize, st.f_blocks * st.f_frsize)
+      except OSError as e:
+        cause = f"free space unknown ({e})"
+      raise AssertionError(f"SETUP: podlogd gave no write permission (no {grant}) within {timeout:.0f} s, so the pod log would not be recorded: {cause}. "
+                           f"podlogd's messages: {self.pod_root}/log/podlog.txt") from None
 
   def _start_fakepods(self):
     self.fakepods = []

@@ -1,15 +1,48 @@
-"""The world's own precondition (no uncommitted tracked file: see `world.assert_clean_tree`) and the process-ancestry classifier's fork-before-exec case.
+"""The world's own preconditions (no uncommitted tracked file: see `world.assert_clean_tree`; podlogd's write permission before the fake pods start) and the
+process-ancestry classifier's fork-before-exec case.
 No world is started here: a few git calls on a throw-away repository, and pure functions."""
 import os
 import signal
 import subprocess
+import threading
 import time
 import types
 from pathlib import Path
 
 import pytest
 
+from openpilot.starpilot.sidepod.podlog import podlogd
 from openpilot.starpilot.sidepod.tests.isolation import test_world, world
+
+
+def pod_world(tmp_path):
+  """A World that is not entered and starts nothing: only the folder the write permission appears in."""
+  w = world.World(tmp_path, pods=True)
+  w.pod_root = str(tmp_path / "pod_tree")
+  os.mkdir(w.pod_root)
+  return w
+
+
+def test_setup_fails_and_names_the_disk_figures_when_podlogd_gives_no_write_permission(tmp_path):
+  with pytest.raises(AssertionError, match=r"SETUP: podlogd gave no write permission .*free space [\d.]+ GiB is (below|above) podlogd's floor [\d.]+ GiB"):
+    pod_world(tmp_path)._wait_pod_log_grant(timeout=0.3)
+
+
+def test_setup_goes_on_once_the_write_permission_appears(tmp_path):
+  w = pod_world(tmp_path)
+  grant = threading.Timer(0.3, (Path(w.pod_root) / ".grant").touch)
+  grant.start()
+  try:
+    w._wait_pod_log_grant(timeout=30)
+  finally:
+    grant.cancel()
+
+
+def test_the_disk_is_named_as_the_cause_only_below_podlogds_own_floor():
+  total = 1000 * 2**30
+  floor = podlogd.yield_floor(total)
+  assert "too full" in world.pod_log_disk_cause(floor - 1, total)
+  assert "not the cause" in world.pod_log_disk_cause(floor, total)
 
 
 def git(repo, *args):

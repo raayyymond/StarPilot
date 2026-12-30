@@ -7,6 +7,8 @@
 # Every step runs inside tools/sidepod_test_ns.sh (own user+PID+mount namespace, private /tmp and /dev/shm): NO lock is taken, other agents' runs do not see
 # this one.  What a namespace does not isolate is CPU: the timing-sensitive steps (review_fixes, link files) run FIRST and ALONE, after a load check whose
 # figure is written to the proof.
+# Disk: podlogd records nothing below its free-space floor, so the proof does not start, and no step that writes much or runs worlds starts, with less than
+# that floor + 10 GiB free (exit 4 at the start).
 set -u
 SELF="$(readlink -f "$0")"
 REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
@@ -20,9 +22,26 @@ if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
   echo "PROOF REFUSED: the working tree is not clean (commit or remove):" >&2; git status --short | head -20 >&2; exit 3
 fi
 HEAD_SHA="$(git rev-parse --short=10 HEAD)"
+# free space of the disk of $HOME (the worlds' pod logs) against podlogd's own yield_floor() and constants, parsed out of the checked-out podlogd.py (no build needed)
+diskcheck() {
+  python3 -I - "$REPO/openpilot/starpilot/sidepod/podlog/podlogd.py" 2>&1 <<'PY'
+import ast, os, sys
+ns = {}
+for n in ast.parse(open(sys.argv[1]).read()).body:
+  if (isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") in ("STOCK_ALERT_PERCENT", "MIN_FREE_BYTES")) or (isinstance(n, ast.FunctionDef) and n.name == "yield_floor"):
+    exec(compile(ast.Module([n], []), "podlogd", "exec"), ns)
+st = os.statvfs(os.path.expanduser("~"))
+free, floor = st.f_bavail * st.f_frsize, ns["yield_floor"](st.f_blocks * st.f_frsize)
+ok = free >= floor + 10 * 2**30
+print(f"free {free / 2**30:.1f} GiB, podlogd floor {floor / 2**30:.1f} GiB, needed {floor / 2**30 + 10:.1f} GiB: {'ok' if ok else 'TOO LITTLE'}")
+sys.exit(not ok)
+PY
+}
+DISK_START="$(diskcheck)" || { echo "PROOF REFUSED: $DISK_START" >&2; exit 4; }
 PROOF_DIR="${PROOF_DIR:-$(dirname "$REPO")/sidepod_proofs}"
 WORK="$PROOF_DIR/work_$HEAD_SHA"; OUT="$PROOF_DIR/proof_$HEAD_SHA.txt"
 rm -rf "$WORK"; mkdir -p "$WORK"
+trap 'rm -rf "$WORK/disktmp"' EXIT      # the dry build's /tmp: several GB
 NS="$REPO/tools/sidepod_test_ns.sh"
 T=openpilot/starpilot/sidepod/tests
 U=openpilot/starpilot/ui/tests
@@ -49,7 +68,7 @@ stepcmd() {
     clink)    echo "$NS bash $REPO/tools/sidepod_link_cpp.sh" ;;
     rf)       echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n 0 -rs --junitxml=$WORK/rf.xml $T/test_podlinkd_review_fixes.py" ;;
     release)  echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n $W3 -rs --junitxml=$WORK/release.xml $T/isolation/test_release_content.py $T/isolation/test_release_switch.py tools/release/tests" ;;
-    drybuild) echo "$NS env OPENPILOT_PREFIX=$PFX FORK_BASE=$FORK_BASE REPO=$REPO bash $REPO/tools/sidepod_proof_drybuild.sh" ;;
+    drybuild) echo "mkdir -m 1777 $WORK/disktmp && NSWRAP_DISKTMP=$WORK/disktmp $NS env OPENPILOT_PREFIX=$PFX FORK_BASE=$FORK_BASE REPO=$REPO bash $REPO/tools/sidepod_proof_drybuild.sh" ;;
     isolation) echo "$NS env OPENPILOT_PREFIX=$PFX ./dev pytest -p no:cacheprovider -q -n 0 -rs --junitxml=$WORK/isolation.xml $T/isolation --ignore=$T/isolation/test_world.py" ;;
     world1|world2) echo "$LOCKED env OPENPILOT_PREFIX=$PFX ./dev shell -c 'cd $T/isolation && python -m pytest test_world.py -q -p no:cacheprovider -rs --junitxml=$WORK/$1.xml'" ;;
     gate)     echo "$LOCKED env OPENPILOT_PREFIX=$PFX ./dev python -m openpilot.starpilot.sidepod.tests.isolation.mutations --jobs $W" ;;
@@ -78,9 +97,15 @@ runstep() {   # runstep <name> <timeout s>
   local n=$1 to=$2 t0 c
   want "$n" || return 0
   echo "$(loadnow)" > "$WORK/$n.load"; t0=$(date +%s)
+  case "$n" in drybuild|world1|world2|gate)
+    if ! diskcheck > "$WORK/$n.disk"; then
+      echo 1 > "$WORK/$n.rc"; echo 0 > "$WORK/$n.wall"; echo "NOT STARTED: disk" | tee "$WORK/$n.log" > "$WORK/$n.count"; return 0
+    fi ;;
+  esac
   c="$(stepcmd "$n")"
   timeout "$to" bash -c "$c" > "$WORK/$n.log" 2>&1; echo $? > "$WORK/$n.rc"
   echo $(( $(date +%s) - t0 )) > "$WORK/$n.wall"
+  [ "$n" = drybuild ] && rm -rf "$WORK/disktmp"
   case "$n" in
     build) grep -q '^built' "$WORK/$n.log" && echo built > "$WORK/$n.count" || echo "no build" > "$WORK/$n.count" ;;
     gate) grep -E 'behave as expected' "$WORK/$n.log" | tail -1 > "$WORK/$n.count" ;;
@@ -123,6 +148,7 @@ ORDER="build rf link clink full release drybuild isolation world1 world2 gate tr
 FAILED=""; RAN=""
 say "merge proof of $(git rev-parse HEAD)  ($(git log -1 --format=%s | cut -c1-90))"
 say "started $(date -d "@$T0" '+%F %T'), load at start $LOAD_START (1 min average), quiet before timing steps: $QUIET, nproc $(nproc), workers $W (link/release $W3), free $(free -g | awk 'NR==2{print $7}') GB"
+say "disk at start: $DISK_START"
 say "environment: env -i + HOME USER LOGNAME LANG TERM PATH only; every step in tools/sidepod_test_ns.sh (no lock); PODTRACK_SLOW=1 only for step full"
 say ""
 for n in $ORDER; do
@@ -131,6 +157,7 @@ for n in $ORDER; do
   rc=$(cat "$WORK/$n.rc"); RAN="$RAN $n"
   [ "$rc" = 0 ] || FAILED="$FAILED $n"
   say "$(printf '%-10s' $n) rc=$rc wall $(printf '%5s' "$(cat "$WORK/$n.wall")") s  load@start $(cat "$WORK/$n.load" 2>/dev/null)  $(cat "$WORK/$n.count" 2>/dev/null)  [set: $(cat "$WORK/$n.set" 2>/dev/null)]"
+  [ -f "$WORK/$n.disk" ] && sed 's/^/    disk before the step: /' "$WORK/$n.disk" >> "$OUT"
   if [ -f "$WORK/$n.setfail" ]; then FAILED="$FAILED $n:set"; sed 's/^/    SET SHRUNK: /' "$WORK/$n.setbad" >> "$OUT"; fi
 done
 [ -f "$WORK/tree.note" ] && cat "$WORK/tree.note" >> "$OUT"
@@ -144,5 +171,5 @@ if [ -z "$PROOF_STEPS" ]; then for n in $ORDER; do [ -f "$WORK/$n.rc" ] || case 
 if [ -n "$FAILED" ]; then say "PROOF FAIL $HEAD_SHA$FAILED"; RES=1
 elif [ -n "$PROOF_STEPS" ]; then say "PROOF PARTIAL $HEAD_SHA $PROOF_STEPS"; RES=0
 else say "PROOF PASS $HEAD_SHA"; RES=0; fi
-tail -n 22 "$OUT"
+tail -n 27 "$OUT"
 exit $RES

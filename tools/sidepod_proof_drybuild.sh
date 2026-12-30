@@ -1,5 +1,5 @@
 #!/bin/bash
-# The dry release build of tools/sidepod_merge_proof.sh: in a scratch clone (inside the private /tmp of the namespace), the tag only in the clone.
+# The dry release build of tools/sidepod_merge_proof.sh: in a scratch clone (inside the private /tmp of the namespace, on disk: NSWRAP_DISKTMP), the tag only in the clone.
 set -u
 S=/tmp/scratch; rm -rf "$S" /tmp/rel_out
 git clone -q "$REPO" "$S" || exit 1
