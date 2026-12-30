@@ -233,9 +233,11 @@ def test_the_trusted_range_is_the_formula_and_never_above_8_5(monkeypatch, formu
 @pytest.mark.parametrize("dev,formula,band,published", [
   ((0.0, 2.0, 16.0), 8.0, MOUNT_REDUCED, 8.0),         # turned: reduced by the angle, no window clipped
   ((0.0, 2.0, 16.0), 12.0, MOUNT_REDUCED, 8.5),        # never above the ceiling
-  ((0.0, 14.0, 3.0), 8.0, MOUNT_REDUCED, 6.0),         # tipped: reduced and the detector window clipped
-  ((0.0, 8.0, 3.0), 8.0, MOUNT_REDUCED, 6.0),          # inside the full pitch limit, reduced by the clipped window alone
-  ((0.0, 14.0, 3.0), 5.5, MOUNT_REDUCED, 5.5),
+  ((0.0, 3.0, 14.0), 8.0, MOUNT_REDUCED, 8.0),
+  ((0.0, 12.0, 3.0), 8.0, MOUNT_REDUCED, 6.0),         # tipped: reduced by the angle and the detector window clipped
+  ((0.0, 7.0, 3.0), 8.0, MOUNT_FULL, 8.0),             # inside the full pitch limit: a clipped detector window changes nothing
+  ((0.0, 7.0, 3.0), 12.0, MOUNT_FULL, 8.5),
+  ((0.0, 12.0, 3.0), 5.5, MOUNT_REDUCED, 5.5),
   ((0.0, 2.0, 3.0), 8.0, MOUNT_FULL, 8.0)])
 def test_a_reduced_band_is_capped_only_while_a_window_is_clipped(monkeypatch, dev, formula, band, published):
   monkeypatch.setattr(budget, "trusted_range", lambda *a, **kw: formula)
@@ -245,7 +247,20 @@ def test_a_reduced_band_is_capped_only_while_a_window_is_clipped(monkeypatch, de
   last = ps.drive(scn, {"P0": cal}).steps[-1][1]["P0"]
   assert last.status.name == "calibrated"
   assert [(c.mountBand, c.trustedRangeM) for c in last.cameras] == [(band, published)] * 2
-  assert bool(cal.window_clip) == (dev[1] > 5.0) and set(cal.range_noresid.values()) == {published}
+  assert cal.window_clip == (mount.DET_CLIPPED if dev[1] > 5.0 else 0) and set(cal.range_noresid.values()) == {published}
+  daemon = u.new_daemon()                              # and the clip is counted
+  daemon._note_window_clip(podcalibd._Pod("P0", 0, cal))
+  assert daemon.stats.get("detWindowClipped", 0) == (dev[1] > 5.0) and "laneWindowClipped" not in daemon.stats
+
+
+def test_a_clipped_lane_window_still_lowers_a_full_band(monkeypatch):
+  monkeypatch.setattr(budget, "trusted_range", lambda *a, **kw: 8.0)
+  monkeypatch.setattr(budget, "RISE_M_PER_S", 100.0)
+  wanted = mount.wanted_window
+  monkeypatch.setattr(mount, "wanted_window", lambda *a: (*wanted(*a)[:3], mount.LANE_CLIPPED))
+  cal = facade.PodCalibrator("P0", **TRUE)
+  last = ps.drive(scenario(0.0), {"P0": cal}).steps[-1][1]["P0"]
+  assert [(c.mountBand, c.trustedRangeM) for c in last.cameras] == [(MOUNT_REDUCED, 6.0)] * 2
 
 
 # ---------------------------------------------------------------------------------------------------------------- stated optics uncertainties

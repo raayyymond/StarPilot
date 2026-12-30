@@ -791,7 +791,7 @@ class PodCalibDaemon:
       self._note_outline(p.serial, c.role, why)
 
   def _note_window_clip(self, p):
-    """the statistics line says which crop window of a pod is clipped (the message only shows the band it lowers), counted when it starts"""
+    """the statistics line says which crop window of a pod is clipped (the message does not), counted when it starts"""
     bits = p.cal.window_clip
     for bit, key in ((mount.LANE_CLIPPED, "laneWindowClipped"), (mount.DET_CLIPPED, "detWindowClipped")):
       if bits & bit and not p.window_clip & bit:

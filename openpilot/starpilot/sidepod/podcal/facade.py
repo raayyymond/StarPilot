@@ -1149,7 +1149,7 @@ class PodCalibrator:
         wanted_reasons.update(br)
         wx, wy, wd, limited = mount.wanted_window(self._lens(slot), r_vc, r_design, role)
         self.window_clip |= int(limited)
-        if limited and band == MOUNT_FULL:
+        if limited & mount.LANE_CLIPPED and band == MOUNT_FULL:     # a clipped detector window alone lowers nothing: counted only
           band = MOUNT_REDUCED
         dx, dy, ddy = self.steer[role].update(t, (wx, wy, wd), mount_event)
       bands.append(band)
@@ -1278,8 +1278,8 @@ class PodCalibrator:
     for role, slot, band, dx, dy, ddy in cams:
       comp, comp_c = base_range, ceil_range
       comp_nr = base_range_nr
-      # a reduced band alone costs no range (the sigmas say how good the angles are).  With a clipped crop window of either camera the
-      # models may not see all of the target: capped.  Field coverage of the zone is judged where the zone is known (`calsnap.build`
+      # a reduced band alone costs no range (the sigmas say how good the angles are).  Reduced AND a clipped crop window (lane or
+      # detector) of either camera: the models may not see all of the target: capped.  Field coverage of the zone is judged where the zone is known (`calsnap.build`
       # withholds the whole side when it fails, whatever the range).
       if band == MOUNT_REDUCED and self.window_clip:
         comp, comp_c, comp_nr = min(comp, mount.CLIPPED_RANGE_CAP_M), min(comp_c, mount.CLIPPED_RANGE_CAP_M), min(comp_nr, mount.CLIPPED_RANGE_CAP_M)
