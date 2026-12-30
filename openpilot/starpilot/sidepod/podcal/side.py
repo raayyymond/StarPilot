@@ -19,7 +19,7 @@ from .msg import Reason
 
 SECTOR_DEG = 35.0
 SIGMA_MAX = math.radians(15.0)
-TILT_NOT_MOUNTED_DEG, TILT_UPSIDE_DOWN_DEG = 25.0, 90.0
+TILT_NOT_MOUNTED_DEG, TILT_UPSIDE_DOWN_DEG = 35.0, 90.0
 DEAD_BLOCKS_NOT_MOUNTED = 3
 CHECK_BIN_S = 0.5
 # A change is taken over this many bins (1.5 s): over 0.5 s the true wander is about as large as the noise of the two lines.  Chosen on

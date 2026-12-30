@@ -127,7 +127,8 @@ def test_no_flicker_once_calibrated(monkeypatch):
 
 def test_pitch_yaw_and_the_movement_checks_keep_their_values():
   assert (mount.LIMITS_DEG["pitch"], mount.LIMITS_DEG["yaw"]) == ((10.0, 18.0), (12.0, 20.0))
-  assert (mount.HYSTERESIS_DEG, side.TILT_NOT_MOUNTED_DEG) == (0.5, 25.0)
+  assert (mount.HYSTERESIS_DEG, side.TILT_NOT_MOUNTED_DEG) == (0.5, 35.0)
+  assert [side.mount_reason(t) for t in (26.0, 34.9, 35.1, 90.1)] == [None, None, Reason.notMounted, Reason.upsideDown]
   want = {"LINK_GAP_S": 3.0, "LINK_TILT_MOVED_DEG": 1.5, "TILT_APPLY_DEG": 0.2, "TILT_MOVED_DEG": 3.0, "HANDLING_MOVED_DEG": 5.0,
           "S1_OPEN_DEG": 1.0, "PEER_SAME_DEG": 0.3, "SLEW_DEG": 0.2}
   assert {k: getattr(facade, k) for k in want} == want
