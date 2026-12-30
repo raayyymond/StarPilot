@@ -154,6 +154,7 @@ class PodCalibrator:
     self.r_pub, self.prev_out = None, None          # [4.5 F1] the published rotation and (status, mountEvents) of the previous message
     self.a_held = False                             # [4.4 E3] 6.4 (a) is held once the pod is `calibrated`: set in the step that reads `calibrated`, cleared with a2_recent
     self.pair_deltas = deque(maxlen=50)             # (delta_az, delta_el) of the pair blocks: the lane model's range bias, in the stats
+    self.window_clip = 0                            # mount.LANE_CLIPPED / DET_CLIPPED of the last step, both cameras together
     self.bands = {r: mount.BandState() for r in self.acc}
     self.steer = {r: mount.WindowSteer() for r in self.acc}
     self.limiter = {r: budget.RangeLimiter() for r in self.acc}
@@ -1130,6 +1131,7 @@ class PodCalibrator:
     cams, bands, wanted_reasons = [], [], set()
     mount_event = self._event_flag
     self._event_flag = False
+    self.window_clip = 0
     # a preliminary estimate (no A1 rotation yet, or one block of it: sigma 5 deg) is judged by its roll alone, else a lean well inside the
     # limit reads "rolled" at every start; the range is 0 in that phase
     measured = est.source == "a1" and counts["a1"] >= NEED["a1"]
@@ -1144,6 +1146,7 @@ class PodCalibrator:
         band, br = self.bands[role].update(mount.attitude_error_deg(r_vc, r_design), side, roll_sigma)
         wanted_reasons.update(br)
         wx, wy, wd, limited = mount.wanted_window(self._lens(slot), r_vc, r_design, role)
+        self.window_clip |= int(limited)
         if limited and band == MOUNT_FULL:
           band = MOUNT_REDUCED
         dx, dy, ddy = self.steer[role].update(t, (wx, wy, wd), mount_event)

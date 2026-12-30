@@ -23,7 +23,7 @@ OUTLINE = ("outlineState", "outlineProgress", "outlineId")
 
 
 def cal_stub(crc=11, basis=0):
-  return NS(factory_crc=crc, basis=basis, moved_log=[], disturbed=False, flip=0, redo=lambda gen: None, export=lambda: None)
+  return NS(factory_crc=crc, basis=basis, moved_log=[], disturbed=False, window_clip=0, flip=0, redo=lambda gen: None, export=lambda: None)
 
 
 def pod_of(d, serial="P0", **kw):
@@ -573,3 +573,12 @@ def test_a_damaged_file_is_counted_once(tmp_path):
     d.poll_slow(u.T0 + k * 10 ** 9)
     step(d)
   assert d.stats["seatDamaged"] == 1
+
+
+def test_a_clipped_window_is_counted_when_it_starts(tmp_path):
+  d = daemon(tmp_path)
+  p = pod_of(d)
+  for bits in (0, 2, 2, 0, 3, 3):
+    p.cal.window_clip = bits
+    d._note_window_clip(p)
+  assert (d.stats["detWindowClipped"], d.stats["laneWindowClipped"]) == (2, 1)

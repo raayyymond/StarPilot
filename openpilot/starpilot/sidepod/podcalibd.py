@@ -50,6 +50,7 @@ import numpy as np
 
 from openpilot.starpilot.sidepod.podcal import car as car_mod
 from openpilot.starpilot.sidepod.podcal import factory as fac
+from openpilot.starpilot.sidepod.podcal import mount
 from openpilot.starpilot.sidepod.podcal import msg as pm
 from openpilot.starpilot.sidepod.podcal import record as record_mod
 from openpilot.starpilot.sidepod.podcal import seat as seat_mod
@@ -353,6 +354,7 @@ class _Pod:
     self.out = None
     self.blocks_written = 0
     self.physical = (cal.flip, 1 - cal.flip)          # wire camera of role 0 / 1 while the side is unknown
+    self.window_clip = 0                              # the clip bits last counted
     self.events_of, self.events = cal, 0              # the calibrator whose "moved" events are counted, and how many were seen (0: none yet)
 
 
@@ -776,6 +778,14 @@ class PodCalibDaemon:
       else:
         why = self._seat_of(p, out, car) or "noOutline"
       self._note_outline(p.serial, c.role, why)
+
+  def _note_window_clip(self, p):
+    """the statistics line says which crop window of a pod is clipped (the message only shows the band it lowers), counted when it starts"""
+    bits = p.cal.window_clip
+    for bit, key in ((mount.LANE_CLIPPED, "laneWindowClipped"), (mount.DET_CLIPPED, "detWindowClipped")):
+      if bits & bit and not p.window_clip & bit:
+        self.count(key)
+    p.window_clip = bits
 
   def _note_outline(self, serial, role, why):
     if self.outline_why.get((serial, role)) != why:
@@ -1249,6 +1259,7 @@ class PodCalibDaemon:
         outs[p.serial] = p.cal.step(t)
         self._report_lane_check(p)
         self._note_events(p)
+        self._note_window_clip(p)
       except Exception:
         self._fault(p, now_ns, "step", rebuild=True)
     if len(outs) == 2:

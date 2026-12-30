@@ -5,7 +5,7 @@ import math
 import numpy as np
 import pytest
 
-from openpilot.starpilot.sidepod.podcal import budget, frames, mount, store
+from openpilot.starpilot.sidepod.podcal import budget, frames, mount, rot, store
 from openpilot.starpilot.sidepod.podcal.facade import PodCalibrator
 from openpilot.starpilot.sidepod.podcal.lens import Lens, rising_end
 from openpilot.starpilot.sidepod.podcal.msg import MOUNT_FULL, MOUNT_INVALID, MOUNT_REDUCED, Reason
@@ -122,6 +122,22 @@ def test_window_offsets_quantised_and_limited():
   assert dx % 8 == 0 and dy % 8 == 0 and abs(dy) <= 256 and abs(ddy) <= 86 and abs(dx) <= 320
   far = np.array([[math.cos(0.5), 0, math.sin(0.5)], [0, 1, 0], [-math.sin(0.5), 0, math.cos(0.5)]]) @ nominal
   assert mount.wanted_window(lens, far, nominal, frames.ROLE_FORWARD)[3]
+
+
+def pitched(deg, role=frames.ROLE_FORWARD):
+  nominal = frames.nominal_vehicle_from_camera(frames.LEFT, role)
+  return rot.rot_y(math.radians(deg)) @ nominal, nominal
+
+
+def test_the_detector_window_clip_is_flagged_like_the_lane_windows():
+  lens = Lens()
+  seen = {}
+  for deg in (0.0, 3.0, 9.0, 25.0):
+    tilted, nominal = pitched(deg)
+    seen[deg] = mount.wanted_window(lens, tilted, nominal, frames.ROLE_FORWARD)[3]
+  assert seen[0.0] == seen[3.0] == 0
+  assert seen[9.0] == mount.DET_CLIPPED                              # the detector crop has less room than the lane crop
+  assert seen[25.0] == mount.DET_CLIPPED | mount.LANE_CLIPPED
 
 
 def test_window_steer_hysteresis():

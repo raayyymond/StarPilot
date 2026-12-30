@@ -23,6 +23,7 @@ SEND_DIFF_PX = 16
 SEND_AFTER_S = 10.0
 SEND_MIN_GAP_S = 60.0
 LANE_DX_MAX, LANE_DY_MAX, DET_DY_MAX = 320, 256, 86      # sensor px (PL_CFG_WIN_*_MAX; the detector crop leaves +-86 rows)
+LANE_CLIPPED, DET_CLIPPED = 1, 2                         # bits of `wanted_window`'s `limited`
 
 
 def attitude_error_deg(r_vc, r_vc_design):
@@ -76,14 +77,15 @@ def travel_pixel(lens, r_vc, role):
 
 def wanted_window(lens, r_vc, r_vc_design, role):
   """-> (dx, dy, det_dy, limited) in sensor px, quantised to 8 px: where the calibrated travel direction lands minus where the nominal
-  mount has it (the crop is moved by that).  `limited` when a limit clipped it."""
+  mount has it (the crop is moved by that).  `limited` is 0 when nothing was clipped, else the bits LANE_CLIPPED / DET_CLIPPED."""
   est, nom = travel_pixel(lens, r_vc, role), travel_pixel(lens, r_vc_design, role)
   if not (np.isfinite(est).all() and np.isfinite(nom).all()):
-    return 0, 0, 0, True
+    return 0, 0, 0, LANE_CLIPPED | DET_CLIPPED
   q = lambda v, m: int(max(-m, min(m, QUANT_PX * round(v / QUANT_PX))))
   dx, dy = est - nom
   out = (q(dx, LANE_DX_MAX), q(dy, LANE_DY_MAX), q(dy, DET_DY_MAX))
-  return (*out, abs(dx) > LANE_DX_MAX or abs(dy) > LANE_DY_MAX)
+  lane = LANE_CLIPPED if abs(dx) > LANE_DX_MAX or abs(dy) > LANE_DY_MAX else 0
+  return (*out, lane | (DET_CLIPPED if abs(dy) > DET_DY_MAX else 0))
 
 
 class WindowSteer:
