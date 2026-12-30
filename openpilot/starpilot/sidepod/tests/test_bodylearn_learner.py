@@ -479,6 +479,15 @@ def test_39_leaving_learned_after_three_bad_judgements():
   assert lr.state == "learning" and lr.columns is None and lr.line is not None
 
 
+def test_39b_an_old_line_on_the_lens_rim_has_no_support():
+  lr = fresh()
+  line = np.full(270, LINE)
+  assert lr._along(maps(), line) > 0.9
+  lr.prior.rim = lr.prior.rim.copy()
+  lr.prior.rim[:, LINE - 2:LINE + 3] = True                   # every cell that is looked at for this line
+  assert lr._along(maps(), line) == 0.0
+
+
 def test_40_old_pictures_fade_at_the_cap():
   lr = fresh()
   for _ in range(30):

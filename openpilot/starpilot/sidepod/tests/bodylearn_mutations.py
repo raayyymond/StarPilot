@@ -185,6 +185,40 @@ MUTATIONS = [
    '{"version": 1, "outlines": [{"side": "left", "view": "front", "width": 64, "height": 64, "polygons": [[[1, 1], [9, 1], [9, 9]]]}]}'),
 ]
 
+MUTATIONS += [
+  # ---- slice 1b follow-up: what the review's mutations got through
+  ("review: roll ceiling raised to 2.6", PARAMS, "gate_roll_std_deg: float = 2.25", "gate_roll_std_deg: float = 2.6"),
+  ("review: roll ceiling lowered to 2.2", PARAMS, "gate_roll_std_deg: float = 2.25", "gate_roll_std_deg: float = 2.2"),
+  ("review: pitch ceiling raised to 3.5", PARAMS, "gate_pitch_std_deg: float = 2.25", "gate_pitch_std_deg: float = 3.5"),
+  ("review: pitch ceiling lowered to 2.2", PARAMS, "gate_pitch_std_deg: float = 2.25", "gate_pitch_std_deg: float = 2.2"),
+  ("review: yaw ceiling raised to 2.5", PARAMS, "gate_yaw_std_deg: float = 2.0", "gate_yaw_std_deg: float = 2.5"),
+  ("review: yaw ceiling lowered to 1.95", PARAMS, "gate_yaw_std_deg: float = 2.0", "gate_yaw_std_deg: float = 1.95"),
+  ("review: geometry skipped when the band is reduced", RECORD,
+   "check_keys(entry, role, context, params) or check_geometry(entry, role, context, params)",
+   "check_keys(entry, role, context, params) or (context.mount_band != 1 and check_geometry(entry, role, context, params)) or ''"),
+  ("review: parameters not handed on to the geometry part", RECORD, "or check_geometry(entry, role, context, params)\n",
+   "or check_geometry(entry, role, context)\n"),
+  ("review: largest error from the roll gate only", CUT, "max(params.gate_roll_std_deg, params.gate_yaw_std_deg)", "params.gate_roll_std_deg"),
+  ("review: outside limit raised to 2.25", PARAMS, "max_outside_deg: float = 2.0", "max_outside_deg: float = 2.25"),
+  ("review: outside limit raised to 2.01", PARAMS, "max_outside_deg: float = 2.0", "max_outside_deg: float = 2.01"),
+  ("review: outside limit lowered to 1.99", PARAMS, "max_outside_deg: float = 2.0", "max_outside_deg: float = 1.99"),
+  ("review: turn limit raised to 1.15", PARAMS, "max_turn_deg: float = 1.0", "max_turn_deg: float = 1.15"),
+  ("review: turn limit lowered to 0.99", PARAMS, "max_turn_deg: float = 1.0", "max_turn_deg: float = 0.99"),
+  ("review: rim not taken out in _along", LEARNER, "e = np.where(self.prior.rim, 0, edge_map(T, self.params)[0])",
+   "e = edge_map(T, self.params)[0]"),
+  # ---- the margin between the ceilings and the calibrator's floor
+  ("margin: factor lowered to 1.1", PARAMS, "ceiling_margin: float = 1.2", "ceiling_margin: float = 1.1"),
+  ("margin: factor raised to 1.25", PARAMS, "ceiling_margin: float = 1.2", "ceiling_margin: float = 1.25"),
+  ("margin: factor written into the check", RECORD, "worst >= params.ceiling_margin", "worst >= 1.2"),
+  ("margin: comparison reversed", RECORD, "worst >= params.ceiling_margin", "worst <= params.ceiling_margin"),
+  ("margin: exactly the factor refused", RECORD, "worst >= params.ceiling_margin", "worst > params.ceiling_margin"),
+  ("margin: best axis taken", RECORD, "worst = min(float(c)", "worst = max(float(c)"),
+  ("margin: ratio upside down", RECORD, "float(c) / float(f)", "float(f) / float(c)"),
+  ("margin: zero or negative floor taken", RECORD, "math.isfinite(x) and x > 0 for x in values", "math.isfinite(x) for x in values"),
+  ("margin: numpy scalars taken", RECORD, "type(x) in (int, float) and math.isfinite(x)", "math.isfinite(x)"),
+  ("margin: infinite ratio passes", RECORD, "    if not math.isfinite(worst):\n      return False, 0.0\n", ""),
+]
+
 
 def main(wanted):
   env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"}

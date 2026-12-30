@@ -210,6 +210,25 @@ def _angles_ok(std, params):
   return all(0 <= x <= gate for x, gate in zip(std, gates, strict=True))          # False for NaN and infinities
 
 
+def ceiling_margin_ok(ceilings, floors, params=PARAMS):
+  """Is there room between the angle ceilings and the least error the calibration can state?  For a start-up check by the caller, who knows
+  the lens file in force and writes the log.  `ceilings`, `floors`: (roll, pitch, yaw), degrees, each a tuple or list of plain int / float.
+  -> (ok, worst_ratio): `worst_ratio` is the smallest ceiling / floor, `ok` only when it is at least `params.ceiling_margin`.  Anything
+  missing, extra, not of the plain type, not finite, zero or negative gives (False, 0.0).  Never raises for these."""
+  try:
+    for values in (ceilings, floors):
+      if type(values) not in (tuple, list) or len(values) != 3:
+        return False, 0.0
+      if not all(type(x) in (int, float) and math.isfinite(x) and x > 0 for x in values):
+        return False, 0.0
+    worst = min(float(c) / float(f) for c, f in zip(ceilings, floors, strict=True))
+    if not math.isfinite(worst):
+      return False, 0.0
+    return worst >= params.ceiling_margin, worst
+  except OverflowError:                                # a whole number too large for a float
+    return False, 0.0
+
+
 def _rotation_of(model):
   """-> the rotation of a usable camera model, else None.  Picture size in whole numbers, lens position and lens numbers finite, the lens
   above the road."""

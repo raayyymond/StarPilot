@@ -84,6 +84,7 @@ class Params:
   gate_roll_std_deg: float = 2.25     # the calibration's published roll error is never below about 1 degree
   gate_yaw_std_deg: float = 2.0
   gate_pitch_std_deg: float = 2.25
+  ceiling_margin: float = 1.2         # each ceiling at least this many times the calibrator's floor (`record.ceiling_margin_ok`)
   error_step_deg: float = 0.1         # the cut takes the stated error rounded up to this, so that a mask is not rebuilt for every message
   max_turn_deg: float = 1.0           # current angles against those learned with
   max_outside_deg: float = 2.0        # a stored outline with a road row farther outside the body plane is refused (1.0 search + 1.0 turn)

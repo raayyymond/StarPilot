@@ -18,6 +18,13 @@ from openpilot.starpilot.sidepod.tests import bodylearn_scene as S
 
 D = math.pi / 180
 
+# The agreed refusal numbers, written down a second time on purpose: `params.py` holds the values in use, and these tests fail when one of
+# them moves either way.  A deliberate change is that value in `params.py` and its line here; nothing else in the tests needs to follow.
+AGREED = {"gate_roll_std_deg": 2.25, "gate_pitch_std_deg": 2.25, "gate_yaw_std_deg": 2.0,      # stated angle error, one standard deviation
+          "max_outside_deg": 2.0,      # a stored outline with a road row farther outside the body plane is refused
+          "max_turn_deg": 1.0,         # angles now against those the outline was learned with
+          "ceiling_margin": 1.2}       # each ceiling at least this many times the calibrator's floor
+
 
 def columns_of(model, side):
   """a made-up learned line: a little inside the body plane."""
@@ -551,3 +558,96 @@ def test_the_geometry_part_alone_never_raises(monkeypatch):
   monkeypatch.setattr(record, "Prior", broken)
   assert record.check_geometry(pod(), "front", context()) == "model"
   assert record.validate(pod(), "front", context()) == (0, "model")
+
+
+def test_the_agreed_numbers_are_the_ones_in_use():
+  assert {name: getattr(PARAMS, name) for name in AGREED} == AGREED
+
+
+@pytest.mark.parametrize("axis,name", [(0, "gate_roll_std_deg"), (1, "gate_pitch_std_deg"), (2, "gate_yaw_std_deg")])
+def test_each_ceiling_at_its_agreed_value(axis, name):
+  for off, reason in ((-0.001, ""), (0.001, "angleError")):
+    std = tuple(AGREED[name] + off if i == axis else 0.5 for i in range(3))
+    assert record.validate(pod(), "front", context(rpy_std_deg=std))[1] == reason, std
+
+
+def beside_the_outside_edge(role, above):
+  """a stored line whose farthest road cell lies just below (or just above) the agreed distance outside the body plane: a smooth line a
+  little inside that distance, with one row moved to the cell of the whole picture that lies nearest the edge."""
+  m = S.model(role)
+  prior, edge = Prior(m, "left"), AGREED["max_outside_deg"]
+  off = prior.a - edge if above else edge - prior.a
+  usable = (prior.el < 0) & ~prior.bad & (prior.rows > prior.road_row)[:, None] & (off > 0 if above else off >= 0)
+  off = np.where(usable, off, np.inf)
+  row, column = np.unravel_index(off.argmin(), off.shape)
+  assert off[row, column] < 0.005, "no cell close enough to the edge"
+  columns = at_degrees(m, "left", edge - 0.2)
+  columns[row] = int(column)
+  e = pod()
+  e["cams"][0 if role == "front" else 1]["columns"] = columns
+  return e, m
+
+
+@pytest.mark.parametrize("role", ["front", "rear"])
+def test_the_outside_refusal_at_its_edge(role):
+  for above, reason in ((False, ""), (True, "outside")):
+    e, m = beside_the_outside_edge(role, above)
+    assert record.check_geometry(e, role, context(model=m)) == reason, above
+
+
+def test_the_turn_refusal_at_its_edge():
+  for off, reason in ((-0.001, ""), (0.001, "turned")):
+    m = S.model(yaw=45.0 + AGREED["max_turn_deg"] + off)
+    assert record.turn_deg(pod(), "front", m) == pytest.approx(AGREED["max_turn_deg"] + off, abs=1e-4)
+    assert record.check_keys(pod(), "front", context(model=m)) == reason, off
+
+
+@pytest.mark.parametrize("band", [0, 1])
+def test_no_usable_mount_band_skips_the_geometry(band):
+  share = pod()
+  share["cams"][0]["columns"] = [100] * 270
+  for e, reason in ((share, "share"), (bumped(), "bump"), (outline_at(8.0), "outside")):
+    assert record.validate(e, "front", context(mount_band=band)) == (0, reason)
+
+
+@pytest.mark.parametrize("change,reason", [({"max_share": 0.01}, "share"), ({"max_bump_deg": -1.0}, "bump"),
+                                           ({"max_outside_deg": -5.0}, "outside")])
+def test_the_parameters_given_reach_the_geometry(change, reason):
+  assert record.validate(pod(), "front", context())[1] == ""
+  assert record.validate(pod(), "front", context(), replace(PARAMS, **change)) == (0, reason)
+
+
+CEILINGS = (PARAMS.gate_roll_std_deg, PARAMS.gate_pitch_std_deg, PARAMS.gate_yaw_std_deg)
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2])
+def test_the_ceiling_margin_on_each_axis(axis):
+  """the floors are made up: the axis under test is the worst one, just above and just below the margin."""
+  for ratio, ok in ((AGREED["ceiling_margin"] + 0.001, True), (AGREED["ceiling_margin"] - 0.001, False)):
+    floors = tuple(c / (ratio if i == axis else 2.0) for i, c in enumerate(CEILINGS))
+    got, worst = record.ceiling_margin_ok(CEILINGS, floors)
+    assert got is ok and worst == pytest.approx(ratio, abs=1e-9)
+    assert record.ceiling_margin_ok(list(CEILINGS), list(floors)) == (got, worst)
+
+
+def test_the_ceiling_margin_exactly_and_from_the_parameters():
+  assert record.ceiling_margin_ok((2.4, 3, 3), (2.0, 1, 1)) == (True, 1.2)
+  assert record.ceiling_margin_ok((2.4, 3, 3), (2.0, 1, 1), replace(PARAMS, ceiling_margin=1.3)) == (False, 1.2)
+
+
+GOOD = (2.0, 2.0, 2.0)
+BAD_TRIPLES = [None, 1.0, "abc", b"abc", {0: 1.0, 1: 1.0, 2: 1.0}, {1.0, 1.1, 1.2}, (), (1.0, 1.0), (1.0, 1.0, 1.0, 1.0), np.array(GOOD),
+               [np.array(1.0), 1.0, 1.0], (np.float64(1.0), 1.0, 1.0), (1.0, np.float32(1.0), 1.0), (1.0, 1.0, np.int64(1)), (True, 1.0, 1.0),
+               (None, 1.0, 1.0), (1.0, "1", 1.0), (1.0, float("nan"), 1.0), (1.0, 1.0, float("inf")), (float("-inf"), 1.0, 1.0),
+               (0.0, 1.0, 1.0), (1.0, 0, 1.0), (1.0, 1.0, -0.5), (10 ** 400, 1.0, 1.0)]
+
+
+@pytest.mark.parametrize("bad", BAD_TRIPLES, ids=repr)
+def test_the_ceiling_margin_fails_closed(bad):
+  for ceilings, floors in ((bad, (1.0, 1.0, 1.0)), (CEILINGS, bad), (bad, bad)):
+    got = record.ceiling_margin_ok(ceilings, floors)
+    assert got == (False, 0.0) and type(got[0]) is bool and type(got[1]) is float
+
+
+def test_the_ceiling_margin_with_a_ratio_beyond_a_float():
+  assert record.ceiling_margin_ok((1e308, 1e308, 1e308), (1e-308, 1e-308, 1e-308)) == (False, 0.0)

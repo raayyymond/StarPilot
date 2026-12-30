@@ -15,6 +15,11 @@ HALF = S.HALF_WIDTH
 MOST = max(PARAMS.gate_roll_std_deg, PARAMS.gate_yaw_std_deg)      # the largest stated error the cut takes
 
 
+def test_42b_the_largest_error_comes_from_roll_or_yaw_whichever_is_larger():
+  for name in ("gate_roll_std_deg", "gate_yaw_std_deg"):
+    assert rounded_error(MOST + 1.0, replace(PARAMS, **{name: MOST + 1.0})) == pytest.approx(MOST + 1.0, abs=0.1), name
+
+
 def test_42_the_cut_takes_the_error_the_gates_let_through():
   wider = replace(PARAMS, gate_roll_std_deg=MOST + 1.0)
   assert rounded_error(MOST + 1.0, wider) == pytest.approx(MOST + 1.0, abs=0.1)
