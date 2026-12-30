@@ -29,6 +29,9 @@ ROLES = ("front", "rear")
 _SERIAL = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _MAX_CAR = 128
 _U32 = 2 ** 32 - 1
+# mount bands as `podcal.msg` numbers them: full 0, reduced 1, invalid 2.  A reduced band is usable: the pod is far off its nominal angles,
+# which says nothing against the calibrated angles
+USABLE_BANDS = (0, 1)
 _POD_KEYS = {"serial", "factoryCrc", "basis", "side", "car", "redo", "seat", "cams"}
 _CAM_KEYS = {"role", "width", "height", "rotation", "columns", "evidence"}
 # evidence: name -> (integers only, lowest, highest)
@@ -175,7 +178,8 @@ def outline_id(entry, role):
 
 @dataclass(frozen=True)
 class Context:
-  """what is true now (from the calibration daemon).  The three flags are plain bools: anything else, "not known yet" included, refuses."""
+  """what is true now (from the calibration daemon).  The four flags are plain bools and the band a plain int: anything else, "not known
+  yet" included, refuses."""
   serial: str
   factory_crc: int
   basis: int
@@ -188,7 +192,9 @@ class Context:
   model: object                  # calibration.CameraModel in force
   rpy_std_deg: tuple             # stated angle uncertainty: roll, pitch, yaw
   disturbed: bool
-  range_reduced: bool
+  mount_band: int                # this camera's band (0 full, 1 reduced, 2 invalid)
+  sources_disagree: bool         # the calibration's sources disagree
+  height_suspect: bool
 
 
 def _turn_deg(a, b):
@@ -226,6 +232,17 @@ def _differs(value, kind, stored):
   return type(value) is not kind or value != stored
 
 
+def turn_deg(entry, role, model):
+  """-> degrees between the angles the outline was learned with and those of `model`, else None.  For the caller's log: write it down with
+  every "turned" refusal."""
+  R = _rotation_of(model)
+  cam = _camera_of(entry, role) if type(role) is str else None
+  if R is None or cam is None:
+    return None
+  stored = np.array(cam["rotation"], float).reshape(3, 3)
+  return _turn_deg(stored, R) if np.isfinite(R).all() and np.isfinite(stored).all() else None
+
+
 def check_keys(entry, role, context, params=PARAMS):
   """The CHEAP part of `validate`: flags, keys, ids, seat and side, camera model, size, angle gates, turned, stored evidence.  No picture
   geometry.  -> "" when nothing speaks against the outline, else the refusal reason.  "" alone does NOT permit use: `check_geometry` must
@@ -233,7 +250,9 @@ def check_keys(entry, role, context, params=PARAMS):
   c = context
   for bad, reason in ((type(c.status) is not str or c.status != "calibrated", "notCalibrated"),
                       (c.side_confirmed is not True, "sideNotConfirmed"),
-                      (c.disturbed is not False, "disturbed"), (c.range_reduced is not False, "rangeReduced"),
+                      (c.disturbed is not False, "disturbed"),
+                      (type(c.mount_band) is not int or c.mount_band not in USABLE_BANDS, "mountInvalid"),
+                      (c.sources_disagree is not False, "sourcesDisagree"), (c.height_suspect is not False, "heightSuspect"),
                       (_differs(c.serial, str, entry["serial"]), "serial"), (_differs(c.factory_crc, int, entry["factoryCrc"]), "factory"),
                       (_differs(c.basis, int, entry["basis"]), "basis"), (_differs(c.side, str, entry["side"]), "side"),
                       (_differs(c.car, str, entry["car"]), "car"), (_differs(c.redo, int, entry["redo"]), "redo"),
@@ -250,8 +269,8 @@ def check_keys(entry, role, context, params=PARAMS):
     return "size"
   if not _angles_ok(c.rpy_std_deg, params):
     return "angleError"
-  stored = np.array(cam["rotation"], float).reshape(3, 3)
-  if not (np.isfinite(R).all() and np.isfinite(stored).all() and _turn_deg(stored, R) <= params.max_turn_deg):
+  turn = turn_deg(entry, role, c.model)
+  if turn is None or not turn <= params.max_turn_deg:
     return "turned"
   e = cam["evidence"]
   if not (all(math.isfinite(e[k]) for k in _EVIDENCE) and

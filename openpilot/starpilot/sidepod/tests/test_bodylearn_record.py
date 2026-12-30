@@ -13,7 +13,7 @@ from openpilot.starpilot.sidepod.bodylearn import record
 from openpilot.starpilot.sidepod.bodylearn.cut import allowed_mask, cut_mask
 from openpilot.starpilot.sidepod.bodylearn.learner import Prior
 from openpilot.starpilot.sidepod.bodylearn.params import PARAMS
-from openpilot.starpilot.sidepod.podcal import fusion as fu, rot
+from openpilot.starpilot.sidepod.podcal import fusion as fu, msg, rot
 from openpilot.starpilot.sidepod.tests import bodylearn_scene as S
 
 D = math.pi / 180
@@ -39,7 +39,8 @@ def pod(serial="SYNTH1", side="left", roles=("front", "rear")):
 
 def context(**kw):
   base = dict(serial="SYNTH1", factory_crc=1234, basis=5, side="left", side_confirmed=True, status="calibrated", car="MADE_UP_CAR", redo=2,
-              seat=99, model=S.model(), rpy_std_deg=(0.5, 0.5, 0.5), disturbed=False, range_reduced=False)
+              seat=99, model=S.model(), rpy_std_deg=(0.5, 0.5, 0.5), disturbed=False, mount_band=0,
+              sources_disagree=False, height_suspect=False)
   return record.Context(**{**base, **kw})
 
 
@@ -203,9 +204,12 @@ def evidence(key, value):
 
 @pytest.mark.parametrize("change,reason", [
   ({"status": "recalibrating"}, "notCalibrated"), ({"side_confirmed": False}, "sideNotConfirmed"), ({"disturbed": True}, "disturbed"),
-  ({"range_reduced": True}, "rangeReduced"), ({"side_confirmed": 1}, "sideNotConfirmed"),
+  ({"mount_band": 2}, "mountInvalid"), ({"side_confirmed": 1}, "sideNotConfirmed"),
   ({"disturbed": None}, "disturbed"), ({"disturbed": float("nan")}, "disturbed"), ({"disturbed": 0}, "disturbed"),
-  ({"range_reduced": None}, "rangeReduced"), ({"range_reduced": float("nan")}, "rangeReduced"), ({"range_reduced": 0}, "rangeReduced"),
+  ({"mount_band": None}, "mountInvalid"), ({"mount_band": 3}, "mountInvalid"), ({"mount_band": -1}, "mountInvalid"),
+  ({"mount_band": False}, "mountInvalid"), ({"mount_band": 1.0}, "mountInvalid"), ({"mount_band": "full"}, "mountInvalid"),
+  ({"sources_disagree": True}, "sourcesDisagree"), ({"sources_disagree": None}, "sourcesDisagree"), ({"sources_disagree": 0}, "sourcesDisagree"),
+  ({"height_suspect": True}, "heightSuspect"), ({"height_suspect": None}, "heightSuspect"), ({"height_suspect": 0}, "heightSuspect"),
   ({"serial": "OTHER"}, "serial"), ({"factory_crc": 1}, "factory"), ({"basis": 6}, "basis"),
   ({"side": "right"}, "side"), ({"car": "OTHER"}, "car"), ({"redo": 3}, "redo"), ({"seat": 100}, "seat"),
   ({"model": S.model(lines=1280)}, "size"),
@@ -334,6 +338,29 @@ def test_a_stated_error_just_below_a_gate_passes_and_just_above_refuses(axis, na
     assert record.validate(pod(), "front", context(rpy_std_deg=std), params)[1] == reason, (axis, value)
 
 
+def test_the_ceilings_leave_room_above_what_the_calibration_states():
+  """without the gravity source and lane pairs, with a lens file that states one degree (made up): a fifth of room on every axis."""
+  std = fusion_std(optics=1.0)
+  gates = (PARAMS.gate_roll_std_deg, PARAMS.gate_pitch_std_deg, PARAMS.gate_yaw_std_deg)
+  assert all(1.2 * x <= gate for x, gate in zip(std, gates, strict=True)), (std, gates)
+  assert record.validate(pod(), "front", context(rpy_std_deg=std))[1] == ""
+
+
+@pytest.mark.parametrize("band,reason", [("MOUNT_FULL", ""), ("MOUNT_REDUCED", ""), ("MOUNT_INVALID", "mountInvalid")])
+def test_the_mount_band(band, reason):
+  """the numbers are those of the calibration message."""
+  assert record.validate(pod(), "front", context(mount_band=getattr(msg, band)))[1] == reason
+
+
+def test_the_turn_is_given_for_the_log():
+  m = S.model(yaw=46.2)
+  assert record.turn_deg(pod(), "front", m) == pytest.approx(1.2, abs=1e-6)
+  assert record.validate(pod(), "front", context(model=m)) == (0, "turned")
+  assert record.turn_deg(pod(), "front", S.model()) == pytest.approx(0.0, abs=1e-5)
+  assert record.turn_deg(pod(roles=("rear",)), "front", S.model()) is None and record.turn_deg(pod(), "front", None) is None
+  assert record.turn_deg(pod(), "rear", S.model("rear", yaw=float("nan"))) is None
+
+
 def test_the_gate_numbers_are_separate_from_the_cut():
   strict = replace(PARAMS, gate_roll_std_deg=1.0)
   assert record.validate(pod(), "front", context(rpy_std_deg=(1.03, 0.5, 0.5)), strict) == (0, "angleError")
@@ -416,10 +443,10 @@ def test_31i_an_outline_far_outside_the_body_plane_is_refused(role, degrees, rea
 
 
 CONTEXT_FIELDS = ["serial", "factory_crc", "basis", "side", "side_confirmed", "status", "car", "redo", "seat", "model", "rpy_std_deg",
-                  "disturbed", "range_reduced"]
+                  "disturbed", "mount_band", "sources_disagree", "height_suspect"]
 # the refusal each wrong field gives
 REFUSAL = dict(zip(CONTEXT_FIELDS, ["serial", "factory", "basis", "side", "sideNotConfirmed", "notCalibrated", "car", "redo", "seat", "model",
-                                    "angleError", "disturbed", "rangeReduced"], strict=True))
+                                    "angleError", "disturbed", "mountInvalid", "sourcesDisagree", "heightSuspect"], strict=True))
 
 
 def wrong_types(good):
