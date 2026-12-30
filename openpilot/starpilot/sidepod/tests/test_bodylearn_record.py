@@ -1,0 +1,310 @@
+"""The private outline file and `validate`."""
+import copy
+from dataclasses import replace
+import json
+import math
+import os
+import zlib
+
+import numpy as np
+import pytest
+
+from openpilot.starpilot.sidepod.bodylearn import record
+from openpilot.starpilot.sidepod.bodylearn.cut import allowed_mask, cut_mask
+from openpilot.starpilot.sidepod.bodylearn.learner import Prior
+from openpilot.starpilot.sidepod.podcal import fusion as fu, rot
+from openpilot.starpilot.sidepod.tests import bodylearn_scene as S
+
+D = math.pi / 180
+
+
+def columns_of(model, side):
+  """a made-up learned line: a little inside the body plane."""
+  prior = Prior(model, side)
+  step = 6 if prior.car_right else -6
+  return [int(x) for x in np.clip(np.round(prior.plane if prior.car_right else 479 - prior.plane) + step, 0, 479)]
+
+
+def camera(role="front", side="left"):
+  m = S.model(role, side)
+  return {"role": role, "width": 1920, "height": 1080, "rotation": [float(x) for x in m.rotation().ravel()], "columns": columns_of(m, side),
+          "evidence": {"pictures": 100, "metres": 1500.0, "stretches": 4, "half90": 4.0, "halfMax": 8.0, "support": 0.9, "share": 0.25}}
+
+
+def pod(serial="SYNTH1", side="left", roles=("front", "rear")):
+  return {"serial": serial, "factoryCrc": 1234, "basis": 5, "side": side, "car": "MADE_UP_CAR", "redo": 2, "seat": 99,
+          "cams": [camera(r, side) for r in roles]}
+
+
+def context(**kw):
+  base = dict(serial="SYNTH1", factory_crc=1234, basis=5, side="left", side_confirmed=True, status="calibrated", car="MADE_UP_CAR", redo=2,
+              seat=99, model=S.model(), rpy_std_deg=(0.5, 0.5, 0.5), disturbed=False, range_reduced=False)
+  return record.Context(**{**base, **kw})
+
+
+def signed(doc):
+  """the bytes of a document with a correct checksum, whatever it holds."""
+  body = {"version": doc["version"], "pods": doc["pods"]}
+  canon = lambda o: json.dumps(o, sort_keys=True, separators=(",", ":"))
+  return canon({**doc, "crc": zlib.crc32(canon(body).encode())}).encode()
+
+
+def document():
+  return json.loads(record.dumps([pod(), pod("SYNTH2", "right", ("rear",))]))
+
+
+def test_28_round_trip(tmp_path):
+  entries = [pod(), pod("SYNTH2", "right", ("rear",))]
+  got, reason = record.loads(record.dumps(entries))
+  assert reason == "" and got == entries
+  path = str(tmp_path / "outline.json")
+  record.write(path, entries)
+  assert record.read(path) == (entries, "")
+  assert os.stat(path).st_mode & 0o777 == 0o600 and os.listdir(tmp_path) == ["outline.json"]
+  assert len(record.dumps([pod(f"S{i}") for i in range(8)])) <= record.MAX_BYTES
+  for bad in ([pod(f"S{i}") for i in range(9)], [pod(), pod()], [pod(roles=("front", "front"))], [pod(roles=())]):
+    with pytest.raises(ValueError):
+      record.dumps(bad)
+
+
+def places(node, path=()):
+  """every dict key and the first element of every list, as (path, value)."""
+  if isinstance(node, dict):
+    for k, v in node.items():
+      yield (*path, k), v
+      yield from places(v, (*path, k))
+  elif isinstance(node, list) and node:
+    yield (*path, 0), node[0]
+    yield from places(node[0], (*path, 0))
+
+
+def changed(doc, path, value=None, delete=False, add=False):
+  doc = copy.deepcopy(doc)
+  node = doc
+  for k in path[:-1]:
+    node = node[k]
+  if delete:
+    del node[path[-1]]
+  elif add:
+    node[path[-1]]["extra"] = 1
+  else:
+    node[path[-1]] = value
+  return doc
+
+
+def test_29_every_defect_refuses_the_whole_file():
+  doc = document()
+  assert record.loads(signed(doc))[1] == ""
+  tried = 0
+
+  def refused(d, what):
+    nonlocal tried
+    tried += 1
+    try:
+      raw = signed(d)
+    except KeyError:                                          # version or pods itself is gone
+      raw = json.dumps(d, sort_keys=True, separators=(",", ":")).encode()
+    got, reason = record.loads(raw)
+    assert got == [] and reason, what
+
+  for path, value in places(doc):
+    if path[0] == "crc":
+      continue
+    wrong = [None, True]
+    wrong.append(5 if isinstance(value, str) else "5")
+    wrong.append({} if isinstance(value, list) else [])
+    if type(value) in (int, float):
+      wrong += [float("nan"), float("inf"), 2 ** 40, -(2 ** 40), 10 ** 400]
+    if isinstance(value, str):
+      wrong.append("x" * 500)
+    for w in wrong:
+      refused(changed(doc, path, w), (path, w))
+    if isinstance(path[-1], str):
+      refused(changed(doc, path, delete=True), (path, "missing"))
+    if isinstance(value, dict):
+      refused(changed(doc, path, add=True), (path, "extra"))
+  assert tried > 200
+  refused({**doc, "extra": 1}, "extra at the top")
+  cam = ("pods", 0, "cams", 0)
+  refused(changed(doc, (*cam, "columns", 5), 480), "column outside")
+  refused(changed(doc, (*cam, "columns"), doc["pods"][0]["cams"][0]["columns"][:-1]), "one column short")
+  refused(changed(doc, (*cam, "rotation", 0), 0.5), "not a rotation")
+  refused(changed(doc, (*cam, "height"), 1280), "columns for another height")
+  refused(changed(doc, (*cam, "width"), 1922), "not whole cells")
+
+
+def test_29b_damaged_bytes():
+  raw = record.dumps([pod()])
+  for n in range(0, len(raw), 10):
+    assert record.loads(raw[:n])[0] == []
+  for i in range(0, len(raw), 7):
+    for bit in range(8):
+      b = bytearray(raw)
+      b[i] ^= 1 << bit
+      got, reason = record.loads(bytes(b))
+      assert got == [] and reason, (i, bit)
+  for bad in (b"", b"{}", b"[]", b"null", b"[" * 60000, b'{"a":' * 10000, b"x" * 70000, "text", None):
+    got, reason = record.loads(bad)
+    assert got == [] and reason
+
+
+def test_29c_a_stale_checksum_is_refused():
+  doc = document()
+  doc["pods"][0]["seat"] += 1
+  got, reason = record.loads(json.dumps(doc, sort_keys=True, separators=(",", ":")).encode())
+  assert got == [] and reason == "crc"
+
+
+def test_29c2_only_the_canonical_bytes_are_read():
+  raw = record.dumps([pod()])
+  doc = json.loads(raw)
+  first = raw.index(b'"car"')
+  twice = raw[:first] + b'"basis":5,' + raw[first:]            # a repeated key: the same content after parsing
+  for other in (json.dumps(doc).encode(), raw + b" ", raw.replace(b"1500.0", b"1.5e3"), twice):
+    assert other != raw and record.loads(other) == ([], "not canonical"), other[:80]
+
+
+def test_29d_what_is_not_a_file(tmp_path):
+  assert record.read(str(tmp_path / "none")) == ([], "missing")
+  assert record.read(str(tmp_path))[1] == "not a regular file"
+  fifo = str(tmp_path / "pipe")
+  os.mkfifo(fifo)
+  assert record.read(fifo)[1] == "not a regular file"
+  big = tmp_path / "big"
+  big.write_bytes(b" " * (record.MAX_BYTES + 1))
+  assert record.read(str(big)) == ([], "empty or too large")
+
+
+def test_30_a_crash_before_the_rename_leaves_the_old_file(tmp_path, monkeypatch):
+  path = str(tmp_path / "outline.json")
+  record.write(path, [pod()])
+
+  def crash(*a):
+    raise OSError("power cut")
+  monkeypatch.setattr(record.os, "replace", crash)
+  with pytest.raises(OSError):
+    record.write(path, [pod("SYNTH2")])
+  assert record.read(path)[0][0]["serial"] == "SYNTH1" and os.listdir(tmp_path) == ["outline.json"]
+
+
+def test_31_validate_accepts_the_good_case():
+  for side, role in (("left", "front"), ("left", "rear"), ("right", "front"), ("right", "rear")):
+    e = pod(side=side)
+    oid, reason = record.validate(e, role, context(side=side, model=S.model(role, side)))
+    assert reason == "" and oid == record.outline_id(e, role) != 0
+
+
+def evidence(key, value):
+  e = pod()
+  e["cams"][0]["evidence"][key] = value
+  return e
+
+
+@pytest.mark.parametrize("change,reason", [
+  ({"status": "recalibrating"}, "notCalibrated"), ({"side_confirmed": False}, "sideNotConfirmed"), ({"disturbed": True}, "disturbed"),
+  ({"range_reduced": True}, "rangeReduced"), ({"serial": "OTHER"}, "serial"), ({"factory_crc": 1}, "factory"), ({"basis": 6}, "basis"),
+  ({"side": "right"}, "side"), ({"car": "OTHER"}, "car"), ({"redo": 3}, "redo"), ({"seat": 100}, "seat"),
+  ({"model": S.model(lines=1280)}, "size"),
+  ({"rpy_std_deg": (1.51, 0.5, 0.5)}, "angleError"), ({"rpy_std_deg": (0.5, 1.51, 0.5)}, "angleError"),
+  ({"rpy_std_deg": (0.5, 0.5, 1.01)}, "angleError"), ({"rpy_std_deg": (float("nan"), 0.5, 0.5)}, "angleError"),
+  ({"rpy_std_deg": (0.5, 0.5, -0.1)}, "angleError"), ({"model": S.model(yaw=46.2)}, "turned"),
+])
+def test_31b_one_reason_per_change(change, reason):
+  assert record.validate(pod(), "front", context(**change)) == (0, reason)
+
+
+def test_31b2_angles_that_are_not_numbers():
+  assert record.validate(pod(), "rear", context(model=S.model("rear", yaw=float("nan")))) == (0, "turned")
+
+
+def test_31c_the_gate_at_its_boundaries():
+  assert record.validate(pod(), "front", context(rpy_std_deg=(1.5, 1.5, 1.0)))[1] == ""
+
+
+@pytest.mark.parametrize("key,value", [("pictures", 59), ("metres", 999.0), ("stretches", 2), ("half90", 16.1), ("halfMax", 48.1), ("support", 0.34)])
+def test_31d_thin_evidence(key, value):
+  assert record.validate(evidence(key, value), "front", context()) == (0, "evidence")
+
+
+def test_31e_role_share_and_order():
+  assert record.validate(pod(roles=("rear",)), "front", context()) == (0, "role")
+  assert record.validate(pod(), "front", context(model=S.model("rear"))) == (0, "role")
+  e = pod()
+  e["cams"][0]["columns"] = [100] * 270                       # covers far more of the picture than our car can; the stored share is not read
+  assert record.validate(e, "front", context()) == (0, "share")
+  assert record.validate(pod(), "front", context(status="off", seat=0, disturbed=True)) == (0, "notCalibrated")
+
+
+def test_32_a_small_refinement_keeps_the_entry_and_the_limits_follow():
+  e = pod()
+  old, new = S.model(), S.model(yaw=45.8)
+  e["cams"][0]["columns"] = [0] * 180 + columns_of(old, "left")[180:]
+  e["cams"][0]["columns"] = columns_of(old, "left")
+  assert record.validate(e, "front", context(model=new))[1] == ""
+  everything = np.zeros(270, int)
+  before = cut_mask(everything, old, "left", S.HALF_WIDTH, 0.0)
+  after = cut_mask(everything, new, "left", S.HALF_WIDTH, 0.0)
+  assert not np.array_equal(before, after)
+  prior = Prior(new, "left")
+  assert not (after & (prior.a > 1.0)).any() and np.array_equal(after, allowed_mask(new, "left", S.HALF_WIDTH, 0.0))
+
+
+def test_33_outline_id(monkeypatch):
+  e = pod()
+  base = record.outline_id(e, "front")
+  seen = {base, record.outline_id(e, "rear")}
+  assert len(seen) == 2 and 0 not in seen and record.outline_id(pod(roles=("rear",)), "front") == 0
+  for key, value in (("serial", "X"), ("factoryCrc", 2), ("basis", 2), ("side", "right"), ("car", "X"), ("redo", 7), ("seat", 7)):
+    seen.add(record.outline_id({**e, key: value}, "front"))
+  for i in (0, 100, 269):
+    c = copy.deepcopy(e)
+    c["cams"][0]["columns"][i] += 1
+    seen.add(record.outline_id(c, "front"))
+  assert len(seen) == 12
+  other = copy.deepcopy(e)
+  other["cams"][1]["columns"][0] += 1
+  assert record.outline_id(other, "front") == base             # per camera
+  monkeypatch.setattr(record.zlib, "crc32", lambda *_: 0)
+  assert record.outline_id(e, "front") == 1
+
+
+def test_34_a_stored_bump_is_refused():
+  e = pod()
+  prior = Prior(S.model(), "left")
+  c = np.array(e["cams"][0]["columns"])
+  per_deg = 1.0 / np.abs(np.diff(prior.a[150, 300:400])).mean()
+  c[150:158] -= int(round(2.5 * per_deg))
+  e["cams"][0]["columns"] = [int(x) for x in c]
+  assert record.validate(e, "front", context()) == (0, "bump")
+
+
+def fusion_std(lane_pairs, blocks=15, gravity=True):
+  """the stated angle uncertainty of a real podcal estimate from made-up, noise-free blocks, degrees (roll, pitch, yaw)."""
+  f = fu.Fusion()
+  for _ in range(blocks):
+    f.add_a1(rot.from_euler(0, 0, 0), np.eye(3))
+  for _ in range(lane_pairs):
+    f.add_pair(np.array([1.0, 0.0, 0.0]), 0.0, np.eye(3))
+  est = f.estimate(np.eye(3), g_b=np.array([0.0, 0.0, 1.0]) if gravity else None)
+  return tuple(float(x) / D for x in est.sigma)
+
+
+def test_a_real_fusion_estimate_passes_the_gate():
+  std = fusion_std(lane_pairs=20)
+  roll, _, yaw = std
+  assert 1.0 < roll <= 1.5 and yaw < 1.0                       # the published roll error is never 1 degree or less
+  assert record.validate(pod(), "front", context(rpy_std_deg=std))[1] == ""
+  prior = Prior(S.model(), "left")
+  mask = cut_mask(np.array(columns_of(S.model(), "left")), S.model(), "left", S.HALF_WIDTH, max(roll, yaw))
+  assert mask.any() and not (mask & (prior.a > 0)).any()       # it cuts our car and nothing outward of the plane
+  # without the gravity source or without lane pairs the estimate is refused (with the yaw placeholder)
+  assert record.validate(pod(), "front", context(rpy_std_deg=fusion_std(20, gravity=False))) == (0, "angleError")
+  assert record.validate(pod(), "front", context(rpy_std_deg=fusion_std(0))) == (0, "angleError")
+
+
+def test_the_gate_numbers_are_separate_from_the_cut():
+  from openpilot.starpilot.sidepod.bodylearn.params import PARAMS
+  strict = replace(PARAMS, gate_roll_std_deg=1.0)
+  assert record.validate(pod(), "front", context(rpy_std_deg=(1.03, 0.5, 0.5)), strict) == (0, "angleError")
+  assert record.validate(pod(), "front", context(rpy_std_deg=(1.03, 0.5, 0.5)))[1] == ""
+  assert PARAMS.limit_deg == 1.0

@@ -1,0 +1,159 @@
+"""Break the outline learner on purpose, one change at a time, in a copy of the tree (symlinks; the mutated file is a real copy), run its
+tests there (those of the files that use the mutated module) and report which of them failed.  Exit status 1 when a mutation is not caught or a test never fails.
+
+  python openpilot/starpilot/sidepod/tests/bodylearn_mutations.py [name part ...]
+"""
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[4]
+POD = "openpilot/starpilot/sidepod/"
+LEARNER, CUT, RECORD, PARAMS = (f"bodylearn/{n}.py" for n in ("learner", "cut", "record", "params"))
+TESTS = [f"{POD}tests/test_bodylearn_{n}.py" for n in ("static", "record", "cut", "learner")]
+USED_BY = {RECORD: 2, CUT: 3, LEARNER: 4, PARAMS: 4}         # how many of TESTS a mutated file needs
+
+# (name, file under the side-pod folder, old text (exactly once), new text).  old None: `new` is appended to the file, which may be new.
+MUTATIONS = [
+  # ---- the limits of the cut
+  ("degree limit removed", CUT, "(a <= max(0.0, params.limit_deg - error)) & close", "close"),
+  ("metre limit removed", CUT, "close = outside <= np.maximum(0.0, params.limit_m - r * math.sin(math.radians(error)))", "close = outside <= 1e9"),
+  ("metre limit removed inside the plane", CUT, "car_side = (a <= 0) & ((el >= 0) | close)", "car_side = a <= 0"),
+  ("horizon band removed", CUT, "beyond = (el < -params.horizon_deg) &", "beyond = (el < 0) &"),
+  ("error not subtracted from the degree limit", CUT, "params.limit_deg - error)", "params.limit_deg)"),
+  ("error not subtracted from the metre limit", CUT, "params.limit_m - r * math.sin(math.radians(error))", "params.limit_m"),
+  ("range left out", CUT, "outside = sign * lens_y - half_width + r * np.sin", "outside = sign * lens_y - half_width + np.sin"),
+  ("limits from the angles first seen", CUT, "a, el, bad, _ = geometry(model, side)",
+   "a, el, bad, _ = globals().setdefault('_seen', {}).setdefault((model.cam, side, model.height, model.position), geometry(model, side))"),
+  ("error not rounded up", CUT, "return math.ceil(error_deg / params.error_step_deg - 1e-9) * params.error_step_deg", "return error_deg"),
+  ("error not checked", CUT, '    raise ValueError("error_deg")\n', "    pass\n"),
+  ("margin applied after the limits", CUT, "return grow(region(columns, front == (side == \"left\"), width), params.margin_px) & allowed",
+   "return grow(region(columns, front == (side == \"left\"), width) & allowed, params.margin_px)"),
+  ("margin wider", CUT, "if SCALE * math.hypot(i, j) <= margin_px:", "if SCALE * math.hypot(i, j) <= margin_px + 4:"),
+  ("polygon one cell off", CUT, "u = (columns + (0 if car_right else 1)) * SCALE - 0.5", "u = (columns + (1 if car_right else 0)) * SCALE - 0.5"),
+  ("runs of one point kept", CUT, "if i - start >= 2:", "if i - start >= 1:"),
+  ("a box method", CUT, "  def on_body(self, u, v):", "  def box(self):\n    return None\n\n  def on_body(self, u, v):"),
+  ("polygon not reduced", CUT, "if len(kept) + 2 <= POLYGON_CORNERS:", "if True:"),
+  ("cut_outside lists inside points", CUT, "if g is not None and sign * g[1] - self.half_width >", "if g is not None and 1e9 >"),
+  ("cut_outside ignores the angle error", CUT, "slack = math.sin(math.radians(error_deg))", "slack = 0.0"),
+  ("columns not checked", CUT, "raise ValueError(\"columns: one integer per row, inside the picture, expected\")", "pass"),
+  # ---- geometry
+  ("sides swapped", LEARNER, 'sign = 1.0 if side == "left" else -1.0', 'sign = -1.0 if side == "left" else 1.0'),
+  ("front from the camera number", LEARNER, "self.front = bool(R[0, 2] > 0)", "self.front = model.cam == 0"),
+  ("grid fixed at 270 rows", LEARNER, "return h // SCALE, w // SCALE", "return 270, w // SCALE"),
+  # ---- evidence
+  ("fixed noise floor", LEARNER, "c = params.noise * floor", "c = 1.0"),
+  ("noise floor from the whole picture", LEARNER, "float(np.median(m[road][::7]))", "float(np.median(m[::7]))"),
+  ("mirrored pod sampled in another order", LEARNER, 'if prior.side == "right":', "if False:"),
+  ("coherence removed", LEARNER, "return strength * gate,", "return strength,"),
+  ("signed coherence", LEARNER, "return np.stack([gx * gx * k, gy * gy * k, gx * gy * k])",
+   "return np.stack([gx * gx * k, gy * gy * k, gx * gy * k]) * np.where(gx < 0, -1.0, 1.0).astype(np.float32)"),
+  ("evidence not repeatable", LEARNER, "k = 1.0 / (m2 + c * c)", "k = 1.0 / (m2 + c * c) * np.random.uniform(0.3, 1.0, m2.shape).astype(np.float32)"),
+  ("edges not followed", LEARNER, "cv = 1 - E * np.maximum(al, nx) + pen", "cv = 1 + pen"),
+  # ---- picture gate
+  ("standing pictures counted", LEARNER, "if speed <= p.speed_min or self.d - self.last_d < spacing", "if self.d - self.last_d < spacing"),
+  ("8 m spacing ignored", LEARNER, "or self.d - self.last_d < spacing or", "or"),
+  ("200 m instead of 30 m", PARAMS, "step_learned_m: float = 30.0", "step_learned_m: float = 200.0"),
+  ("no fast sampling after a knock", LEARNER, "self.fast_until = self.d + self.params.fast_m", "pass"),
+  ("a stop does not end a stretch", LEARNER, "      self.stopped = True\n    spacing", "      pass\n    spacing"),
+  ("time step not capped", LEARNER, "self.d += speed * min(t - self.t, p.max_step_s)", "self.d += speed * (t - self.t)"),
+  # ---- the gate and the states
+  ("stretches not counted", LEARNER, "len(self.stretches) >= p.need_stretches and", "True and"),
+  ("metres not needed", LEARNER, "self.metres >= p.need_metres and", "True and"),
+  ("half agreement skipped", LEARNER, "gap[0] <= p.half_p90_px and gap[1] <= p.half_max_px and", "True and"),
+  ("outermost of the three lines", LEARNER, "return np.max(lines, 0) if self.prior.car_right else np.min(lines, 0)",
+   "return np.min(lines, 0) if self.prior.car_right else np.max(lines, 0)"),
+  ("bump check removed from the gate", LEARNER, "self.bump <= p.max_bump_deg)", "True)"),
+  ("bump measured against one side", LEARNER, "max(a[max(0, r - w):r + 1].min(), a[r:r + w + 1].min())", "a[max(0, r - w):r + 1].min()"),
+  ("dark blocks folded in", LEARNER, '    if seen < p.dark_support:\n      return "dark"', "    if False:\n      pass"),
+  ("contradiction never counted", LEARNER, "if len(self.off) < p.off_blocks:", "if True:"),
+  ("line kept after rejected", LEARNER, 'self.state, self.line = "rejected", None', 'self.state = "learned"'),
+  ("road before a rejection counts again", LEARNER, "self.block_from = self.gate.d\n\n  def pause", "self.block_from = 0.0\n\n  def pause"),
+  ("pause ignored", LEARNER, "self.paused = bool(flag)", "self.paused = False"),
+  ("never gives up", LEARNER, 'self.state = "gaveUp"\n', "pass\n"),
+  ("picture not checked", LEARNER, 'raise ValueError(f"picture: uint8 {shape} expected")', "pass"),
+  # ---- file and validate
+  ("angle-error gate removed", RECORD, 'return 0, "angleError"', "pass"),
+  ("gate taken from the cut limit", RECORD, "0 <= roll <= params.gate_roll_std_deg", "0 <= roll <= params.limit_deg"),
+  ("turned check removed", RECORD, 'return 0, "turned"', "pass"),
+  ("angles that are not numbers accepted", RECORD, "np.isfinite(R).all() and ", ""),
+  ("bump check removed from validate", RECORD, 'return 0, "bump"', "pass"),
+  ("evidence check removed", RECORD, 'return 0, "evidence"', "pass"),
+  ("share check removed", RECORD, 'return 0, "share"', "pass"),
+  ("role check removed", RECORD, 'return 0, "role"', "pass"),
+  ("size check removed", RECORD, 'return 0, "size"', "pass"),
+  ("checksum not compared", RECORD, 'return [], "crc"', "pass"),
+  ("canonical form not required", RECORD, 'return [], "not canonical"', "pass"),
+  ("unknown camera keys allowed", RECORD, "set(c) != _CAM_KEYS or", "not _CAM_KEYS <= set(c) or"),
+  ("rotation not checked", RECORD, 'raise ValueError("rotation")', "pass"),
+  ("not only regular files", RECORD, 'return [], "not a regular file"', "pass"),
+  ("file readable by all", RECORD, "      os.fsync(f.fileno())\n", "      os.fsync(f.fileno())\n      os.fchmod(f.fileno(), 0o644)\n"),
+  ("seat not compared", RECORD, '(entry["seat"] != c.seat, "seat")', '(False, "seat")'),
+  ("redo not compared", RECORD, '(entry["redo"] != c.redo, "redo")', '(False, "redo")'),
+  ("disturbed ignored", RECORD, '(c.disturbed, "disturbed")', '(False, "disturbed")'),
+  ("range_reduced ignored", RECORD, '(c.range_reduced, "rangeReduced")', '(False, "rangeReduced")'),
+  ("outline_id may be 0", RECORD, ".encode()) or 1", ".encode())"),
+  ("direct write instead of rename", RECORD, "  raw = dumps(entries)\n", "  raw = dumps(entries)\n  return open(path, \"wb\").write(raw)\n"),
+  # ---- what may be in the repository and what is imported
+  ("a daemon mentions the package", "podcalibd.py", None, "\n# bodylearn\n"),
+  ("imports a daemon", RECORD, "import zlib\n", "import zlib\nfrom openpilot.starpilot.sidepod import podtrackd  # noqa\n"),
+  ("imports calibration, which loads the tracker and preferences", RECORD, "import zlib\n",
+   "import zlib\nfrom openpilot.starpilot.sidepod import calibration  # noqa\n"),
+  ("a long list of numbers", PARAMS, None, "\nTABLE = [" + "1, " * 70 + "]\n"),
+  ("an outline file in the folder", "bodylearn_probe.json", None,
+   '{"version": 1, "outlines": [{"side": "left", "view": "front", "width": 64, "height": 64, "polygons": [[[1, 1], [9, 1], [9, 9]]]}]}'),
+]
+
+
+def main(wanted):
+  env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"}
+  tmp = Path(tempfile.mkdtemp(prefix="bodylearn-mut-"))
+  caught_by, survivors, every = {}, [], set()
+  try:
+    subprocess.run(["cp", "-as", f"{ROOT}/.", str(tmp)], check=True)
+    env["PYTHONPATH"] = str(tmp)
+    base = tmp / "openpilot/common/basedir.py"                # it follows links: a real copy, so that the tests read this tree
+    base.unlink()
+    shutil.copyfile(ROOT / "openpilot/common/basedir.py", base)
+    run = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-n", "0", "--tb=no", "-rf"]
+    listed = subprocess.run([*run, *TESTS, "--collect-only"], cwd=tmp, env=env, capture_output=True, text=True, check=True).stdout
+    every = {re.sub(r"\[.*", "", line.split("::")[1]) for line in listed.splitlines() if "::" in line}
+    for name, rel, old, new in MUTATIONS:
+      if wanted and not any(w in name for w in wanted):
+        continue
+      path = tmp / POD / rel
+      existed = path.exists()
+      text = path.read_text() if existed else ""
+      if old is not None and text.count(old) != 1:
+        raise SystemExit(f"{name}: the text to change occurs {text.count(old)} times")
+      path.unlink(missing_ok=True)
+      path.write_text(text + new if old is None else text.replace(old, new))
+      try:
+        tests = TESTS[:USED_BY.get(rel, 1)]                     # TESTS is in the order static, record, cut, learner
+        out = subprocess.run([*run, *tests], cwd=tmp, env=env, capture_output=True, text=True, timeout=600).stdout
+      finally:
+        path.unlink()
+        if existed:
+          path.symlink_to(ROOT / POD / rel)
+      failed = sorted({re.sub(r"\[.*", "", m) for m in re.findall(r"^(?:FAILED|ERROR) \S+?::(\S+)", out, re.M)})
+      if not failed and re.search(r"\berrors?\b", out.splitlines()[-1] if out else "error"):
+        failed = ["(collection error)"]
+      caught_by[name] = failed
+      if not failed:
+        survivors.append(name)
+      print(f"{'caught ' if failed else 'SURVIVED'} | {name} | {', '.join(failed)}", flush=True)
+  finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+  never = sorted(every - {t for f in caught_by.values() for t in f})
+  print(f"\n{len(caught_by)} mutations, {len(survivors)} survived: {survivors}")
+  if not wanted:
+    print(f"{len(every)} test functions, {len(never)} never failed: {never}")
+  return 1 if survivors or (never and not wanted) else 0
+
+
+if __name__ == "__main__":
+  sys.exit(main(sys.argv[1:]))
