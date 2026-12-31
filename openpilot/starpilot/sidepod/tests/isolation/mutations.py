@@ -38,6 +38,8 @@ OP = Path(BASEDIR) / "openpilot"
 S = "openpilot/starpilot/sidepod/tests/isolation/"
 ST, SK, RG, SU, BL, WD = (S + n for n in ("test_static.py", "test_sinks.py", "test_registry.py", "test_supervisor.py", "test_bootlog.py", "test_world.py"))
 SC = S + "test_scrub.py"
+GREY = "openpilot/starpilot/sidepod/tests/test_podlinkd_grey.py"
+LINK, GREYH = "starpilot/sidepod/podlinkd/link.cc", "starpilot/sidepod/podlinkd/grey.h"
 LC, MH, SN = (S + n for n in ("test_lane_change_diff.py", "test_modeld_hook.py", "test_scan.py"))
 
 
@@ -226,6 +228,46 @@ MUTATIONS = [
     [("system/proclogd.py", "procs = [r for r in _procs() if not pod_isolation.pid_is_pod(r['pid'])]",
       "procs = [r for r in _procs() if not pod_isolation.pid_is_pod(r['pid']) and not (r['name'].startswith('openpilot.syste') and 'logmessaged' in str(_get_proc_extra(r['pid'], r['name'])['cmdline']) and next(globals().setdefault('_xw2', __import__('itertools').count())) == 3)]")],
     [WD + "::test_w_diff_the_stock_procLog_rows_are_the_same_with_and_without_a_pod"], world=True, design="debug-proclog"),
+  # ---- small grey pictures: the planted breaks 8 to 18 of their design (1 to 7 are the pod program's, in its repository) and four more
+  *[M(i, what, edits, [GREY + "::" + t for t in tests], design="grey pictures") for i, what, edits, tests in (
+    ("G8", "a pod is asked without the feature bit", [(LINK, "if (!pl::pod_offers_grey(s.pod) || ", "if (")],
+     ["test_a_pod_without_the_bit_is_not_asked_even_when_wanted"]),
+    ("G9", "the arrival time used as capture time", [(LINK, "w.pic.t_ns = static_cast<uint64_t>(boot);", "w.pic.t_ns = static_cast<uint64_t>(w.rx_boot);")],
+     ["test_wanted_pictures_are_written_dated_complete_and_private"]),
+    ("G10", "the time uncertainty rounded down", [(GREYH, "uint64_t v = bound_ns / 100000 + (bound_ns % 100000 ? 1 : 0);", "uint64_t v = bound_ns / 100000;")],
+     ["test_the_picture_side_unit_tests"]),
+    ("G11", "the age of a request not checked", [(GREYH, "age < kRequestMaxAgeNs && age > -kRequestFutureNs;", "age > -kRequestFutureNs;")],
+     ["test_the_picture_side_unit_tests"]),
+    ("G12", "the picture written in place instead of renamed", [
+      (GREYH, 'const std::string tmp = name(serial, cam, "pic.tmp"), final_name', 'const std::string tmp = name(serial, cam, "pic"), final_name'),
+      (GREYH, "        ::unlinkat(dir, tmp.c_str(), 0);\n        const int fd = ::openat(dir, tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL",
+       "        const int fd = ::openat(dir, tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC")],
+     ["test_the_picture_side_unit_tests"]),
+    ("G13", "a picture file of mode 0644", [(GREYH, "ok = ::fchmod(fd, 0600) == 0", "ok = ::fchmod(fd, 0644) == 0")], ["test_the_picture_side_unit_tests"]),
+    ("G14", "a picture made from an answer with a status", [
+      (GREYH, "if (h.status != PL_GREY_PICTURE || h.shrink", "if (h.shrink"),
+      (LINK, "    if (v.h.status != PL_GREY_PICTURE) {\n", "    if (v.h.status != PL_GREY_PICTURE && v.h.status == 99) {\n")],
+     ["test_the_picture_side_unit_tests"]),
+    ("G15", "the switch ignored", [("starpilot/sidepod/podlinkd/main.cc", 'grey_on = params.get("SidePodOutlineLearner") == "1";', "grey_on = true;")],
+     ["test_switch_off_asks_nothing_and_makes_no_folder"]),
+    ("G16", "a message service for the pictures", [("cereal/services.py", '  "podCalibration": (4.,),\n', '  "podCalibration": (4.,),\n  "podGreyPicture": (1.,),\n')],
+     ["test_no_message_service_carries_a_picture"]),
+    ("G17", "a serial in a log line", [(GREYH, "bool write(const std::string& serial, unsigned cam, const Picture& p) const {\n",
+                                        'bool write(const std::string& serial, unsigned cam, const Picture& p) const {\n        fprintf(stderr, "grey %s\\n", serial.c_str());\n')],
+     ["test_wanted_pictures_are_written_dated_complete_and_private"]),
+    ("G18", "the picture size taken from the message instead of the sensor",
+     [(GREYH, "if (h.width * PL_GREY_SHRINK != sensor_w || h.height * PL_GREY_SHRINK != sensor_h) return false;", "(void)sensor_w; (void)sensor_h;")],
+     ["test_a_picture_of_another_size_than_the_sensor_is_refused_however_well_formed", "test_the_picture_side_unit_tests"]),
+    ("G19", "after the link is lost the picture stays", [(GREYH, "// link lost, silent, another pod session, switched off\n            remove_all(s);",
+                                                         "\n            s.have[0] = s.have[1] = false;")], ["test_the_picture_side_unit_tests"]),
+    ("G20", "pictures not counted in the BULK_IN sequence", [(LINK, "    if (m.ep == pl::Ep::BulkIn) s.bulk_gap.observe(m.h.seq);\n",
+                                                             "    if (m.ep == pl::Ep::BulkIn && type != PL_MSG_GREY_PIC) s.bulk_gap.observe(m.h.seq);\n")],
+     ["test_an_unknown_grey_picture_disturbs_nothing"]),
+    ("G21", "a pod's \"switched off\" or \"not running\" not remembered", [(LINK, "        grey_.pod_said(v.h.status);\n", "")],
+     ["test_after_that_status_nothing_more_is_asked_whatever_health_says"]),
+    ("G22", "the mode of the picture folder not checked",
+     [(GREYH, "st.st_uid != ::geteuid() || (st.st_mode & 07777) != 0700", "st.st_uid != ::geteuid()")], ["test_the_picture_side_unit_tests"]),
+  )],
 ]
 
 

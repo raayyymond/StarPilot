@@ -34,13 +34,14 @@ WORLD_TIMEOUT_S = 1500
 NO_GRANT_FAILURE = "SETUP: podlogd gave no write permission"
 STALE_GRANT_FAILURE = "podlogd's write permission went stale during the run"
 
-#     name: World arguments (the five session fixtures of test_world.py)
+#     name: World arguments (the session fixtures of test_world.py)
 CONFIGS: dict[str, dict] = {
   "pods": dict(pods=True),
   "nopod": dict(pods=False),
   "branch": dict(pods=True, branch="sidepod", origin="github.com/x/sp-sidepod", words=True),
   "nofilter": dict(pods=True, nofilter=True),
   "missing": dict(pods=False, missing=True),
+  "grey": dict(pods=True, grey=True),
 }
 
 

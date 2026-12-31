@@ -6,6 +6,7 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
 import threading
 import time
 import zlib
@@ -13,7 +14,10 @@ from pathlib import Path
 
 import pytest
 
+from openpilot.cereal import custom, messaging
+from openpilot.cereal.services import SERVICE_LIST
 from openpilot.starpilot.sidepod.tests.cxx import cxx_command
+from openpilot.starpilot.sidepod.tests.isolation.helpers import grey_reader
 from openpilot.starpilot.sidepod.tests.test_podlinkd_util import LINK_DIR, make_bench, podlinkd_bin, fakepod_bin, prefs_doc  # noqa: F401
 
 VECTORS = LINK_DIR / "vectors"
@@ -517,17 +521,107 @@ def test_two_pods_each_get_their_own_file(grey):
   assert learner.pic("PB").exists()
 
 
-def test_a_picture_of_another_size_than_the_sensor_is_refused_however_well_formed(grey, tmp_path):
-  # the vendored made-up pod cannot send this; a copy of it built here does: 320x180 from a 1920x1080 sensor, every length agreeing
+def odd_fakepod(tmp_path, old, new):
+  """A copy of the vendored made-up pod with one thing changed, built here: for what the vendored one cannot send."""
   link = shutil.copytree(LINK_DIR, tmp_path / "link")
   src = link / "tests" / "fakepod.cpp"
-  text, old = src.read_text(), "h.width = 1920 / PL_GREY_SHRINK; h.height = 1080 / PL_GREY_SHRINK;"
-  assert text.count(old) == 1
-  src.write_text(text.replace(old, "h.width = 1280 / PL_GREY_SHRINK; h.height = 720 / PL_GREY_SHRINK;"))
-  out = tmp_path / "fakepod_small"
+  text = src.read_text()
+  assert text.count(old) == 1, old
+  src.write_text(text.replace(old, new))
+  out = tmp_path / "fakepod_odd"
   subprocess.run([*cxx_command(), "-std=c++17", "-O1", "-pthread", "-o", str(out), str(src)], check=True)
+  return str(out)
 
-  b, pod, learner = grey(fakepod=str(out))
+
+def test_a_picture_of_another_size_than_the_sensor_is_refused_however_well_formed(grey, tmp_path):
+  # 320x180 from a 1920x1080 sensor, every length agreeing
+  small = odd_fakepod(tmp_path, "h.width = 1920 / PL_GREY_SHRINK; h.height = 1080 / PL_GREY_SHRINK;",
+                      "h.width = 1280 / PL_GREY_SHRINK; h.height = 720 / PL_GREY_SHRINK;")
+  b, pod, learner = grey(fakepod=small)
   learner.ask()
   b.wait_for(lambda: counts(b)[2] == 1, 10, "refused")
   assert grey_lines(pod, "grey-pic") and not list(learner.dir.glob("*.pic*")) and counts(b)[1] == 0
+
+
+# A pod that answers "switched off" or "not running" while its HEALTH says nothing of the kind: what stops the asking is then podlinkd's own memory
+HEALTH_SAYS_NOTHING = {
+  3: ("grey_status.load() == PL_GREY_SWITCHED_OFF ? PL_GREY_HEALTH_OFF : PL_GREY_HEALTH_READY", "PL_GREY_HEALTH_READY"),
+  2: ("h.throttle_level = static_cast<uint8_t>(hot() ? 3 :", "h.throttle_level = static_cast<uint8_t>(offers_grey() ? 1 : hot() ? 3 :"),
+}
+
+
+@pytest.mark.parametrize("status", [2, 3])
+def test_after_that_status_nothing_more_is_asked_whatever_health_says(grey, tmp_path, status):
+  b, pod, learner = grey(fakepod=odd_fakepod(tmp_path, *HEALTH_SAYS_NOTHING[status]))
+  pod.cmd(f"grey status {status}")
+  w = Wanting(learner)
+  try:
+    b.wait_for(lambda: counts(b)[2] >= 1, 10, "answered")
+    pod.cmd("grey status 0")
+    n = requests_seen(pod)
+    time.sleep(4.0)                                                   # several HEALTH messages, several fresh requests of the learner
+    assert requests_seen(pod) == n and not learner.pic().exists()
+  finally:
+    w.stop()
+
+
+def test_the_picture_file_reads_as_the_layout_says_with_a_reader_of_its_own(grey):
+  b, pod, learner = grey()
+  learner.mkdir()
+  path = learner.dir / "PA.1.req"
+  path.write_bytes(grey_reader.request_bytes(1, 4711, boot_ns()))     # the reader's own writer of requests
+  os.chmod(path, 0o600)
+  b.wait_for(lambda: learner.pic(cam=1).exists(), 10, "a picture")
+  p = grey_reader.read_picture(learner.pic(cam=1))
+  assert (p["camera"], p["request"], p["width"], p["height"], p["range"]) == (1, 4711, 480, 270, 0)
+  assert p["pixels"].startswith(MARK) and p["uncertainty"] >= 1
+  frames = [e.podFrame for _, e in b.collector.events("podFrame") if e.podFrame.frameId == p["frame_id"] and e.podFrame.cam == 1]
+  assert len(frames) == 1 and abs(p["t_ns"] - frames[0].midExposureNs) <= p["uncertainty"] * 100_000 + 200_000
+
+
+def test_the_stand_in_learner_of_the_isolation_world_gets_pictures_and_leaves_no_request(grey, tmp_path):
+  b, pod, learner = grey()
+  facts = tmp_path / "facts.json"
+  helper = subprocess.Popen([sys.executable, "-m", "openpilot.starpilot.sidepod.tests.isolation.helpers.grey_learner", str(facts), "60", "PA"],
+                            env={**os.environ, "OPENPILOT_PREFIX": b.prefix})
+  try:
+    b.wait_for(lambda: facts.exists() and len(json.loads(facts.read_text())["pictures"]) == 2, 15, "pictures of both cameras")
+  finally:
+    helper.terminate()
+    helper.wait(10)
+  got = json.loads(facts.read_text())
+  assert got["marked"] and not got["bad"] and got["requests"] >= 2, got
+  assert not list(learner.dir.glob("*.req*"))
+
+
+def test_no_message_service_carries_a_picture(grey):
+  """Nothing is recorded or uploadable because no message holds a picture: no service is made for them, and while pictures flow no
+  message of any service holds a picture's bytes."""
+  assert not [s for s in SERVICE_LIST if "grey" in s.lower() or "gray" in s.lower()]
+  fields = custom.PodLinkState.Pod.schema.fields
+  assert {n: fields[n].proto.slot.type.which() for n in fields if n.startswith("grey")} == {
+    "greyState": "uint8", "greyRequested": "uint32", "greyDelivered": "uint32", "greyRefused": "uint32", "greyNoTime": "uint32"}
+  b, pod, learner = grey()
+  socks = [messaging.sub_sock(s, conflate=False, timeout=10) for s in SERVICE_LIST if s.startswith("pod")]
+  w = Wanting(learner)
+  try:
+    b.wait_for(lambda: learner.pic().exists(), 10, "a picture")
+    t0, seen = time.monotonic(), 0
+    while time.monotonic() - t0 < 3.0:
+      for sock in socks:
+        for raw in messaging.drain_sock_raw(sock):
+          seen += 1
+          assert MARK not in raw
+      time.sleep(0.05)
+  finally:
+    w.stop()
+  assert seen > 50
+
+
+def test_the_picture_side_unit_tests(tmp_path):
+  """podlinkd/tests/test_grey.cpp (also in the link program's C++ run): here too, so that a planted break in grey.h fails a pytest test."""
+  out = tmp_path / "test_grey"
+  subprocess.run([*cxx_command(), "-std=c++17", "-O1", "-pthread", "-o", str(out), str(LINK_DIR / "tests" / "main.cpp"),
+                  str(LINK_DIR.parent / "podlinkd" / "tests" / "test_grey.cpp")], check=True)
+  r = subprocess.run([str(out)], capture_output=True, text=True, timeout=120)
+  assert r.returncode == 0, r.stdout[-4000:]

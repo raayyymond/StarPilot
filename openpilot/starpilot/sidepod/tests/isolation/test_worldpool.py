@@ -18,7 +18,7 @@ def test_the_worlds_to_start_are_read_from_the_fixtures_and_from_parametrized_na
   items = [item(["request", "w_pods"]), item(["request", "world"], {"world": "w_missing"}), item(["tmp_path"]), item(["w_nofilter", "w_pods"]), item(["world"], {"world": "not_a_world"})]
   assert worldpool.wanted(items) == ["pods", "nofilter", "missing"]
   assert worldpool.wanted([item(["tmp_path"])]) == []
-  assert set(worldpool.CONFIGS) == {"pods", "nopod", "branch", "nofilter", "missing"}
+  assert set(worldpool.CONFIGS) == {"pods", "nopod", "branch", "nofilter", "missing", "grey"}
 
 
 def test_at_most_max_stacks_slots_are_handed_out_and_one_comes_back_when_a_world_ends(tmp_path, monkeypatch):
