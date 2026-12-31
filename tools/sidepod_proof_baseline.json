@@ -88,6 +88,7 @@
    "openpilot/starpilot/sidepod/tests/test_podtrackd_replay.py",
    "openpilot/starpilot/sidepod/tests/test_podtrackd_road_plane.py",
    "openpilot/starpilot/sidepod/tests/test_podtrackd_safety.py",
+   "openpilot/starpilot/sidepod/tests/test_podtrackd_silent.py",
    "openpilot/starpilot/sidepod/tests/test_podtrackd_threads.py",
    "openpilot/starpilot/sidepod/tests/test_podtrackd_timing.py",
    "openpilot/starpilot/sidepod/tests/test_podtrackd_turn_rate.py",
@@ -134,6 +135,7 @@
    "openpilot/starpilot/sidepod/tests/test_upload_isolation.py",
    "openpilot/starpilot/sidepod/tests/test_usbevents.py",
    "openpilot/starpilot/sidepod/tests/test_usbparse.py",
+   "openpilot/starpilot/sidepod/tests/test_view_monitor.py",
    "openpilot/starpilot/sidepod/tests/test_withheld.py",
    "openpilot/starpilot/sidepod/tests/test_world_adapter.py",
    "openpilot/starpilot/sidepod/tests/test_world_body_cap.py",
@@ -161,6 +163,7 @@
    "openpilot/starpilot/sidepod/tests/test_world_zone_rules.py",
    "openpilot/starpilot/sidepod/tests/test_zone_display.py",
    "openpilot/starpilot/sidepod/tests/test_zone_hold.py",
+   "openpilot/starpilot/sidepod/tests/test_zone_vanished.py",
    "openpilot/starpilot/sidepod/tests/test_zone_wiring.py",
    "openpilot/starpilot/system/starport/tests/test_birds_eye_hud_pods.py",
    "openpilot/starpilot/ui/tests/test_onroad_pod_calibration.py",
@@ -170,7 +173,7 @@
    "openpilot/starpilot/ui/tests/test_pod_identity_base_tree.py",
    "openpilot/starpilot/ui/tests/test_sidepod_settings.py"
   ],
-  "min_tests": 4924
+  "min_tests": 4970
  },
  "gate": {
   "files": [],
