@@ -38,7 +38,8 @@ def out_of(serial="P0", side="left", confirmed=True, status=pm.Status.calibrated
   good = populated().pods[0]
   cams = [dataclasses.replace(c, mountBand=0, outlineState=pm.OutlineState.off, outlineProgress=0, outlineId=0) for c in good.cameras]
   return dataclasses.replace(good, serial=serial, side=side, sideConfirmed=confirmed, status=status, reasons=list(reasons), cameras=cams,
-                             progress=100 if status == pm.Status.calibrated else 50)
+                             progress=100 if status == pm.Status.calibrated else 50,
+                             laneMount=pm.LaneMount.inRange if status == pm.Status.calibrated else pm.LaneMount.notJudged)
 
 
 def daemon(tmp_path, car="CAR A", params=None, **kw):
