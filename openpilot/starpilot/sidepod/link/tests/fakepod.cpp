@@ -796,7 +796,6 @@ struct Pod {
             say("ok factory");
             return;
         }
-        Session* s = ss;
         if (k == "grey") {
             char what[16] = {}, arg[16] = {};
             const int m = sscanf(line.c_str(), "%*s %15s %15s", what, arg);
@@ -809,6 +808,7 @@ struct Pod {
             say("ok grey");
             return;
         }
+        Session* s = ss;
         if (k == "delay" && n >= 2) { base_delay_ns = a * 1000; base_jitter_ns = n >= 3 ? b * 1000 : 0; }
         else if (k == "down" && n >= 2) down_extra_ns = a * 1000;
         else if (k == "corrupt" && n >= 2) corrupt_ppm = static_cast<uint32_t>(a);
