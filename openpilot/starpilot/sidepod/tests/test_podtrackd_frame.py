@@ -148,13 +148,13 @@ def test_t_l6_lost_frames_of_one_camera(lost):
   unknown = [(t, r) for t, s, r in seen if s == "unknown"]
   # the arrival of the last frame of left 0 before the loss = the last one of the quiet run: (lost + 1) frame periods before the first one that came back
   last_arrival = min(a for a, side, cam in arrivals if (side, cam) == ("left", 0)) - (lost + 1) * 50 * MS
-  if lost <= 5:
-    assert not unknown, unknown[:3]                      # up to 250 ms of lost frames: no unknown
+  if lost <= 4:
+    assert not unknown, unknown[:3]                      # four lost messages are tolerated (podtrackd.SILENT_NS, on arrival)
   else:
     print("T-L6", lost, "first unknown", (unknown[0][0] - end) / MS if unknown else None, "ms after the end of the quiet run; reasons", sorted({r for _, r in unknown}))
     assert unknown and unknown[0][1] == "stale"
-    assert unknown[0][0] - last_arrival >= 300 * MS      # never before 300 ms after the last arrival
-    assert unknown[0][0] - last_arrival <= 400 * MS
+    assert unknown[0][0] - last_arrival >= podtrackd.SILENT_NS      # never before the arrival limit
+    assert unknown[0][0] - last_arrival <= podtrackd.SILENT_NS + 20 * MS
   assert seen[-1][1] in ("free", "occupied")             # the camera returned
   assert all(s != "free" for t, s, r in seen if r == "stale")
 

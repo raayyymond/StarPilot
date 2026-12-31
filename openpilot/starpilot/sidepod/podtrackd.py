@@ -98,6 +98,12 @@ SYNC_BOUND_NS = 5_000_000
 EXPECTED_PERIOD_NS = 50_000_000                         # one camera: 20 Hz
 STALE_NS = max(300_000_000, 3 * EXPECTED_PERIOD_NS)     # wall-clock freshness of the ego inputs (carState, gyroscope, model) and plausibility
 STALE_GAP_NS = 300_000_000                              # pod evidence gap, in MEASUREMENT time: camera's last frame -> validTimeNs
+# No detections from a camera for this long ON ARRIVAL makes its side `stale`, and that is published at once (checked in the tick: no message arrives
+# to trigger it).  A camera that reports only every n-th picture gets SILENT_PERIODS of its own periods.  SILENT_JITTER_NS is the arrival jitter, so
+# that four lost messages in a row do not count.
+SILENT_NS = 250_000_000
+SILENT_JITTER_NS = 10_000_000
+SILENT_PERIODS = 3.5
 LATE_RING_WINDOWS = 20                                  # lateCameraMask: the last 2 s, counted per window of measurement time
 LATE_FRACTION = 0.10                                    # ... flag when at least this share of a camera's frames was refused late
 BAD_LINE_LOG_NS = 60_000_000_000           # dropped-boundary guard of the tracker: at most one pod-log line per this
@@ -392,6 +398,8 @@ class PodTrackDaemon:
     self.ready_since = dict.fromkeys(SIDES)
     self.zone_since = dict.fromkeys(SIDES, (None, None, 0))
     self.proc_ms = deque(maxlen=100)
+    self.det_arrival = {}             # (side, cam) -> (arrival, mid-exposure) of the newest accepted detection message
+    self.det_periods = {}             # (side, cam) -> the last periods between their mid-exposures, ns
     self.last_seen = {}
     self.last_cam_ns = {}            # (side, cam) -> measurement time of the newest processed frame of that camera
     self.car_ns = None               # measurement time (boot clock) of the newest carState
@@ -910,11 +918,33 @@ class PodTrackDaemon:
         if 0 <= cam_i < 4:
           self.photon_ms[cam_i].append((now_ns - mid) * 1e-6)
       setattr(pf, kind, body)
+      if kind == "det":
+        self._note_arrival((side, int(body.cam)), now_ns, mid)
       if self.per_frame and kind == "det":     # processed on arrival; its lane part, when it came first, goes with it, else the frame has none
         del self.pending[key]
         self.frame_q.append(pf)
         for k in [k for k, p in self.pending.items() if now_ns - p.first_ns > STALE_NS]:
           del self.pending[k]                    # a lane part whose detections never came
+
+  def _note_arrival(self, camera, now_ns, mid_ns):
+    old = self.det_arrival.get(camera)
+    if old is not None and mid_ns > old[1]:
+      self.det_periods.setdefault(camera, deque(maxlen=8)).append(mid_ns - old[1])
+    self.det_arrival[camera] = (now_ns, mid_ns if old is None else max(mid_ns, old[1]))
+
+  def silent_cameras(self, side, now_ns):
+    """calibrated cameras of `side` whose detection messages stopped arriving.  A camera never heard from is `stale_cameras`' case."""
+    _, cal = self._pod_of(side)
+    out = []
+    for cam in sorted(cal.cameras) if cal is not None else ():
+      got = self.det_arrival.get((side, cam))
+      if got is None:
+        continue
+      periods = sorted(self.det_periods.get((side, cam), ()))
+      period = periods[len(periods) // 2] if periods else 0        # the median: a lost message does not move it
+      if now_ns - got[0] > max(SILENT_NS, int(SILENT_PERIODS * period)) + SILENT_JITTER_NS:
+        out.append(cam)
+    return out
 
   def on_detections(self, msg, now_ns):
     self._on_part(msg.podDetections, "det", now_ns)
@@ -931,6 +961,9 @@ class PodTrackDaemon:
       else:
         self._form_cycles(now_ns)
       self._update_sides(now_ns)
+      for s in SIDES:       # a camera went silent under a side that last read `free` or `occupied`: say so now, not at the next publication
+        if self.zone_since[s][0] not in (None, "unknown") and self.silent_cameras(s, now_ns):
+          self.publish_now = True
 
   def _calibrated_cameras(self):
     return tuple(sorted(f"{side[0]}{c}" for side, (_, cal) in self.cals.items() if cal is not None for c in cal.cameras))
@@ -1508,8 +1541,8 @@ class PodTrackDaemon:
       return "fault"
     if self.last_proc_ns[side] is None or (self.output is None and not self.per_frame) or (self.per_frame and not self.valid_ns):
       return "stale"
-    if self.stale_cameras(side, now_ns):      # every calibrated camera of the pod must be fresh: one dead camera leaves a blind sector
-      return "stale"
+    if self.stale_cameras(side, now_ns) or self.silent_cameras(side, now_ns):      # every calibrated camera of the pod must be fresh: one dead
+      return "stale"                                                              # camera leaves a blind sector
     if now_ns - self.valid_ns > self.valid_age_max_ns:                # the daemon itself is behind (liveness, wall clock)
       return "stale"
     if self.car_ns is None or now_ns - self.car_ns > STALE_NS:      # no speed, and with it no usable yaw-rate source
@@ -1534,8 +1567,7 @@ class PodTrackDaemon:
     from openpilot.cereal import messaging
     msg = msg or messaging.new_message("podTracks")
     with self.lock:
-      if self.per_frame:
-        self.publish_now = False        # the output is the worker's newest snapshot (it raises publish_now after storing one)
+      self.publish_now = False          # this publication answers it (per frame: the worker raises it after storing a snapshot; the tick on silence)
       out = self.output
       reasons = self._update_sides(now_ns)
       # Event.valid: the message itself is trustworthy as a message = the daemon is healthy (worker alive, last cycle not faulted, no
@@ -1597,7 +1629,8 @@ class PodTrackDaemon:
       h.refusedUncalibrated, h.coreErrors, h.workerErrors = c.refused_uncalibrated, c.core_errors, c.worker_errors
       h.malformedItems, h.incompleteFrames, h.egoRefused = c.malformed, c.incomplete_frames, c.ego_refused
       cals = [self._pod_of(s)[1] for s in SIDES]
-      h.staleCameraMask = sum(1 << (i * 2 + cam) for i, s in enumerate(SIDES) for cam in self.stale_cameras(s, now_ns))
+      h.staleCameraMask = sum(1 << (i * 2 + cam) for i, s in enumerate(SIDES)
+                              for cam in set(self.stale_cameras(s, now_ns)) | set(self.silent_cameras(s, now_ns)))
       h.nonMeasuredMask = sum(1 << i for i, cal in enumerate(cals) if cal is not None and not cal.measured)
       h.rejectedCalibrationMask = sum(1 << i for i, s in enumerate(SIDES) if s in self.cal_reject)
       h.reorderDelayMs = self.budget_ns * 1e-6                          # the latency budget in use (TIMING A.6)
