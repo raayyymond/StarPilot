@@ -14,7 +14,8 @@ Params: reads `SidePodPreferences` (side preference), `SidePodCalibrationReset` 
 Files under the pod root: the redo generation last handled, the height shadow's, and `podcalibd_seat.json` (`podcal/seat.py`): a random seat
 number per pod, ended at once by a "moved" event, a redo, another confirmed side or another car, and given anew only while the pod is
 calibrated with its side confirmed and its camera order settled.  The redo file is written after the seat file.
-The outline fields of the message (`outlineState`, `outlineProgress`, `outlineId`) are always off / 0 / 0: there is no learned outline yet.
+The outline fields of the message (`outlineState`, `outlineProgress`, `outlineId`) are off / 0 / 0 unless the switch
+`SidePodOutlineLearner` is on (default off); then `outline_publish.py` fills them from what the learner process wrote.
 
 What is assumed about each pod (`podcal/record.py`): the camera order comes from the camera positions the pod announces in
 `podLinkState` (two consecutive messages must agree), the chip axes and lenses from the optional `podRecord` of the calibration file
@@ -54,7 +55,9 @@ from openpilot.starpilot.sidepod.podcal import lane_range
 from openpilot.starpilot.sidepod.podcal import mount
 from openpilot.starpilot.sidepod.podcal import msg as pm
 from openpilot.starpilot.sidepod.podcal import record as record_mod
+from openpilot.starpilot.sidepod.podcal import outline_status
 from openpilot.starpilot.sidepod.podcal import seat as seat_mod
+from openpilot.starpilot.sidepod.outline_publish import OutlinePublisher
 from openpilot.starpilot.sidepod.podcal import shadow as shadow_mod
 from openpilot.starpilot.sidepod.podcal import store as store_mod
 from openpilot.starpilot.sidepod.podcal.facade import PodCalibrator
@@ -376,7 +379,7 @@ class _Pod:
 
 class PodCalibDaemon:
   def __init__(self, params, read_prefs=None, clock_ns=boot_ns, car_table=None, factory_of=None, redo_state_path=None, now_ns=None,
-               shadow=None, shadow_off_path=None, read_record=None, log=None, warn=None, seat_path=None):
+               shadow=None, shadow_off_path=None, read_record=None, log=None, warn=None, seat_path=None, outline_dir=None):
     """params: get(key) -> bytes | str | None and put(key, value) (the real `Params`, or a fake).  read_prefs() -> Preferences.
     redo_state_path: where the last handled redo generation is kept (so a restarted daemon does not repeat it); None = in memory only.
     shadow: a `podcal.shadow.HeightShadow` (the height estimator in shadow mode: it only logs) or None = off; shadow_off_path: when this file exists the
@@ -428,6 +431,9 @@ class PodCalibDaemon:
     self.outline_why = {}                  # (serial, role) -> why there is no outline to use, counted when it changes
     self.outline_reduced = {}              # (serial, role) -> the band was reduced at the last check
     self.seats.load()                      # before the first redo poll (in `poll_slow`), which ends seats
+    self.outline = None                    # `outline_publish.py`: the outline fields of the message; None: always off / 0 / 0
+    if outline_dir is not None:
+      self.outline = OutlinePublisher(params, outline_dir, self.count)
     self.poll_slow(self.start_ns)
 
   # ---------------------------------------------------------------- bookkeeping
@@ -644,6 +650,8 @@ class PodCalibDaemon:
     except Exception:
       self.count("redoError")
     self._flush_seats()                    # a file that could not be read or written is tried again, less and less often
+    if self.outline is not None:
+      self.outline.poll(now_ns)
 
   def _read_handled(self):
     if not self.redo_state_path:
@@ -781,7 +789,8 @@ class PodCalibDaemon:
     return ""
 
   def _outline_check(self, p, out):
-    """one reason per camera why there is no outline to use, counted when it changes.  Nothing here changes what is published.
+    """one reason per camera why there is no outline to use, counted when it changes.  Nothing here changes what is published
+    (`_outline_fields` does).
     A reduced mount band is allowed (the angles are as good there; `outline:bandReduced` only says it): refused are an invalid band,
     disagreeing sources and a suspect height"""
     car = self.fingerprint[:seat_mod.MAX_CAR] if self.car_key is not None else None
@@ -803,7 +812,8 @@ class PodCalibDaemon:
       elif pm.Reason.heightSuspect in out.reasons:
         why = "heightSuspect"
       else:
-        why = self._seat_of(p, out, car) or "noOutline"
+        why = self._seat_of(p, out, car) or (self.outline.why.get((p.serial, outline_status.role_of(c.vehicleFromCamera)), "noOutline")
+                                             if self.outline is not None else "noOutline") or "usable"
       self._note_outline(p.serial, c.role, why)
 
   def _note_lane_mount(self, p, out, now_ns):
@@ -827,6 +837,21 @@ class PodCalibDaemon:
       p.lane_log_ns = now_ns
       roll, pitch, yaw = delta
       self.log(f"podcalibd: lane step minus motion, slot {p.slot}: roll {roll:.2f} pitch {pitch:.2f} yaw {yaw:.2f} deg")
+
+  def _outline_fields(self, p, out, now_ns):
+    """the seam of the outline learner: `out` with its outline fields, or `out` untouched on anything wrong"""
+    if self.outline is None or not self.outline.on:
+      return out
+    try:
+      car = self.fingerprint[:seat_mod.MAX_CAR] if self.car_key is not None else None
+      seat = self.seats.usable(p.serial)          # the seat in force in THIS step: an ended one is gone already
+      cal = self.record_files.get(p.serial, (None, None, ""))[1]
+      new = self.outline.apply(now_ns, out, seat, None if cal is None else cal.cameras, self._order_settled(p.serial), p.cal.disturbed,
+                               int(p.cal.factory_crc), int(p.cal.basis), car)
+      return new if new is out or not validate_pod(new) else out
+    except Exception:
+      self.count("outlineError")
+      return out
 
   def _note_window_clip(self, p):
     """the statistics line says which crop window of a pod is clipped (the message does not), counted when it starts"""
@@ -877,6 +902,8 @@ class PodCalibDaemon:
     if self.pods or self.deleted or self.deleted_all:
       self.persist(self._now(now_ns), force=True)
     self._flush_seats(last=True)
+    if self.outline is not None:
+      self.outline.stop()
     if self.shadow is not None:
       try:
         self.shadow.stop()
@@ -1342,6 +1369,8 @@ class PodCalibDaemon:
           self._note_lane_mount(p, out, now_ns)
       except Exception:
         self.count("laneMountError")
+      if real:
+        out = self._outline_fields(p, out, now_ns)
       p.out = out
       pods.append(out)
       if self.shadow is not None:
@@ -1438,7 +1467,7 @@ def main():  # pragma: no cover - needs sockets
     shadow = None
   daemon = PodCalibDaemon(params, read_prefs=lambda: preferences_module.effective(params), redo_state_path=os.path.join(root, "podcalibd_redo.txt"),
                           shadow=shadow, shadow_off_path=off_path, read_record=file_record_reader(), log=podlog.info, warn=podlog.warning,
-                          seat_path=os.path.join(root, "podcalibd_seat.json"))
+                          seat_path=os.path.join(root, "podcalibd_seat.json"), outline_dir=root)
   socks = {n: messaging.sub_sock(n, conflate=False) for n in HANDLERS if n != SHADOW_SUB}
   sub = lambda n: messaging.sub_sock(n, conflate=False)
   pub = messaging.PubMaster(["podCalibration"])

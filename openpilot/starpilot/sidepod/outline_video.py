@@ -1,0 +1,64 @@
+"""One recorded key picture of a pod video file -> a small grey picture, for the outline learner.  Fail closed: anything unexpected
+gives None.  Never called while the car moves (`podoutlined.may_decode`)."""
+import os
+import stat
+import subprocess
+
+import numpy as np
+
+CODECS = {"h265": "hevc", "h264": "h264"}
+CAM_XATTR = "user.sidepod.cam"        # podlinkd marks every video file with its camera number
+MAX_UNIT_BYTES = 4 * 2 ** 20
+TIMEOUT_S = 5.0                       # shorter than the status heartbeat's staleness
+
+
+def ffmpeg_path():
+  try:
+    import ffmpeg
+    return os.path.join(ffmpeg.BIN_DIR, "ffmpeg")
+  except Exception:
+    return "ffmpeg"
+
+
+def read_unit(path, offset, length, cam):
+  """-> the bytes of one access unit, else None"""
+  if not (0 < length <= MAX_UNIT_BYTES and offset >= 0):
+    return None
+  try:
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+  except OSError:
+    return None
+  try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or offset + length > st.st_size:
+      return None
+    try:
+      if os.getxattr(fd, CAM_XATTR) != str(cam).encode():
+        return None                        # the other camera's file
+    except OSError:
+      pass                                 # a filesystem without attributes: podlinkd then does not mark either
+    data = os.pread(fd, length, offset)
+  except OSError:
+    return None
+  finally:
+    os.close(fd)
+  if len(data) != length or not data.startswith((b"\x00\x00\x00\x01", b"\x00\x00\x01")):
+    return None
+  return data
+
+
+def decode_key_picture(path, offset, length, codec, cam, width, height):
+  """-> uint8 (height, width) grey, else None.  The whole picture is shrunk (area average), nothing is cropped."""
+  fmt = CODECS.get(codec)
+  data = read_unit(path, offset, length, cam) if fmt else None
+  if data is None:
+    return None
+  args = [ffmpeg_path(), "-hide_banner", "-loglevel", "error", "-threads", "1", "-f", fmt, "-i", "pipe:0", "-an", "-frames:v", "1",
+          "-vf", f"scale={width}:{height}:flags=area,format=gray", "-threads", "1", "-f", "rawvideo", "pipe:1"]
+  try:
+    out = subprocess.run(args, input=data, capture_output=True, timeout=TIMEOUT_S, check=True).stdout
+  except (OSError, subprocess.SubprocessError):
+    return None
+  if len(out) != width * height:
+    return None
+  return np.frombuffer(out, np.uint8).reshape(height, width)

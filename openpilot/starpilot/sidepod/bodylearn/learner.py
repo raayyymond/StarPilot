@@ -258,6 +258,16 @@ class Learner:
     self.paused = False
     self.reset()
 
+  def restore(self, columns, evidence):
+    """a stored outline comes back after a restart: learned and in use, re-checked against every new block.  It is judged on the new
+    evidence only once that evidence is enough in quantity (pictures, road, stretches): until then a shortage is not a bad judgement."""
+    columns = np.asarray(columns)
+    if columns.shape != (self.prior.height,) or columns.dtype.kind not in "iu" or columns.min() < 0 or columns.max() >= self.prior.width:
+      raise ValueError("columns: one integer per row, inside the picture, expected")
+    self.reset("restored")
+    self.state, self.line, self.used, self.latest = "learned", columns.astype(int), evidence, evidence
+    self.ever_learned, self.judged, self.restored = True, True, True
+
   def reset(self, reason=""):
     """forget everything (a redo, a new seat)."""
     self.gate = Gate(self.params)
@@ -276,6 +286,7 @@ class Learner:
     self.latest, self.used = Evidence(), Evidence()
     self.fit, self.bump = math.nan, 0.0
     self.judged = False
+    self.restored = False
     self.blocks = 0
     self.stretches = set()
     self.metres = 0.0
@@ -298,14 +309,21 @@ class Learner:
     self.gate.hurry()
 
   def picture(self, t, speed, grey):
-    """-> None, "block", "dark", "learned", "learning" or "rejected"."""
-    shape = (self.prior.height, self.prior.width)
-    if not (isinstance(grey, np.ndarray) and grey.dtype == np.uint8 and grey.shape == shape):
-      raise ValueError(f"picture: uint8 {shape} expected")
+    """-> None, "block", "dark", "learned", "learning" or "rejected".  `grey` may be a function that returns the picture: it is called
+    only when the gate takes this picture (None from it: the picture is skipped)."""
+    lazy = callable(grey)
+    if not lazy:
+      self._check_grey(grey)
     if self.paused or self.state == "gaveUp":
       return None
     stretch = self.gate.accept(t, speed, self.state == "learned")
     event = None
+    if stretch is not None and lazy:
+      grey = grey()
+      if grey is None:
+        stretch = None
+      else:
+        self._check_grey(grey)
     if stretch is not None:
       self.k += 1
       self.cur += (picture_evidence(grey, self.prior, self.params) - self.cur) / self.k
@@ -315,6 +333,11 @@ class Learner:
     if not self.ever_learned and self.gate.d >= self.params.give_up_m:
       self.state = "gaveUp"
     return event
+
+  def _check_grey(self, grey):
+    shape = (self.prior.height, self.prior.width)
+    if not (isinstance(grey, np.ndarray) and grey.dtype == np.uint8 and grey.shape == shape):
+      raise ValueError(f"picture: uint8 {shape} expected")
 
   # ---- judging
   def _gap(self, a, b):
@@ -377,6 +400,10 @@ class Learner:
   def _judge(self):
     p = self.params
     n = sum(self.n)
+    if self.restored:
+      if not (n >= p.need_pictures and self.metres >= p.need_metres and len(self.stretches) >= p.need_stretches):
+        return                                                      # a restored line stands until the new evidence can be judged
+      self.restored = False
     T = (self.n[0] * self.halves[0] + self.n[1] * self.halves[1]) / n
     b, support = path(T, self.prior, p)
     road = self.prior.road_rows(b)

@@ -15,8 +15,10 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[4]
 POD = "openpilot/starpilot/sidepod/"
 LEARNER, CUT, RECORD, PARAMS = (f"bodylearn/{n}.py" for n in ("learner", "cut", "record", "params"))
-TESTS = [f"{POD}tests/test_bodylearn_{n}.py" for n in ("static", "record", "cut", "learner")]
-USED_BY = {RECORD: 2, CUT: 3, LEARNER: 4, PARAMS: 4}         # how many of TESTS a mutated file needs
+TESTS = [f"{POD}tests/test_bodylearn_{n}.py" for n in ("static", "record", "cut", "learner", "daemon")]
+DAEMON, STATUS, PUBLISH, VIDEO = "podoutlined.py", "podcal/outline_status.py", "outline_publish.py", "outline_video.py"
+USED_BY = {RECORD: 2, CUT: 3, LEARNER: 5, PARAMS: 4, DAEMON: 5, STATUS: 5, PUBLISH: 5, VIDEO: 5,     # how many of TESTS a mutated file needs
+           "supervisor.py": 5}
 
 # (name, file under the side-pod folder, old text (exactly once), new text).  old None: `new` is appended to the file, which may be new.
 MUTATIONS = [
@@ -268,6 +270,61 @@ MUTATIONS += [
   ("refused: never set", CUT, "True, [], [], [], True)", "True, [], [], [], False)"),
   ("refused: set on every cut", CUT, "outside, beside, above, False)", "outside, beside, above, True)"),
   ("refused: follows the flag", CUT, "outside, beside, above, False)", "outside, beside, above, unknown)"),
+]
+
+MUTATIONS += [
+  # ---- slice 3: the learner process, its files and the seam in podcalibd
+  ('slice3: restored line judged at once', LEARNER, '        return                                                      # a restored line stands until the new evidence can be judged', '        pass'),
+  ('slice3: restored line never judged', LEARNER, '      self.restored = False\n', '      return\n'),
+  ('slice3: restore takes any columns', LEARNER, 'raise ValueError("columns: one integer per row, inside the picture, expected")', 'pass'),
+  ('slice3: picture function called for every picture', LEARNER, '    lazy = callable(grey)\n', '    lazy = callable(grey)\n    if lazy:\n      grey()\n'),
+  ('slice3: a missing picture is folded', LEARNER, '      if grey is None:\n        stretch = None', '      if grey is None:\n        pass'),
+  ('slice3: status not looked at', DAEMON, 'if s.status != "calibrated":', 'if False:'),
+  ('slice3: side not confirmed accepted', DAEMON, 'if not s.confirmed or s.side', 'if s.side'),
+  ('slice3: invalid band learned', DAEMON, '    if band not in record.USABLE_BANDS:\n', '    if False:\n'),
+  ('slice3: disagreeing sources ignored', DAEMON, 'if pm.Reason.sourcesDisagree in s.reasons:', 'if False:'),
+  ('slice3: suspect height ignored', DAEMON, 'if pm.Reason.heightSuspect in s.reasons:', 'if False:'),
+  ('slice3: stated errors ignored', DAEMON, 'if not all(0 <= x <= gate for x, gate in zip(std, gates, strict=True)):', 'if False:'),
+  ('slice3: seat of the other side', DAEMON, 'if seat is None or seat.side != s.side:', 'if seat is None:'),
+  ('slice3: redo ignored', DAEMON, 'if self._redo_pending(serial, seat):', 'if False:'),
+  ('slice3: stale calibration used', DAEMON, 'if s is None or now_ns - s.rx_ns > SNAPSHOT_STALE_NS:', 'if s is None:'),
+  ('slice3: a move keeps everything', DAEMON, '        self.count("moved")\n        self.forget(s.serial)\n', '        self.count("moved")\n'),
+  ('slice3: invalid band keeps everything', DAEMON, '        self.forget(s.serial)\n      if s.disturbances', '        pass\n      if s.disturbances'),
+  ('slice3: new seat keeps the outline', DAEMON, '          self.forget(e["serial"])\n', '          pass\n'),
+  ('slice3: a turned pod keeps its evidence', DAEMON, 'turn_deg(cam.rotation, cond.rotation) <= PARAMS.max_turn_deg', 'True'),
+  ('slice3: dropped units noted', DAEMON, 'if not self.on or not m.written or', 'if not self.on or'),
+  ('slice3: any unit noted', DAEMON, 'int(m.flags) & 3 != 3', 'False'),
+  ('slice3: cropped video noted', DAEMON, 'if int(m.width) * cond.key.height != int(m.height) * cond.key.width:', 'if False:'),
+  ('slice3: decoding while moving', DAEMON, 'and self.standstill and self.speed < STAND_SPEED', ''),
+  ('slice3: stale speed counts', DAEMON, 'return self.on and now_ns - self.speed_ns <= SPEED_STALE_NS and', 'return self.on and'),
+  ('slice3: switch ignored', DAEMON, 'self.on = outline_status.switched_on(self.params.get(KEY_SWITCH))', 'self.on = True'),
+  ('slice3: unreadable file overwritten', DAEMON, '      self.count("outlineUnreadable")\n      return None\n', '      self.count("outlineUnreadable")\n      return []\n'),
+  ('slice3: stored line not restored', DAEMON, '        learner.restore(stored["columns"], Evidence(**stored["evidence"]))\n', ''),
+  ('slice3: restored entry rewritten', DAEMON, 'if cam.stored is not None and cam.stored["columns"] == columns:', 'if False:'),
+  ('slice3: nothing persisted', DAEMON, '    part = None\n    if learner.state == "learned":', '    part = None\n    if False:'),
+  ('slice3: faults escape the loop', DAEMON, '    except Exception:\n      self.count("fault")', '    except KeyError:\n      self.count("fault")'),
+  ('slice3: status checksum not compared', STATUS, 'or doc["crc"] != zlib.crc32(', 'or 0 and zlib.crc32('),
+  ('slice3: off allowed as an entry', STATUS, 'STATES = ("learning",', 'STATES = ("off", "learning",'),
+  ('slice3: progress 100 without learned', STATUS, 'or (c["progress"] == 100) != (c["state"] == "learned"):', ':'),
+  ('slice3: status readable by all', STATUS, 'os.O_TRUNC, 0o600)', 'os.O_TRUNC, 0o644)'),
+  ('slice3: truthy switch', STATUS, 'return value is True or value in (b"1", "1")', 'return bool(value)'),
+  ('slice3: stale learning shown', STATUS, 'if state == "learned" or fresh else ("off", 0)', 'if True else ("off", 0)'),
+  ('slice3: heartbeat of another boot', STATUS, 'bool(boot) and boot == now_boot and', 'bool(boot) and'),
+  ("slice3: the other camera's file read", VIDEO, '      if os.getxattr(fd, CAM_XATTR) != str(cam).encode():', '      if False:'),
+  ('slice3: decoder takes any length', VIDEO, '0 < length <= MAX_UNIT_BYTES', '0 < length'),
+  ('slice3: files read with the switch off', PUBLISH, '    if not self.on:\n      self._clear()', '    if False:\n      self._clear()'),
+  ('slice3: read every step', PUBLISH, '    if now_ns < self.next_read_ns:\n      return\n', ''),
+  ('slice3: no back-off', PUBLISH, 'min(max(READ_EVERY_NS, 2 * self.wait_ns), RETRY_MAX_NS)', 'READ_EVERY_NS'),
+  ('slice3: any seat', PUBLISH, 'pod["seat"] != seat.seat or ', ''),
+  ('slice3: unsettled camera order', PUBLISH, 'or not settled ', ''),
+  ('slice3: other car', PUBLISH, '(seat.factory_crc, seat.basis, seat.car) != (factory_crc, basis, car) or ', ''),
+  ('slice3: id while not learned', PUBLISH, 'if state == "learned" else 0', 'if True else 0'),
+  ('slice3: cheap check skipped', PUBLISH, '    if why:\n      return 0, why\n', ''),
+  ('slice3: disturbed pod gets an id', PUBLISH, 'bool(disturbed is not False)', 'False'),
+  ('slice3: check inside the step', PUBLISH, '      self.executor = ThreadPoolExecutor(max_workers=1, initializer=_lower_priority, thread_name_prefix="outline")', '      from types import SimpleNamespace as N\n      self.executor = N(submit=lambda f, *a: (lambda v: N(done=lambda: True, result=lambda: v))(f(*a)), shutdown=lambda **k: None)'),
+  ('slice3: ceiling hook removed', PUBLISH, '# HOOK(pod-app):', '#'),
+  ("slice3: outline file parsed every second", PUBLISH, "if key is None or key != self.outline_key:", "if True:"),
+  ('slice3: process runs without the switch', "supervisor.py", '    return switched_on(params.get(KEY_SWITCH))\n', '    return True\n'),
 ]
 
 
