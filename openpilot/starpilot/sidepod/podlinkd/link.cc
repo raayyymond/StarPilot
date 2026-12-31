@@ -82,7 +82,7 @@ uint8_t factory_verdict(const pl::HelloInfo& h, uint32_t* crc, uint8_t* rec) {
 // ---- session state: everything that belongs to one connection --------------------------------------------------
 struct PodLink::Session {
     struct Bucket { int64_t sec = -1; uint32_t count = 0, lost = 0; };
-    struct Mid { uint32_t frame_id = 0; int64_t mid_pod = 0; bool used = false, exposure_ok = false; };
+    struct Mid { uint32_t frame_id = 0; int64_t mid_pod = 0; bool used = false, exposure_ok = false; uint64_t sof_pod = 0; };
     // A video unit whose FRAME_META has not been seen yet (the bulk endpoint overtook the real-time one): the whole message is
     // held, payload copied (rare path: allocates), until the metadata arrives or kMetaWaitNs after reception.
     struct PendingAu { pl::RxMsg m; std::vector<uint8_t> payload; int64_t deadline = 0; };
@@ -137,6 +137,14 @@ struct PodLink::Session {
     uint32_t fault_bits = 0;
     bool health_valid = false;
     pl_health health{};
+    // grey pictures: after "not running" nothing is asked until a HEALTH shows the pod ACTIVE and unthrottled; after "switched
+    // off" nothing until a new pod session
+    bool grey_hold = false, grey_off = false;
+    // A picture that overtook its FRAME_META (BULK_IN and RT_IN are not ordered to each other): it waits for that message and for
+    // nothing else. One per camera; the frame's time is still the only time it can get.
+    struct GreyWait { bool used = false; uint64_t t_sof = 0; int64_t sent_boot = 0, rx = 0, rx_boot = 0, rx_end = 0; grey::Picture pic; } grey_wait[2];
+    int64_t grey_log_next = 0;
+    uint32_t grey_logged = 0;
     int64_t health_rx = 0, applied_ns = 0, health_rx_boot = -1;
     // recovery ladder
     int64_t ladder_ns = 0;          // the last ladder pass
@@ -153,8 +161,8 @@ struct PodLink::Session {
     uint64_t usb_err_rep[4][4] = {};   // [endpoint][errors, bad_frames, dropped, skipped_bytes]: totals already reported
 };
 
-PodLink::PodLink(int slot, const Options& opt, SettingsHub& hub, Publisher& pub, Recorder& rec)
-    : slot_(slot), opt_(opt), hub_(hub), pub_(pub), rec_(rec), rxbuf_(new uint8_t[PL_MAX_MSG_BULK_IN + 4096]),
+PodLink::PodLink(int slot, const Options& opt, SettingsHub& hub, Publisher& pub, Recorder& rec, grey::Exchange& grey)
+    : slot_(slot), opt_(opt), hub_(hub), pub_(pub), rec_(rec), grey_(grey), rxbuf_(new uint8_t[PL_MAX_MSG_BULK_IN + 4096]),
       txbuf_(new uint8_t[2048]), payload_(new uint8_t[2048]), imu_ns_(new int64_t[kMaxImuRecs]) {
     comma_session_ = random_u32();
 }
@@ -291,6 +299,7 @@ void PodLink::flush_pending_at_end() {
 
 void PodLink::disconnected_snapshot() {
     hub_.set_pod_active(slot_, false);
+    grey_.lost();
     {
         std::lock_guard<std::mutex> lk(tmu_);
         snap_.connected = false;
@@ -552,6 +561,9 @@ void PodLink::new_pod_session(const pl::HelloInfo& h, int64_t now) {
     s.pod_state = 0;
     s.fault_bits = 0;   // placeholder only: pod_state 0 (unknown) is published with it until the pod's first state; consumers read it as "not reported yet"
     s.health_valid = false;
+    s.grey_hold = s.grey_off = false;
+    s.grey_wait[0].used = s.grey_wait[1].used = false;
+    grey_.session(h.serial);
     s.settings_ver = ~0ull;
     s.caps = pl::Caps();
     if (h.has_features) s.caps.features = h.features;
@@ -716,6 +728,8 @@ void PodLink::on_frame_meta(const pl::RxMsg& m) {
         have_mid = true;
         Session::Mid& e = s.mid[fm.cam][s.mid_head[fm.cam]++ % 64];
         e.frame_id = fm.frame_id; e.mid_pod = mid_pod; e.used = true; e.exposure_ok = (fm.flags & PL_META_EXPOSURE_ACCURATE) != 0;
+        e.sof_pod = fm.t_sof_ns;
+        if (fm.cam < 2 && s.grey_wait[fm.cam].used && static_cast<int32_t>(fm.frame_id - s.grey_wait[fm.cam].pic.frame_id) >= 0) grey_date(fm.cam);
     }
     // PodFrame: sof, and (centre row) the row timing and exposure terms; none of them is calibrated (no calibration records exist)
     tm.flags |= TF_SOF_UNCAL;
@@ -819,6 +833,7 @@ void PodLink::on_health(const pl::RxMsg& m) {
     s.health_valid = true;
     s.health_rx = m.t_rx_ns;
     s.health_rx_boot = m.t_rx_boot_ns;
+    if (h.state == PL_STATE_ACTIVE && h.throttle_level == 0) s.grey_hold = false;
     if (h.state <= PL_STATE_UPDATE) s.pod_state = static_cast<uint8_t>(h.state + 1);
     s.fault_bits = h.fault_bits;
     note_pod_clock(m.t_rx_ns);
@@ -894,7 +909,6 @@ void PodLink::on_video(const pl::RxMsg& m) {
     pl::AuView v;
     if (!pl::parse_video_au(m.payload, m.h.payload_len, &v) || v.h.cam > 1) return;
     const unsigned cam = v.h.cam;
-    s.bulk_gap.observe(m.h.seq);   // in arrival order, whether or not the unit is held
     bool mid_ok = false;
     mid_lookup(static_cast<int>(cam), v.h.frame_id, &mid_ok, nullptr);
     const bool meta_in_flight = s.last_meta_rx[cam] != 0 && m.t_rx_ns - s.last_meta_rx[cam] < 500 * kMs &&
@@ -1010,6 +1024,9 @@ void PodLink::on_message(const pl::RxMsg& m) {
         s.step1 = s.step2 = false;
         s.rt_gap.observe(m.h.seq);
     }
+    // every message of the bulk endpoint takes a number of one sequence (video, pictures, log): all are counted here, so only a
+    // message that did not arrive reads as lost
+    if (m.ep == pl::Ep::BulkIn) s.bulk_gap.observe(m.h.seq);
     if (type == PL_MSG_HELLO) { on_hello(m); return; }
     if (type == PL_MSG_EVENT) on_event(m);   // also before HELLO: a pod announces a new session before it answers
     if (!s.have_pod) return;
@@ -1028,6 +1045,7 @@ void PodLink::on_message(const pl::RxMsg& m) {
         case PL_MSG_HEALTH: on_health(m); break;
         case PL_MSG_CONFIG_STATE: on_config_state(m); break;
         case PL_MSG_VIDEO_AU: on_video(m); break;
+        case PL_MSG_GREY_PIC: on_grey_pic(m); break;
         case PL_MSG_LOG: {
             pl::LogView lv;
             if (pl::parse_log(m.payload, m.h.payload_len, &lv)) LOGD("podlinkd[%d] pod log: %.*s", slot_, static_cast<int>(lv.text_len), lv.text);
@@ -1120,12 +1138,116 @@ uint32_t PodLink::shown_faults() const {
     return s.fault_bits | (hold ? static_cast<uint32_t>(PL_FAULT_OVERTEMP) : 0u);
 }
 
+// ---- small grey pictures (grey.h) ------------------------------------------------------------------------------
+void PodLink::grey_request(int64_t now) {
+    Session& s = *s_;
+    if (!grey_.on()) return;
+    if (s.grey_log_next == 0) s.grey_log_next = now + 60 * kSec;
+    if (now >= s.grey_log_next) {   // one line a minute, only while requests run; counters since the daemon started
+        s.grey_log_next = now + 60 * kSec;
+        const grey::Counters& k = grey_.count;
+        if (k.requested != s.grey_logged) {
+            s.grey_logged = k.requested;
+            LOGD("podlinkd[%d]: grey pictures: requested %u delivered %u refused %u (given up %u, not running %u, switched off %u, unsupported %u, not written %u) no time %u",
+                 slot_, k.requested.load(), k.delivered.load(), k.refused.load(), k.given_up.load(), k.not_running.load(), k.switched_off.load(),
+                 k.unsupported.load(), k.unwritten.load(), k.no_time.load());
+        }
+    }
+    // only a pod that offers it, running, heard from, whose stamps can be converted, and that has not said no
+    if (!pl::pod_offers_grey(s.pod) || s.pod_state != PL_STATE_ACTIVE + 1 || s.recovery != REC_NONE || s.grey_hold || s.grey_off ||
+        (s.health_valid && s.health.reserved[0] == PL_GREY_HEALTH_OFF) || !s.sync.estimate(now).valid) return;
+    for (unsigned cam = 0; cam < s.pod.n_sensors && cam < 2; cam++) {
+        uint32_t number = 0;
+        if (!grey_.due(cam, now, boot_.now_ns(), &number)) continue;
+        const size_t n = pl::build_grey_req(payload_.get(), 2048, static_cast<uint8_t>(cam), number, grey::kValidMs);
+        if (n) send_rt(PL_MSG_GREY_REQ, payload_.get(), n);   // not sent: no answer, the learner asks again
+    }
+}
+
+// One answer to one request of ours, or nothing: whatever does not agree is counted and dropped, and no file comes of it.
+void PodLink::on_grey_pic(const pl::RxMsg& m) {
+    Session& s = *s_;
+    pl::GreyView v;
+    uint32_t file_number = 0;
+    int64_t sent_boot = 0;
+    if (!pl::parse_grey_pic(m.payload, m.h.payload_len, &v) || v.h.cam > 1 || v.h.shrink != PL_GREY_SHRINK || v.h.range > 1 ||
+        v.h.status > PL_GREY_UNSUPPORTED || !grey_.answer(v.h.cam, v.h.request, m.t_rx_ns, &file_number, &sent_boot)) {
+        grey_.count.refused++;
+        return;
+    }
+    const unsigned cam = v.h.cam;
+    if (v.h.status != PL_GREY_PICTURE) {
+        grey_.count.refused++;
+        if (v.h.status == PL_GREY_GIVEN_UP) grey_.count.given_up++;
+        else if (v.h.status == PL_GREY_NOT_RUNNING) { grey_.count.not_running++; s.grey_hold = true; }
+        else if (v.h.status == PL_GREY_SWITCHED_OFF) { grey_.count.switched_off++; s.grey_off = true; }
+        else grey_.count.unsupported++;
+        return;
+    }
+    // the size is the sensor's, a quarter of each axis: never what the message says
+    if (cam >= s.pod.n_sensors || v.h.width * PL_GREY_SHRINK != s.pod.sensors[cam].width || v.h.height * PL_GREY_SHRINK != s.pod.sensors[cam].height) {
+        grey_.count.refused++;
+        return;
+    }
+    Session::GreyWait& w = s.grey_wait[cam];
+    if (w.used) grey_.count.no_time++;   // its FRAME_META never came
+    w.used = true;
+    w.t_sof = v.h.t_sof_ns;
+    w.sent_boot = sent_boot;
+    w.rx = m.t_rx_ns; w.rx_boot = m.t_rx_boot_ns; w.rx_end = m.t_rx_end_ns;
+    w.pic.frame_id = v.h.frame_id;
+    w.pic.number = file_number;
+    w.pic.width = v.h.width;
+    w.pic.height = v.h.height;
+    w.pic.range = v.h.range;
+    w.pic.px.assign(v.data, v.data + v.len);
+    // the frame's FRAME_META is here already, or is one of the next two: otherwise the picture's frame is unknown
+    uint32_t newest = 0;
+    bool any = false, known = false;
+    for (const auto& e : s.mid[cam]) {
+        if (!e.used) continue;
+        if (!any || static_cast<int32_t>(e.frame_id - newest) > 0) newest = e.frame_id;
+        known = known || e.frame_id == v.h.frame_id;
+        any = true;
+    }
+    const int32_t ahead = static_cast<int32_t>(v.h.frame_id - newest);
+    if (known || !any || ahead <= 0 || ahead > 2) grey_date(cam);
+}
+
+// Date a checked picture by its frame and hand it on; without a time it is dropped, never given the arrival time.
+void PodLink::grey_date(unsigned cam) {
+    Session& s = *s_;
+    Session::GreyWait& w = s.grey_wait[cam];
+    w.used = false;
+    // capture time: the mid exposure of that frame, as for its detections; never the arrival time
+    const Session::Mid* mid = nullptr;
+    for (const auto& e : s.mid[cam])
+        if (e.used && e.frame_id == w.pic.frame_id && e.sof_pod == w.t_sof) mid = &e;
+    Times tm = make_times(w.rx, w.rx_boot, w.rx_end);
+    int64_t pod = mid ? mid->mid_pod : 0, boot = 0;
+    if (!mid || !tm.convert_all(&pod, 1, &boot) || tm.bound() == UINT64_MAX || boot <= 0) {
+        grey_.count.no_time++;
+        return;
+    }
+    if (boot_.now_ns() - boot > grey::kPictureMaxAgeNs || boot < w.sent_boot - grey::kBeforeRequestNs) {
+        grey_.count.refused++;
+        return;
+    }
+    w.pic.t_ns = static_cast<uint64_t>(boot);
+    w.pic.uncertainty = grey::uncertainty_01ms(tm.bound(), mid->exposure_ok);
+    grey_.submit(cam, &w.pic);
+}
+
 // ---- timers ---------------------------------------------------------------------------------------------------
 void PodLink::set_recovery(uint8_t step, int64_t now) {
     static const char* const kStep[] = {"none", "resend", "restart", "usbReset", "waiting"};
     if (step != s_->recovery)
         usbev().emit(slot_, "recovery", usbev_fmt(",\"step\":\"%s\",\"silenceMs\":%lld", step < 5 ? kStep[step] : "?",
                                                 static_cast<long long>((now - s_->last_rt_in) / kMs)));
+    if (step != REC_NONE) {   // a silent pod: nothing under way or handed over stays
+        grey_.drop();
+        s_->grey_wait[0].used = s_->grey_wait[1].used = false;
+    }
     s_->recovery = step;
     s_->recovery_set = now;
     std::lock_guard<std::mutex> lk(tmu_);
@@ -1231,6 +1353,7 @@ void PodLink::service(int64_t now) {
         after_sync_feed(now);
         maybe_send_config(now, false);
         overtemp_service(now);
+        grey_request(now);
         const uint8_t mask = rec_.take_keyframe_mask(slot_);
         if (mask && s.have_effective) send_keyframe_req(mask);
     }
@@ -1316,6 +1439,7 @@ void PodLink::build_snapshot(int64_t now) {
     }
     p.present = true;
     p.connected = s.have_pod && tr_ && tr_->connected();
+    p.grey_state = grey_.on() && s.health_valid ? s.health.reserved[0] : 0;
     p.state = s.pod_state;
     p.fault_bits = shown_faults();
     p.applied_seq = s.applied_seq;

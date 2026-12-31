@@ -188,6 +188,9 @@ struct PodSnapshot {
     // PodLinkState.Pod.Loss
     uint64_t rt_seq_gaps = 0, bulk_seq_gaps = 0, frame_id_gaps = 0, missing_det = 0, missing_lane = 0, au_seq_gaps = 0,
              batch_seq_gaps = 0, tick_discont = 0, crc_errors = 0, resyncs = 0, video_before_key = 0, writer_dropped = 0;
+    // small grey pictures (grey.h): the pod's HEALTH byte (only while the switch is on) and counts since the daemon started
+    uint8_t grey_state = 0;
+    uint32_t grey_requested = 0, grey_delivered = 0, grey_refused = 0, grey_no_time = 0;
     int64_t snap_ns = 0;
 };
 

@@ -25,6 +25,7 @@
 #include "common/params.h"
 #include "common/swaglog.h"
 #include "common/timing.h"
+#include "grey.h"
 #include "link.h"
 #include "prefs.h"
 #include "publisher.h"
@@ -151,6 +152,7 @@ int main(int argc, char** argv) {
     int64_t next_onroad = 0;
     std::string route;
     bool onroad_now = false;
+    bool grey_on = false;   // the switch of the outline learner: only then is a pod asked for pictures (grey.h); missing = off
     auto poll_settings = [&]() {
         std::string raw;
         const PrefsFile file = read_prefs_file(params.getParamPath("SidePodPreferences"), &raw);
@@ -158,6 +160,7 @@ int main(int argc, char** argv) {
         if (first || t_now >= next_onroad) {
             onroad_now = params.get("IsOffroad") == "0";
             route = onroad_now ? params.get("CurrentRoute") : std::string();
+            grey_on = params.get("SidePodOutlineLearner") == "1";
             next_onroad = t_now + 500000000;
         }
         const bool onroad = onroad_now;
@@ -192,10 +195,16 @@ int main(int argc, char** argv) {
     poll_settings();
     rec.start();
 
+    grey::Exchange grey_ex[kMaxPods];
+    grey::Exchange* grey_slots[kMaxPods] = {&grey_ex[0], &grey_ex[1]};
+    static_assert(kMaxPods == grey::Desk::kSlots, "one grey exchange per pod slot");
+    grey::Desk desk(grey::folder_path(Path::openpilot_prefix()));
+    // what an earlier run left behind
+    if (!desk.clean()) LOGW("podlinkd: grey pictures off: their folder is not a folder of this user with mode 0700");
     std::unique_ptr<PodLink> links[kMaxPods];
     int n_links = 0;
     for (const auto& p : prefixes) {
-        links[n_links].reset(new PodLink(n_links, opt, hub, pub, rec));
+        links[n_links].reset(new PodLink(n_links, opt, hub, pub, rec, grey_ex[n_links]));
         links[n_links]->set_unix_prefix(p);
         links[n_links]->start();
         n_links++;
@@ -228,7 +237,7 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < n_links; i++) known = known || links[i]->usb_serial() == d.serial;
                 if (known) continue;
                 if (n_links < kMaxPods) {
-                    links[n_links].reset(new PodLink(n_links, opt, hub, pub, rec));
+                    links[n_links].reset(new PodLink(n_links, opt, hub, pub, rec, grey_ex[n_links]));
                     links[n_links]->set_usb_serial(d.serial);
                     links[n_links]->start();
                     LOGW("podlinkd: pod %s on slot %d", d.serial.c_str(), n_links);
@@ -256,16 +265,23 @@ int main(int argc, char** argv) {
         if (changed || now >= next_publish) {
             next_publish = now + 500000000;
             PodSnapshot snaps[kMaxPods];
-            for (int i = 0; i < n_links; i++) snaps[i] = links[i]->snapshot();
+            for (int i = 0; i < n_links; i++) {
+                snaps[i] = links[i]->snapshot();
+                const grey::Counters& k = grey_ex[i].count;
+                snaps[i].grey_requested = k.requested; snaps[i].grey_delivered = k.delivered;
+                snaps[i].grey_refused = k.refused; snaps[i].grey_no_time = k.no_time;
+            }
             struct timex tx = {};
             tx.modes = 0;
             const int64_t freq = adjtimex(&tx) >= 0 ? static_cast<int64_t>(tx.freq) : 0;
             pub.link_state(scratch, snaps, kMaxPods, freq);
         }
+        desk.service(static_cast<int64_t>(nanos_since_boot()), grey_on, grey_slots, kMaxPods);   // request and picture files
         usleep(20000);
     }
     for (int i = 0; i < n_links; i++) links[i]->stop();
     for (int i = 0; i < n_links; i++) links[i]->join();
+    desk.clean();
     rec.stop();
     return 0;
 }

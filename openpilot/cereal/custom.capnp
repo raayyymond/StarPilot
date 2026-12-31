@@ -1698,6 +1698,14 @@ struct PodLinkState @0x84af66a5a77e60f1 {
     factoryRecord @34 :Data;             # the 288-byte record, verbatim: only when factoryState is open or sealed, else empty
     factoryCrc @35 :UInt32;              # the record's own crc32 (0 unless factoryRecord is set)
 
+    # Small grey pictures for the outline learner (PL_FEAT_GREY; no picture is ever in a message).  Nothing is asked while the
+    # switch SidePodOutlineLearner is off or the pod does not offer them.
+    greyState @36 :UInt8;                # what the pod states: 0 not stated, 1 ready, 2 switched off after failures
+    greyRequested @37 :UInt32;           # requests sent since podlinkd started, this slot
+    greyDelivered @38 :UInt32;           # picture files written
+    greyRefused @39 :UInt32;             # answers that gave no file (the pod's refusal, a failed check, too old, not writable)
+    greyNoTime @40 :UInt32;              # pictures dropped because their capture time could not be told
+
     # What the comma knows about the factory record of this pod; only `open` and `sealed` carry a record.
     enum FactoryState {
       unknown @0;                        # no HELLO of this session seen yet, or a podlinkd that does not know the field
