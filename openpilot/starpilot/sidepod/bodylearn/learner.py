@@ -273,6 +273,7 @@ class Learner:
     self.gate = Gate(self.params)
     self.reason = reason
     self.ever_learned = False
+    self.lost = 0.0
     self._clear()
 
   def _clear(self):
@@ -316,12 +317,14 @@ class Learner:
       self._check_grey(grey)
     if self.paused or self.state == "gaveUp":
       return None
+    taken = self.gate.last_d
     stretch = self.gate.accept(t, speed, self.state == "learned")
     event = None
     if stretch is not None and lazy:
       grey = grey()
       if grey is None:
         stretch = None
+        self.lost += self.gate.d - taken if math.isfinite(taken) else self.gate.d      # road without a picture does not count to giving up
       else:
         self._check_grey(grey)
     if stretch is not None:
@@ -330,7 +333,7 @@ class Learner:
       self.cur_stretches.add(stretch)
       if self.k >= self.params.block:
         event = self._block()
-    if not self.ever_learned and self.gate.d >= self.params.give_up_m:
+    if not self.ever_learned and self.gate.d - self.lost >= self.params.give_up_m:
       self.state = "gaveUp"
     return event
 

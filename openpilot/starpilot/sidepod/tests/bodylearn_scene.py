@@ -22,15 +22,17 @@ def model(role="front", side="left", yaw=None, pitch=30.0, roll=0.0, height=0.9,
 
 class Scene:
   def __init__(self, role="front", side="left", seed=1, turn=0.0, mirrored=False, alternate=False, night=False, dirt=0, box=None, curb=None,
-               bump=None, lines=1080, cover=0.0, noise=1.5):
+               bump=None, lines=1080, cover=0.0, noise=1.5, mounting=(0, 0, 0), off=(0, 0, 0)):
     """turn: the pod really stands this many degrees further out than told.  box: gap of a box-shaped object from our side, m.  curb: gap of
     a curb, m.  bump: (first row, last row, degrees): the body edge stands out there.  cover: this share of the rows, in bands, is hidden behind
-    something flat that never changes.  noise: sensor noise, grey levels."""
+    something flat that never changes.  noise: sensor noise, grey levels.  mounting: (yaw, pitch, roll) told, degrees from the nominal
+    mounting.  off: (yaw, pitch, roll) the true mounting differs from the told one."""
     self.side, self.role, self.sign = side, role, 1.0 if side == "left" else -1.0
-    self.model = model(role, side, lines=lines)
+    base = (45.0 if role == "front" else 135.0) + mounting[0]
+    self.model = model(role, side, yaw=base, pitch=30.0 + mounting[1], roll=mounting[2], lines=lines)
     self.h = lines // 4
     yaw = abs(self.model.yaw_deg) + (turn if role == "front" else -turn)            # outward: the front camera turns away from the car side
-    true = model(role, side, yaw=yaw, lines=lines)
+    true = model(role, side, yaw=yaw + off[0], pitch=30.0 + mounting[1] + off[1], roll=mounting[2] + off[2], lines=lines)
     lens = true.lens
     rays = ownmask.lens_rays(1920, lines, lens.fx, lens.fy, lens.cx, lens.cy, tuple(lens.k)) @ true.rotation().T
     self.rays, p = rays, np.array(true.position)

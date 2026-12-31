@@ -102,30 +102,36 @@ def loads(raw):
     return None
 
 
-def write(path, pods, boot, t_ns):
-  """atomic replace, mode 0600.  Raises OSError / ValueError."""
+def safe_file(st):
+  """a regular file of our own that nobody else may write"""
+  return stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and not st.st_mode & 0o022
+
+
+def write(path, pods, boot, t_ns, sync=True):
+  """atomic replace, mode 0600; `sync`: to the disk before the rename.  Raises OSError / ValueError."""
   data = dumps(pods, boot, t_ns)
   tmp = path + ".tmp"
   fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
   try:
     if os.write(fd, data) != len(data):
       raise OSError("short write")
-    os.fsync(fd)
+    if sync:
+      os.fsync(fd)
   finally:
     os.close(fd)
   os.replace(tmp, path)
 
 
 def read(path):
-  """-> (pods, boot, t_ns); None when there is no file.  ValueError for content that is not one, OSError when it cannot be read; a pipe or
-  folder never blocks."""
+  """-> (pods, boot, t_ns); None when there is no file.  ValueError for content that is not one, OSError when it cannot be read or is not
+  safe (a link, another owner, writable by others); a pipe or folder never blocks."""
   try:
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
   except FileNotFoundError:
     return None
   try:
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
-      raise OSError("not a regular file")
+    if not safe_file(os.fstat(fd)):
+      raise OSError("not a safe file")
     got = loads(os.read(fd, MAX_BYTES + 1))
   finally:
     os.close(fd)

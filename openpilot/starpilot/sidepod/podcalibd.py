@@ -433,7 +433,7 @@ class PodCalibDaemon:
     self.seats.load()                      # before the first redo poll (in `poll_slow`), which ends seats
     self.outline = None                    # `outline_publish.py`: the outline fields of the message; None: always off / 0 / 0
     if outline_dir is not None:
-      self.outline = OutlinePublisher(params, outline_dir, self.count)
+      self.outline = OutlinePublisher(params, outline_dir, self.count, log=self.log)
     self.poll_slow(self.start_ns)
 
   # ---------------------------------------------------------------- bookkeeping
@@ -848,7 +848,10 @@ class PodCalibDaemon:
       cal = self.record_files.get(p.serial, (None, None, ""))[1]
       new = self.outline.apply(now_ns, out, seat, None if cal is None else cal.cameras, self._order_settled(p.serial), p.cal.disturbed,
                                int(p.cal.factory_crc), int(p.cal.basis), car)
-      return new if new is out or not validate_pod(new) else out
+      if new is not out and validate_pod(new):
+        self.count("outlineRefusedMessage")
+        return out
+      return new
     except Exception:
       self.count("outlineError")
       return out

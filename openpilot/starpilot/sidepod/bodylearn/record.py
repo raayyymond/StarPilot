@@ -9,6 +9,7 @@ Written like `podcal/store.py` (strict keys, canonical JSON, CRC-32) and stricte
 the whole file.  The file describes one real car: it is never logged, uploaded or committed.
 """
 from dataclasses import dataclass
+import errno
 import json
 import math
 import os
@@ -32,6 +33,8 @@ _U32 = 2 ** 32 - 1
 # mount bands as `podcal.msg` numbers them: full 0, reduced 1, invalid 2.  A reduced band is usable: the pod is far off its nominal angles,
 # which says nothing against the calibrated angles
 USABLE_BANDS = (0, 1)
+# the stated-error ceilings (roll, pitch, yaw), degrees, as the caller of `ceiling_margin_ok` takes them
+CEILINGS = (PARAMS.gate_roll_std_deg, PARAMS.gate_pitch_std_deg, PARAMS.gate_yaw_std_deg)
 _POD_KEYS = {"serial", "factoryCrc", "basis", "side", "car", "redo", "seat", "cams"}
 _CAM_KEYS = {"role", "width", "height", "rotation", "columns", "evidence"}
 # evidence: name -> (integers only, lowest, highest)
@@ -145,15 +148,22 @@ def write(path, entries):
 
 
 def read(path):
-  """-> (entries, reason).  A regular file only; the size is checked before anything is parsed."""
+  """-> (entries, reason).  A regular file of our own that nobody else may write, never a link; the size is checked before anything is
+  parsed."""
   try:
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)          # NONBLOCK: a pipe must not hang the caller
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)          # NONBLOCK: a pipe must not hang the caller
   except FileNotFoundError:
     return [], "missing"
+  except OSError as e:
+    if e.errno == errno.ELOOP:
+      return [], "unsafe file"
+    raise
   try:
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode):
       return [], "not a regular file"
+    if st.st_uid != os.geteuid() or st.st_mode & 0o022:
+      return [], "unsafe file"
     if st.st_size > MAX_BYTES:
       return [], "empty or too large"
     with os.fdopen(fd, "rb", closefd=False) as f:

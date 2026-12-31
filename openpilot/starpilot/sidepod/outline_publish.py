@@ -6,6 +6,8 @@ Rules (each has its own test):
   * `poll` reads at most once per second, bounded, writes nothing; an error empties what was read and backs off 1 s .. 60 s with a counter;
   * a status entry applies only to the pod id AND the seat in force now, and to the camera role after the camera order has settled;
   * anything but `learned` needs a young heartbeat;
+  * every camera has a reason when there is no id (`why`, counted by podcalibd when it changes);
+  * a check that has not answered for `CHECK_TIMEOUT_NS` gives id 0;
   * `outlineId` only for `learned`, and only when `record.validate` accepts the stored outline with exactly the stated errors the same
     message publishes (a consumer builds its cut with those);
   * the slow geometry part runs on a worker thread at nice 19, never in the step; until it has answered the id is 0.
@@ -23,8 +25,16 @@ from openpilot.starpilot.sidepod.podcal import outline_status
 READ_EVERY_NS = 1_000_000_000
 RETRY_MAX_NS = 60_000_000_000
 REVALIDATE_NS = 1_000_000_000
+CHECK_TIMEOUT_NS = 5_000_000_000
+SAME_POSITION = 0.05                   # m: the lens moved more than this: an old answer is not used
 SMALL_MOVE = 0.0044                    # rotation element change (about 0.25 deg) under which the old answer stands while a new one is worked out
 SAME_ROTATION = 3                      # decimals: a change below this (about 0.05 deg) is no change
+
+
+def _no_floors(lenses):
+  """HOOK(pod-app): -> the least (roll, pitch, yaw) error your calibrator can state for this pod's lens file, degrees, plain floats, for
+  `record.ceiling_margin_ok`; None: not stated, nothing is checked.  `lenses`: {wire camera: file camera model}"""
+  return None
 
 
 def _lower_priority():
@@ -35,9 +45,10 @@ def _lower_priority():
 
 
 class OutlinePublisher:
-  def __init__(self, params, root, count, executor=None, boot_id=None):
+  def __init__(self, params, root, count, executor=None, boot_id=None, log=None, floors_of=_no_floors):
     """`root`: the pod root; `count(key)`: the daemon's counter.  A learner library that cannot be imported disables this object only."""
-    self.params, self.count = params, count
+    self.params, self.count, self.log, self.floors_of = params, count, log, floors_of
+    self.ceiled = set()                 # (serial, factory crc, basis, lenses) already checked against the ceilings
     self.status_path = os.path.join(root, outline_status.STATUS_NAME)
     self.outline_path = os.path.join(root, outline_status.OUTLINE_NAME)
     self.boot_id = outline_status.boot_id() if boot_id is None else boot_id
@@ -52,7 +63,6 @@ class OutlinePublisher:
     self.next_read_ns, self.wait_ns = 0, 0
     self.why = {}                       # (serial, role) -> why there is no id, "" when there is one
     self._clear()
-    # HOOK(pod-app): the start-up check `record.ceiling_margin_ok(ceilings, floors)` and its log line go here; the floors are yours
 
   def _clear(self):
     self.status, self.boot, self.t_ns = {}, "", 0
@@ -98,31 +108,63 @@ class OutlinePublisher:
       return None
     return st.st_ino, st.st_size, st.st_mtime_ns
 
+  def _say(self, out, why):
+    for c in out.cameras:
+      self.why[(out.serial, outline_status.role_of(c.vehicleFromCamera))] = why
+    return out
+
+  def _ceiling_check(self, serial, factory_crc, basis, lenses):
+    """once per pod and lens file: is there room between the angle ceilings and what the calibration can state?"""
+    key = (serial, factory_crc, basis, tuple((cam, m.lens.fx, m.lens.fy, m.lens.cx, m.lens.cy, tuple(m.lens.k)) for cam, m in sorted(lenses.items())))
+    if key in self.ceiled:
+      return
+    self.ceiled.add(key)
+    try:
+      floors = self.floors_of(lenses)
+      if floors is None:
+        return
+      ok, ratio = self.record.ceiling_margin_ok(self.record.CEILINGS, floors)
+      if not ok:
+        self.count("outlineLensUncertain")
+        if self.log is not None:
+          self.log(f"podcalibd: lens file too uncertain for the outline ceilings, ratio {ratio:.2f}")
+    except Exception:
+      self.count("outlineCeiling")
+
   def apply(self, now_ns, out, seat, lenses, settled, disturbed, factory_crc, basis, car):
     """-> `out` with the outline fields filled.  `seat`: the seat of this pod IN FORCE now (None: none); `lenses`: {wire camera: file
     camera model}; `settled`: the camera order is settled."""
-    if not self.on or seat is None or not settled or car is None:
+    if not self.on:
       return out
+    if lenses:
+      self._ceiling_check(out.serial, factory_crc, basis, lenses)
+    if seat is None:
+      return self._say(out, "noSeat")
+    if not settled:
+      return self._say(out, "unsettled")
+    if car is None:
+      return self._say(out, "noCar")
     pod = self.status.get(out.serial)
-    if pod is None or pod["seat"] != seat.seat or (seat.factory_crc, seat.basis, seat.car) != (factory_crc, basis, car) or seat.side != out.side:
-      return out
+    if pod is None:
+      return self._say(out, "noStatus")
+    if pod["seat"] != seat.seat or (seat.factory_crc, seat.basis, seat.car) != (factory_crc, basis, car) or seat.side != out.side:
+      return self._say(out, "otherSeat")
     cameras, changed = [], False
     for c in out.cameras:
       role = outline_status.role_of(c.vehicleFromCamera)
       got = pod["cams"].get(role)
+      why = "noStatus"
       if got is not None:
         state, progress = outline_status.visible(*got, self.boot, self.t_ns, self.boot_id, now_ns)
+        why = "stale" if state == "off" else "notLearned"
         if state != "off":
-          oid = self._id(now_ns, out, c, role, seat, lenses, disturbed) if state == "learned" else 0
+          oid = 0
+          if state == "learned":
+            oid, why = self._check(now_ns, (out.serial, role), out, c, role, seat, lenses, disturbed)
           c, changed = dataclasses.replace(c, outlineState=pm.OutlineState[state], outlineProgress=progress, outlineId=oid), True
+      self.why[(out.serial, role)] = why
       cameras.append(c)
     return dataclasses.replace(out, cameras=cameras) if changed else out
-
-  def _id(self, now_ns, out, c, role, seat, lenses, disturbed):
-    where = (out.serial, role)
-    oid, why = self._check(now_ns, where, out, c, role, seat, lenses, disturbed)
-    self.why[where] = why
-    return oid
 
   def _check(self, now_ns, where, out, c, role, seat, lenses, disturbed):
     """-> (id, "") or (0, reason)"""
@@ -145,8 +187,10 @@ class OutlinePublisher:
     rotation = tuple(c.vehicleFromCamera)
     position = tuple(round(x, 2) for x in model.position)
     self._collect(where)
+    if where in self.pending and now_ns - self.asked_ns[where] > CHECK_TIMEOUT_NS:
+      return 0, "checking"
     done = self.done.get(where)
-    if done is not None and done[0] == hard:
+    if done is not None and done[0] == hard and max(abs(a - b) for a, b in zip(done[2], position, strict=True)) <= SAME_POSITION:
       moved = max(abs(a - b) for a, b in zip(done[1], rotation, strict=True))
       if done[2] == position and all(round(a, SAME_ROTATION) == round(b, SAME_ROTATION) for a, b in zip(done[1], rotation, strict=True)):
         return done[3], done[4]

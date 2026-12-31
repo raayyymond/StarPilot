@@ -16,8 +16,8 @@ ROOT = Path(__file__).resolve().parents[4]
 POD = "openpilot/starpilot/sidepod/"
 LEARNER, CUT, RECORD, PARAMS = (f"bodylearn/{n}.py" for n in ("learner", "cut", "record", "params"))
 TESTS = [f"{POD}tests/test_bodylearn_{n}.py" for n in ("static", "record", "cut", "learner", "daemon")]
-DAEMON, STATUS, PUBLISH, VIDEO = "podoutlined.py", "podcal/outline_status.py", "outline_publish.py", "outline_video.py"
-USED_BY = {RECORD: 2, CUT: 3, LEARNER: 4, PARAMS: 4, DAEMON: 5, STATUS: 5, PUBLISH: 5, VIDEO: 5,     # how many of TESTS a mutated file needs
+DAEMON, STATUS, PUBLISH, VIDEO, SOURCE = "podoutlined.py", "podcal/outline_status.py", "outline_publish.py", "outline_video.py", "outline_source.py"
+USED_BY = {RECORD: 2, CUT: 3, LEARNER: 4, PARAMS: 4, DAEMON: 5, STATUS: 5, PUBLISH: 5, VIDEO: 5, SOURCE: 5,     # how many of TESTS a mutated file needs
            "supervisor.py": 5}
 
 # (name, file under the side-pod folder, old text (exactly once), new text).  old None: `new` is appended to the file, which may be new.
@@ -288,20 +288,9 @@ MUTATIONS += [
   ('slice3: seat of the other side', DAEMON, 'if seat is None or seat.side != s.side:', 'if seat is None:'),
   ('slice3: redo ignored', DAEMON, 'if self._redo_pending(serial, seat):', 'if False:'),
   ('slice3: stale calibration used', DAEMON, 'if s is None or now_ns - s.rx_ns > SNAPSHOT_STALE_NS:', 'if s is None:'),
-  ('slice3: a move keeps everything', DAEMON, '        self.count("moved")\n        self.forget(s.serial)\n', '        self.count("moved")\n'),
-  ('slice3: invalid band keeps everything', DAEMON, '        self.forget(s.serial)\n      if s.disturbances', '        pass\n      if s.disturbances'),
   ('slice3: new seat keeps the outline', DAEMON, '          self.forget(e["serial"])\n', '          pass\n'),
-  ('slice3: a turned pod keeps its evidence', DAEMON, 'turn_deg(cam.rotation, cond.rotation) <= PARAMS.max_turn_deg', 'True'),
-  ('slice3: dropped units noted', DAEMON, 'if not self.on or not m.written or', 'if not self.on or'),
-  ('slice3: any unit noted', DAEMON, 'int(m.flags) & 3 != 3', 'False'),
-  ('slice3: cropped video noted', DAEMON, 'if int(m.width) * cond.key.height != int(m.height) * cond.key.width:', 'if False:'),
-  ('slice3: decoding while moving', DAEMON, 'and self.standstill and self.speed < STAND_SPEED', ''),
-  ('slice3: stale speed counts', DAEMON, 'return self.on and now_ns - self.speed_ns <= SPEED_STALE_NS and', 'return self.on and'),
   ('slice3: switch ignored', DAEMON, 'self.on = outline_status.switched_on(self.params.get(KEY_SWITCH))', 'self.on = True'),
   ('slice3: unreadable file overwritten', DAEMON, '      self.count("outlineUnreadable")\n      return None\n', '      self.count("outlineUnreadable")\n      return []\n'),
-  ('slice3: stored line not restored', DAEMON, '        learner.restore(stored["columns"], Evidence(**stored["evidence"]))\n', ''),
-  ('slice3: restored entry rewritten', DAEMON, 'if cam.stored is not None and cam.stored["columns"] == columns:', 'if False:'),
-  ('slice3: nothing persisted', DAEMON, '    part = None\n    if learner.state == "learned":', '    part = None\n    if False:'),
   ('slice3: faults escape the loop', DAEMON, '    except Exception:\n      self.count("fault")', '    except KeyError:\n      self.count("fault")'),
   ('slice3: status checksum not compared', STATUS, 'or doc["crc"] != zlib.crc32(', 'or 0 and zlib.crc32('),
   ('slice3: off allowed as an entry', STATUS, 'STATES = ("learning",', 'STATES = ("off", "learning",'),
@@ -316,17 +305,76 @@ MUTATIONS += [
   ('slice3: read every step', PUBLISH, '    if now_ns < self.next_read_ns:\n      return\n', ''),
   ('slice3: no back-off', PUBLISH, 'min(max(READ_EVERY_NS, 2 * self.wait_ns), RETRY_MAX_NS)', 'READ_EVERY_NS'),
   ('slice3: any seat', PUBLISH, 'pod["seat"] != seat.seat or ', ''),
-  ('slice3: unsettled camera order', PUBLISH, 'or not settled ', ''),
+  ('slice3: unsettled camera order', PUBLISH, '    if not settled:\n', '    if False:\n'),
   ('slice3: other car', PUBLISH, '(seat.factory_crc, seat.basis, seat.car) != (factory_crc, basis, car) or ', ''),
-  ('slice3: id while not learned', PUBLISH, 'if state == "learned" else 0', 'if True else 0'),
+  ('slice3: id while not learned', PUBLISH, 'if state == "learned":\n            oid, why', 'if True:\n            oid, why'),
   ('slice3: cheap check skipped', PUBLISH, '    if why:\n      return 0, why\n', ''),
   ('slice3: disturbed pod gets an id', PUBLISH, 'bool(disturbed is not False)', 'False'),
   ('slice3: check inside the step', PUBLISH, '      self.executor = ThreadPoolExecutor(max_workers=1, initializer=_lower_priority, thread_name_prefix="outline")', '      from types import SimpleNamespace as N\n      self.executor = N(submit=lambda f, *a: (lambda v: N(done=lambda: True, result=lambda: v))(f(*a)), shutdown=lambda **k: None)'),
-  ('slice3: ceiling hook removed', PUBLISH, '# HOOK(pod-app):', '#'),
   ("slice3: outline file parsed every second", PUBLISH, "if key is None or key != self.outline_key:", "if True:"),
   ('slice3: process runs without the switch', "supervisor.py", '    return switched_on(params.get(KEY_SWITCH))\n', '    return True\n'),
 ]
 
+
+USED_BY["podcalibd.py"] = 5
+MUTATIONS += [
+  ('slice3: a move keeps everything', DAEMON, '        self.count("moved")\n        self.forget(s.serial)\n', '        self.count("moved")\n'),
+  ('slice3: invalid band deletes', DAEMON, '      if s.disturbances > self.disturbances', '      if any(band == pm.MOUNT_INVALID for _, _, band in s.cams.values()):\n        self.forget(s.serial)\n      if s.disturbances > self.disturbances'),
+  ('slice3: knock ignored', DAEMON, '        self.knock(s.serial)\n', '        pass\n'),
+  ('slice3: knock keeps the noted pictures', DAEMON, '    self.source.drop(serial)\n    for (s, _)', '    for (s, _)'),
+  ('slice3: a turn restarts at once', DAEMON, '      if now_ns - cam.turned_ns < TURN_HOLD_NS:\n        return None\n', ''),
+  ('slice3: a turn never restarts', DAEMON, '      if now_ns - cam.turned_ns < TURN_HOLD_NS:', '      if True:'),
+  ('slice3: the hold is not reset', DAEMON, '        cam.turned_ns = None\n', ''),
+  ('slice3: the stated error not used', DAEMON, 'max(PARAMS.max_turn_deg, *cond.std):', 'PARAMS.max_turn_deg:'),
+  ('slice3: a picture at other angles taken', DAEMON, 'or turn_deg(shot.cond.rotation, current.rotation) > PARAMS.max_turn_deg', ''),
+  ('slice3: pictures of another seat learned', DAEMON, 'if shot.cond.key != current.key or ', 'if '),
+  ('slice3: an unowned learner deletes', DAEMON, 'if not cam.owned or self._put', 'if self._put'),
+  ('slice3: nothing persisted', DAEMON, '    part = None\n    if learner.state == "learned":', '    part = None\n    if False:'),
+  ('slice3: restored entry rewritten', DAEMON, 'if cam.stored is not None and cam.stored["columns"] == columns', 'if False'),
+  ('slice3: old angles kept after judging', DAEMON, 'and (learner.restored or turn_deg', 'and (True or turn_deg'),
+  ('slice3: stored line not restored', DAEMON, '    cam.learner.restore(stored["columns"], Evidence(**stored["evidence"]))\n', ''),
+  ('slice3: a refused outline not tried again', DAEMON, '        if not cam.owned and self._restore(cam, cond):', '        if False:'),
+  ('slice3: the camera number not in the key', DAEMON, '              cam, model.width,', '              0, model.width,'),
+  ('slice3: stale speed counts', DAEMON, 'now_ns - self.speed_ns <= SPEED_STALE_NS)', 'True)'),
+  ('slice3: notes taken with an old speed', DAEMON, 'self.speed if now_ns - self.speed_ns <= SPEED_STALE_NS else None', 'self.speed'),
+  ('slice3: evidence kept after the seat ended', DAEMON, '          del self.cameras[(serial, role)]\n      for serial, pod', '          pass\n      for serial, pod'),
+  ('slice3: status kept after the seat ended', DAEMON, '          del self.status[serial]\n', '          pass\n'),
+  ('slice3: a failed deletion not retried', DAEMON, '        if self._put(serial, None, None, None):\n          self.unsynced', '        if True:\n          self.unsynced'),
+  ('slice3: entries of other pods dropped', DAEMON, 'others = [e for e in entries if e["serial"] != serial]', 'others = []'),
+  ('slice3: the other camera dropped', DAEMON, 'cams = [c for c in old["cams"] if c["role"] != role]', 'cams = []'),
+  ('slice3: no heartbeat', DAEMON, 'said == self.status_written and now_ns - self.status_ns < HEARTBEAT_NS', 'said == self.status_written'),
+  ('slice3: heartbeat synced', DAEMON, 'sync=said != self.status_written', 'sync=True'),
+  ('slice3: a silent source not counted', DAEMON, '            self.count("sourceSilent")\n', '            pass\n'),
+  ('slice3: dropped units noted', SOURCE, 'speed is None or not m.written or', 'speed is None or'),
+  ('slice3: any unit noted', SOURCE, 'int(m.flags) & 3 != 3', 'False'),
+  ('slice3: cropped video noted', SOURCE, 'if int(m.width) * cond.key.height != int(m.height) * cond.key.width:', 'if False:'),
+  ('slice3: decoding while moving', SOURCE, 'return fresh and standstill and speed < STAND_SPEED', 'return fresh'),
+  ('slice3: no brightness stretch', SOURCE, 'return None if plane is None else from_camera(plane)', 'return plane'),
+  ('slice3: missed road counts', LEARNER, 'self.gate.d - self.lost >= self.params.give_up_m', 'self.gate.d >= self.params.give_up_m'),
+  ('slice3: missed road not noted', LEARNER, 'self.lost += self.gate.d - taken', 'self.lost += 0 * taken'),
+  ('slice3: no reason without a status', PUBLISH, '      return self._say(out, "noStatus")\n', '      return out\n'),
+  ('slice3: no reason when unsettled', PUBLISH, '      return self._say(out, "unsettled")\n', '      return out\n'),
+  ('slice3: stale not named', PUBLISH, '"stale" if state == "off" else "notLearned"', '"notLearned"'),
+  ('slice3: an old answer for ever', PUBLISH, 'now_ns - self.asked_ns[where] > CHECK_TIMEOUT_NS', 'False'),
+  ('slice3: a moved lens takes the old answer', PUBLISH, ' <= SAME_POSITION:', ' >= 0:'),
+  ('slice3: old id after any turn', PUBLISH, 'moved <= SMALL_MOVE else', 'moved <= 1.0 else'),
+  ('slice3: a failed check answers with an id', PUBLISH, 'oid, why = 0, "checkError"', 'oid, why = 1, ""'),
+  ('slice3: ceilings checked every step', PUBLISH, '    if key in self.ceiled:\n      return\n', ''),
+  ('slice3: ceilings not logged', PUBLISH, '        if self.log is not None:', '        if False:'),
+  ('slice3: ceiling hook mark removed', PUBLISH, '  """HOOK(pod-app):', '  """'),
+  ('slice3: the daemon never polls', "podcalibd.py", 'self.outline.poll(', '(lambda *a: None)('),
+  ('slice3: published unchecked', "podcalibd.py", 'if new is not out and validate_pod(new):', 'if False:'),
+  ('slice3: order always settled', "podcalibd.py", 'self._order_settled(p.serial), p.cal.disturbed', 'True, p.cal.disturbed'),
+  ('slice3: the seat not asked whether usable', "podcalibd.py", 'seat = self.seats.usable(p.serial)          # the seat', 'seat = self.seats.get(p.serial)             # the seat'),
+  ('slice3: the pod\'s factory record not passed', "podcalibd.py", 'int(p.cal.factory_crc), int(p.cal.basis), car)', '0, int(p.cal.basis), car)'),
+  ('slice3: a linked status file read', STATUS, ' | os.O_NOFOLLOW', ''),
+  ('slice3: a shared status file read', STATUS, 'and not st.st_mode & 0o022', ''),
+  ('slice3: a status file of another owner read', STATUS, 'and st.st_uid == os.geteuid() ', ''),
+  ('slice3: a linked outline file read', RECORD, ' | os.O_NOFOLLOW)', ')'),
+  ('slice3: a shared outline file read', RECORD, ' or st.st_mode & 0o022', ''),
+  ('slice3: an outline file of another owner read', RECORD, 'st.st_uid != os.geteuid() or ', ''),
+  ('slice3: heartbeat from the future', STATUS, '-1_000_000_000 <= now_ns - t_ns', '-10**18 <= now_ns - t_ns'),
+]
 
 def main(wanted):
   env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"}

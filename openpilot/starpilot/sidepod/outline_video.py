@@ -1,5 +1,5 @@
 """One recorded key picture of a pod video file -> a small grey picture, for the outline learner.  Fail closed: anything unexpected
-gives None.  Never called while the car moves (`podoutlined.may_decode`)."""
+gives None.  Today's source never calls it while the car moves (`outline_source.ready`)."""
 import os
 import stat
 import subprocess
@@ -48,17 +48,18 @@ def read_unit(path, offset, length, cam):
 
 
 def decode_key_picture(path, offset, length, codec, cam, width, height):
-  """-> uint8 (height, width) grey, else None.  The whole picture is shrunk (area average), nothing is cropped."""
+  """-> uint8 (height, width): the camera's brightness plane as recorded, NOT stretched (`outline_source.from_camera` does that), else None.
+  The whole picture is shrunk (area average), nothing is cropped."""
   fmt = CODECS.get(codec)
   data = read_unit(path, offset, length, cam) if fmt else None
   if data is None:
     return None
   args = [ffmpeg_path(), "-hide_banner", "-loglevel", "error", "-threads", "1", "-f", fmt, "-i", "pipe:0", "-an", "-frames:v", "1",
-          "-vf", f"scale={width}:{height}:flags=area,format=gray", "-threads", "1", "-f", "rawvideo", "pipe:1"]
+          "-vf", f"scale={width}:{height}:flags=area", "-threads", "1", "-f", "rawvideo", "pipe:1"]
   try:
     out = subprocess.run(args, input=data, capture_output=True, timeout=TIMEOUT_S, check=True).stdout
   except (OSError, subprocess.SubprocessError):
     return None
-  if len(out) != width * height:
+  if len(out) != width * height + 2 * ((width + 1) // 2) * ((height + 1) // 2):      # 4:2:0 as decoded: no format or range conversion
     return None
-  return np.frombuffer(out, np.uint8).reshape(height, width)
+  return np.frombuffer(out, np.uint8, width * height).reshape(height, width)
