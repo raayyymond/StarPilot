@@ -125,8 +125,9 @@ def test_full_runs_in_two_parts_that_together_are_the_one_list_of_test_files(pro
   assert f"[set: {len(first) + len(second)} files, {len(first) + len(second)} tests]" in out and "SET SHRUNK" not in out, out
 
 
-@pytest.mark.parametrize("records,ok", [({"pods": 3, "branch": 2, "nofilter": 1}, True), ({"pods": 3, "branch": 0, "nofilter": 1}, False),
-                                        ({"pods": 3, "nofilter": 1}, False)])
+@pytest.mark.parametrize("records,ok", [({"pods": 3, "branch": 2, "nofilter": 1, "grey": 1}, True),
+                                        ({"pods": 3, "branch": 0, "nofilter": 1, "grey": 1}, False), ({"pods": 3, "nofilter": 1, "grey": 1}, False),
+                                        ({"pods": 3, "branch": 2, "nofilter": 1}, False)])
 def test_a_world_step_fails_when_a_world_with_pods_has_no_factory_record_in_its_pod_log(proof_repo, records, ok):
   (proof_repo.ctl / "records.json").write_text(json.dumps(records))
   code, out = proof_repo.run("world1")
@@ -135,7 +136,10 @@ def test_a_world_step_fails_when_a_world_with_pods_has_no_factory_record_in_its_
     assert code == 0 and out.rstrip().endswith(f"PROOF PARTIAL {proof_repo.head} world1"), out
   else:
     assert code == 1 and out.rstrip().endswith(f"PROOF FAIL {proof_repo.head} world1"), out
-    assert ("branch: factory record x0 -> FAILED" in out) if "branch" in records else ("branch: no result" in out), out
+    if "grey" not in records:
+      assert "grey: no result" in out, out
+    else:
+      assert ("branch: factory record x0 -> FAILED" in out) if "branch" in records else ("branch: no result" in out), out
 
 
 def test_a_start_refused_for_a_dirty_tree_leaves_no_older_pass(proof_repo):
