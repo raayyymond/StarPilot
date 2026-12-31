@@ -5,7 +5,6 @@ import functools
 import itertools
 from types import SimpleNamespace as NS
 
-import numpy as np
 import pytest
 
 from openpilot.starpilot.sidepod import podtrackd, release, sight
@@ -32,7 +31,7 @@ def beside(side, x=0.0):
   return W.scene_box(side, x, W.HALF + 0.4 + 0.9, 4.5, 1.8)
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def scene(side, core="python", secs=13.0, pod=None, strict=False, per_frame=False, leaves=False, uncover_s=None):
   """-> ((t, state, reason, sight) per tick, daemon).  `pod`: None = no statements, else the name of a schedule of `PODS` for both cameras."""
   if core == "native":
@@ -190,7 +189,7 @@ def test_what_is_not_a_statement_counts_as_none():
 def test_the_three_seconds_start_again_with_a_suspect_picture_and_after_a_gap():
   s = sight.Sight(False)
   gone = 100 * S
-  for k in range(0, 12):
+  for k in range(12):
     said(s, t=gone + k * S // 2)
   now = gone + 11 * S // 2
   assert s.withholds_free("left", [0], now, now, gone) == ("alive", False)
