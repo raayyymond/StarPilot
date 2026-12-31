@@ -38,9 +38,10 @@ def make(side=1, cfg=CFG, rules=None):
 # (name, tracks, clear view?, edge distance or None, external reason) -> (state, cause, narrow)
 TABLE = [
   ("nothing seen", [], False, None, None, ("unknown", "noEvidence", False)),
-  ("seen empty", [], True, None, None, ("free", "", False)),
+  ("seen empty, edge not known", [], True, None, None, ("unknown", "noEvidence", False)),      # noLane on: not known is not "no edge"
+  ("seen empty, edge far", [], True, 6.0, None, ("free", "", False)),
   ("vehicle beside", [tk()], True, None, None, ("occupied", "vehicle", False)),
-  ("vehicle one lane further", [tk(y=6.0)], True, None, None, ("free", "", False)),
+  ("vehicle one lane further", [tk(y=6.0)], True, 6.0, None, ("free", "", False)),
   ("edge 1.0 m", [], True, 1.0, None, ("occupied", "noLane", False)),
   ("edge 2.09 m", [], True, 2.09, None, ("occupied", "noLane", False)),
   ("edge 2.11 m is narrow, not blocked", [], True, 2.11, None, ("free", "", True)),

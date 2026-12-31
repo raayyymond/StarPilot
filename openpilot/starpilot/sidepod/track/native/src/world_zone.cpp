@@ -451,7 +451,8 @@ ZoneAnswer SideZone::step(double t, const std::vector<ZoneTrack>& tracks, const 
   else if (held || (has_released && t - released_t < c->rel_s)) { a.state = PW_OCCUPIED; a.cause = PW_CAUSE_HOLD; }
   else if (no_lane) { a.state = PW_OCCUPIED; a.cause = PW_CAUSE_NO_LANE; }
   else if (!capped.v.empty()) { a.state = PW_UNKNOWN; a.cause = PW_CAUSE_NO_EVIDENCE; a.block = PW_BLOCK_BODY_CAP; }
-  else if (empty && !why) { a.state = PW_FREE; a.cause = PW_CAUSE_NONE; }
+  // with no_lane on, an edge that is not known could be the one that would block: no `free` without a valid edge
+  else if (empty && !why && !(c->no_lane && !e.valid)) { a.state = PW_FREE; a.cause = PW_CAUSE_NONE; }
   else { a.state = PW_UNKNOWN; a.cause = PW_CAUSE_NO_EVIDENCE; a.block = empty ? why : PW_BLOCK_NONE; }
   a.probability = a.state == PW_UNKNOWN ? 0.0 : a.state == PW_OCCUPIED ? py_max(1.0 - q, c->p_on) : 1.0 - q;
   return a;

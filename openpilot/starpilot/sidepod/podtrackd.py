@@ -101,6 +101,7 @@ STALE_GAP_NS = 300_000_000                              # pod evidence gap, in M
 LATE_RING_WINDOWS = 20                                  # lateCameraMask: the last 2 s, counted per window of measurement time
 LATE_FRACTION = 0.10                                    # ... flag when at least this share of a camera's frames was refused late
 BAD_LINE_LOG_NS = 60_000_000_000           # dropped-boundary guard of the tracker: at most one pod-log line per this
+LANES_WITHHELD_LOG_NS = 60 * 10**9      # 'lane lines not used' in the pod log: at most one line per side in this time
 LINK_STALE_NS = 1_500_000_000                           # podLinkState is 2 Hz
 FUTURE_NS = 50_000_000
 CLOCK_BOUND_NS = 10_000_000                             # per-frame path: a frame stamped later than its arrival + this is refused (clockFault)
@@ -289,6 +290,7 @@ class Counters:
   calib_mode: int = 0          # the last change: 0 none, 1 add, 2 refine, 3 reseat, 4 remove
   refused_calibration: int = 0 # per-frame path: frames older than the last calibration change (the replay log does not cross it)
   own_car_ignored: list = field(default_factory=lambda: [0] * 4)     # boxes on our own car, not given to the core, index side * 2 + cam
+  lanes_withheld: int = 0      # lane parts not given to the trackers: the pod is mounted outside its lane model's range (not published)
 
 
 class PodTrackDaemon:
@@ -317,6 +319,7 @@ class PodTrackDaemon:
     self.last_gc_ns = 0
     self.last_gc1_ns = 0
     self.done_frames = {}             # key -> (side, cam, mid_ns) of the frames given to the core (their late lane parts are attached)
+    self._withheld_log_ns = {}        # side -> when the withheld lane lines were last logged
     self.late_lanes = []              # (key, podLanes body) that arrived after their detections were processed
     self.rx_last_ns = 0               # per-frame path: the newest arrival stamp of a frame the core accepted (the reference time is this + T_PROC)
     self.snap_dirty = False           # per-frame path: the core moved since the worker's last snapshot
@@ -437,7 +440,9 @@ class PodTrackDaemon:
     frames, specs = [], {(sp.side, sp.cam): sp for sp in snap.cams.values() if sp.usable}
     for pf in used:
       dets = [(CLASSES[enum_name(d.cls)], float(d.score), list(d.kpX), list(d.kpY), list(d.kpVisibility)) for d in pf.det.detections]
-      lines = None if pf.lane is None else [(list(ln.xs), list(ln.ys)) for ln in pf.lane.lines if len(ln.xs) == len(ln.ys)]
+      spec = specs.get((pf.side, pf.cam))
+      lane = None if spec is not None and not spec.lane_ok else pf.lane
+      lines = None if lane is None else [(list(ln.xs), list(ln.ys)) for ln in lane.lines if len(ln.xs) == len(ln.ys)]
       frames.append((pf.side, pf.cam, pf.mid_ns * 1e-9, [d for d in dets if len(d[2]) == len(d[3]) == 5 and all(map(math.isfinite, d[2] + d[3]))],
                      lines))
     return frames, specs
@@ -1081,13 +1086,17 @@ class PodTrackDaemon:
         c.incomplete_frames += 1
         continue
       bad0 = model.stats.malformed
+      lane = pf.lane
+      if lane is not None and not spec.lane_ok:        # None = 'no lane information', never [] = 'looked, saw no lines'
+        lane = None
+        self._lanes_withheld(pf.side)
       try:
-        dets, lines = [], (None if pf.lane is None else [])
+        dets, lines = [], (None if lane is None else [])
         own, ignored = self._own_car(spec, snap.zone) if self.own_car_mask else None, 0
         body = own if isinstance(own, ownmask.OwnCarFilter) else None     # outline of this camera (else the version 1 rule, or nothing)
         ego, t_pic = self.last_ego, pf.mid_ns * 1e-9
         zone, against_free = snap.zone or self.zone_wanted, 0
-        if len(pf.det.detections) > calibration_module.MAX_DETECTIONS or (pf.lane is not None and len(pf.lane.lines) > calibration_module.MAX_LINES):
+        if len(pf.det.detections) > calibration_module.MAX_DETECTIONS or (lane is not None and len(lane.lines) > calibration_module.MAX_LINES):
           raise ValueError("more items than the protocol allows")
         for d in pf.det.detections:
           cls = CLASSES.get(enum_name(d.cls))
@@ -1113,8 +1122,8 @@ class PodTrackDaemon:
         if model.stats.malformed > bad0:      # a detection that cannot be read is not 'nothing seen': the whole frame is no evidence
           c.malformed += model.stats.malformed - bad0
           continue
-        if pf.lane is not None:
-          for ln in pf.lane.lines:
+        if lane is not None:
+          for ln in lane.lines:
             kind = {"lane": 0, "roadEdge": 1}.get(enum_name(ln.kind))
             if kind is None:
               raise ValueError("unknown line kind")
@@ -1338,6 +1347,17 @@ class PodTrackDaemon:
       self._after_core(core)
     return True
 
+  def _lanes_withheld(self, side):
+    """count a lane part that the trackers do not get, and say so in the pod log at a low rate"""
+    self.counters.lanes_withheld += 1
+    now = self.clock()
+    last = self._withheld_log_ns.get(side)
+    if last is not None and now - last < LANES_WITHHELD_LOG_NS:
+      return
+    self._withheld_log_ns[side] = now
+    from openpilot.starpilot.sidepod.podlog.log import podlog
+    podlog.info(f"podtrackd: {side} pod is mounted outside its lane model's range: its lane lines are not used ({self.counters.lanes_withheld} so far)")
+
   def _attach_late_lanes(self):
     """the lane parts that came after their detections: attached to the frame while its bin is open (the slow path uses them; a verdict never
     waits for them)."""
@@ -1351,6 +1371,10 @@ class PodTrackDaemon:
       _, cal = self._pod_of(side)
       model = None if cal is None else cal.cameras.get(cam)
       if model is None:
+        continue
+      spec = self.snap.cams.get(f"{side[0]}{cam}")
+      if spec is not None and not spec.lane_ok:
+        self._lanes_withheld(side)
         continue
       try:
         lines = []
