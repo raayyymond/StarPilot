@@ -24,7 +24,10 @@ class Cut(NamedTuple):
   `beside`, whose computed road point lies between our rear and front end, and `above`, computed above the horizon (no road point) but still
   possibly road within the error.  The other listed points are computed ahead of or behind our car.
 
-  THE NEAR-EDGE CONSUMER MUST count per line, `len(beside) + len(above)`, for the kinds of line it uses, and MUST NOT act on
+  `refused`: True only when the cut was refused and nothing was removed (the lists are then empty): the edge is unknown, build a new
+  `LineCut`, do not use the line.
+
+  THE NEAR-EDGE CONSUMER MUST look at `refused` first, then count per line, `len(beside) + len(above)`, for the kinds of line it uses, and MUST NOT act on
   `near_edge_unknown` alone: any line with one listed point sets that, lines of a kind the consumer does not use too.
   (As a tuple the result is always true, so it cannot pass for "nothing cut".)"""
   pieces: list
@@ -32,6 +35,7 @@ class Cut(NamedTuple):
   outside: list
   beside: list
   above: list
+  refused: bool
 
 
 @dataclass(frozen=True)
@@ -147,7 +151,7 @@ class LineCut:
 
     `rpy_std_deg`: the stated angle errors (roll, pitch, yaw) in force now.  REFUSED, when they are not three numbers inside the gates or
     give another error than the mask was made with (the larger of roll and yaw, rounded up): then NOTHING is cut, `outside`, `beside` and
-    `above` are empty and the near edge is unknown, also for no points.  The caller then builds a new `LineCut`.  (Nothing was removed, so
+    `above` are empty, `refused` is True and the near edge is unknown, also for no points.  The caller then builds a new `LineCut`.  (Nothing was removed, so
     no curb is hidden; lines on our own body are then in what the caller gets.)
 
     `outside` lists the cut points that may be road outside our car's side: some error of the angles, each within the stated one, puts
@@ -157,12 +161,12 @@ class LineCut:
     us, vs = list(us), list(vs)
     errors = stated_errors(rpy_std_deg, self.params)
     if errors is None or rounded_error(max(rpy_std_deg[0], rpy_std_deg[2]), self.params) != rounded_error(self.error_deg, self.params):
-      return Cut(self._pieces([False for _ in zip(us, vs, strict=True)]), True, [], [], [])
+      return Cut(self._pieces([False for _ in zip(us, vs, strict=True)]), True, [], [], [], True)
     on = [self._on_body(u, v) for u, v in zip(us, vs, strict=True)]
     outside = self._outside(us, vs, [i for i, b in enumerate(on) if b], errors)
     unknown = bool(outside)
     beside, above = self._split(us, vs, outside)
-    return Cut(self._pieces(on), unknown, outside, beside, above)
+    return Cut(self._pieces(on), unknown, outside, beside, above, False)
 
   def _on_body(self, u, v):
     c = ownmask.mask_cell(u, v, self.model.width, self.model.height, self.mask.shape)

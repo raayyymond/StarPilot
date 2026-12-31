@@ -167,7 +167,7 @@ MUTATIONS = [
   ("picture size of any type", RECORD, "    if not all(isinstance(x, (int, np.integer)) for x in (model.width, model.height)):\n      return None\n", ""),
   ("role of any type", RECORD, 'cam = _camera_of(entry, role) if type(role) is str else None\n  if cam is None or (', 'cam = _camera_of(entry, role)\n  if cam is None or ('),
   # ---- slice 1b: one call, unlimited outline
-  ("flag dropped from the one call", CUT, "return Cut(self._pieces(on), unknown, outside, beside, above)", "return Cut(self._pieces(on), False, outside, beside, above)"),
+  ("flag dropped from the one call", CUT, "return Cut(self._pieces(on), unknown, outside, beside, above, False)", "return Cut(self._pieces(on), False, outside, beside, above, False)"),
   ("pieces offered without the flag", CUT, "  def _on_body(self, u, v):", "  def pieces(self, us, vs):\n    return self._pieces([self._on_body(u, v) for u, v in zip(us, vs)])\n\n  def _on_body(self, u, v):"),
   ("points read twice", CUT, "us, vs = list(us), list(vs)", "pass"),
   ("unlimited outline is a sequence again", CUT, "return UnlimitedOutline(tuple((float(x), float(y)) for x, y in [(edge, -0.5), *kept, (edge, height - 0.5)]))",
@@ -231,9 +231,9 @@ MUTATIONS += [
   ("flag: every cut point listed", CUT, "if not d[2] >= off and not float(d @ normal) <= -off:", "if True:"),
   # ---- the error of the mask against the error at the cut
   ("mask error: not compared", CUT, "if errors is None or rounded_error(", "if errors is None or 0 and rounded_error("),
-  ("mask error: refused cut still removes", CUT, "return Cut(self._pieces([False for _ in zip(us, vs, strict=True)]), True, [], [], [])",
-   "return Cut(self._pieces([self._on_body(u, v) for u, v in zip(us, vs, strict=True)]), True, [], [], [])"),
-  ("mask error: refused cut leaves the edge known", CUT, "zip(us, vs, strict=True)]), True, [], [], [])", "zip(us, vs, strict=True)]), False, [], [], [])"),
+  ("mask error: refused cut still removes", CUT, "return Cut(self._pieces([False for _ in zip(us, vs, strict=True)]), True, [], [], [], True)",
+   "return Cut(self._pieces([self._on_body(u, v) for u, v in zip(us, vs, strict=True)]), True, [], [], [], True)"),
+  ("mask error: refused cut leaves the edge known", CUT, "zip(us, vs, strict=True)]), True, [], [], [], True)", "zip(us, vs, strict=True)]), False, [], [], [], True)"),
   ("mask error: mask made without roll", CUT, "self.error_deg = max(rpy_std_deg[0], rpy_std_deg[2])", "self.error_deg = rpy_std_deg[2]"),
   ("mask error: one gate for all axes", CUT, "if not all(0 <= x <= gate for x, gate in zip(rpy_std_deg, gates, strict=True)):",
    "if not all(0 <= x <= max(gates) for x in rpy_std_deg):"),
@@ -258,9 +258,16 @@ MUTATIONS += [
   ("counts: carried from line to line", CUT, "    beside, above = [], []\n",
    "    beside, above = self.__dict__.setdefault('_beside', []), self.__dict__.setdefault('_above', [])\n"),
   ("counts: listed carried from line to line", CUT, "    out = []\n    for i in cut:\n", "    out = self.__dict__.setdefault('_out', [])\n    for i in cut:\n"),
-  ("counts: the two swapped", CUT, "return Cut(self._pieces(on), unknown, outside, beside, above)",
-   "return Cut(self._pieces(on), unknown, outside, above, beside)"),
+  ("counts: the two swapped", CUT, "return Cut(self._pieces(on), unknown, outside, beside, above, False)",
+   "return Cut(self._pieces(on), unknown, outside, above, beside, False)"),
   ("counts: ends not checked", CUT, '      raise ValueError("ends")\n', "      pass\n"),
+]
+
+MUTATIONS += [
+  # ---- a refused cut says so
+  ("refused: never set", CUT, "True, [], [], [], True)", "True, [], [], [], False)"),
+  ("refused: set on every cut", CUT, "outside, beside, above, False)", "outside, beside, above, True)"),
+  ("refused: follows the flag", CUT, "outside, beside, above, False)", "outside, beside, above, unknown)"),
 ]
 
 

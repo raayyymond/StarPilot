@@ -254,10 +254,13 @@ def test_26b_a_cut_without_the_masks_error_removes_nothing():
            (1.0, 1.0, PARAMS.gate_yaw_std_deg + 0.01), rpy(0.8), rpy(1.11), (1.0, 1.0, 1.2), (1.2, 1.0, 1.0)]
   for error in wrong:
     got = cut.cut(us, vs, error)
-    assert got.near_edge_unknown is True and got.outside == got.beside == got.above == [], error
+    assert got.refused is True and got.near_edge_unknown is True and got.outside == got.beside == got.above == [], error
     assert [list(x) for x in got.pieces] == [list(range(10))], error
-    assert cut.cut((), (), error).near_edge_unknown is True
-  assert cut.cut(us, vs, (0.95, 1.3, 1.0)).pieces == []                          # the same rounded error; pitch does not enter the mask
+    none = cut.cut((), (), error)
+    assert none.refused is True and none.near_edge_unknown is True
+  same = cut.cut(us, vs, (0.95, 1.3, 1.0))                                      # the same rounded error; pitch does not enter the mask
+  assert same.pieces == [] and same.refused is False
+  assert cut.cut(us, vs, rpy(1.0)).refused is False and cut.cut((), (), rpy(1.0)).refused is False
   with pytest.raises(TypeError):
     cut.cut(us, vs)
   with pytest.raises(ValueError):
@@ -330,7 +333,8 @@ def test_26c_one_call_gives_the_pieces_and_the_near_edge_flag():
   us, vs = zip(*points, strict=True)
   mask[ownmask.mask_cell(us[5], vs[5], 1920, 1080, mask.shape)] = True
   cut = with_mask(mask, m, "left")
-  pieces, unknown, outside, beside, above = cut.cut(us, vs, rpy(0.0))   # all five, or the unpacking fails
+  pieces, unknown, outside, beside, above, refused = cut.cut(us, vs, rpy(0.0))   # all six, or the unpacking fails
+  assert refused is False
   off = [i for i, (u, v) in enumerate(points) if not cut._on_body(u, v)]
   assert [int(i) for x in pieces for i in x] == off and 5 not in off and len(pieces) == 2
   assert unknown is True and 5 in outside and len(outside) == len(points) - len(off)
@@ -376,6 +380,7 @@ def test_44_the_counts_are_those_of_the_line_given():
     us, vs = zip(*points, strict=True) if points else ((), ())
     got = cut.cut(us, vs, rpy(0.5))
     assert counts(got) == want[name], name
+    assert got.refused is False, name                                       # also with points listed
     assert got.near_edge_unknown is (len(got.outside) > 0), name
     total += len(got.outside)
     flags.append(got.near_edge_unknown)
