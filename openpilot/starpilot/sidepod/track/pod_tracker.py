@@ -543,7 +543,7 @@ class PodTracker:
     z = self.zones[sd].update(tz, self.t_start, outs, self.unknown.get(name))
     lz = self.lane_last[sd]
     zo = SideZoneOut(side=name, state=z['state'], p_occupied=z['p'], raw_on=z['raw_on'], occupying_ids=tuple(z['ids']),
-                     unknown_reason=z['unknown_reason'], lane_mode=lz['mode'], lane_occupied=bool(lz['occ']))
+                     unknown_reason=z['unknown_reason'], lane_mode=lz['mode'], lane_occupied=bool(lz['occ']), vanished_t=z['vanished_t'])
     return zo
 
   def _remember(self, zo):
@@ -911,7 +911,8 @@ class PodTracker:
         z = (self._out_zone[sd] if out_only else self.zones[sd]).update(tz, self.t_start, outs, unknown.get(name), t_hold=th)
         zraw[sd] = z
         zones[name] = SideZoneOut(side=name, state=z['state'], p_occupied=z['p'], raw_on=z['raw_on'], occupying_ids=tuple(z['ids']),
-                                  unknown_reason=z['unknown_reason'], lane_mode=lm_, lane_occupied=lo_)
+                                  unknown_reason=z['unknown_reason'], lane_mode=lm_, lane_occupied=lo_,
+                                  vanished_t=z['vanished_t'])
         if not out_only:
           self.zone_last[name] = zones[name]
       else:
