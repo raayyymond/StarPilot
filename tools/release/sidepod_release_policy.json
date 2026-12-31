@@ -53,6 +53,10 @@
       "class": "development-only",
       "why": "podtrackd: tracker old (default) / shadow / new (track/world/wiring.py)"
     },
+    "PODTRACKD_SIGHT": {
+      "class": "development-only",
+      "why": "podtrackd: lenient (default: `free` without view statements, marked assumed) / strict; a release is always strict (sight.py)"
+    },
     "PODTRACKD_LATENCY_BUDGET_MS": {
       "class": "development-only",
       "why": "limits: latency budget override (4K boards)"

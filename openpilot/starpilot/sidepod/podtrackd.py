@@ -69,7 +69,7 @@ import numpy as np
 from openpilot.common.transformations.orientation import rot_from_euler
 from openpilot.starpilot.sidepod import calibration as calibration_module
 from openpilot.starpilot.sidepod import calsnap
-from openpilot.starpilot.sidepod import ownmask
+from openpilot.starpilot.sidepod import ownmask, sight
 from openpilot.starpilot.sidepod import preferences as preferences_module
 from openpilot.starpilot.sidepod.podcal import car as car_mod
 from openpilot.starpilot.sidepod.podcal.frames import device_from_sensord
@@ -86,6 +86,7 @@ CYCLE_S = 0.100            # PROVISIONAL: one tracker step per window of this le
 # published) is replaced by a per-frame, event-driven design that is being written.  Kept as the single named parameter until then.
 COMP_ENV = "PODTRACKD_COMP"                            # delay compensation of the output (2.8): on unless this is "0" (main() only; the constructor default is off)
 OWNCAR_ENV = "PODTRACKD_OWNCAR"                          # boxes on our own car are ignored (ownmask.py) unless this is "0" (development trees only)
+NO_VIEW_REASON = "noView"                                # `_sight_gate`
 WITHHELD_REASON = "occluded"                              # the nearest schema reason ("its place cannot be seen") for `_withheld_block`
 T_PROC_NS = int(round(comp_module.T_PROC_S * 1e9))     # processing allowance added to the receive stamp to form the reference time
 PHOTON_BUDGET_MS = 100.0                               # owner: photon to the USB packet at the comma
@@ -398,6 +399,8 @@ class PodTrackDaemon:
     self.ready_since = dict.fromkeys(SIDES)
     self.zone_since = dict.fromkeys(SIDES, (None, None, 0))
     self.proc_ms = deque(maxlen=100)
+    self.sight = sight.Sight(sight.strict_mode())      # what is known about the cameras' view: `free` needs it (sight.py)
+    self.vanished_ns = {}             # side -> last sighting of a road user that vanished in the zone (kept here too: it outlives the core)
     self.det_arrival = {}             # (side, cam) -> (arrival, mid-exposure) of the newest accepted detection message
     self.det_periods = {}             # (side, cam) -> the last periods between their mid-exposures, ns
     self.last_seen = {}
@@ -1594,7 +1597,9 @@ class PodTrackDaemon:
           state = "unknown" if reason is not None else state
         if state == "free" and self._withheld_block(s):
           state, reason = "unknown", WITHHELD_REASON
+        sighted, state, reason = self._sight_gate(s, state, reason, zo, now_ns, int(p.validTimeNs))      # after the verdict: only `free` changes
         zone_out[s] = (state, reason, zo)
+        (p.left if s == "left" else p.right).sight = sighted
       for s in SIDES:
         state, reason, zo = zone_out[s]
         zone = p.left if s == "left" else p.right
@@ -1727,6 +1732,19 @@ class PodTrackDaemon:
     nothing is held: it ends with the boxes."""
     since = self.valid_ns - int(ownmask.WITHHELD_WINDOW_S * 1e9)
     return sum(t > since for t in self.withheld_ns[side]) >= ownmask.WITHHELD_BOXES
+
+  def _sight_gate(self, side, state, reason, zo, now_ns, ref_ns):
+    """-> (sight, state, reason).  `free` without a view (or too soon after a road user vanished in the zone) reads unknown/noView; so does a
+    `noEvidence` when a camera is not shown to see.  `occupied` and every other reason pass untouched."""
+    vanished = getattr(zo, "vanished_t", None)
+    if vanished is not None:
+      self.vanished_ns[side] = max(int(vanished * 1e9), self.vanished_ns.get(side, 0))
+    _, cal = self._pod_of(side)
+    cams = sorted(cal.cameras) if cal is not None else []
+    sighted, withheld = self.sight.withholds_free(side, cams, now_ns, ref_ns, self.vanished_ns.get(side))
+    if (state == "free" and withheld) or (state == "unknown" and reason == "noEvidence" and sighted == sight.NONE):
+      return sighted, "unknown", NO_VIEW_REASON
+    return sighted, state, reason
 
   def _trust_gate(self, side, state, zo, out, now_ns):
     """-> a reason when a verdict of a usable side may not be published: `free` right after an outage (not yet confirmed by fresh frames), `free`
@@ -1942,6 +1960,9 @@ def main():  # pragma: no cover - needs sockets
   per_frame = per_frame_enabled(dev_environ())
   daemon = PodTrackDaemon(prefs, per_frame=per_frame, compensate=dev_env(COMP_ENV, "1") != "0")
   daemon.own_car_mask = dev_env(OWNCAR_ENV, "1") != "0"
+  if not daemon.sight.strict:
+    from openpilot.starpilot.sidepod.podlog.log import podlog
+    podlog.warning("podtrackd: sight not checked (development tree): `free` is published as `assumed` and starts no automatic lane change")
   daemon.set_tracker_mode(dev_env("PODTRACKD_TRACKER", "old"))
   daemon.body_outlines = load_body_outlines(daemon.directory)
   daemon.load_persisted_car(params)
