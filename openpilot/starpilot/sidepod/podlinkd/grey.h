@@ -112,6 +112,21 @@ inline void build_header(uint8_t (&h)[kHeaderBytes], unsigned cam, const Picture
     memcpy(h + 36, &p.uncertainty, 2);
 }
 
+// The one place where an answer becomes a picture: status "picture" and the sensor's own size, whatever let the message get this
+// far. False: nothing is written into *p. (The capture time is filled in by the caller, from the frame.)
+inline bool make_picture(const pl_grey_pic& h, const uint8_t* data, size_t len, unsigned sensor_w, unsigned sensor_h, uint32_t number, Picture* p) {
+    if (h.status != PL_GREY_PICTURE || h.shrink != PL_GREY_SHRINK || h.range > 1) return false;
+    if (h.width * PL_GREY_SHRINK != sensor_w || h.height * PL_GREY_SHRINK != sensor_h) return false;
+    if (len != static_cast<size_t>(h.width) * h.height || !len) return false;
+    p->frame_id = h.frame_id;
+    p->number = number;
+    p->width = h.width;
+    p->height = h.height;
+    p->range = h.range;
+    p->px.assign(data, data + len);
+    return true;
+}
+
 struct Counters {
     std::atomic<uint32_t> requested{0}, delivered{0}, refused{0}, no_time{0};
     // why refused (the debug line): parts of `refused`
@@ -159,7 +174,19 @@ class Exchange {
         serial_ = serial;
         connected_ = true;
         served_[0] = served_[1] = false;
+        held_ = refused_for_good_ = false;
         drop_locked();
+    }
+    // What the pod answered instead of a picture. "Not running": nothing more until the pod is seen running again. "Switched
+    // off": nothing more in this pod session.
+    void pod_said(uint8_t status) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (status == PL_GREY_NOT_RUNNING) held_ = true;
+        if (status == PL_GREY_SWITCHED_OFF) refused_for_good_ = true;
+    }
+    void pod_running() {   // the pod states it is ACTIVE and not throttled
+        std::lock_guard<std::mutex> lk(mu_);
+        held_ = false;
     }
     void lost() {
         std::lock_guard<std::mutex> lk(mu_);
@@ -174,7 +201,7 @@ class Exchange {
     bool due(unsigned cam, int64_t now_ns, int64_t now_boot_ns, uint32_t* number) {
         const unsigned c = cam & 1;
         std::lock_guard<std::mutex> lk(mu_);
-        if (!on_ || !connected_ || !want_valid_[c] || !request_fresh(want_[c], now_boot_ns)) return false;
+        if (!on_ || !connected_ || held_ || refused_for_good_ || !want_valid_[c] || !request_fresh(want_[c], now_boot_ns)) return false;
         if (served_[c] && want_[c].number == last_[c].number && want_[c].t_ns == last_[c].t_ns) return false;
         if (asked_[c] && now_ns - sent_ns_[c] < kBetweenNs) return false;
         served_[c] = asked_[c] = open_[c] = true;
@@ -212,7 +239,7 @@ class Exchange {
     }
     mutable std::mutex mu_;
     std::string serial_;
-    bool on_ = false, connected_ = false;
+    bool on_ = false, connected_ = false, held_ = false, refused_for_good_ = false;
     uint64_t epoch_ = 0;
     Request want_[2], last_[2];
     bool want_valid_[2] = {false, false}, served_[2] = {false, false}, asked_[2] = {false, false}, open_[2] = {false, false},

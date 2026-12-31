@@ -162,3 +162,58 @@ TEST(grey_a_picture_is_replaced_whole_never_written_over) {
     ::rmdir(dir.c_str());
     ::rmdir(top.c_str());
 }
+
+namespace {
+pl_grey_pic answer_header(uint8_t status, uint16_t w, uint16_t h) {
+    pl_grey_pic g = {};
+    g.status = status; g.shrink = PL_GREY_SHRINK; g.width = w; g.height = h; g.frame_id = 5;
+    return g;
+}
+}  // namespace
+
+TEST(grey_no_answer_with_a_status_ever_becomes_a_picture) {
+    // handed to the function directly, pixels and all: what a parser would have refused must not matter here
+    const std::vector<uint8_t> px(64, 9);
+    Picture p;
+    for (const uint8_t status : {PL_GREY_GIVEN_UP, PL_GREY_NOT_RUNNING, PL_GREY_SWITCHED_OFF, PL_GREY_UNSUPPORTED}) {
+        CHECK(!make_picture(answer_header(status, 16, 4), px.data(), px.size(), 64, 16, 7, &p));
+        CHECK(p.px.empty());
+    }
+    CHECK(!make_picture(answer_header(PL_GREY_PICTURE, 16, 4), px.data(), px.size(), 1920, 1080, 7, &p));   // not the sensor's size
+    CHECK(!make_picture(answer_header(PL_GREY_PICTURE, 16, 4), px.data(), px.size() - 1, 64, 16, 7, &p));
+    CHECK(make_picture(answer_header(PL_GREY_PICTURE, 16, 4), px.data(), px.size(), 64, 16, 7, &p));
+    CHECK_EQ(p.px.size(), 64u);
+    CHECK_EQ(p.number, 7u);
+}
+
+TEST(grey_after_a_status_nothing_is_asked) {
+    Exchange ex;
+    uint32_t n = 0;
+    Request r{0, 100 * kSec};
+    int64_t now = 10 * kSec;
+    auto ask = [&] {
+        r.number++;
+        ex.set_want(0, &r);
+        now += kSec;
+        return ex.due(0, now, 100 * kSec, &n);
+    };
+    ex.set_on(true);
+    ex.session("PA");
+    CHECK(ask());
+    ex.pod_said(PL_GREY_GIVEN_UP);
+    CHECK(ask());                                   // given up: the next request is served
+    ex.pod_said(PL_GREY_NOT_RUNNING);
+    CHECK(!ask());
+    CHECK(!ask());
+    ex.pod_running();
+    CHECK(ask());
+    ex.pod_said(PL_GREY_SWITCHED_OFF);
+    CHECK(!ask());
+    ex.pod_running();                               // running again does not lift this one
+    CHECK(!ask());
+    ex.set_on(false);
+    ex.set_on(true);
+    CHECK(!ask());                                  // nor does the switch
+    ex.session("PA");                               // a new pod session does
+    CHECK(ask());
+}

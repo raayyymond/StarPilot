@@ -137,9 +137,6 @@ struct PodLink::Session {
     uint32_t fault_bits = 0;
     bool health_valid = false;
     pl_health health{};
-    // grey pictures: after "not running" nothing is asked until a HEALTH shows the pod ACTIVE and unthrottled; after "switched
-    // off" nothing until a new pod session
-    bool grey_hold = false, grey_off = false;
     // A picture that overtook its FRAME_META (BULK_IN and RT_IN are not ordered to each other): it waits for that message and for
     // nothing else. One per camera; the frame's time is still the only time it can get.
     struct GreyWait { bool used = false; uint64_t t_sof = 0; int64_t sent_boot = 0, rx = 0, rx_boot = 0, rx_end = 0; grey::Picture pic; } grey_wait[2];
@@ -561,7 +558,6 @@ void PodLink::new_pod_session(const pl::HelloInfo& h, int64_t now) {
     s.pod_state = 0;
     s.fault_bits = 0;   // placeholder only: pod_state 0 (unknown) is published with it until the pod's first state; consumers read it as "not reported yet"
     s.health_valid = false;
-    s.grey_hold = s.grey_off = false;
     s.grey_wait[0].used = s.grey_wait[1].used = false;
     grey_.session(h.serial);
     s.settings_ver = ~0ull;
@@ -833,7 +829,7 @@ void PodLink::on_health(const pl::RxMsg& m) {
     s.health_valid = true;
     s.health_rx = m.t_rx_ns;
     s.health_rx_boot = m.t_rx_boot_ns;
-    if (h.state == PL_STATE_ACTIVE && h.throttle_level == 0) s.grey_hold = false;
+    if (h.state == PL_STATE_ACTIVE && h.throttle_level == 0) grey_.pod_running();
     if (h.state <= PL_STATE_UPDATE) s.pod_state = static_cast<uint8_t>(h.state + 1);
     s.fault_bits = h.fault_bits;
     note_pod_clock(m.t_rx_ns);
@@ -1154,7 +1150,7 @@ void PodLink::grey_request(int64_t now) {
         }
     }
     // only a pod that offers it, running, heard from, whose stamps can be converted, and that has not said no
-    if (!pl::pod_offers_grey(s.pod) || s.pod_state != PL_STATE_ACTIVE + 1 || s.recovery != REC_NONE || s.grey_hold || s.grey_off ||
+    if (!pl::pod_offers_grey(s.pod) || s.pod_state != PL_STATE_ACTIVE + 1 || s.recovery != REC_NONE ||
         (s.health_valid && s.health.reserved[0] == PL_GREY_HEALTH_OFF) || !s.sync.estimate(now).valid) return;
     for (unsigned cam = 0; cam < s.pod.n_sensors && cam < 2; cam++) {
         uint32_t number = 0;
@@ -1179,28 +1175,25 @@ void PodLink::on_grey_pic(const pl::RxMsg& m) {
     if (v.h.status != PL_GREY_PICTURE) {
         grey_.count.refused++;
         if (v.h.status == PL_GREY_GIVEN_UP) grey_.count.given_up++;
-        else if (v.h.status == PL_GREY_NOT_RUNNING) { grey_.count.not_running++; s.grey_hold = true; }
-        else if (v.h.status == PL_GREY_SWITCHED_OFF) { grey_.count.switched_off++; s.grey_off = true; }
+        else if (v.h.status == PL_GREY_NOT_RUNNING) grey_.count.not_running++;
+        else if (v.h.status == PL_GREY_SWITCHED_OFF) grey_.count.switched_off++;
         else grey_.count.unsupported++;
+        grey_.pod_said(v.h.status);
         return;
     }
-    // the size is the sensor's, a quarter of each axis: never what the message says
-    if (cam >= s.pod.n_sensors || v.h.width * PL_GREY_SHRINK != s.pod.sensors[cam].width || v.h.height * PL_GREY_SHRINK != s.pod.sensors[cam].height) {
+    // the size is the sensor's, a quarter of each axis: never what the message says (grey.h make_picture)
+    Session::GreyWait& w = s.grey_wait[cam];
+    grey::Picture pic;
+    if (cam >= s.pod.n_sensors || !grey::make_picture(v.h, v.data, v.len, s.pod.sensors[cam].width, s.pod.sensors[cam].height, file_number, &pic)) {
         grey_.count.refused++;
         return;
     }
-    Session::GreyWait& w = s.grey_wait[cam];
     if (w.used) grey_.count.no_time++;   // its FRAME_META never came
+    w.pic = std::move(pic);
     w.used = true;
     w.t_sof = v.h.t_sof_ns;
     w.sent_boot = sent_boot;
     w.rx = m.t_rx_ns; w.rx_boot = m.t_rx_boot_ns; w.rx_end = m.t_rx_end_ns;
-    w.pic.frame_id = v.h.frame_id;
-    w.pic.number = file_number;
-    w.pic.width = v.h.width;
-    w.pic.height = v.h.height;
-    w.pic.range = v.h.range;
-    w.pic.px.assign(v.data, v.data + v.len);
     // the frame's FRAME_META is here already, or is one of the next two: otherwise the picture's frame is unknown
     uint32_t newest = 0;
     bool any = false, known = false;
