@@ -395,6 +395,32 @@ def test_the_unavailable_pair_looks_exactly_like_an_unknown_side_of_a_working_po
   assert draw(pod_gateway.UNAVAILABLE) == draw(working) != []
 
 
+# the outer safety nets: whatever gets past the gateway itself still must not leave a side blank while the pods are on
+@pytest.mark.parametrize("enabled", [True, False])
+def test_a_starport_source_that_raises_draws_the_unavailable_pair_while_the_pods_are_on(clean, tmp_path, enabled):
+  pod_gateway.live_source(saved(tmp_path, enabled))
+  expected = hud_draw(lambda sm, now: pod_gateway.UNAVAILABLE) if enabled else 0
+  assert hud_draw(raising) == expected
+  assert (expected > 0) is enabled
+  assert any("birds_eye_hud._draw_pods" in text for text in clean.sent)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_a_gateway_that_raises_in_the_road_view_shows_unavailable_while_the_pods_are_on(monkeypatch, clean, tmp_path, enabled):
+  params = saved(tmp_path, enabled)
+  session = NS(adapter=NS(ui_state=NS(params=params, sm=NS(seen={}, logMonoTime={}), replay_clock=None)))
+  snapshot = state_snapshot()
+  snapshot = replace(snapshot, onroad=replace(snapshot.onroad, pod_sides=sides_of("calibrating_done", 3.0)))     # an older picture
+  pod_gateway.live_source(params)
+  monkeypatch.setattr(pod_gateway, "sides", raising)
+  got = widget.update_pod_sides(session, snapshot, onroad=True, now_ns=10**12)
+  if enabled:
+    assert got.onroad.pod_sides == pod_gateway.UNAVAILABLE
+  else:
+    assert got is snapshot
+  assert any("update_pod_sides" in text for text in clean.sent)
+
+
 def test_a_broken_stored_preference_keeps_what_was_last_known(monkeypatch, clean, tmp_path):
   params = saved(tmp_path, True)
   pod_gateway.live_source(params)
