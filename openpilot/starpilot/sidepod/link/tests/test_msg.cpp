@@ -466,6 +466,29 @@ TEST(grey_request_lengths_and_values) {
     CHECK(!parse_grey_req(b, 16, &r));   // struct_version 0
 }
 
+// Plain numbers: the two repositories ship separately, a renumbered enum must not pass.
+TEST(grey_status_and_health_numbers) {
+    CHECK_EQ(static_cast<int>(PL_GREY_PICTURE), 0);
+    CHECK_EQ(static_cast<int>(PL_GREY_GIVEN_UP), 1);
+    CHECK_EQ(static_cast<int>(PL_GREY_NOT_RUNNING), 2);
+    CHECK_EQ(static_cast<int>(PL_GREY_SWITCHED_OFF), 3);
+    CHECK_EQ(static_cast<int>(PL_GREY_UNSUPPORTED), 4);
+    CHECK_EQ(static_cast<int>(PL_GREY_HEALTH_NOT_STATED), 0);
+    CHECK_EQ(static_cast<int>(PL_GREY_HEALTH_READY), 1);
+    CHECK_EQ(static_cast<int>(PL_GREY_HEALTH_OFF), 2);
+}
+
+TEST(grey_picture_of_struct_version_0_is_refused) {
+    uint8_t b[256], px[64] = {};
+    pl_grey_pic h = {};
+    h.shrink = PL_GREY_SHRINK; h.width = 16; h.height = 4;
+    CHECK_EQ(build_grey_pic(b, sizeof b, h, px, 64), 112u);
+    GreyView v;
+    CHECK(parse_grey_pic(b, 112, &v));
+    b[0] = b[1] = 0;
+    CHECK(!parse_grey_pic(b, 112, &v));
+}
+
 TEST(grey_picture_lengths) {
     uint8_t px[64], b[256] = {};
     for (size_t i = 0; i < sizeof px; i++) px[i] = static_cast<uint8_t>(i + 16);
