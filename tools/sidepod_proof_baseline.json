@@ -1,7 +1,7 @@
 {
  "clink": {
   "files": 0,
-  "min_tests": 165
+  "min_tests": 170
  },
  "full": {
   "files": [
@@ -221,7 +221,7 @@
    "openpilot/starpilot/sidepod/tests/test_podlinkd_truth.py",
    "openpilot/starpilot/sidepod/tests/test_podlinkd_usbevents.py"
   ],
-  "min_tests": 168
+  "min_tests": 202
  },
  "release": {
   "files": [
