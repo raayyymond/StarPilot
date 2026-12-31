@@ -6,10 +6,12 @@ unmodified function.  Each side is False (no block), True (`occupied`, or `unkno
 cannot be checked: no AUTOMATIC change; one the driver starts by steering goes ahead as without pods).  A measured side is NO_VIEW
 unless a fresh message says `free` with a current verdict, so lost frames, a silent or dead daemon and `unknown` never release the
 automatic change (track-hold/REPORT.md, TH-5).  A side whose pod is there but whose calibration is not flagged `calibrationMeasured`
-(not calibrated yet, nominal / example) is NO_VIEW whatever its zone says; a side without a pod never blocks (`pod_present`).  When the
-message itself is stale, missing or malformed, the sides that had a pod in the last usable message read NO_VIEW; before any usable message
-nothing blocks.  The preference is `blockLaneChange`
-of the side-pod preferences (default false) and is re-read at most once per PREFERENCE_PERIOD_NS.
+(not calibrated yet, nominal / example) is NO_VIEW whatever its zone says; a side without a pod never blocks (`pod_present`).  A side that
+has had a pod since the hook started stays watched, also when an uncalibrated pod is unplugged.  When the message itself is stale, missing or
+malformed, the watched sides read NO_VIEW; before any usable message (also after a modeld restart with the pod daemon dead) both sides are
+watched: nothing is known to be free.  The preference is `blockLaneChange`
+of the side-pod preferences (default false) and is re-read at most once per PREFERENCE_PERIOD_NS.  A preference that cannot be read holds
+(one log line) and never reads as "off" while the stored one says on.
 
 Clock: `podTracks` is published by a Python process through `messaging.new_message`, which stamps `logMonoTime` with
 time.monotonic() (CLOCK_MONOTONIC), not the boot clock that C++ publishers use.  `now_ns` must be the same clock (modeld's
@@ -17,11 +19,13 @@ time.monotonic() (CLOCK_MONOTONIC), not the boot clock that C++ publishers use. 
 
 Verdict time (delay compensation): a zone carries `verdictTimeNs`, the boot-clock time its verdict refers to.  When it is stated (non-zero) and the
 boot clock is known, a verdict older than VERDICT_MAX_NS (or further ahead than STALE_NS) is not used: a measured side then reads NO_VIEW.
-0 (an old message, an unknown zone) = not stated: judged by the message age alone.  Ignoring a verdict never reads as `free`.
+A `free` whose age cannot be judged (no time, 0, not a finite number, no boot clock) is stale: NO_VIEW.  An `occupied` without a judgeable time
+still blocks (judged by the message age alone).  Ignoring a verdict never reads as `free`.
 """
 from dataclasses import dataclass
 import time
 
+from openpilot.common import pod_isolation
 from openpilot.starpilot.sidepod import preferences
 from openpilot.starpilot.sidepod.limits import latency_budget_ns, verdict_max_ns
 
@@ -61,16 +65,27 @@ def verdict_fresh(zone, boot_now_ns):
   return -STALE_NS <= boot_now_ns - v <= VERDICT_MAX_NS
 
 
+def verdict_proven_fresh(zone, boot_now_ns):
+  """True only for a stated verdict time that is current: what a `free` needs (`verdict_fresh` also passes a time it cannot judge)."""
+  try:
+    v = int(zone.verdictTimeNs)        # NaN, infinity, absent: raises
+  except Exception:
+    return False
+  return v > 0 and boot_now_ns is not None and verdict_fresh(zone, boot_now_ns)
+
+
 def side_block(zone, boot_now_ns, rules=HookRules(), before=False):
   """False / True (`occupied`) / NO_VIEW for one zone of a fresh message.  before: a pod was known on this side (see pod_present)."""
   no_view = True if rules.unknown_blocks_steered else NO_VIEW
   if not bool(zone.calibrationMeasured):
-    return no_view if rules.uncalibrated_no_view and pod_present(zone, before) else False
+    return no_view if rules.uncalibrated_no_view and (before or pod_present(zone)) else False
   state = str(zone.state)
   if state == "unknown" and str(getattr(zone, "reason", "")) == HIDDEN:
     return True        # a car is predicted in the zone, not detected for at most UNSEEN_IN_S: stops a steered change too, like `occupied`
-  if state in (OCCUPIED, FREE) and verdict_fresh(zone, boot_now_ns):
-    return state == OCCUPIED
+  if state == OCCUPIED and verdict_fresh(zone, boot_now_ns):
+    return True
+  if state == FREE and verdict_proven_fresh(zone, boot_now_ns):
+    return False
   return no_view
 
 
@@ -96,15 +111,40 @@ def boot_ns():
     return None
 
 
+_unreadable = pod_isolation.Throttle(1e12)      # "once"
+
+
+def stored_block(params):
+  """blockLaneChange in force as the stock side reads the stored document: True / False / None (cannot be read)."""
+  try:
+    got = pod_isolation.stored_switches(params.get_param_path(preferences.KEY))
+  except Exception:
+    got = None
+  if got is None:
+    _unreadable.report("side-pod preference unreadable: automatic lane changes are held")
+    return None
+  return got[0] and got[1]
+
+
+def read_block_preference(params):
+  """`preferences.block_lane_change`, except that "off" is only taken from a preference that can be read and says so."""
+  return preferences.block_lane_change(params) or stored_block(params) is not False
+
+
 class PodBlindspot:
-  def __init__(self, params, read=preferences.block_lane_change, boot_clock=boot_ns, rules=HookRules()):
+  def __init__(self, params, read=read_block_preference, boot_clock=boot_ns, rules=HookRules()):
     self.params = params
     self.rules = rules
     self.read = read
     self.boot_clock = boot_clock
     self.enabled = False
     self.checked_ns = None
-    self.watched = (False, False)       # per side, from the last usable message: a pod whose silence must not release the automatic change
+    self.known = [None, None]           # per side: True a pod has been seen, False a usable message said none, None nothing known yet
+
+  @property
+  def watched(self):
+    """per side: its silence must not release the automatic change"""
+    return tuple(k is not False for k in self.known)
 
   def sample(self, sm, now_ns):
     """-> (left, right) or None; `now_ns` and `sm.logMonoTime` are on the same clock: CLOCK_MONOTONIC (see the module docstring)."""
@@ -113,19 +153,26 @@ class PodBlindspot:
       try:
         self.enabled = bool(self.read(self.params))
       except Exception:
-        self.enabled = False
+        self.enabled = stored_block(self.params) is not False
       if not self.enabled:
-        self.watched = (False, False)
+        self.known = [None, None]
     if not self.enabled:
       return None
     try:
       msg = sm['podTracks']
       if usable(msg, int(sm.logMonoTime['podTracks']), now_ns):
         boot_now = self.boot_clock()
-        zones = tuple(zip((msg.left, msg.right), self.watched, strict=True))
-        blocks = tuple(side_block(z, boot_now, self.rules, w) for z, w in zones)
-        self.watched = tuple(pod_present(z, w) if self.rules.uncalibrated_no_view else bool(z.calibrationMeasured) for z, w in zones)
-        return blocks
+        known, blocks = list(self.known), []
+        for i, zone in enumerate((msg.left, msg.right)):
+          if not self.rules.uncalibrated_no_view:
+            known[i] = bool(zone.calibrationMeasured)
+          elif pod_present(zone):
+            known[i] = True
+          elif known[i] is None and str(getattr(zone, "reason", "")) != "fault":      # `fault` can be the whole daemon: says nothing
+            known[i] = False
+          blocks.append(side_block(zone, boot_now, self.rules, known[i] is not False and self.rules.uncalibrated_no_view))
+        self.known = known
+        return tuple(blocks)
     except Exception:
       pass
     no_view = True if self.rules.unknown_blocks_steered else NO_VIEW

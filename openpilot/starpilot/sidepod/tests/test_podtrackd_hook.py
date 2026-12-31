@@ -27,7 +27,8 @@ def car(**changes):
 
 class FakeSM:
   def __init__(self, left, right, age_ns, measured=True, now=NOW):
-    zone = lambda state: SimpleNamespace(state=state, calibrationMeasured=measured)   # noqa: E731
+    stamp = blindspot.boot_ns()                  # a current verdict time, as podtrackd states it for a `free` / `occupied`
+    zone = lambda state: SimpleNamespace(state=state, calibrationMeasured=measured, verdictTimeNs=stamp)   # noqa: E731
     self.data = {"podTracks": SimpleNamespace(left=zone(left), right=zone(right))}
     self.logMonoTime = {"podTracks": 0 if age_ns is None else now - age_ns}
 
@@ -89,15 +90,15 @@ def test_truth_table_pod_never_less_restrictive_and_off_is_identical():
       message = not (zl == "absent" and zr == "absent")
       seen = fresh and message and side_zone == "occupied"
       assert with_blocked == (car_flag or seen), case                       # the driver's own steering: only a seen car blocks
-      expected = car_flag or (fresh and message and side_zone in ("occupied", "unknown", "absent"))   # automatic: only `free` allows
+      expected = car_flag or not (fresh and message) or side_zone in ("occupied", "unknown", "absent")   # automatic: only a current `free` allows
       assert attempt_auto(direction_left, car_flag, pod)[0] == expected, case
       assert pod is not None
 
 
 def test_free_adds_no_block_unknown_blocks_without_claiming_a_car():
   pb = blindspot.PodBlindspot(None, read=lambda _p: True)
-  for z in ("stale", "absent"):                                   # nothing usable has ever arrived: no block
-    assert pb.sample(sm_for(z, z), NOW) == (False, False)
+  for z in ("stale", "absent"):                                   # nothing usable has ever arrived: neither side is known to be free
+    assert pb.sample(sm_for(z, z), NOW) == (blindspot.NO_VIEW, blindspot.NO_VIEW)
   assert pb.sample(sm_for("free", "free"), NOW) == (False, False)
   assert pb.sample(sm_for("unknown", "free"), NOW) == (blindspot.NO_VIEW, False)
   assert pb.sample(sm_for("occupied", "free"), NOW) == (True, False)
@@ -115,7 +116,7 @@ def test_freshness_boundary_is_300ms():
   assert pb.sample(FakeSM("occupied", "free", -400_000_000), NOW) == (nv, nv)      # a timestamp from the future is not fresh
 
 
-def test_preference_is_cached_and_failures_mean_off():
+def test_preference_is_cached_and_an_unknown_preference_holds():
   calls = []
 
   def read(_p):
@@ -131,7 +132,7 @@ def test_preference_is_cached_and_failures_mean_off():
 
   def boom(_p):
     raise OSError("x")
-  assert blindspot.PodBlindspot(None, read=boom).sample(sm, NOW) is None
+  assert blindspot.PodBlindspot(None, read=boom).sample(sm_for("free", "free"), NOW + 10_000_000_000) == (blindspot.NO_VIEW, blindspot.NO_VIEW)
 
 
 def test_default_preference_is_off(tmp_path):
@@ -347,12 +348,12 @@ def test_one_uncalibrated_pod_and_no_pod_on_the_other_side():
   none, uncal = side_zone("unknown", False, "disconnected"), side_zone("unknown", False, "uncalibrated")
   fault = side_zone("unknown", False, "fault")
   pb = blindspot.PodBlindspot(None, read=lambda _p: True)
-  assert pb.sample(hook_msg(fault, fault), NOW) == (False, False)            # a fault before anything is known: no pod is known
+  assert pb.sample(hook_msg(fault, fault), NOW) == (nv, nv)                  # a fault before anything is known: nothing is known to be free
   assert pb.sample(hook_msg(uncal, none), NOW) == (nv, False)
   assert pb.sample(hook_msg(fault, fault), NOW) == (nv, False)               # a dead daemon says `fault` for both sides: what was known stays
   assert pb.sample(hook_msg(uncal, none, 400_000_000), NOW) == (nv, False)   # a stale message too
-  assert pb.sample(hook_msg(none, none), NOW) == (False, False)              # taken off
-  assert pb.sample(hook_msg(fault, fault), NOW) == (False, False)
+  assert pb.sample(hook_msg(none, none), NOW) == (nv, False)                 # unplugged: the side that had a pod stays held
+  assert pb.sample(hook_msg(fault, fault), NOW) == (nv, False)
 
 
 def test_the_daemon_tells_an_uncalibrated_pod_from_no_pod():
@@ -367,7 +368,7 @@ def test_the_daemon_tells_an_uncalibrated_pod_from_no_pod():
 def test_the_option_that_blocks_a_steered_change_on_unknown_is_off():
   zone, rules = side_zone("unknown", True, "noEvidence"), blindspot.HookRules(unknown_blocks_steered=True)
   assert blindspot.side_block(zone, None) == blindspot.NO_VIEW and blindspot.side_block(zone, None, rules) is True
-  assert blindspot.side_block(side_zone("free", True, "none"), None, rules) is False
+  assert blindspot.side_block(SimpleNamespace(state="free", reason="none", calibrationMeasured=True, verdictTimeNs=1), 1, rules) is False
 
 
 # each of the two gates of the automatic change on its own (desire_helper.py)
