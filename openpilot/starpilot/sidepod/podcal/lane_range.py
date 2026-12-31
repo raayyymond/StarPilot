@@ -25,11 +25,15 @@ def _id(sha256_head):
 
 PRODUCT_LANE_MODEL_ID = _id("43963046")       # the lane model the pod ships with: change it here together with the pod's model file
 TABLE = {PRODUCT_LANE_MODEL_ID: Row(down=6.0, up=20.0, pitch=10.0, yaw=10.0)}
-STRICTEST = Row(*(min(getattr(r, f) for r in TABLE.values()) for f in ("down", "up", "pitch", "yaw")))   # for a model without a row
+
+
+def strictest():
+  """for a model without a row: the smallest limit of every row, on every axis by itself"""
+  return Row(*(min(getattr(r, f) for r in TABLE.values()) for f in ("down", "up", "pitch", "yaw")))
 
 
 def row(model_id):
-  return TABLE.get(model_id, STRICTEST)
+  return TABLE[model_id] if model_id in TABLE else strictest()
 
 
 class LaneRange:

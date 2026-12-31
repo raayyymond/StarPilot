@@ -36,9 +36,17 @@ def test_release_the_shipped_lane_model_has_its_own_row():
 
 @pytest.mark.parametrize("model", [None, 0, 1, PRODUCT ^ 1])
 def test_a_model_without_a_row_takes_the_strictest_limits_of_every_row(model):
-  assert lane_range.row(model) == lane_range.STRICTEST
-  for f in ("down", "up", "pitch", "yaw"):
-    assert getattr(lane_range.STRICTEST, f) == min(getattr(r, f) for r in lane_range.TABLE.values())
+  assert lane_range.row(model) == lane_range.strictest() == lane_range.row(PRODUCT)          # one row today
+
+
+def test_an_unknown_model_is_judged_by_the_tightest_limit_of_each_axis_of_all_rows(monkeypatch):
+  """with a second, made-up row that is wider on some axes and tighter on others: no single row is the strictest"""
+  monkeypatch.setitem(lane_range.TABLE, 12345, lane_range.Row(down=3.0, up=25.0, pitch=14.0, yaw=4.0))
+  assert lane_range.row(777) == lane_range.Row(down=3.0, up=20.0, pitch=10.0, yaw=4.0)
+  assert lane_range.row(12345).pitch == 14.0 and lane_range.row(PRODUCT).down == 6.0
+  for angles, known, unknown in (((-4.0, 0.0, 0.0), IN, OUT), ((0.0, 12.0, 0.0), OUT, OUT), ((0.0, 0.0, 5.0), IN, OUT)):
+    assert lane_range.LaneRange().judge(PRODUCT, "left", angles, (0.0,) * 3) == known, angles
+    assert lane_range.LaneRange().judge(777, "left", angles, (0.0,) * 3) == unknown, angles
 
 
 # ======================================================================================== the rule
@@ -154,6 +162,35 @@ def test_the_calibrator_judges_the_motion_angles_with_their_error_and_mirrors_on
     set_(angles, (sigma,) * 3)
     p = cal.step(t + 0.25 * (k + 1))
     assert p.status == pm.Status.calibrated and p.laneMount == want, (angles, sigma)
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_the_logged_difference_is_the_attitude_with_the_lanes_minus_without(monkeypatch, rough, side):
+  cal = copy.deepcopy(rough[side][1])
+  real, t = cal._estimate(), rough[side][2]
+  turned = lambda *a: rot.from_euler(*(x * D for x in a)) @ frames.vehicle_from_body_nominal(side)
+  est = dataclasses.replace(real, r_vb=turned(1.0, -2.0, 7.0), r_vb_motion=turned(3.0, 1.0, -4.0), b_pitch=True)
+  monkeypatch.setattr(cal, "_estimate", lambda: est)
+  cal.step(t + 0.25)
+  assert cal.lane_step_delta == pytest.approx((-2.0, -3.0, 11.0))
+
+
+def test_a_calibrated_pod_without_motion_angles_reads_outside(monkeypatch, rough):
+  cal = copy.deepcopy(rough["left"][1])
+  real, t = cal._estimate(), rough["left"][2]
+  for k, missing in enumerate(({"r_vb_motion": None}, {"sigma_motion": None})):
+    est = dataclasses.replace(real, **missing)
+    monkeypatch.setattr(cal, "_estimate", lambda est=est: est)
+    p = cal.step(t + 0.25 * (k + 1))
+    assert p.status == pm.Status.calibrated and p.laneMount == OUT, missing
+
+
+@pytest.mark.parametrize("anew", [lambda cal, t: cal._moved(t, "M2tilt"), lambda cal, t: cal.redo("made-up")], ids=["moved", "redo"])
+def test_the_model_id_is_the_pods_and_is_kept_when_it_is_learned_anew(rough, anew):
+  cal = copy.deepcopy(rough["left"][1])
+  cal.set_lane_model(12345)
+  anew(cal, rough["left"][2] + 0.25)
+  assert cal.lane_model_id == 12345
 
 
 def test_no_memory_before_calibrated(monkeypatch):
