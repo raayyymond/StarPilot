@@ -25,7 +25,7 @@ UP = {"left": 1.0, "right": -1.0}              # the sign of the roll that turns
 # ======================================================================================== the table
 def test_the_table_row_of_the_product_model():
   r = lane_range.row(PRODUCT)
-  assert (r.down, r.up, r.pitch, r.yaw, lane_range.RELEASE_DEG) == (5.0, 20.0, 8.0, 8.0, 0.5)
+  assert (r.down, r.up, r.pitch, r.yaw, lane_range.RELEASE_DEG) == (6.0, 20.0, 10.0, 10.0, 0.5)
 
 
 def test_release_the_shipped_lane_model_has_its_own_row():
@@ -46,13 +46,13 @@ def expected(side, angles, sigma):
   """the rule said a second time: reading plus stated error against the row, lean in the pod's own up / down"""
   roll, pitch, yaw = angles
   up = roll if side == "left" else -roll
-  bad = up + sigma[0] > 20.0 or -up + sigma[0] > 5.0 or abs(pitch) + sigma[1] > 8.0 or abs(yaw) + sigma[2] > 8.0
+  bad = up + sigma[0] > 20.0 or -up + sigma[0] > 6.0 or abs(pitch) + sigma[1] > 10.0 or abs(yaw) + sigma[2] > 10.0
   return OUT if bad else IN
 
 
 def test_a_grid_of_lean_pitch_yaw_error_and_side():
-  leans = (-12.0, -5.2, -4.8, -3.6, -3.4, 0.0, 15.0, 18.4, 18.6, 19.9, 20.1)
-  turns = (-9.0, -8.1, -7.9, -6.6, -6.4, 0.0, 6.4, 6.6, 7.9, 8.1, 9.0)
+  leans = (-12.0, -6.2, -5.8, -4.6, -4.4, 0.0, 15.0, 18.4, 18.6, 19.9, 20.1)
+  turns = (-11.0, -10.1, -9.9, -8.6, -8.4, 0.0, 8.4, 8.6, 9.9, 10.1, 11.0)
   seen = set()
   for side, err in itertools.product(("left", "right"), (0.0, 1.5)):
     for lean, pitch, yaw in itertools.product(leans, turns, turns):
@@ -65,15 +65,15 @@ def test_a_grid_of_lean_pitch_yaw_error_and_side():
 
 @pytest.mark.parametrize("side", ["left", "right"])
 def test_each_axis_has_its_own_stated_error(side):
-  for axis, angles in enumerate(((UP[side] * -3.0, 0.0, 0.0), (0.0, 6.0, 0.0), (0.0, 0.0, -6.0))):
+  for axis, angles in enumerate(((UP[side] * -4.0, 0.0, 0.0), (0.0, 8.0, 0.0), (0.0, 0.0, -8.0))):
     for k in range(3):
       sigma = [0.0] * 3
       sigma[k] = 2.5
       assert lane_range.LaneRange().judge(PRODUCT, side, angles, sigma) == (OUT if k == axis else IN), (axis, k)
 
 
-@pytest.mark.parametrize("make, lim", [(lambda v: (-v, 0.0, 0.0), 5.0), (lambda v: (v, 0.0, 0.0), 20.0), (lambda v: (0.0, v, 0.0), 8.0),
-                                       (lambda v: (0.0, -v, 0.0), 8.0), (lambda v: (0.0, 0.0, v), 8.0)],
+@pytest.mark.parametrize("make, lim", [(lambda v: (-v, 0.0, 0.0), 6.0), (lambda v: (v, 0.0, 0.0), 20.0), (lambda v: (0.0, v, 0.0), 10.0),
+                                       (lambda v: (0.0, -v, 0.0), 10.0), (lambda v: (0.0, 0.0, v), 10.0)],
                          ids=["down", "up", "pitchPlus", "pitchMinus", "yaw"])
 def test_hysteresis_in_and_out(make, lim):
   lr, zero = lane_range.LaneRange(), (0.0, 0.0, 0.0)
@@ -86,8 +86,8 @@ def test_hysteresis_in_and_out(make, lim):
 
 def test_the_hysteresis_of_one_axis_does_not_hold_another():
   lr, zero = lane_range.LaneRange(), (0.0, 0.0, 0.0)
-  assert lr.judge(PRODUCT, "left", (0.0, 8.5, 0.0), zero) == OUT
-  assert lr.judge(PRODUCT, "left", (0.0, 0.0, 7.8), zero) == IN       # pitch is released, yaw inside its release band was never out
+  assert lr.judge(PRODUCT, "left", (0.0, 10.5, 0.0), zero) == OUT
+  assert lr.judge(PRODUCT, "left", (0.0, 0.0, 9.8), zero) == IN       # pitch is released, yaw inside its release band was never out
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf")])
@@ -148,8 +148,8 @@ def with_motion(monkeypatch, cal, side):
 def test_the_calibrator_judges_the_motion_angles_with_their_error_and_mirrors_only_the_lean(monkeypatch, rough, side):
   cal = copy.deepcopy(rough[side][1])
   set_, t = with_motion(monkeypatch, cal, side), rough[side][2]
-  cases = (((UP[side] * -6.0, 0, 0), 0.5, OUT), ((UP[side] * 6.0, 0, 0), 0.5, IN), ((0, 7.0, 0), 1.5, OUT), ((0, -6.0, 0), 1.0, IN),
-           ((0, 0, -7.6), 0.5, OUT), ((0, 0, 6.0), 0.5, IN))
+  cases = (((UP[side] * -6.0, 0, 0), 0.5, OUT), ((UP[side] * 6.0, 0, 0), 0.5, IN), ((0, 9.0, 0), 1.5, OUT), ((0, -8.0, 0), 1.0, IN),
+           ((0, 0, -9.6), 0.5, OUT), ((0, 0, 8.0), 0.5, IN))
   for k, (angles, sigma, want) in enumerate(cases):
     set_(angles, (sigma,) * 3)
     p = cal.step(t + 0.25 * (k + 1))
@@ -174,9 +174,9 @@ def test_no_memory_before_calibrated(monkeypatch):
 def test_a_pod_learned_anew_forgets_the_hysteresis(monkeypatch, rough, anew):
   cal = copy.deepcopy(rough["left"][1])
   set_, t = with_motion(monkeypatch, cal, "left"), rough["left"][2]
-  set_((0, 9.0, 0))
+  set_((0, 11.0, 0))
   assert cal.step(t + 0.25).laneMount == OUT
-  set_((0, 7.3, 0))                                             # inside, but not by the release
+  set_((0, 9.3, 0))                                             # inside, but not by the release
   assert cal.step(t + 0.5).laneMount == OUT
   anew(cal, t + 0.75)
   assert not any(cal.lane_range.out.values())

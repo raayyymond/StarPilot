@@ -10,7 +10,8 @@ RELEASE_DEG = 0.5                  # back inside only this far inside the limit
 
 @dataclass(frozen=True)
 class Row:
-  """limits off the designed mount, deg"""
+  """the angles off the designed mount (deg) where the lane model degrades.  No margin is built in: the stated error of the angles is added
+  to the reading on every axis, so a pod is `outside` as soon as it cannot be shown to be inside"""
   down: float                      # lean: the cameras lean towards the ground
   up: float                        # lean: ... away from it
   pitch: float                     # either way
@@ -23,7 +24,7 @@ def _id(sha256_head):
 
 
 PRODUCT_LANE_MODEL_ID = _id("43963046")       # the lane model the pod ships with: change it here together with the pod's model file
-TABLE = {PRODUCT_LANE_MODEL_ID: Row(down=5.0, up=20.0, pitch=8.0, yaw=8.0)}
+TABLE = {PRODUCT_LANE_MODEL_ID: Row(down=6.0, up=20.0, pitch=10.0, yaw=10.0)}
 STRICTEST = Row(*(min(getattr(r, f) for r in TABLE.values()) for f in ("down", "up", "pitch", "yaw")))   # for a model without a row
 
 
