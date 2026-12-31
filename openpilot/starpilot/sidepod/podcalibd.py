@@ -67,6 +67,7 @@ STEP_SLACK_NS = 1_000_000             # a pass this early still steps (grid jitt
 SLOW_PERIOD_S = 1.0                   # preferences and redo key
 SEAT_RETRY_S, SEAT_RETRY_MAX_S = 1.0, 60.0      # the wait before a failed seat file access is tried again: first, longest
 LANE_DELTA_LOG_NS = 60 * 10 ** 9                  # the lane-step line in the log: at most one per pod in this time
+LANE_MODELS_REMEMBERED = 16                       # unknown lane model ids counted per pod: further new ones are neither counted nor logged
 FAULT_HOLD_NS = 2_000_000_000         # a pod reads invalid this long after its handler / the library raised (podtrackd: 2 publish periods; here 2 s)
 PAST_NS = 1_000_000_000               # a sample stamp more than this behind its arrival is refused
 FUTURE_NS = 100_000_000               # ... or this far ahead of it
@@ -368,7 +369,7 @@ class _Pod:
     self.blocks_written = 0
     self.physical = (cal.flip, 1 - cal.flip)          # wire camera of role 0 / 1 while the side is unknown
     self.window_clip = 0                              # the clip bits last counted
-    self.lane_model_counted = -1                      # the unknown lane model id last counted (None: no id seen), -1: nothing yet
+    self.lane_models_counted = set()                  # the unknown lane model ids already counted (None: no id seen)
     self.lane_outside, self.lane_log_ns = False, None
     self.events_of, self.events = cal, 0              # the calibrator whose "moved" events are counted, and how many were seen (0: none yet)
 
@@ -809,8 +810,9 @@ class PodCalibDaemon:
     """the lane-range answer in the statistics and, at a low rate, how far the lane step moves the motion sensors' attitude.  Changes nothing"""
     model = p.cal.lane_model_id
     judged = out.laneMount != pm.LaneMount.notJudged
-    if model not in lane_range.TABLE and (model is not None or judged) and p.lane_model_counted != model:
-      p.lane_model_counted = model
+    seen = p.lane_models_counted
+    if model not in lane_range.TABLE and (model is not None or judged) and model not in seen and len(seen) < LANE_MODELS_REMEMBERED:
+      seen.add(model)
       self.count("laneModelUnknown")
       if self.log is not None:
         name = "none" if model is None else f"{model:08x}"

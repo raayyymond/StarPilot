@@ -232,6 +232,19 @@ def test_an_unknown_model_id_is_counted_and_logged_once():
     assert len([x for x in lines if "no mounting range" in x]) == (0 if known else 1)
 
 
+def test_unknown_ids_in_turn_are_counted_once_each_and_the_memory_is_bounded():
+  lines = []
+  d, p = daemon_with_pod(lines)
+  for k in range(20):
+    note(d, p, IN, (7, 9, None)[k % 3], None, u.T0 + k)
+  assert d.stats["laneModelUnknown"] == 3 and len(lines) == 3
+  for k in range(100):
+    note(d, p, IN, 1000 + k, None, u.T0 + k)
+  assert d.stats["laneModelUnknown"] == podcalibd.LANE_MODELS_REMEMBERED == len(lines) == len(p.lane_models_counted)
+  note(d, p, IN, 7, None, u.T0)                                        # the first ones are still remembered
+  assert len(lines) == podcalibd.LANE_MODELS_REMEMBERED
+
+
 def test_nothing_is_counted_before_a_lane_message_and_before_calibrated():
   d, p = daemon_with_pod([])
   note(d, p, NOT, None, None, u.T0)
