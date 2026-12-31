@@ -401,7 +401,7 @@ class Learner:
     p = self.params
     n = sum(self.n)
     if self.restored:
-      if not (n >= p.need_pictures and self.metres >= p.need_metres and len(self.stretches) >= p.need_stretches):
+      if n < p.need_pictures or self.metres < p.need_metres or len(self.stretches) < p.need_stretches:
         return                                                      # a restored line stands until the new evidence can be judged
       self.restored = False
     T = (self.n[0] * self.halves[0] + self.n[1] * self.halves[1]) / n

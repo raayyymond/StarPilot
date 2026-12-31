@@ -200,6 +200,7 @@ def test_every_refusal_of_the_calibration_fails_closed(tmp_path, scene, cal):
   write_seat(tmp_path)
   w = World(tmp_path, scene, **cal)
   w.drive(20)
+  assert not any(len(q) > 1 for q in w.d.queues.values()) and w.d.condition(SERIAL, scene.model.cam, w.now - SEC) is None
   w.stop(20)
   assert not any(w.d.queues.values()) and w.decodes == [] and not (tmp_path / st.OUTLINE_NAME).exists()
 
@@ -264,6 +265,33 @@ def test_a_new_seat_drops_the_stored_outline(tmp_path, learned):
   assert w.entries() == [] and w.camera().key.seat == 100 and w.camera().learner.state == "learning"
 
 
+def test_an_ended_seat_removes_the_stored_outline(tmp_path, learned):
+  stored(tmp_path, learned)
+  w = World(tmp_path, learned[0])
+  w.drive(3)
+  write_seat(tmp_path, seat=0)
+  w.drive(3)
+  assert w.entries() == [] and not w.d.cameras
+
+
+def test_an_old_calibration_message_is_not_used(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.drive(3)
+  cam = scene.model.cam
+  assert w.d.condition(SERIAL, cam, w.now) is not None and w.d.condition(SERIAL, cam, w.now + 3 * SEC) is None
+
+
+def test_the_stored_part_of_an_unchanged_line_is_not_rewritten(tmp_path, learned):
+  stored(tmp_path, learned)
+  w = World(tmp_path, learned[0])
+  w.drive(3)
+  c = w.camera()
+  c.learner.used = c.learner.latest = dataclasses.replace(c.learner.used, pictures=c.learner.used.pictures + 1)
+  w.d._sync(c)
+  assert (tmp_path / st.OUTLINE_NAME).read_bytes() == learned[1]
+
+
 def test_a_turned_pod_starts_again(tmp_path, scene):
   write_seat(tmp_path)
   w = World(tmp_path, scene)
@@ -291,6 +319,26 @@ def test_restore_is_refused_for_a_bad_line():
     learner.restore([0] * 10, None)
   with pytest.raises(ValueError):
     learner.restore([999] * 270, None)
+
+
+def test_a_restored_line_is_not_judged_on_short_evidence(learned):
+  """three blocks on less than 1000 m: with no restore rule they would be three bad judgements and the line would go"""
+  entry = learned[2]["cams"][0]
+  learner = Learner(Prior(learned[0].model, "left"))
+  learner.restore(entry["columns"], Evidence(**entry["evidence"]))
+  drive = S.Drive(learner)
+  while learner.blocks < 3:
+    drive.run(learned[0], 1)
+  assert learner.metres < 1000 and learner.state == "learned" and list(learner.columns) == entry["columns"]
+
+
+def test_a_restored_line_is_judged_again_once_the_new_evidence_is_enough(learned):
+  entry = learned[2]["cams"][0]
+  stored_evidence = Evidence(**entry["evidence"])
+  learner = Learner(Prior(learned[0].model, "left"))
+  learner.restore(entry["columns"], stored_evidence)
+  S.Drive(learner).run(learned[0], 300)
+  assert not learner.restored and learner.state == "learned" and learner.used is not stored_evidence
 
 
 def test_a_restored_line_is_dropped_when_new_evidence_contradicts_it(learned):
@@ -389,6 +437,13 @@ def test_the_real_decoder_reads_one_recorded_key_picture(tmp_path):
   except OSError:
     return
   assert outline_video.decode_key_picture(str(path), 4, len(unit), "h265", 0, 480, 270) is None
+
+
+def test_the_decoder_reads_no_unit_over_its_limit(tmp_path):
+  path = tmp_path / "big.hevc"
+  path.write_bytes(b"\x00\x00\x00\x01" + bytes(outline_video.MAX_UNIT_BYTES))
+  assert outline_video.read_unit(str(path), 0, outline_video.MAX_UNIT_BYTES, 0) is not None
+  assert outline_video.read_unit(str(path), 0, outline_video.MAX_UNIT_BYTES + 1, 0) is None
 
 
 # ======================================================================================== the seam in podcalibd

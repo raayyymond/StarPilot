@@ -17,7 +17,7 @@ POD = "openpilot/starpilot/sidepod/"
 LEARNER, CUT, RECORD, PARAMS = (f"bodylearn/{n}.py" for n in ("learner", "cut", "record", "params"))
 TESTS = [f"{POD}tests/test_bodylearn_{n}.py" for n in ("static", "record", "cut", "learner", "daemon")]
 DAEMON, STATUS, PUBLISH, VIDEO = "podoutlined.py", "podcal/outline_status.py", "outline_publish.py", "outline_video.py"
-USED_BY = {RECORD: 2, CUT: 3, LEARNER: 5, PARAMS: 4, DAEMON: 5, STATUS: 5, PUBLISH: 5, VIDEO: 5,     # how many of TESTS a mutated file needs
+USED_BY = {RECORD: 2, CUT: 3, LEARNER: 4, PARAMS: 4, DAEMON: 5, STATUS: 5, PUBLISH: 5, VIDEO: 5,     # how many of TESTS a mutated file needs
            "supervisor.py": 5}
 
 # (name, file under the side-pod folder, old text (exactly once), new text).  old None: `new` is appended to the file, which may be new.
@@ -364,8 +364,9 @@ def main(wanted):
       path.unlink(missing_ok=True)
       path.write_text(text + new if old is None else text.replace(old, new))
       try:
-        tests = TESTS[:USED_BY.get(rel, 1)]                     # TESTS is in the order static, record, cut, learner
-        out = subprocess.run([*run, *tests], cwd=tmp, env=env, capture_output=True, text=True, timeout=600).stdout
+        # TESTS is in the order static, record, cut, learner, daemon.  Slice 3's own changes are held against the daemon tests alone
+        tests = [TESTS[-1]] if name.startswith("slice3") else TESTS[:USED_BY.get(rel, 1)]
+        out = subprocess.run([*run, "-n", "3" if name.startswith("slice3") else "0", *tests], cwd=tmp, env=env, capture_output=True, text=True, timeout=600).stdout
       finally:
         path.unlink()
         if existed:
