@@ -167,7 +167,7 @@ def _camera_of(entry, role):
   return next((c for c in entry["cams"] if c["role"] == role), None)
 
 
-def outline_id(entry, role):
+def _outline_id(entry, role):
   """CRC-32 over the pod keys and that camera's part; never 0 for a camera that is there, 0 for one that is not."""
   cam = _camera_of(entry, role)
   if cam is None:
@@ -332,9 +332,10 @@ def check_geometry(entry, role, context, params=PARAMS):
 def validate(entry, role, context, params=PARAMS):
   """-> (outline id, "") to use the camera's outline, else (0, reason).  `entry` is one parsed pod entry.  Anything unknown, not a number or
   not of the plain type (str, int, bool, float) refuses; a parsed entry never raises.  It is `check_keys`, then `check_geometry`; a caller
-  that runs them apart must use the outline only when both returned "" for what is in force now, and takes the id from `outline_id`.
+  that runs them apart must use the outline only when both returned "" for what is in force now.  An id comes from here only, after
+  both: such a caller calls `validate` when the geometry has to be run again and keeps the id.
 
   An accepted outline is NOT limited: it may lie up to `max_outside_deg` outside the body plane.  Only `cut_mask` limits what may be cut.
   Never hand the columns or their polygon to a box / vehicle filter."""
   reason = check_keys(entry, role, context, params) or check_geometry(entry, role, context, params)
-  return (0, reason) if reason else (outline_id(entry, role), "")
+  return (0, reason) if reason else (_outline_id(entry, role), "")

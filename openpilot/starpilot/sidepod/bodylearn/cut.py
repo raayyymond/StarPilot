@@ -49,6 +49,26 @@ def rounded_error(error_deg, params=PARAMS):
   return math.ceil(error_deg / params.error_step_deg - 1e-9) * params.error_step_deg
 
 
+def stated_errors(rpy_std_deg, params=PARAMS):
+  """-> the stated errors (roll, pitch, yaw), degrees, each rounded up as the cut takes it, else None.  A tuple or list of three plain int /
+  float, each from 0 to its own gate."""
+  gates = (params.gate_roll_std_deg, params.gate_pitch_std_deg, params.gate_yaw_std_deg)
+  if type(rpy_std_deg) not in (tuple, list) or len(rpy_std_deg) != 3 or not all(type(x) in (int, float) for x in rpy_std_deg):
+    return None
+  if not all(0 <= x <= gate for x, gate in zip(rpy_std_deg, gates, strict=True)):          # False for NaN and infinities
+    return None
+  return tuple(math.ceil(x / params.error_step_deg - 1e-9) * params.error_step_deg for x in rpy_std_deg)
+
+
+def ray_error_deg(errors, pitch_down_deg):
+  """-> degrees: how far a ray can be from where the angles say, when roll, pitch and yaw are each wrong by at most `errors`.  The root
+  sum of squares of the three, and a term for roll with yaw: their axes are not at right angles on a pod that looks down (the cosine of
+  the angle between them is the sine of the pitch), so two errors add up to more than their squares."""
+  roll, pitch, yaw = errors
+  lean = math.sin(math.radians(min(90.0, abs(pitch_down_deg) + pitch)))
+  return math.sqrt(roll * roll + pitch * pitch + yaw * yaw + 2.0 * roll * yaw * lean)
+
+
 def allowed_mask(model, side, half_width, error_deg, params=PARAMS):
   """-> bool (rows, columns): the cells an outline may cut at all.  `half_width`: our car's half width, m; `error_deg`: the stated angle
   error (the larger of yaw and roll, one standard deviation), rounded up.
@@ -97,26 +117,35 @@ def cut_mask(columns, model, side, half_width, error_deg, params=PARAMS):
 
 
 class LineCut:
-  """the cut of one camera applied to line points (sensor pixels)."""
+  """the cut of one camera applied to line points (sensor pixels).  It builds its own mask, so the error the mask was made with is known."""
 
-  def __init__(self, mask, model, side, half_width, params=PARAMS):
-    if not (isinstance(mask, np.ndarray) and mask.dtype == bool and mask.shape == grid(model)):
-      raise ValueError("mask: bool, the grid of the camera model, expected")
-    if side not in ("left", "right") or not (math.isfinite(half_width) and half_width > 0):
-      raise ValueError("side or half width")
-    self.mask, self.model, self.side, self.half_width, self.params = mask.copy(), model, side, half_width, params
+  def __init__(self, columns, model, side, half_width, rpy_std_deg, params=PARAMS):
+    """`rpy_std_deg`: the stated angle errors (roll, pitch, yaw) in force, degrees.  The mask takes the larger of roll and yaw
+    (`cut_mask`).  ValueError for what `cut_mask` refuses and for errors that are not three numbers inside the gates."""
+    if stated_errors(rpy_std_deg, params) is None:
+      raise ValueError("rpy_std_deg")
+    self.error_deg = max(rpy_std_deg[0], rpy_std_deg[2])
+    self.mask = cut_mask(columns, model, side, half_width, self.error_deg, params)
+    self.model, self.side, self.half_width, self.params = model, side, half_width, params
     self.R, self.p = np.asarray(model.rotation(), float), np.asarray(model.position, float)
 
-  def cut(self, us, vs, error_deg):
+  def cut(self, us, vs, rpy_std_deg):
     """line points (sensor pixels, the decoder's order) -> `Cut`.  The only way to cut: the pieces never come without the near-edge flag.
 
-    `outside` lists the cut points whose road point lies outside our car's side, counted from `range sin(error)` inside it (with an angle
-    error a real curb outside can be computed as inside); any listed point makes the near edge unknown.  `error_deg`: the stated angle
-    error, as for the mask.  When it is missing (None), not a number or above the gate, every cut point is listed and the near edge is
-    unknown, also when no point was cut."""
+    `rpy_std_deg`: the stated angle errors (roll, pitch, yaw) in force now.  REFUSED, when they are not three numbers inside the gates or
+    give another error than the mask was made with (the larger of roll and yaw, rounded up): then NOTHING is cut, `outside` is empty and
+    the near edge is unknown, also for no points.  The caller then builds a new `LineCut`.
+
+    `outside` lists the cut points that may be road outside our car's side: some error of the angles, each within the stated one, puts
+    the point there.  Any listed point makes the near edge unknown.  This holds for points computed above the horizon too.  It covers
+    angle errors only, not a wrong lens, lens position or half width, and only points on the road."""
     us, vs = list(us), list(vs)
+    errors = stated_errors(rpy_std_deg, self.params)
+    if errors is None or rounded_error(max(rpy_std_deg[0], rpy_std_deg[2]), self.params) != rounded_error(self.error_deg, self.params):
+      return Cut(self._pieces([False for _ in zip(us, vs, strict=True)]), True, [])
     on = [self._on_body(u, v) for u, v in zip(us, vs, strict=True)]
-    outside, unknown = self._outside(us, vs, [i for i, b in enumerate(on) if b], error_deg)
+    outside = self._outside(us, vs, [i for i, b in enumerate(on) if b], errors)
+    unknown = bool(outside)
     return Cut(self._pieces(on), unknown, outside)
 
   def _on_body(self, u, v):
@@ -135,19 +164,20 @@ class LineCut:
         start = None
     return pieces
 
-  def _outside(self, us, vs, cut, error_deg):
-    """-> (indices, near edge unknown)."""
-    try:
-      slack = math.sin(math.radians(rounded_error(error_deg, self.params)))
-    except (TypeError, ValueError):
-      return cut, True
+  def _outside(self, us, vs, cut, errors):
+    """-> the cut points that may be road outside our side.  A road point is outside our side exactly when its ray from the lens is on the
+    outer side of the plane through the lens and our side line on the road; a ray that is at most `off` wrong can only be there, and only
+    be road, if the computed ray is less than `off` from that side of the plane and less than `off` above the horizon."""
     sign = 1.0 if self.side == "left" else -1.0
+    normal = np.array([0.0, sign * self.p[2], -(sign * self.p[1] - self.half_width)])
+    normal /= np.linalg.norm(normal)
+    off = math.sin(math.radians(ray_error_deg(errors, math.degrees(math.asin(max(-1.0, min(1.0, -self.R[2, 2])))))))
     out = []
     for i in cut:
-      g = ownmask.road_point(self.model, self.R, self.p, us[i], vs[i])
-      if g is not None and sign * g[1] - self.half_width > -slack * math.hypot(g[0] - self.p[0], g[1] - self.p[1], self.p[2]):
+      d = self.R @ self.model.pixel_to_ray(float(us[i]), float(vs[i]))[0]
+      if not d[2] >= off and not float(d @ normal) <= -off:                    # a ray that is not a number is listed
         out.append(i)
-    return out, bool(out)
+    return out
 
 
 def _simplify(points, tolerance):

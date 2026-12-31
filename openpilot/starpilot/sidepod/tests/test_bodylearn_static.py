@@ -42,8 +42,24 @@ MAY_USE = {"openpilot/starpilot/sidepod/podcalibd.py": ("record",)}
 def beyond(text, modules):
   """the places where `text` names the package other than as `bodylearn.<allowed module>` or `bodylearn import <allowed module>`."""
   ok = "|".join(modules) or "(?!)"
-  allowed = rf"\.(?:{ok})\b|[ \t]+import[ \t]+(?:{ok})\b(?![ \t]*,)"
-  return [m.start() for m in re.finditer(rf"bodylearn(?!{allowed})", text)]
+  names = "|".join(sorted({n for m in modules for n in public_names(m)})) or "(?!)"
+  one = rf"(?:{names})\b(?:[ \t]+as[ \t]+\w+)?"
+  end = r"[ \t]*(?=$|#|;)"
+  allowed = "|".join((rf"\.(?:{ok})\b(?![ \t]+import\b)",                                          # the module named
+                      rf"\.(?:{ok})[ \t]+import[ \t]+{one}(?:[ \t]*,[ \t]*{one})*{end}",             # its own names, taken from it
+                      rf"[ \t]+import[ \t]+(?:{ok})\b(?:[ \t]+as[ \t]+\w+)?{end}"))                # the module alone, nothing after it
+  return [m.start() for m in re.finditer(rf"bodylearn(?!{allowed})", text, re.M)]
+
+
+def public_names(module):
+  """what a module of the package defines itself: not what it imports."""
+  out = []
+  for node in ast.parse((PACKAGE / f"{module}.py").read_text()).body:
+    if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+      out.append(node.name)
+    elif isinstance(node, ast.Assign):
+      out += [t.id for t in node.targets if isinstance(t, ast.Name)]
+  return [n for n in out if not n.startswith("_")]
 
 
 def test_35_no_product_module_imports_the_learner():
@@ -60,10 +76,15 @@ def test_35_no_product_module_imports_the_learner():
 def test_35b_what_the_exception_lets_through():
   pkg = f"{PREFIX}.bodylearn"
   for text in (f"from {pkg} import record\n", f"  from {pkg} import record  # noqa\n", f"import {pkg}.record\n",
-               f"from {pkg}.record import validate\n", f"m = importlib.import_module('{pkg}.record')\n"):
+               f"from {pkg}.record import validate\n", f"from {pkg}.record import validate, Context as C  # noqa\n",
+               f"from {pkg} import record as r\n", f"m = importlib.import_module('{pkg}.record')\n"):
     assert beyond(text, ("record",)) == [], text
   for text in (f"from {pkg} import cut\n", f"from {pkg} import record, learner\n", f"from {pkg} import (record, cut)\n", f"import {pkg}\n",
-               f"from {pkg}.cut import LineCut\n", f"from {pkg} import records\n", "# bodylearn\n", "x = 'bodylearn.learner'\n",
+               f"from {pkg}.cut import LineCut\n", f"from {pkg} import records\n", "# bodylearn\n",
+               f"from {pkg} import record as r, learner\n", f"  from {pkg} import record as r , learner\n",
+               f"from {pkg}.record import Prior\n", f"from {pkg}.record import validate, Prior\n", f"from {pkg}.record import PARAMS\n",
+               f"from {pkg}.record import (validate)\n", f"from {pkg}.record import *\n", f"from {pkg}.record import validate, \\\n  Prior\n",
+               f"from {pkg} import record \\\n  , learner\n", "x = 'bodylearn.learner'\n",
                f"from {pkg} import record\nfrom {pkg} import learner\n"):
     assert beyond(text, ("record",)), text
   assert beyond(f"from {pkg} import record\n", ())

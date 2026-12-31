@@ -200,7 +200,7 @@ def test_31_validate_accepts_the_good_case():
   for side, role in (("left", "front"), ("left", "rear"), ("right", "front"), ("right", "rear")):
     e = pod(side=side)
     oid, reason = record.validate(e, role, context(side=side, model=S.model(role, side)))
-    assert reason == "" and oid == record.outline_id(e, role) != 0
+    assert reason == "" and oid == record._outline_id(e, role) != 0
 
 
 def evidence(key, value):
@@ -267,21 +267,21 @@ def test_32_a_small_refinement_keeps_the_entry_and_the_limits_follow():
 
 def test_33_outline_id(monkeypatch):
   e = pod()
-  base = record.outline_id(e, "front")
-  seen = {base, record.outline_id(e, "rear")}
-  assert len(seen) == 2 and 0 not in seen and record.outline_id(pod(roles=("rear",)), "front") == 0
+  base = record._outline_id(e, "front")
+  seen = {base, record._outline_id(e, "rear")}
+  assert len(seen) == 2 and 0 not in seen and record._outline_id(pod(roles=("rear",)), "front") == 0
   for key, value in (("serial", "X"), ("factoryCrc", 2), ("basis", 2), ("side", "right"), ("car", "X"), ("redo", 7), ("seat", 7)):
-    seen.add(record.outline_id({**e, key: value}, "front"))
+    seen.add(record._outline_id({**e, key: value}, "front"))
   for i in (0, 100, 269):
     c = copy.deepcopy(e)
     c["cams"][0]["columns"][i] += 1
-    seen.add(record.outline_id(c, "front"))
+    seen.add(record._outline_id(c, "front"))
   assert len(seen) == 12
   other = copy.deepcopy(e)
   other["cams"][1]["columns"][0] += 1
-  assert record.outline_id(other, "front") == base             # per camera
+  assert record._outline_id(other, "front") == base             # per camera
   monkeypatch.setattr(record.zlib, "crc32", lambda *_: 0)
-  assert record.outline_id(e, "front") == 1
+  assert record._outline_id(e, "front") == 1
 
 
 def test_34_a_stored_bump_is_refused():
@@ -540,7 +540,7 @@ def test_the_geometry_part_alone_and_the_order_of_the_two():
   for e, reason in cases:
     assert record.check_geometry(e, "front", context()) == reason
     assert record.check_keys(e, "front", context()) == ""      # the cheap part does not see it
-    assert record.validate(e, "front", context()) == ((0, reason) if reason else (record.outline_id(e, "front"), ""))
+    assert record.validate(e, "front", context()) == ((0, reason) if reason else (record._outline_id(e, "front"), ""))
     # a cheap refusal comes first
     assert record.validate(e, "front", context(rpy_std_deg=(9.0, 0.5, 0.5))) == (0, "angleError")
   # the geometry part alone says nothing about flags, keys or gates
@@ -651,3 +651,10 @@ def test_the_ceiling_margin_fails_closed(bad):
 
 def test_the_ceiling_margin_with_a_ratio_beyond_a_float():
   assert record.ceiling_margin_ok((1e308, 1e308, 1e308), (1e-308, 1e-308, 1e-308)) == (False, 0.0)
+
+
+def test_an_outline_id_is_handed_out_only_after_both_parts():
+  assert not hasattr(record, "outline_id")
+  e = outline_at(8.0)                                              # the cheap part accepts it, the geometry does not
+  assert record.check_keys(e, "front", context()) == "" and record.validate(e, "front", context()) == (0, "outside")
+  assert record.check_keys(pod(), "front", context()) == "" and record.check_geometry(pod(), "front", context()) == ""

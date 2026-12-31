@@ -39,10 +39,6 @@ MUTATIONS = [
   ("runs of one point kept", CUT, "if i - start >= 2:", "if i - start >= 1:"),
   ("a box method", CUT, "  def _on_body(self, u, v):", "  def box(self):\n    return None\n\n  def _on_body(self, u, v):"),
   ("polygon not reduced", CUT, "if len(kept) + 2 <= POLYGON_CORNERS:", "if True:"),
-  ("cut_outside lists inside points", CUT, "if g is not None and sign * g[1] - self.half_width >", "if g is not None and 1e9 >"),
-  ("cut_outside ignores the angle error", CUT, "slack = math.sin(math.radians(rounded_error(error_deg, self.params)))", "slack = 0.0"),
-  ("cut_outside takes the error as given", CUT, "math.radians(rounded_error(error_deg, self.params))", "math.radians(error_deg)"),
-  ("cut_outside: unusable error lists nothing", CUT, "return cut, True", "return [], False"),
   ("cells without a ray may be cut", CUT, "return (car_side | beyond) & ~bad", "return car_side | beyond"),
   ("columns not checked", CUT, "raise ValueError(\"columns: one integer per row, inside the picture, expected\")", "pass"),
   # ---- geometry
@@ -137,7 +133,6 @@ MUTATIONS = [
   ("outside refusal skips the top rows", RECORD, "down = prior.el[prior.rows, columns] < 0", "down = prior.road_rows(columns)"),
   ("distortion numbers not counted", RECORD, "numbers.shape == (8,) and", ""),
   ("all evidence in one half", LEARNER, "i = self.blocks % 2", "i = 0"),
-  ("wrong range in cut_outside", CUT, "math.hypot(g[0] - self.p[0], g[1] - self.p[1], self.p[2])", "1.0"),
   ("outline_id may be 0", RECORD, ".encode()) or 1", ".encode())"),
   ("direct write instead of rename", RECORD, "  raw = dumps(entries)\n", "  raw = dumps(entries)\n  return open(path, \"wb\").write(raw)\n"),
   # ---- what may be in the repository and what is imported
@@ -217,6 +212,37 @@ MUTATIONS += [
   ("margin: zero or negative floor taken", RECORD, "math.isfinite(x) and x > 0 for x in values", "math.isfinite(x) for x in values"),
   ("margin: numpy scalars taken", RECORD, "type(x) in (int, float) and math.isfinite(x)", "math.isfinite(x)"),
   ("margin: infinite ratio passes", RECORD, "    if not math.isfinite(worst):\n      return False, 0.0\n", ""),
+]
+
+MUTATIONS += [
+  # ---- the near-edge flag (finding A of the outside review)
+  ("flag: every cut point inside our side passes", CUT, "not float(d @ normal) <= -off", "not float(d @ normal) <= 0.0 * off"),
+  ("flag: no side test", CUT, "and not float(d @ normal) <= -off:", "and True:"),
+  ("flag: azimuth instead of the ray", CUT, "not float(d @ normal) <= -off", "not float(d @ normal) / math.hypot(d[0], d[1]) <= -off"),
+  ("flag: lens offset from our side left out", CUT, "-(sign * self.p[1] - self.half_width)])", "0.0])"),
+  ("flag: root sum of squares alone", CUT, "yaw * yaw + 2.0 * roll * yaw * lean)", "yaw * yaw)"),
+  ("flag: largest of roll and yaw only", CUT, "math.sqrt(roll * roll + pitch * pitch + yaw * yaw + 2.0 * roll * yaw * lean)", "max(roll, yaw)"),
+  ("flag: pitch not counted", CUT, "roll * roll + pitch * pitch + yaw * yaw", "roll * roll + yaw * yaw"),
+  ("flag: errors not rounded up", CUT, "return tuple(math.ceil(x / params.error_step_deg - 1e-9) * params.error_step_deg for x in rpy_std_deg)",
+   "return tuple(float(x) for x in rpy_std_deg)"),
+  ("flag: points above the horizon skipped", CUT, "if not d[2] >= off and", "if not d[2] >= 0.0 and"),
+  ("flag: every point above the horizon listed", CUT, "if not d[2] >= off and not float(d @ normal) <= -off:",
+   "if d[2] >= 0.0 or not float(d @ normal) <= -off:"),
+  ("flag: every cut point listed", CUT, "if not d[2] >= off and not float(d @ normal) <= -off:", "if True:"),
+  # ---- the error of the mask against the error at the cut
+  ("mask error: not compared", CUT, "if errors is None or rounded_error(", "if errors is None or 0 and rounded_error("),
+  ("mask error: refused cut still removes", CUT, "return Cut(self._pieces([False for _ in zip(us, vs, strict=True)]), True, [])",
+   "return Cut(self._pieces([self._on_body(u, v) for u, v in zip(us, vs, strict=True)]), True, [])"),
+  ("mask error: refused cut leaves the edge known", CUT, "zip(us, vs, strict=True)]), True, [])", "zip(us, vs, strict=True)]), False, [])"),
+  ("mask error: mask made without roll", CUT, "self.error_deg = max(rpy_std_deg[0], rpy_std_deg[2])", "self.error_deg = rpy_std_deg[2]"),
+  ("mask error: one gate for all axes", CUT, "if not all(0 <= x <= gate for x, gate in zip(rpy_std_deg, gates, strict=True)):",
+   "if not all(0 <= x <= max(gates) for x in rpy_std_deg):"),
+  # ---- one place for the id; the text check of the import
+  ("id: handed out under its old name too", RECORD, "def check_keys(", "outline_id = _outline_id\n\n\ndef check_keys("),
+  ("import: several names after the module", "podcalibd.py", None,
+   "\nif False:\n  from openpilot.starpilot.sidepod.bodylearn import record as r, learner  # noqa\n"),
+  ("import: a name the record only imports", "podcalibd.py", None,
+   "\nif False:\n  from openpilot.starpilot.sidepod.bodylearn.record import Prior  # noqa\n"),
 ]
 
 

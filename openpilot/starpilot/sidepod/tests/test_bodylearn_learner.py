@@ -170,7 +170,8 @@ def test_08_a_curb_close_beside_us_is_never_cut(gap):
   m = scene.model
   for columns in (lr.candidate, np.zeros(270, int)):
     mask = cut_of(lr, columns)
-    cut = LineCut(mask, m, "left", S.HALF_WIDTH)
+    cut = LineCut(np.asarray(columns), m, "left", S.HALF_WIDTH, (0.0, 0.0, 0.0))
+    assert np.array_equal(cut.mask, mask)
     R, p = m.rotation(), np.array(m.position)
     seen = 0
     for x in np.arange(0.0, 25.0, 0.25):

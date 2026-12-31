@@ -6,7 +6,8 @@ import numpy as np
 import pytest
 
 from openpilot.starpilot.sidepod import calibration, ownmask
-from openpilot.starpilot.sidepod.bodylearn.cut import LineCut, UnlimitedOutline, allowed_mask, cut_mask, grow, rounded_error, to_polygon
+from openpilot.starpilot.sidepod.bodylearn.cut import (LineCut, UnlimitedOutline, allowed_mask, cut_mask, grow, ray_error_deg, rounded_error,
+                                                       stated_errors, to_polygon)
 from openpilot.starpilot.sidepod.bodylearn.learner import Prior, geometry, region
 from openpilot.starpilot.sidepod.bodylearn.params import PARAMS
 from openpilot.starpilot.sidepod.tests import bodylearn_scene as S
@@ -25,6 +26,23 @@ def test_42_the_cut_takes_the_error_the_gates_let_through():
   assert rounded_error(MOST + 1.0, wider) == pytest.approx(MOST + 1.0, abs=0.1)
   with pytest.raises(ValueError):
     rounded_error(MOST + 1.0)
+
+
+def rpy(e):
+  return (e, e, e)
+
+
+def worst_columns(model, side):
+  """the worst possible stored line: everything is body."""
+  front = bool(np.asarray(model.rotation(), float)[0, 2] > 0)
+  return np.full(model.height // 4, 0 if front == (side == "left") else 479)
+
+
+def with_mask(mask, model, side, e=0.0):
+  """a cut whose mask is set by the test."""
+  cut = LineCut(worst_columns(model, side), model, side, HALF, rpy(e))
+  cut.mask = mask.copy()
+  return cut
 
 
 def independent(model, side, half, error, cells):
@@ -91,7 +109,7 @@ def test_20b_a_lens_standing_out_of_our_side(out):
     if out > 0.10:
       assert (inside & ~mask).sum() > 100
     # a curb 0.25 m from our side, whatever the line says
-    cut = LineCut(cut_mask(np.full(270, 0 if side == "left" else 479), m, side, HALF, 0.0), m, side, HALF)
+    cut = LineCut(np.full(270, 0 if side == "left" else 479), m, side, HALF, rpy(0.0))
     for u, v in road_line(m, side, 0.25, "front"):
       assert not cut._on_body(u, v)
 
@@ -136,8 +154,7 @@ def road_line(model, side, gap, role):
 @pytest.mark.parametrize("side,role", [("left", "front"), ("left", "rear"), ("right", "front"), ("right", "rear")])
 def test_22_the_worst_possible_line_never_cuts_a_curb(side, role):
   m = S.model(role, side)
-  everything = np.full(270, 0 if (role == "front") == (side == "left") else 479)
-  cut = LineCut(cut_mask(everything, m, side, HALF, 0.0), m, side, HALF)
+  cut = LineCut(worst_columns(m, side), m, side, HALF, rpy(0.0))
   for gap in (0.2, 0.3, 0.5):
     points = road_line(m, side, gap, role)
     assert len(points) > 30 and not any(cut._on_body(u, v) for u, v in points), gap
@@ -181,12 +198,12 @@ def test_24_pieces_as_the_own_car_filter():
   view = ownmask.OutlineView("left", "front", 1920, 1080, (to_polygon(c, True).corners,))
   m = S.model()
   own = ownmask.OwnCarFilter(view, m, None)
-  cut = LineCut(own.line_body.mask, m, "left", HALF)
+  cut = with_mask(own.line_body.mask, m, "left")
   rng = np.random.default_rng(4)
   for _ in range(50):
     n = int(rng.integers(0, 40))
     us, vs = rng.uniform(-20, 1940, n), rng.uniform(-20, 1100, n)
-    a, b = cut.cut(us, vs, 0.0).pieces, own.line(us, vs)
+    a, b = cut.cut(us, vs, rpy(0.0)).pieces, own.line(us, vs)
     assert len(a) == len(b) and all(np.array_equal(x, y) for x, y in zip(a, b, strict=True))
   assert not hasattr(LineCut, "box") and not hasattr(LineCut, "ignores") and not hasattr(LineCut, "evidence_against_free")
 
@@ -214,31 +231,94 @@ def outside_of(cut, us, vs, *error):
 
 def test_26_cut_outside_lists_only_points_outside_our_side():
   m = S.model()
-  cut = LineCut(np.ones((270, 480), bool), m, "left", HALF)
+  ones, zeros = np.ones((270, 480), bool), np.zeros((270, 480), bool)
+  cut = with_mask(ones, m, "left")
   outside, inside = road_line(m, "left", 0.3, "front")[:10], road_line(m, "left", -0.3, "front")[:10]
   us, vs = zip(*(outside + inside), strict=True)
-  assert outside_of(cut, us, vs, 0.0) == (list(range(len(outside))), True)
-  assert outside_of(LineCut(np.zeros((270, 480), bool), m, "left", HALF), us, vs, 0.0) == ([], False)
+  assert outside_of(cut, us, vs, rpy(0.0)) == (list(range(len(outside))), True)
+  assert outside_of(with_mask(zeros, m, "left"), us, vs, rpy(0.0)) == ([], False)
   # with a stated angle error a point computed just inside may be a curb outside
   near = road_line(m, "left", -0.05, "front")[16:28]
   us, vs = zip(*near, strict=True)
-  assert outside_of(cut, us, vs, 0.0) == ([], False) and outside_of(cut, us, vs, 1.0) == (list(range(len(near))), True)
+  assert outside_of(cut, us, vs, rpy(0.0)) == ([], False)
+  assert outside_of(with_mask(ones, m, "left", 1.0), us, vs, rpy(1.0)) == (list(range(len(near))), True)
 
 
-def test_26b_cut_outside_without_a_usable_error_knows_nothing():
+def test_26b_a_cut_without_the_masks_error_removes_nothing():
   m = S.model()
-  cut = LineCut(np.ones((270, 480), bool), m, "left", HALF)
   us, vs = zip(*road_line(m, "left", -0.3, "front")[:10], strict=True)
-  none = LineCut(np.zeros((270, 480), bool), m, "left", HALF)
-  for error in (None, float("nan"), float("inf"), -0.1, MOST + 0.01, "1"):
-    assert outside_of(cut, us, vs, error) == (list(range(10)), True), error
-    assert outside_of(none, us, vs, error) == ([], True), error
-    assert [list(x) for x in none.cut(us, vs, error).pieces] == [list(range(10))]
+  cut = with_mask(np.ones((270, 480), bool), m, "left", 1.0)
+  assert cut.cut(us, vs, rpy(1.0)).pieces == []                                  # it cuts them all when the errors fit
+  wrong = [None, 1.0, "1", (1.0, 1.0), np.array([1.0, 1.0, 1.0]), (np.float64(1.0), 1.0, 1.0), (True, 1.0, 1.0), (1.0, float("nan"), 1.0),
+           (1.0, 1.0, float("inf")), (-0.1, 1.0, 1.0), (PARAMS.gate_roll_std_deg + 0.01, 1.0, 1.0), (1.0, PARAMS.gate_pitch_std_deg + 0.01, 1.0),
+           (1.0, 1.0, PARAMS.gate_yaw_std_deg + 0.01), rpy(0.8), rpy(1.11), (1.0, 1.0, 1.2), (1.2, 1.0, 1.0)]
+  for error in wrong:
+    got = cut.cut(us, vs, error)
+    assert got.near_edge_unknown is True and got.outside == [] and [list(x) for x in got.pieces] == [list(range(10))], error
+    assert cut.cut((), (), error).near_edge_unknown is True
+  assert cut.cut(us, vs, (0.95, 1.3, 1.0)).pieces == []                          # the same rounded error; pitch does not enter the mask
   with pytest.raises(TypeError):
     cut.cut(us, vs)
-  near = road_line(m, "left", -0.0005, "front")[16:28]            # the error is rounded up, as in the mask
-  us, vs = zip(*near, strict=True)
-  assert cut.cut(us, vs, 0.0001).outside == cut.cut(us, vs, 0.1).outside != cut.cut(us, vs, 0.0).outside
+  with pytest.raises(ValueError):
+    cut.cut(us, vs[:-1], None)
+  for error in wrong[:13]:
+    with pytest.raises(ValueError):
+      LineCut(worst_columns(m, "left"), m, "left", HALF, error)
+  built = LineCut(worst_columns(m, "left"), m, "left", HALF, (0.3, 2.0, 0.7))
+  assert np.array_equal(built.mask, cut_mask(worst_columns(m, "left"), m, "left", HALF, 0.7))
+
+
+def test_26d_the_errors_are_rounded_up_and_each_has_its_own_gate():
+  assert stated_errors((0.01, 0.0, 0.3)) == pytest.approx((0.1, 0.0, 0.3))
+  assert stated_errors([2.25, 2.25, 2.0]) == pytest.approx((2.3, 2.3, 2.0))
+  assert stated_errors((2.0, 2.0, 2.01)) is None
+
+
+def test_26e_the_ray_error_counts_all_three_angles():
+  assert ray_error_deg((0.0, 0.0, 0.0), 30.0) == 0.0
+  for one in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)):
+    assert ray_error_deg(one, 30.0) == pytest.approx(1.0)
+  assert ray_error_deg((1.0, 1.0, 1.0), 0.0) == pytest.approx(math.sqrt(3.0 + 2.0 * math.sin(math.radians(1.0))))
+  assert ray_error_deg((2.0, 0.0, 2.0), 30.0) == pytest.approx(math.sqrt(12.0)) == ray_error_deg((2.0, 0.0, 2.0), -30.0)
+  # it is a bound: turn the three angles of real models by the full errors, every sign, and no ray moves farther
+  for pitch in (0.0, 15.0, 30.0, 45.0):
+    told = S.model(yaw=50.0, pitch=pitch, roll=7.0)
+    for sr in (-1, 1):
+      for sp in (-1, 1):
+        for sy in (-1, 1):
+          true = S.model(yaw=50.0 + 2.0 * sy, pitch=pitch + 2.25 * sp, roll=7.0 + 2.25 * sr)
+          turn = math.degrees(math.acos((np.trace(told.rotation().T @ true.rotation()) - 1.0) / 2.0))
+          assert turn <= ray_error_deg((2.25, 2.25, 2.0), pitch) + 1e-9, (pitch, sr, sp, sy)
+
+
+def test_26f_the_flag_is_about_the_ray_not_its_azimuth():
+  """a steep ray near the car: its angle to the plane through our side decides, which is much less than its turn on the ground."""
+  m = S.model(pitch=45.0, lateral=HALF)                      # the lens on our side line: the plane is the upright one through the lens
+  R, p = m.rotation(), np.array(m.position, float)
+  e = 1.0
+  off = ray_error_deg(rpy(e), 45.0)
+  cut = with_mask(np.ones((270, 480), bool), m, "left", e)
+  for share, listed in ((0.9, True), (1.1, False)):
+    inward, down = math.radians(share * off), math.radians(70.0)
+    d = np.array([math.cos(down) * math.cos(inward), -math.sin(inward), -math.sin(down) * math.cos(inward)])
+    u, v = m.ray_to_pixel(R.T @ d)
+    assert 0 <= u < 1920 and 0 <= v < 1080
+    assert bool(cut.cut((u,), (v,), rpy(e)).outside) is listed, share
+  assert p[1] == HALF
+
+
+def test_26g_above_the_horizon():
+  """a point computed above the horizon can be road within the error: listed.  Well above it, or well inside our side, it cannot."""
+  m = S.model(pitch=30.0, yaw=60.0)
+  R = m.rotation()
+  cut = with_mask(np.ones((270, 480), bool), m, "left", 1.0)
+  off = ray_error_deg(rpy(1.0), 30.0)
+  for up, out, listed in ((0.5 * off, 5.0, True), (0.9 * off, 0.0, True), (1.2 * off, 5.0, False), (0.0, -2.0 * off, False), (-10.0, 5.0, True)):
+    el, a = math.radians(up), math.radians(out)
+    d = np.array([math.cos(el) * math.cos(a), math.cos(el) * math.sin(a), math.sin(el)])
+    u, v = m.ray_to_pixel(R.T @ d)
+    assert 0 <= u < 1920 and 0 <= v < 1080, (up, out)
+    assert bool(cut.cut((u,), (v,), rpy(1.0)).outside) is listed, (up, out)
 
 
 def test_26c_one_call_gives_the_pieces_and_the_near_edge_flag():
@@ -248,15 +328,89 @@ def test_26c_one_call_gives_the_pieces_and_the_near_edge_flag():
   points = road_line(m, "left", 0.3, "front")[:12]
   us, vs = zip(*points, strict=True)
   mask[ownmask.mask_cell(us[5], vs[5], 1920, 1080, mask.shape)] = True
-  cut = LineCut(mask, m, "left", HALF)
-  pieces, unknown, outside = cut.cut(us, vs, 0.0)                  # all three, or the unpacking fails
+  cut = with_mask(mask, m, "left")
+  pieces, unknown, outside = cut.cut(us, vs, rpy(0.0))             # all three, or the unpacking fails
   off = [i for i, (u, v) in enumerate(points) if not cut._on_body(u, v)]
   assert [int(i) for x in pieces for i in x] == off and 5 not in off and len(pieces) == 2
   assert unknown is True and 5 in outside and len(outside) == len(points) - len(off)
-  assert bool(cut.cut((), (), 0.0))                                 # never false as a value
-  again = cut.cut(iter(us), iter(vs), 0.0)                          # points that can be read only once
+  assert bool(cut.cut((), (), rpy(0.0)))                            # never false as a value
+  again = cut.cut(iter(us), iter(vs), rpy(0.0))                     # points that can be read only once
   assert again.outside == outside and [list(x) for x in again.pieces] == [list(x) for x in pieces]
   assert [n for n in dir(cut) if not n.startswith("_") and callable(getattr(cut, n)) and n != "model"] == ["cut"]
+
+
+CEILINGS = (PARAMS.gate_roll_std_deg, PARAMS.gate_pitch_std_deg, PARAMS.gate_yaw_std_deg)
+
+
+def made_up_mounting(rng):
+  """-> (side, role, the model as told, the model as it really is, stated errors).  Mounted up to 15 degrees (and one) off nominal on each
+  angle; the real angles differ from the told ones by at most the stated errors, on all three at once, often by exactly them."""
+  side, role = ("left", "right")[rng.integers(2)], ("front", "rear")[rng.integers(2)]
+  off = lambda: float(rng.choice([-15, -10, -5, 0, 5, 10, 15]) + rng.uniform(-1, 1))
+  yaw, pitch, roll = (45.0 if role == "front" else 135.0) + off(), 30.0 + off(), off()
+  height, lateral = float(rng.uniform(0.7, 1.2)), float(HALF + rng.uniform(-0.05, 0.15))
+  std = CEILINGS if rng.random() < 0.5 else tuple(float(rng.uniform(0, c)) for c in CEILINGS)
+  signs = rng.choice([-1.0, 1.0], 3) if rng.random() < 0.6 else rng.uniform(-1, 1, 3)
+  er, ep, ey = (float(s) * x for s, x in zip(signs, std, strict=True))
+  told = S.model(role, side, yaw=yaw, pitch=pitch, roll=roll, height=height, lateral=lateral)
+  true = S.model(role, side, yaw=yaw + ey, pitch=pitch + ep, roll=roll + er, height=height, lateral=lateral)
+  return side, role, told, true, std
+
+
+def real_curb(true, side, role, gap, ahead):
+  """sensor pixels at which the camera really sees the road points `gap` m outside our side, `ahead` m ahead of the lens (behind for the
+  rear camera)."""
+  R, p = true.rotation(), np.array(true.position, float)
+  sign, way = 1.0 if side == "left" else -1.0, 1.0 if role == "front" else -1.0
+  world = np.c_[p[0] + way * ahead, np.full(len(ahead), sign * (HALF + gap)), np.zeros(len(ahead))] - p
+  rays = (world / np.linalg.norm(world, axis=1)[:, None]) @ R
+  out = []
+  for ray in rays:
+    if ray[2] <= 0.1:                                          # beyond the lens model
+      continue
+    u, v = true.ray_to_pixel(ray)
+    if -0.5 <= u <= true.width - 0.5 and -0.5 <= v <= true.height - 0.5:
+      out.append((u, v))
+  return out
+
+
+AHEAD = np.geomspace(1.0, 30.0, 45)
+
+
+def test_43_no_real_curb_point_is_cut_without_being_listed():
+  """made-up mountings, seeded; the worst stored line; curbs 0.05 to 0.30 m beside us, 1 to 30 m away."""
+  rng = np.random.default_rng(20301)
+  cut_points = curbs = 0
+  for n in range(120):
+    side, role, told, true, std = made_up_mounting(rng)
+    cut = LineCut(worst_columns(told, side), told, side, HALF, std)
+    for gap in (0.05, float(rng.uniform(0.05, 0.30)), 0.30):
+      points = real_curb(true, side, role, gap, AHEAD)
+      if not points:
+        continue
+      us, vs = zip(*points, strict=True)
+      got = cut.cut(us, vs, std)
+      gone = [i for i, (u, v) in enumerate(points) if cut._on_body(u, v)]
+      assert set(gone) <= set(got.outside), (n, side, role, std, gap)
+      assert got.near_edge_unknown is bool(got.outside) and (got.near_edge_unknown or not gone)
+      cut_points += len(gone)
+      curbs += bool(gone)
+  assert cut_points > 300 and curbs > 40, (cut_points, curbs)          # the case that is tested does happen
+
+
+def test_43b_the_flag_is_not_always_on():
+  """body points farther inside than any stated error reaches raise nothing, also at the ceilings."""
+  for side, role in (("left", "front"), ("right", "rear")):
+    m = S.model(role, side)
+    prior = Prior(m, side)
+    cut = LineCut(worst_columns(m, side), m, side, HALF, CEILINGS)
+    deep = np.argwhere(cut.mask & (prior.a < -8.0))
+    near = np.argwhere(cut.mask & (prior.a > -1.0) & (prior.el < -5.0))
+    assert len(deep) > 1000 and len(near) > 10
+    for cells, listed in ((deep[::37], False), (near, True)):
+      us, vs = (cells[:, 1] + 0.5) * 4 - 0.5, (cells[:, 0] + 0.5) * 4 - 0.5
+      got = cut.cut(us, vs, CEILINGS)
+      assert bool(got.outside) is listed and got.near_edge_unknown is listed, (side, role, listed)
 
 
 def test_40_the_unlimited_outline_is_not_a_polygon_to_a_filter():
@@ -304,7 +458,7 @@ def test_27_bad_inputs():
     with pytest.raises(ValueError):
       cut_mask(c, m, bad.get("side", "left"), bad.get("half_width", HALF), 0.0)
   with pytest.raises(ValueError):
-    LineCut(np.zeros((269, 480), bool), m, "left", HALF)
+    LineCut(np.full(269, 300), m, "left", HALF, rpy(0.0))
   with pytest.raises(ValueError):
     cut_mask(c, S.model(height=-1.0), "left", HALF, 0.0)
   with pytest.raises(ValueError):
@@ -323,7 +477,7 @@ def test_320_rows():
     lr.picture(1e6, 15.0, np.zeros((270, 480), np.uint8))
   mask = cut_mask(np.array(lr.columns), scene.model, "left", HALF, 0.0)
   assert mask.shape == (320, 480) and mask.any()
-  cut = LineCut(mask, scene.model, "left", HALF)
+  cut = LineCut(np.array(lr.columns), scene.model, "left", HALF, rpy(0.0))
   assert cut._on_body(1900.0, 1000.0) and len(to_polygon(np.array(lr.columns), True).corners) <= 256
   with pytest.raises(ValueError):
     cut_mask(np.full(270, 300), scene.model, "left", HALF, 0.0)
