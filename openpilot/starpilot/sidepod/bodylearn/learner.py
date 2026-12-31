@@ -135,6 +135,9 @@ def path(T, prior, params=PARAMS, limit_deg=None):
   if not prior.car_right:
     E, nx, ny, a, el, rim = E[:, ::-1], nx[:, ::-1], -ny[:, ::-1], a[:, ::-1], el[:, ::-1], rim[:, ::-1]
   E = np.where(rim, 0, E)
+  down_v, down_u = np.gradient(el)                                 # the direction across the horizon, in the picture
+  along = np.abs(nx * down_u + ny * down_v) > params.horizon_parallel * np.hypot(down_u, down_v)
+  E = np.where((np.abs(el) < params.horizon_band_deg) & along, 0, E)
   up = el > params.up_deg
   pc = prior.plane
   slope = np.gradient(pc)[:, None]
@@ -197,6 +200,19 @@ def outward_bump(columns, prior, params=PARAMS):
   for r in np.flatnonzero(road):
     best = max(best, float(a[r] - max(a[max(0, r - w):r + 1].min(), a[r:r + w + 1].min())))
   return best
+
+
+def horizon_bulge(columns, prior, params=PARAMS):
+  """-> degrees: how much farther outside the body plane the line lies in the road rows just below the horizon than anywhere in the rows
+  under them.  0 when no row is that near the horizon; infinite when there are such rows and nothing to compare them with."""
+  columns = np.asarray(columns, int)
+  a, el = prior.a[prior.rows, columns], prior.el[prior.rows, columns]
+  road = (el < 0) & ~prior.rim[prior.rows, columns]           # every row that shows road: the ones just below the horizon are the point
+  near = road & (el >= -params.horizon_rows_deg)
+  under = road & (el < -params.horizon_rows_deg) & (el >= -params.horizon_below_deg)
+  if not near.any():
+    return 0.0
+  return max(0.0, float(a[near].max() - a[under].max())) if under.any() else math.inf
 
 
 # -------------------------------------------------------------------------------------------------------------------- picture gate
@@ -348,7 +364,7 @@ class Learner:
       self.cur_stretches.add(stretch)
       if self.k >= self.params.block:
         event = self._block()
-    if not self.ever_learned and self.road >= self.params.give_up_m:
+    if not self.ever_learned and self.block_from >= self.params.give_up_m:       # road of judged blocks only: a dark one is taken back
       self.state = "gaveUp"
     return event
 
@@ -393,7 +409,8 @@ class Learner:
     road = self.prior.road_rows(b)
     seen = float(support[road].mean()) if road.any() else 0.0
     if seen < p.dark_support:
-      return "dark"                                                # nothing to see: neither for nor against
+      self.road = self.block_from = self.road - metres             # nothing to see: neither for nor against, and its road counts for
+      return "dark"                                                # nothing, not towards giving up either
     before = self.state
     if self.state == "rejected":
       self.state = "learning"
@@ -442,7 +459,7 @@ class Learner:
     self.latest = Evidence(n, float(self.metres), len(self.stretches), gap[0], gap[1], seen, share)
     good = (n >= p.need_pictures and self.metres >= p.need_metres and len(self.stretches) >= p.need_stretches and
             gap[0] <= p.half_p90_px and gap[1] <= p.half_max_px and seen >= p.support and share <= p.max_share and fits and
-            self.bump <= p.max_bump_deg)
+            self.bump <= p.max_bump_deg and horizon_bulge(b, self.prior, p) <= p.horizon_bulge_deg)
     self.good = self.good + 1 if good else 0
     self.bad = 0 if good else self.bad + 1
     self.judged, self.candidate = True, b
@@ -460,7 +477,7 @@ class Learner:
     """-> dict of arrays, without the unfinished block"""
     g = self.gate
     return {"halves": self.halves.astype(np.float16), "n": np.array(self.n), "stretches": np.array(sorted(self.stretches), np.int64),
-            "scalars": np.array([self.metres, self.blocks, self.good, self.bad, self.road, g.d, g.stretch, g.fast_until], np.float64)}
+            "scalars": np.array([self.metres, self.blocks, self.good, self.bad, self.block_from, g.d, g.stretch, g.fast_until], np.float64)}
 
   def load(self, data):
     """take what `dump` gave, into a fresh learner of the same prior.  ValueError for anything else."""
@@ -474,8 +491,7 @@ class Learner:
     self.metres, self.blocks, self.good, self.bad, self.road = float(x[0]), int(x[1]), int(x[2]), int(x[3]), float(x[4])
     g = self.gate
     g.d, g.stretch, g.fast_until = float(x[5]), int(x[6]), float(x[7])
-    self.road_at = self.block_from = g.d
-    self.block_from = self.road
+    self.road_at, self.block_from = g.d, self.road
 
   # ---- what comes out
   @property

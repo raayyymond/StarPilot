@@ -51,6 +51,7 @@ MAX_PICTURE_BYTES = HEADER_BYTES + 480 * 320
 FORM_CAMERA, FORM_FULL = 0, 1         # brightness form: the camera's limited range / full range already
 REQUEST_AGAIN_NS = 900_000_000        # an unanswered request is made anew after this
 MAX_AGE_NS = 2_000_000_000            # a picture captured longer ago than this is no picture
+MAX_AHEAD_NS = 200_000_000            # ... and one stamped further ahead of now than this has a wrong time: it must not be remembered
 DECODE_EVERY_NS = 7_500_000_000       # the bring-up decoder: 8 pictures a minute at most, over all cameras
 _DIRECTORY = re.compile(r"[^/\\]+--(0|[1-9][0-9]{0,5})")
 _FILE = re.compile(r"pod_[lr][fr]\.(hevc|h264)")
@@ -140,6 +141,9 @@ class PodGreyPictures:
     if magic != PICTURE_MAGIC or version != VERSION or header != HEADER_BYTES or cam != key[1] or t_ns <= self.taken.get(key, -1):
       if magic != PICTURE_MAGIC or version != VERSION or header != HEADER_BYTES or cam != key[1]:
         self.count("greyRefused")
+      return None
+    if t_ns - now_ns > MAX_AHEAD_NS:    # before `taken`: every good picture after it would count as already seen
+      self.count("greyFuture")
       return None
     self.taken[key] = t_ns
     if key in self.asked:               # answered: the next request may follow at once; the file is still ours to remove
@@ -248,5 +252,9 @@ class RecordedPictures:
     serial, cam, codec = self.slots.get(int(m.pod)), int(m.cam), str(m.codec)
     if (serial, cam) not in self.wanted or codec not in outline_video.CODECS:
       return
-    self.newest[(serial, cam)] = ((int(m.pod), cam, int(m.segmentNum)), int(m.midExposureNs) or int(m.rxNs) or now_ns, int(m.fileOffset),
+    t_ns = int(m.midExposureNs) or int(m.rxNs) or now_ns
+    if t_ns - now_ns > MAX_AHEAD_NS:
+      self.count("greyFuture")
+      return
+    self.newest[(serial, cam)] = ((int(m.pod), cam, int(m.segmentNum)), t_ns, int(m.fileOffset),
                                   int(m.length), codec, (int(m.width), int(m.height)))

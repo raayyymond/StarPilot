@@ -1,31 +1,33 @@
 """Every corner of the mount band (yaw +-20, pitch +-18, lean +-20), both cameras, both pod sides: told mounting = true mounting, and the true
-angles off from the told ones by the stated-error ceilings (both directions).  SYNTHETIC scenes.  The table of corners that do NOT learn is
-pinned: each ends `gaveUp`, so nothing is cut there.  A change that moves a corner into or out of the table must be looked at.
+angles off from the told ones by the stated-error ceilings (both directions).  SYNTHETIC scenes.  Every one learns.  Three learn late (over 3 km,
+one of them at 9.6 km, close to the 10 km give-up): the made-up body covers the whole width in the lowest rows.
 
-Why they refuse: all are front-camera corners with the angles off by the full ceilings: the free line against the body plane leaves
-`front_fit_min/max_deg` (about -3.3 to -4.1, or +1.2).  Two rear-camera corners learn late: at yaw -20 / pitch +18 / lean +20 the made-up
-body covers the whole width in the lowest rows, so there is no edge there and the two halves of the evidence take long to agree."""
+Also here: the region of rear mountings where the line used to slide along the horizon and end far outward, the refusal that stands behind the
+fix, and the front camera at the NOMINAL mounting with errors in every direction."""
+from dataclasses import replace
 import itertools
+import math
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from openpilot.starpilot.sidepod.bodylearn import record
-from openpilot.starpilot.sidepod.bodylearn.learner import Learner, Prior
+from openpilot.starpilot.sidepod.bodylearn.learner import Learner, Prior, horizon_bulge
+from openpilot.starpilot.sidepod.bodylearn.params import PARAMS
 from openpilot.starpilot.sidepod.tests import bodylearn_scene as S
 
 CORNERS = list(itertools.product((-20, 20), (-18, 18), (-20, 20)))          # yaw, pitch, lean
 CEILING = (record.CEILINGS[2], record.CEILINGS[1], record.CEILINGS[0])      # as (yaw, pitch, roll)
 # (camera, corner, the error: 0 none, 1 away from nominal, -1 towards it)
-REFUSED = {
-  ("front", (-20, -18, -20), -1), ("front", (-20, 18, -20), -1), ("front", (20, -18, -20), 1), ("front", (20, -18, -20), -1),
-  ("front", (20, -18, 20), 1), ("front", (20, -18, 20), -1), ("front", (20, 18, -20), 1),
-}
+REFUSED = set()
 # learned, but only after more than 3 km of driving (the others need about 1 km)
 SLOW = {("rear", (-20, -18, -20), -1), ("rear", (-20, 18, 20), 0), ("front", (20, 18, -20), 0)}
-# learned, but the line reaches this far (sensor px) outward of the true edge; all others: at most OUTWARD_PX
-WIDE = {("rear", (-20, 18, 20), 1): 100}
+# learned lines reach at most this far (sensor px) outward of the true edge
 OUTWARD_PX = 20
+# the region of rear mountings where the line used to slide along the horizon (yaw, pitch, lean), at 70 % and 100 % of the ceilings, away
+# from nominal
+HORIZON_REGION = list(itertools.product((-20, -17), (12, 18), (10, 20)))
 
 
 def run(role, side, corner, sign):
@@ -54,4 +56,84 @@ def test_mount_corner(side, role, corner, sign):
   columns = np.asarray(learner.columns)
   diff = (columns - scene.true_columns())[prior.road_rows(columns)] * 4
   outward = -diff if (role == "front") == (side == "left") else diff
-  assert outward.max() <= WIDE.get((role, corner, sign), OUTWARD_PX)
+  assert outward.max() <= OUTWARD_PX
+
+
+def learn(scene, side, params=PARAMS):
+  prior = Prior(scene.model, side, params)
+  learner = Learner(prior, params)
+  drive = S.Drive(learner)
+  for _ in range(900):
+    drive.run(scene, 1)
+    if learner.state in ("learned", "gaveUp"):
+      break
+  return learner, prior
+
+
+def outward_px(columns, scene, prior, side, role):
+  columns = np.asarray(columns)
+  diff = (columns - scene.true_columns())[prior.road_rows(columns)] * 4
+  return int((-diff if (role == "front") == (side == "left") else diff).max())
+
+
+def away(corner, share):
+  return tuple(float(share * np.sign(m) * c) for m, c in zip(corner, CEILING, strict=True))
+
+
+@pytest.mark.parametrize("share", [0.7, 1.0])
+@pytest.mark.parametrize("corner", HORIZON_REGION)
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_the_line_does_not_slide_along_the_horizon(side, corner, share):
+  scene = S.Scene("rear", side, mounting=corner, off=away(corner, share))
+  learner, prior = learn(scene, side)
+  assert learner.state == "learned"
+  assert outward_px(learner.columns, scene, prior, side, "rear") <= OUTWARD_PX
+  assert horizon_bulge(learner.columns, prior) <= PARAMS.horizon_bulge_deg
+
+
+@pytest.mark.parametrize("corner", [(-20, 18, 20), (-20, 12, 20), (-17, 18, 20)])
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_a_line_that_bulges_at_the_horizon_is_never_learned(side, corner):
+  """the backstop alone, with the fix of the evidence switched off"""
+  off_fix = replace(PARAMS, horizon_band_deg=0.0)
+  scene = S.Scene("rear", side, mounting=corner, off=away(corner, 1.0))
+  learner, prior = learn(scene, side, off_fix)
+  assert learner.state != "learned" and learner.columns is None
+  assert outward_px(learner.candidate, scene, prior, side, "rear") > 60 and horizon_bulge(learner.candidate, prior) > PARAMS.horizon_bulge_deg
+  entry = {"side": side, "cams": [{"role": "rear", "width": scene.model.width, "height": scene.model.height,
+                                  "columns": [int(x) for x in learner.candidate]}]}
+  assert record.check_geometry(entry, "rear", SimpleNamespace(model=scene.model, side=side)) == "horizon"
+
+
+class Flat:
+  """a made-up prior: the body plane at column 100, the horizon at row 100, a tenth of a degree a cell"""
+  rows = np.arange(200)
+  a = np.tile((100 - np.arange(200)) * 0.1, (200, 1))
+  el = np.tile((100 - np.arange(200))[:, None] * 0.1, (1, 200))
+  rim = np.zeros((200, 200), bool)
+
+  def road_rows(self, columns):
+    return self.el[self.rows, columns] < 0
+
+
+def test_the_bulge_of_a_line():
+  prior, line = Flat(), np.full(200, 100)
+  assert horizon_bulge(line, prior) == 0.0
+  line[101:120] = 80                                   # 2 degrees farther out, in the rows just under the horizon only
+  assert horizon_bulge(line, prior) == pytest.approx(2.0)
+  line[101:120] = 120                                  # inward there: nothing to refuse
+  assert horizon_bulge(line, prior) == 0.0
+  line[:] = 80                                         # farther out everywhere: not this check's matter
+  assert horizon_bulge(line, prior) == 0.0
+  nothing_below = replace(PARAMS, horizon_below_deg=PARAMS.horizon_rows_deg)
+  assert horizon_bulge(line, prior, nothing_below) == math.inf
+  assert horizon_bulge(np.full(200, 100), prior, replace(PARAMS, horizon_rows_deg=0.0)) == 0.0
+
+
+@pytest.mark.parametrize("share", [0.8, 1.0])
+@pytest.mark.parametrize("signs", list(itertools.product((-1, 1), repeat=3)))
+def test_the_front_camera_learns_at_the_nominal_mounting_whatever_the_error(signs, share):
+  scene = S.Scene("front", "left", off=tuple(float(s * share * c) for s, c in zip(signs, CEILING, strict=True)))
+  learner, prior = learn(scene, "left")
+  assert learner.state == "learned", learner.fit
+  assert outward_px(learner.columns, scene, prior, "left", "front") <= OUTWARD_PX

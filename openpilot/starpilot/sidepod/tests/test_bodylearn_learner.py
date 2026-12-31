@@ -377,14 +377,45 @@ def test_19c_stretches_end_at_a_stop_and_after_400_m():
 
 
 def test_20_gives_up_after_ten_kilometres_without_learning():
-  scene = S.Scene()
+  scene = S.Scene(turn=6.0)                              # the told yaw is far wrong: the line is seen, and it does not fit
   drive = S.Drive(learner(scene), speed=50.0)
-  drive.run(None, 195, picture=np.full((270, 480), 40, np.uint8))
+  drive.run(scene, 180)
   assert drive.learner.state == "learning"
-  drive.run(None, 10, picture=np.full((270, 480), 40, np.uint8))
+  drive.run(scene, 40)
   assert drive.learner.state == "gaveUp" and drive.learner.columns is None
   drive.learner.reset("redo")
   assert drive.learner.state == "learning" and drive.learner.gate.d == 0.0
+
+
+def test_20b_dark_road_does_not_count_towards_giving_up_and_daylight_still_teaches():
+  scene = S.Scene()
+  drive = S.Drive(learner(scene), speed=30.0)
+  drive.run(None, 400, picture=np.zeros((270, 480), np.uint8))          # 12 km of black pictures
+  lr = drive.learner
+  assert lr.state == "learning" and lr.road <= PARAMS.step_m * PARAMS.block * 10 and "dark" in drive.events
+  drive.run(scene, FULL)
+  assert lr.state == "learned"
+
+
+def test_20d_an_unjudged_block_does_not_give_up():
+  lr = learner(S.Scene())
+  lr.road = lr.block_from = PARAMS.give_up_m - 100.0
+  drive = S.Drive(lr, speed=30.0)
+  drive.run(None, PARAMS.block - 1, picture=np.zeros((270, 480), np.uint8))
+  assert lr.state == "learning" and lr.road > PARAMS.give_up_m
+  drive.run(None, 1, picture=np.zeros((270, 480), np.uint8))
+  assert lr.state == "learning" and lr.road == PARAMS.give_up_m - 100.0
+
+
+def test_20c_the_road_towards_giving_up_is_that_of_judged_blocks_and_is_kept():
+  scene = S.Scene(turn=6.0)
+  drive = S.Drive(learner(scene), speed=20.0)
+  drive.run(scene, 50)                                    # two blocks and a half
+  lr = drive.learner
+  assert lr.block_from == pytest.approx(780.0) and lr.road > lr.block_from
+  other = learner(scene)
+  other.load(lr.dump())
+  assert other.road == other.block_from == pytest.approx(lr.block_from)
 
 
 # ------------------------------------------------------------------------------------- each condition of the gate, on both sides of its number
@@ -432,7 +463,7 @@ def test_36_a_line_that_covers_too_much_is_not_learned():
   assert fine.latest.share < PARAMS.max_share and fine.state == "learned"
 
 
-@pytest.mark.parametrize("column,fits", [(285, True), (295, False)])
+@pytest.mark.parametrize("column,fits", [(285, True), (295, True), (310, False)])
 def test_37_the_front_line_must_lie_near_the_plane(column, fits):
   lr = judge(fresh(), maps(column), 3)
   assert (lr.state == "learned") == fits, (lr.fit, lr.latest)
@@ -452,8 +483,11 @@ def test_37b_the_front_check_looks_farther_out_than_the_search():
   assert beyond.state == "learning" and beyond.columns is None
 
 
-def test_37c_a_real_scene_with_the_told_yaw_three_degrees_wrong():
-  right, wrong = drive_with(turn=0.0)[1], drive_with(turn=3.0)[1]
+def test_37c_a_scene_with_the_told_yaw_far_wrong():
+  """3 degrees is inside what the three error ceilings together can do: learned, and the line is where the body is.  6 degrees is refused"""
+  scene3, lr3 = drive_with(turn=3.0)
+  assert lr3.state == "learned" and error_of(lr3, scene3) <= 12
+  right, wrong = drive_with(turn=0.0)[1], drive_with(turn=6.0)[1]
   assert right.state == "learned" and wrong.state == "learning" and wrong.columns is None
   assert wrong.fit < PARAMS.front_fit_min_deg < right.fit and wrong.latest.support > 0.9 and wrong.latest.half90 <= PARAMS.half_p90_px
 

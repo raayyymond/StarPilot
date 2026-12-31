@@ -3,7 +3,8 @@
 
 Format, like the seat file: {"version": 1, "boot", "tNs", "pods": [{"serial", "seat", "cams": [{"role", "state", "progress"}]}], "crc"},
 atomic replace, mode 0600.  `boot` + `tNs` (boot clock) are the writer's heartbeat.  A reader applies an entry only to the pod AND seat it
-names, and believes anything but `learned` only while the heartbeat is young (`visible`).
+names, and believes NOTHING unless the heartbeat is young and of this boot (`visible`): stale data never reads as good.  A camera entry may
+carry a "note": why it is not getting on (`NOTES`).
 """
 import json
 import os
@@ -17,9 +18,10 @@ STATUS_NAME = "podoutline_state.json"
 OUTLINE_NAME = "podcalibd_outline.json"     # the outlines themselves (the learner's record format); one writer, the learner
 VERSION = 1
 MAX_BYTES = 8192
-STALE_NS = 10_000_000_000                   # a heartbeat older than this: only `learned` is still believed
+STALE_NS = 10_000_000_000                   # a heartbeat older than this: nothing is believed
 ROLES = ("front", "rear")
 STATES = ("learning", "learned", "rejected", "gaveUp")      # `off` is the absence of an entry
+NOTES = ("sourceSilent", "frontFit", "horizon")      # no pictures arrive / why it gave up
 BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
 
 
@@ -69,19 +71,21 @@ def _check(doc):
       return None
     cams = {}
     for c in p["cams"]:
-      if type(c) is not dict or set(c) != {"role", "state", "progress"} or c["role"] not in ROLES or c["role"] in cams \
+      if type(c) is not dict or set(c) - {"note"} != {"role", "state", "progress"} or c.get("note", NOTES[0]) not in NOTES \
+         or c["role"] not in ROLES or c["role"] in cams \
          or c["state"] not in STATES or type(c["progress"]) is not int or not 0 <= c["progress"] <= 100 \
          or (c["progress"] == 100) != (c["state"] == "learned"):
         return None
-      cams[c["role"]] = (c["state"], c["progress"])
+      cams[c["role"]] = (c["state"], c["progress"]) + ((c["note"],) if "note" in c else ())
     pods[p["serial"]] = {"seat": p["seat"], "cams": cams}
   return pods
 
 
 def dumps(pods, boot, t_ns):
-  """pods: {serial: {"seat": int, "cams": {role: (state, progress)}}} -> bytes; ValueError for what could not be read back"""
+  """pods: {serial: {"seat": int, "cams": {role: (state, progress[, note])}}} -> bytes; ValueError for what could not be read back"""
   body = {"version": VERSION, "boot": boot, "tNs": t_ns,
-          "pods": [{"serial": s, "seat": p["seat"], "cams": [{"role": r, "state": st, "progress": pr} for r, (st, pr) in sorted(p["cams"].items())]}
+          "pods": [{"serial": s, "seat": p["seat"], "cams": [{"role": r, "state": v[0], "progress": v[1], **({"note": v[2]} if len(v) > 2 and v[2] else {})}
+                                                             for r, v in sorted(p["cams"].items())]}
                    for s, p in pods.items()]}
   doc = {**body, "crc": zlib.crc32(seat_mod._canon(body).encode())}
   raw = seat_mod._canon(doc).encode()
@@ -141,6 +145,7 @@ def read(path):
 
 
 def visible(state, progress, boot, t_ns, now_boot, now_ns):
-  """what a reader shows of one entry: `learned` is persistent; everything else only while the writer's heartbeat is young, else off"""
+  """what a reader shows of one entry: its state only while the writer's heartbeat is young and of this boot, else off.  A learned outline
+  stays on disk; it is only not believed while nobody stands behind it, e.g. in the first seconds of a drive"""
   fresh = bool(boot) and boot == now_boot and -1_000_000_000 <= now_ns - t_ns <= STALE_NS
-  return (state, progress) if state == "learned" or fresh else ("off", 0)
+  return (state, progress) if fresh else ("off", 0)

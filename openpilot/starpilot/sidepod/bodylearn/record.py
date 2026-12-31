@@ -20,7 +20,7 @@ import zlib
 
 import numpy as np
 
-from openpilot.starpilot.sidepod.bodylearn.learner import Prior, outward_bump, region
+from openpilot.starpilot.sidepod.bodylearn.learner import Prior, horizon_bulge, outward_bump, region
 from openpilot.starpilot.sidepod.bodylearn.params import PARAMS, SCALE
 
 VERSION = 1
@@ -311,7 +311,7 @@ def check_keys(entry, role, context, params=PARAMS):
 
 def check_geometry(entry, role, context, params=PARAMS):
   """The GEOMETRY part of `validate` (slow, tens of ms): the stored line against the body plane and the horizon of the camera model in force
-  (share, bump, outside).  -> "" or the refusal reason.  It depends on the entry's columns, `context.side` and `context.model` (lens,
+  (share, bump, outside, horizon).  -> "" or the refusal reason.  It depends on the entry's columns, `context.side` and `context.model` (lens,
   position, rotation, size): run it again when one of them changes.  It does NOT look at the flags, keys or gates: "" alone never permits
   use.  Never raises for a parsed entry."""
   c = context
@@ -334,6 +334,8 @@ def check_geometry(entry, role, context, params=PARAMS):
     down = prior.el[prior.rows, columns] < 0           # every row that shows road, the top ones too: roll and pitch bring road up there
     if not (prior.a[prior.rows, columns][down] <= params.max_outside_deg).all():
       return "outside"
+    if not horizon_bulge(columns, prior, params) <= params.horizon_bulge_deg:
+      return "horizon"
   except Exception:                                    # a camera model the geometry cannot work with
     return "model"
   return ""

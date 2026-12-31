@@ -23,14 +23,13 @@ import os
 import signal
 import zlib
 
-import numpy as np
 import time
 
 import numpy as np
 
 from openpilot.starpilot.sidepod import calibration, outline_source, outline_video
 from openpilot.starpilot.sidepod.bodylearn import record
-from openpilot.starpilot.sidepod.bodylearn.learner import Evidence, Learner, Prior
+from openpilot.starpilot.sidepod.bodylearn.learner import Evidence, Learner, Prior, horizon_bulge
 from openpilot.starpilot.sidepod.bodylearn.params import PARAMS
 from openpilot.starpilot.sidepod.podcal import msg as pm
 from openpilot.starpilot.sidepod.podcal import outline_status
@@ -51,7 +50,9 @@ EVIDENCE_EVERY = 2                    # evidence is stored every this many judge
 MAX_EVIDENCE_BYTES = 8 * 2 ** 20
 EVIDENCE_NAME = "podoutline_evidence_{}_{}.npz"
 SMALL_CORES = {0, 1, 2, 3}            # the comma's slow cores
-SOURCE_SILENT = 20                    # pictures in a row that did not arrive: counted as `sourceSilent`
+SOURCE_SILENT = 20                    # pictures in a row that did not load: counted as `sourceSilent`
+SILENT_M = 1000.0                     # this much road asking and nothing arriving: the source is silent (counted, logged, noted)
+DEVICE_MARKER = "/AGNOS"              # the tree's own mark of the comma
 
 
 def boot_ns():
@@ -134,9 +135,9 @@ class Camera:
   saved_blocks: int = 0
 
 
-def pin_to_small_cores(device, setaffinity=None):
+def pin_to_small_cores(device=None, setaffinity=None):
   """on the device only.  -> True when pinned"""
-  if not device:
+  if not (os.path.isfile(DEVICE_MARKER) if device is None else device):
     return False
   try:
     (setaffinity or os.sched_setaffinity)(0, SMALL_CORES)
@@ -166,6 +167,8 @@ class OutlineDaemon:
     self.held = {}                      # (serial, wire camera) -> a picture waiting for the messages after its capture
     self.served = {}                    # (serial, wire camera) -> when a picture of it was last loaded
     self.missed = 0
+    self.asking = {}                    # (serial, wire camera) -> the odometer when a picture was first asked and none has come since
+    self.silent = set()                 # (serial, role) whose pictures do not come
     self.seat_path = os.path.join(root, SEAT_NAME)
     self.on = False
     self.stats = {}
@@ -553,12 +556,15 @@ class OutlineDaemon:
     """ask for pictures and take at most one.  -> True when one was loaded"""
     if not self.on:
       return False
-    self.source.want(self.wanted(now_ns), now_ns)
+    wanted = self.wanted(now_ns)
+    self.source.want(wanted, now_ns)
+    self._listen(wanted)
     keys = [(serial, physical) for serial, s in self.snaps.items() for physical in s.cams]
     for key in sorted(keys, key=lambda k: self.served.get(k, 0)):              # the one served longest ago first
       shot = self.held.pop(key, None) or self.source.take(key, now_ns)
       if shot is None:
         continue
+      self._heard(key)
       motion, then = self.motion_at(shot.t_ns), self.condition_at(key, shot.t_ns)
       if motion == "wait" or then == "wait":
         self.held[key] = shot
@@ -572,6 +578,40 @@ class OutlineDaemon:
         self.served[key] = now_ns
         return True
     return False
+
+  def _listen(self, wanted):
+    """requests that nothing answers are normal for a while; over `SILENT_M` of road they are a fact to report.  Never a fault, and the
+    learner counts no road for them"""
+    odo = self.motion[-1][2] if self.motion else 0.0
+    for key in [k for k in self.asking if k not in wanted and wanted]:
+      del self.asking[key]
+    for key in wanted:
+      if odo - self.asking.setdefault(key, odo) >= SILENT_M:
+        role = self._role_of(key)
+        if role is not None and (key[0], role) not in self.silent:
+          self.silent.add((key[0], role))
+          self.count("sourceSilent")
+          if self.log is not None:
+            self.log(f"podoutlined: no pictures from the {role} camera over {SILENT_M:.0f} m")
+
+  def _heard(self, key):
+    self.asking.pop(key, None)
+    self.silent.discard((key[0], self._role_of(key)))
+
+  def _role_of(self, key):
+    s = self.snaps.get(key[0])
+    return None if s is None or key[1] not in s.cams else outline_status.role_of(s.cams[key[1]][0])
+
+  def _note(self, serial, role):
+    """why this camera is not getting on, for the status file"""
+    cam = self.cameras.get((serial, role))
+    if cam is not None and cam.learner.state == "gaveUp":
+      learner = cam.learner
+      if learner.judged and learner.prior.front and not PARAMS.front_fit_min_deg <= learner.fit <= PARAMS.front_fit_max_deg:
+        return "frontFit"
+      if learner.candidate is not None and horizon_bulge(learner.candidate, learner.prior) > PARAMS.horizon_bulge_deg:
+        return "horizon"
+    return "sourceSilent" if (serial, role) in self.silent else ""
 
   def _picture(self, shot, then, current, motion, now_ns):
     k = current.key
@@ -595,7 +635,10 @@ class OutlineDaemon:
         return grey
 
       stopped, cam.stops, cam.road_at = stops != cam.stops, stops, odo
-      if cam.learner.picture(shot.t_ns / 1e9, speed, load, road=odo, stopped=stopped) is not None:
+      event = cam.learner.picture(shot.t_ns / 1e9, speed, load, road=odo, stopped=stopped)
+      if event == "dark":
+        self.count("darkBlock")
+      if event is not None:
         self._sync(cam)
       else:
         self.status.get(k.serial, {}).get("cams", {})[k.role] = (cam.learner.state, cam.learner.progress)
@@ -657,11 +700,12 @@ class OutlineDaemon:
     """the status file, at once when it changed and every HEARTBEAT_NS for the heartbeat"""
     if not self.on or (not self.status and self.status_written is None):
       return
-    said = {s: (p["seat"], dict(p["cams"])) for s, p in self.status.items()}
+    pods = {s: {"seat": p["seat"], "cams": {r: (*v[:2], self._note(s, r)) for r, v in p["cams"].items()}} for s, p in self.status.items()}
+    said = {s: (p["seat"], p["cams"]) for s, p in pods.items()}
     if said == self.status_written and now_ns - self.status_ns < HEARTBEAT_NS:
       return
     try:                                          # synced to the disk only when the content changed: the heartbeat must not stall other writers
-      outline_status.write(self.status_path, self.status, self.boot_id, now_ns, sync=said != self.status_written)
+      outline_status.write(self.status_path, pods, self.boot_id, now_ns, sync=said != self.status_written)
     except (OSError, ValueError):
       self.count("statusUnwritable")
       return
@@ -709,7 +753,7 @@ def main():  # pragma: no cover - needs sockets
   from openpilot.common.params import Params
   from openpilot.starpilot.sidepod.podlog.log import podlog
   os.nice(19)                                     # this process and the decoder it starts run behind everything else
-  pin_to_small_cores(os.path.isfile("/TICI"))
+  pin_to_small_cores()
   params = Params()
   daemon = OutlineDaemon(params, pod_isolation.pod_root(), lens_reader(params), log=podlog.info)
   socks = {n: messaging.sub_sock(n, conflate=n in ("podCalibration", "carState")) for n in HANDLERS}

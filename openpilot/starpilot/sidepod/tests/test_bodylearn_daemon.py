@@ -17,6 +17,7 @@ from openpilot.starpilot.sidepod.bodylearn import record
 from openpilot.starpilot.sidepod.bodylearn.cut import LineCut
 from openpilot.starpilot.sidepod.bodylearn.learner import Evidence, Learner, Prior
 from openpilot.starpilot.sidepod.podcal import msg as pm
+from openpilot.starpilot.sidepod.bodylearn.params import PARAMS
 from openpilot.starpilot.sidepod.podcal import outline_status as st
 from openpilot.starpilot.sidepod.podcal import seat as seat_mod
 from openpilot.starpilot.sidepod.tests import bodylearn_scene as S
@@ -528,6 +529,227 @@ def test_the_metres_of_the_evidence_count_only_road_near_delivered_pictures(scen
   for i in range(2 * learner.params.block):
     learner.picture(float(i), 15.0, scene.picture(i, 15.0 * i), road=1000.0 * i)           # a kilometre between two pictures
   assert learner.blocks == 2 and learner.metres <= 2 * learner.params.block * learner.params.step_learned_m < learner.gate.d / 10
+
+
+# ---- a wrong capture time
+def test_a_picture_stamped_in_the_future_is_refused_and_does_not_deafen_the_camera(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.drive(3)
+  w.feed(15.0)
+  w.d.tick(w.now)
+  w.deliver(t_ns=w.now + 10_000 * SEC)
+  assert not w.d.tick(w.now) and w.d.stats["greyFuture"] == 1 and not w.d.held
+  w.now += SEC
+  n = len(w.loads)
+  w.drive(5)
+  assert len(w.loads) == n + 5
+
+
+@pytest.mark.parametrize("ahead,taken", [(200_000_000, True), (200_000_001, False)])
+def test_how_far_ahead_a_stamp_may_be(tmp_path, ahead, taken):
+  source = outline_source.PodGreyPictures(str(tmp_path / "grey"))
+  write_grey(tmp_path / "grey", 0, 100 * SEC + ahead, bytes(480 * 270))
+  assert (source.take((SERIAL, 0), 100 * SEC) is not None) is taken
+
+
+def test_a_recorded_picture_stamped_in_the_future_is_not_noted(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene, recorded=True)
+  w.drive(2)
+  w.d.recorded_source.newest.clear()
+  w.feed(15.0)
+  w.d.tick(w.now)
+  w.encode(midExposureNs=w.now + 10_000 * SEC)
+  assert not w.d.recorded_source.newest and w.d.stats["greyFuture"] == 1
+
+
+# ---- a source that does not answer, and why a camera gave up
+def test_a_silent_source_is_counted_logged_and_noted_after_a_kilometre(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  said = []
+  w.d.log = said.append
+  w.drive(3)
+  w.step(0.0)
+  w.drive(60, deliver=False)                                                   # 900 m
+  assert "sourceSilent" not in w.d.stats and len(w.status()[0][SERIAL]["cams"]["front"]) == 2
+  w.drive(20, deliver=False)
+  assert w.d.stats["sourceSilent"] == 1 and len(said) == 1 and "front" in said[0] and SERIAL not in said[0]
+  assert w.status()[0][SERIAL]["cams"]["front"] == ("learning", w.camera().learner.progress, "sourceSilent")
+  road = w.camera().learner.road
+  w.drive(900, deliver=False)
+  assert w.d.stats["sourceSilent"] == 1 and w.camera().learner.road == road and w.camera().learner.state == "learning"
+  w.drive(2)
+  assert len(w.status()[0][SERIAL]["cams"]["front"]) == 2
+
+
+def test_standing_and_answering_are_not_silence(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.drive(300)
+  w.drive(100, v=0.0, deliver=False)
+  w.drive(3)
+  assert "sourceSilent" not in w.d.stats
+
+
+@pytest.mark.parametrize("note,kw", [("frontFit", dict(turn=6.0))])
+def test_why_a_camera_gave_up_is_in_the_status(tmp_path, note, kw):
+  scene = S.Scene(**kw)
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.drive(250, v=50.0)
+  assert w.camera().learner.state == "gaveUp"
+  assert w.status()[0][SERIAL]["cams"]["front"] == ("gaveUp", w.camera().learner.progress, note)
+  w.drive(3, v=50.0)
+  assert not list(w.grey.glob("*.req"))                                        # and it asks for no more pictures
+
+
+def test_the_horizon_is_named_as_a_reason(tmp_path, scene, monkeypatch):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.drive(30)
+  learner = w.camera().learner
+  learner.state, learner.judged, learner.fit = "gaveUp", True, -1.0
+  learner.candidate = scene.true_columns()
+  assert w.d._note(SERIAL, "front") == ""
+  monkeypatch.setattr(podoutlined, "horizon_bulge", lambda columns, prior: PARAMS.horizon_bulge_deg + 0.1)
+  assert w.d._note(SERIAL, "front") == "horizon"
+
+
+def test_the_seam_counts_and_logs_a_note_once_and_gives_it_as_the_reason(tmp_path, learned):
+  stored(tmp_path, learned)
+  said = []
+  s = Seam(tmp_path, learned[0], log=said.append)
+  for i, note in enumerate(("sourceSilent", "sourceSilent", "frontFit")):
+    st.write(str(tmp_path / st.STATUS_NAME), {SERIAL: {"seat": 99, "cams": {"front": ("gaveUp", 40, note)}}}, BOOT, (1001 + i) * SEC)
+    s.pub.next_read_ns = 0
+    assert fields(s.step((1001 + i) * SEC)) == ("gaveUp", 40, 0) and s.pub.why[(SERIAL, "front")] == note
+  assert s.stats["outlineNote:sourceSilent"] == 1 and s.stats["outlineNote:frontFit"] == 1 and len(said) == 2
+  st.write(str(tmp_path / st.STATUS_NAME), {SERIAL: {"seat": 99, "cams": {"front": ("learned", 100, "sourceSilent")}}}, BOOT, 1010 * SEC)
+  s.pub.next_read_ns = 0
+  assert fields(s.step(1010 * SEC))[2] and s.pub.why[(SERIAL, "front")] == ""          # a learned line stays in use
+  with pytest.raises(ValueError):
+    st.dumps({SERIAL: {"seat": 99, "cams": {"front": ("learning", 4, "anything")}}}, BOOT, 1)
+
+
+def test_dark_blocks_are_counted(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.plane = lambda cam, i, travel: np.full((270, 480), 16, np.uint8)
+  w.drive(45)
+  assert w.d.stats["darkBlock"] == 2 and w.camera().learner.road < 100
+
+
+# ---- what mutations got through the second review
+def test_a_knock_speeds_up_the_sampling(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.drive(400)
+  learner = w.camera().learner
+  assert learner.spacing == 30.0
+  w.feed(15.0, disturbances=1)
+  assert learner.spacing == 8.0
+
+
+def test_only_a_learned_state_is_carried_over_a_restart(tmp_path, scene):
+  cams = {"front": ("learning", 40), "rear": ("learned", 100)}
+  st.write(str(tmp_path / st.STATUS_NAME), {SERIAL: {"seat": 99, "cams": cams}}, BOOT, 1)
+  assert World(tmp_path, scene).d.status == {SERIAL: {"seat": 99, "cams": {"rear": ("learned", 100)}}}
+
+
+def test_a_bad_calibration_message_takes_the_old_one_with_it(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.drive(3)
+  msg = cap(scene)
+  msg.podCalibration.pods[0].cameras[0].vehicleFromCamera = [1.0]
+  w.d.ingest(w.d.on_calibration, msg, w.now)
+  assert SERIAL not in w.d.snaps and w.d.stats["refusedCalibration"] == 1
+
+
+def test_a_redo_of_another_pod_changes_nothing(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene, params=Params(SidePodCalibrationReset="abc:OTHER"))
+  w.drive(3)
+  assert w.loads
+
+
+def test_the_status_file_is_replaced_whole(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.drive(3)
+  os.link(tmp_path / st.STATUS_NAME, tmp_path / "before")
+  old = (tmp_path / "before").read_bytes()
+  w.drive(5)
+  assert (tmp_path / "before").read_bytes() == old != (tmp_path / st.STATUS_NAME).read_bytes()
+
+
+def test_a_late_picture_takes_road_angles_and_stops_of_its_capture(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.drive(3)
+  learner, cam = w.camera().learner, w.camera()
+  seen, real = [], learner.picture
+  learner.picture = lambda t, speed, grey, **kw: seen.append(kw) or real(t, speed, grey, **kw)
+  w.step(15.0, deliver=False)
+  captured = w.now - SEC
+  w.feed(15.0, rotation=turned(0.8))
+  w.d.tick(w.now)
+  write_grey(w.grey, 0, captured, w.plane(0, 0, 0.0).tobytes())
+  w.d.tick(w.now)
+  assert seen[-1]["road"] == w.d.motion_at(captured)[1] != w.d.motion[-1][2] and not seen[-1]["stopped"]
+  assert np.allclose(cam.seen, np.ravel(scene.model.rotation()))
+  w.now += SEC
+  w.step(0.0, rotation=None)
+  w.drive(3)
+  assert any(kw["stopped"] for kw in seen)
+
+
+def test_the_road_towards_giving_up_is_kept_over_a_restart(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.drive(45)
+  road = w.camera().learner.block_from
+  w.d.stop()
+  w2 = World(tmp_path, scene)
+  w2.now += 1000 * SEC
+  w2.drive(2)
+  assert road > 500 and w2.camera().learner.block_from == pytest.approx(road)
+
+
+def test_a_long_gap_is_not_counted_as_road(tmp_path, scene):
+  w = World(tmp_path, scene)
+  w.feed(15.0)
+  w.now += 60 * SEC
+  w.feed(15.0)
+  assert w.d.motion[-1][2] == pytest.approx(15.0 * PARAMS.max_step_s)
+
+
+def test_a_pod_picture_of_another_size_is_not_loaded(tmp_path):
+  source = outline_source.PodGreyPictures(str(tmp_path / "grey"))
+  write_grey(tmp_path / "grey", 0, SEC, bytes(480 * 270), width=270, height=480)
+  assert source.load(source.take((SERIAL, 0), SEC), 480, 270) is None
+
+
+def test_a_linked_evidence_file_is_not_read(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.drive(45)
+  w.d.stop()
+  [path] = tmp_path.glob("podoutline_evidence_*.npz")
+  os.replace(path, tmp_path / "elsewhere")
+  os.symlink(tmp_path / "elsewhere", path)
+  w = World(tmp_path, scene)
+  w.drive(3)
+  assert "continued" not in w.d.stats and w.d.stats["evidenceRefused"]
+
+
+def test_the_mark_of_the_device_is_the_trees_own(monkeypatch):
+  asked, pinned = [], []
+  monkeypatch.setattr(podoutlined.os.path, "isfile", lambda p: asked.append(p) or True)
+  assert podoutlined.pin_to_small_cores(setaffinity=lambda pid, cores: pinned.append(cores))
+  assert asked == ["/AGNOS"] and pinned == [podoutlined.SMALL_CORES]
 
 
 # ---- the bring-up source
@@ -1258,18 +1480,32 @@ def test_c3_the_status_applies_only_to_this_pod_seat_and_camera(tmp_path, learne
   assert s.pub.why[(got.serial, role)] == why
 
 
-def test_c4_a_stale_heartbeat_keeps_learned_and_shows_no_learning(tmp_path, learned):
+def test_c4_without_a_young_heartbeat_of_this_boot_there_is_no_outline(tmp_path, learned):
+  stored(tmp_path, learned)                                                          # heartbeat at 1000 s
+  s = Seam(tmp_path, learned[0])
+  assert fields(s.step(1000 * SEC))[:2] == ("learned", 100) and fields(s.step(1010 * SEC))[2]
+  for now in (1011 * SEC, 90_000 * SEC):                                             # the learner stopped, or is dead for a day
+    s.pub.next_read_ns = 0
+    assert fields(s.step(now)) == ("off", 0, 0) and s.pub.why[(SERIAL, "front")] == "stale"
+  for state, progress in (("learned", 100), ("learning", 40), ("rejected", 40), ("gaveUp", 40)):
+    st.write(str(tmp_path / st.STATUS_NAME), {SERIAL: {"seat": 99, "cams": {"front": (state, progress)}}}, "another-boot", 7000 * SEC)
+    s.pub.next_read_ns = 0
+    assert fields(s.step(7000 * SEC)) == ("off", 0, 0)
+
+
+def test_c4_no_outline_in_the_first_seconds_of_a_drive_and_none_when_the_learner_can_no_longer_write(tmp_path, learned, monkeypatch):
   stored(tmp_path, learned)
   s = Seam(tmp_path, learned[0])
-  assert fields(s.step(5000 * SEC))[:2] == ("learned", 100)
-  for progress_state, boot in (("learning", BOOT), ("rejected", BOOT), ("gaveUp", BOOT)):
-    st.write(str(tmp_path / st.STATUS_NAME), {SERIAL: {"seat": 99, "cams": {"front": (progress_state, 40)}}}, boot, 6000 * SEC)
-    assert fields(s.step(6001 * SEC)) == (progress_state, 40, 0)
-    assert fields(s.step(6011 * SEC)) == ("off", 0, 0)
-    s.pub.next_read_ns = 0
-  st.write(str(tmp_path / st.STATUS_NAME), {SERIAL: {"seat": 99, "cams": {"front": ("learning", 40)}}}, "another-boot", 7000 * SEC)
+  assert fields(s.step(5000 * SEC)) == ("off", 0, 0)                                 # the last drive's file says learned
+  w = World(tmp_path, learned[0])
+  w.now = 5001 * SEC
+  w.drive(3)
   s.pub.next_read_ns = 0
-  assert fields(s.step(7000 * SEC)) == ("off", 0, 0)
+  assert fields(s.step(w.now))[:2] == ("learned", 100)
+  monkeypatch.setattr(st, "write", lambda *a, **k: (_ for _ in ()).throw(OSError("full disk")))
+  w.drive(30)
+  s.pub.next_read_ns = 0
+  assert fields(s.step(w.now)) == ("off", 0, 0) and w.d.stats["statusUnwritable"]
 
 
 @pytest.mark.parametrize("kw", [dict(std=(2.3, 0.5, 0.5)), dict(std=(0.5, 0.5, 2.1)), dict(band=2), dict(reasons=(pm.Reason.sourcesDisagree,)),
@@ -1296,6 +1532,7 @@ def test_c5_no_id_without_learned_or_when_disturbed_and_the_cut_takes_the_publis
 
 
 def test_a_heartbeat_from_the_future_is_not_believed():
+  assert st.visible("learned", 100, BOOT, 100 * SEC, BOOT, 50 * SEC) == ("off", 0)
   assert st.visible("learning", 5, BOOT, 100 * SEC, BOOT, 50 * SEC) == ("off", 0)
   assert st.visible("learning", 5, BOOT, 100 * SEC, BOOT, 100 * SEC) == ("learning", 5)
 

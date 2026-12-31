@@ -5,7 +5,8 @@ Rules (each has its own test):
   * switch off: no file is opened and `apply` returns its input untouched;
   * `poll` reads at most once per second, bounded, writes nothing; an error empties what was read and backs off 1 s .. 60 s with a counter;
   * a status entry applies only to the pod id AND the seat in force now, and to the camera role after the camera order has settled;
-  * anything but `learned` needs a young heartbeat;
+  * nothing is believed, `learned` least of all, without a young heartbeat of this boot;
+  * a note of the learner (no pictures arrive, why it gave up) is counted and logged when it appears, and is the reason when there is no id;
   * every camera has a reason when there is no id (`why`, counted by podcalibd when it changes);
   * a check that has not answered for `CHECK_TIMEOUT_NS` gives id 0;
   * `outlineId` only for `learned`, and only when `record.validate` accepts the stored outline with exactly the stated errors the same
@@ -62,6 +63,7 @@ class OutlinePublisher:
     self.on = False
     self.next_read_ns, self.wait_ns = 0, 0
     self.why = {}                       # (serial, role) -> why there is no id, "" when there is one
+    self.notes = {}                     # (serial, role) -> the learner's note now
     self._clear()
 
   def _clear(self):
@@ -153,18 +155,29 @@ class OutlinePublisher:
     for c in out.cameras:
       role = outline_status.role_of(c.vehicleFromCamera)
       got = pod["cams"].get(role)
-      why = "noStatus"
+      why, note = "noStatus", ""
       if got is not None:
-        state, progress = outline_status.visible(*got, self.boot, self.t_ns, self.boot_id, now_ns)
+        state, progress = outline_status.visible(*got[:2], self.boot, self.t_ns, self.boot_id, now_ns)
+        note = got[2] if len(got) > 2 and state != "off" else ""
         why = "stale" if state == "off" else "notLearned"
         if state != "off":
           oid = 0
           if state == "learned":
             oid, why = self._check(now_ns, (out.serial, role), out, c, role, seat, lenses, disturbed)
           c, changed = dataclasses.replace(c, outlineState=pm.OutlineState[state], outlineProgress=progress, outlineId=oid), True
-      self.why[(out.serial, role)] = why
+      self._note(out.serial, role, note)
+      self.why[(out.serial, role)] = note if note and why else why
       cameras.append(c)
     return dataclasses.replace(out, cameras=cameras) if changed else out
+
+  def _note(self, serial, role, note):
+    if self.notes.get((serial, role), "") == note:
+      return
+    self.notes[(serial, role)] = note
+    if note:
+      self.count("outlineNote:" + note)
+      if self.log is not None:
+        self.log(f"podcalibd: outline learner, {role} camera: {note}")
 
   def _check(self, now_ns, where, out, c, role, seat, lenses, disturbed):
     """-> (id, "") or (0, reason)"""
