@@ -7,7 +7,7 @@ import pytest
 
 from openpilot.starpilot.sidepod import blindspot, calibration_display as D
 from openpilot.starpilot.ui import onroad_pod_calibration as widget
-from openpilot.starpilot.ui import pod_icon
+from openpilot.starpilot.ui import pod_gateway, pod_icon
 from openpilot.starpilot.ui.onroad_customization import (DEFAULT_WIDGET_ORDER, OPTIONAL_WIDGETS, PROFILES, default_document, placement,
                                                          validate_document)
 from openpilot.starpilot.ui.onroad_state import AlertSize, OnroadAlert, OnroadState, SpeedLimitObservation
@@ -62,6 +62,7 @@ def state_for(name, t, profile):
 def rl(monkeypatch):
   recorder = Rl()
   monkeypatch.setattr(widget, "rl", recorder)
+  pod_gateway.forget_setting()           # pods not switched on in this process, whatever an earlier test file left there
   return recorder
 
 
@@ -467,11 +468,13 @@ def test_the_lane_change_tile_draws_nothing_without_pods_an_arrow_or_a_lane_chan
   assert rl.calls == []
 
 
-def test_the_lane_change_tile_never_raises_and_draws_nothing_when_the_pod_code_fails(rl, tiles, monkeypatch):
+def test_the_lane_change_tile_never_raises_and_with_pods_off_draws_nothing_when_the_pod_code_fails(rl, tiles, monkeypatch):
   monkeypatch.setattr(widget.pod_gateway, "present", lambda *a: None)
   assert slot(rl, tiles, zoned_sides("working", "occupied"), "left") == []
   monkeypatch.setattr(widget.pod_gateway, "present", lambda *a: 1 / 0)
   assert slot(rl, tiles, zoned_sides("working", "occupied"), "left") == [] and rl.calls == []
+  monkeypatch.setattr(pod_gateway, "pods_enabled", lambda: True)          # pods on: never blank, the fixed unavailable tile
+  assert slot(rl, tiles, zoned_sides("working", "occupied"), "left") and [one.zone for one in tiles] == ["unavailable"]
 
 
 def test_parked_the_existing_source_is_still_asked_and_the_snapshot_kept(monkeypatch):

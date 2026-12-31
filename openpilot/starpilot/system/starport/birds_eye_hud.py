@@ -991,16 +991,14 @@ class BirdsEyeHud:
     Every value comes from the pod display code through ui/pod_gateway.py."""
     from openpilot.starpilot.ui import pod_gateway, pod_icon
     from openpilot.system.ui.lib.multilang import tr_display as tr
-    try:       # everything that comes from the pod code is read here, before anything is drawn: a fault draws nothing and raises nothing
+    # everything that comes from the pod code is read here, before anything is drawn: a fault raises nothing and draws the fixed unavailable pair
+    try:
       sides = self._pods(sm, now_ns)
-      if not sides:
-        return
-      shown = {status.side: one for status in sides if (one := pod_gateway.present(status, 'starport')) is not None}
-      moved_text = pod_gateway.texts().get('moved_text')
     except Exception as e:
       pod_gateway.fault('birds_eye_hud._draw_pods', e)
-      return
-    if set(shown) != {'left', 'right'}:
+      sides = pod_gateway.UNAVAILABLE if pod_gateway.pods_enabled() else ()
+    shown, moved_text = pod_gateway.shown(sides, 'starport')
+    if not shown:
       return
     rl, g = self.rl, pod_geometry(width, height)
     pair = pod_icon.pair_width(g.icon)

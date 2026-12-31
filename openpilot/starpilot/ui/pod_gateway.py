@@ -8,6 +8,10 @@ the stock render loops read fields of these values with no guard of their own. R
 `fault` as well: a pod fault never raises into the stock UI's render loop and never changes what stock draws.
 Objects the pod code returns (a live source) are passed through opaquely.
 
+FAIL-SAFE DISPLAY. A free side is drawn blank, so a display that cannot work must not be blank: while the side pods are switched on in the stored
+preference and the pod code gives no usable answer (absent, raises, wrong type, over its time budget), `sides` answers UNAVAILABLE, the fixed
+muted-amber "unavailable" pair. It is plain data of this module and is drawn without calling any pod code. Pods switched off: nothing, as before.
+
 TIME BUDGET. The pod code must not slow a stock frame. A call cannot be interrupted, so the cost is bounded by what is learned from it: a call that takes
 longer than BUDGET_S counts as a strike; STRIKES in a row and the function is not called again for BACKOFF_S (it answers its default meanwhile, so the pod
 part simply draws nothing), then ONE probe call: fast resets the count, slow goes straight back into the back-off. So a pod function that stalls costs
@@ -15,6 +19,7 @@ the stock frame at most STRIKES x its stall per BACKOFF_S, not its stall per fra
 (`present`, `texts`), so 5 ms is 2000 x normal on the PC and still about 200 x on the comma. A stalled call is reported once per back-off (throttled) and
 counted: `budget_counts()` = {function: (over-budget calls, calls skipped)}.
 """
+from dataclasses import dataclass
 import time
 
 from openpilot.common import pod_isolation
@@ -30,6 +35,47 @@ ZONES = ("none", "unavailable", "advisory", "occupied")
 _fns: dict = {}
 _throttles: dict = {}
 _budget: dict = {}      # name -> [consecutive strikes, back-off until, over-budget calls, skipped calls]
+
+
+@dataclass(frozen=True)
+class Unavailable:
+  """One side of the fixed pair: the status and its own presentation in one (the fields the drawing surfaces read)."""
+  side: str
+  colour: str = "amber"
+  mark: str = "slash"
+  number: int | None = None
+  line: str | None = None
+  zone: str = "unavailable"
+  slot: str = "unavailable"
+  notice: tuple = ()
+
+
+UNAVAILABLE = (Unavailable("left"), Unavailable("right"))
+SETTING_TTL_S = 1.0
+_setting: dict = {}
+
+
+def forget_setting() -> None:
+  _setting.update(params=None, read_at=None, on=False)
+
+
+forget_setting()
+
+
+def pods_enabled() -> bool:
+  """The stored side-pod switch, read by the stock side at most once a second (no pod code). Unreadable: what was last known."""
+  if _setting["params"] is None:
+    return False
+  now = time.monotonic()
+  if _setting["read_at"] is None or now - _setting["read_at"] >= SETTING_TTL_S:
+    _setting["read_at"] = now
+    try:
+      got = pod_isolation.stored_switches(_setting["params"].get_param_path(pod_isolation.POD_PREFERENCE_KEY))
+      if got is not None:
+        _setting["on"] = got[0]
+    except Exception as e:
+      fault("pods_enabled", e)
+  return _setting["on"]
 
 
 def _throttle(name):
@@ -97,23 +143,23 @@ def _is_presentation(p) -> bool:
 
 def live_source(params):
   """an opaque per-surface source, or None when the pod code is absent or broken"""
+  if params is not _setting["params"]:
+    forget_setting()
+    _setting["params"] = params
   return _fn("ui_live_source", None)(params)
 
 
 def sides(source, sm, now_ns):
-  """the two side statuses, or () (feature off, pod code absent, any failure or malformed answer)"""
-  if source is None:
-    return ()
-  got = _fn("ui_sides", ())(source, sm, now_ns)
+  """the two side statuses; () while the feature is off; UNAVAILABLE when it is on and the pod code gives no usable statuses"""
+  got = _fn("ui_sides", ())(source, sm, now_ns) if source is not None else ()
   try:
-    if isinstance(got, tuple) and not got:
-      return ()
     if isinstance(got, tuple) and len(got) == 2 and all(_is_status(s) for s in got) and {s.side for s in got} == set(SIDES):
       return got
   except Exception:      # a status whose attribute raises
     pass
-  _bad("ui_sides", f"{type(got).__name__}, not two valid side statuses")
-  return ()
+  if not (isinstance(got, tuple) and not got):
+    _bad("ui_sides", f"{type(got).__name__}, not two valid side statuses")
+  return UNAVAILABLE if pods_enabled() else ()
 
 
 def present(status, screen):
@@ -127,6 +173,25 @@ def present(status, screen):
   if got is not None:
     _bad("ui_present", f"{type(got).__name__}, not a presentation")
   return None
+
+
+def shown(statuses, screen):
+  """-> ({side: what `screen` draws}, the "pod moved" text or None) for a drawing surface. When the pod code cannot present both sides: the
+  fixed unavailable pair while the pods are on, else ({}, None): nothing is drawn."""
+  if not statuses:
+    return {}, None
+  try:
+    if not all(type(s) is Unavailable for s in statuses):
+      got = {status.side: one for status in statuses if (one := present(status, screen)) is not None}
+      if set(got) == set(SIDES):
+        return got, texts().get("moved_text")
+      if not pods_enabled():
+        return {}, None
+  except Exception as e:
+    fault("shown", e)
+    if not pods_enabled():
+      return {}, None
+  return {s.side: s for s in UNAVAILABLE}, None
 
 
 def texts() -> dict:

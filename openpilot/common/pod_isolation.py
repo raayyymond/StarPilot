@@ -11,10 +11,12 @@ one call boundary `call`. Stock files import only this module (never the pod pac
 """
 import importlib
 import functools
+import json
 import os
 import re
 import shutil
 import socket
+import stat
 import sys
 import time
 import traceback
@@ -359,6 +361,48 @@ def take_tombstone(path) -> bool:
   if pod:
     _store(move_from=str(path))
   return pod
+
+
+# ---- the stored side-pod switch, readable without the pod package (fail-safe: what a stock process does when the pod code is broken)
+POD_PREFERENCE_KEY = POD_PARAM_PREFIX + "Preferences"
+POD_PREFERENCE_COPY = "prefs_last_good.json"               # in pod_root(): the manager's copy while the pods are on (sidepod/preferences.py)
+_PREFERENCE_MAX_BYTES = 8192
+
+
+def _switches(path: str):
+  """(enabled, blockLaneChange) of one document; None when it is not a readable one. FileNotFoundError passes. Never blocks."""
+  try:
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+      if not stat.S_ISREG(os.fstat(fd).st_mode):
+        return None
+      raw = os.read(fd, _PREFERENCE_MAX_BYTES + 1)
+    finally:
+      os.close(fd)
+    if len(raw) > _PREFERENCE_MAX_BYTES:
+      return None
+    doc = json.loads(raw.decode("utf-8"))
+    got = (doc["enabled"], doc["blockLaneChange"])
+    return got if all(type(v) is bool for v in got) else None
+  except FileNotFoundError:
+    raise
+  except Exception:
+    return None
+
+
+def stored_switches(path: str):
+  """(enabled, blockLaneChange) as stored at `path` (the preference's param file). No file: (False, False), never set up. A file that cannot be read
+  or is not a preference document: the manager's last good copy; without one, None = not known (never silently "off")."""
+  try:
+    got = _switches(path)
+  except FileNotFoundError:
+    return False, False
+  if got is None:
+    try:
+      got = _switches(os.path.join(pod_root(), POD_PREFERENCE_COPY))
+    except Exception:
+      got = None
+  return got
 
 
 # ---- the call boundary (S9)

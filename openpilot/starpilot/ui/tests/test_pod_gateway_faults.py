@@ -1,17 +1,22 @@
 """Every fault the pod display code can have (unimportable package, a function that raises, a WRONG RETURN TYPE) meets the three stock drawing surfaces
 (the on-road widget, the StarPort pod pair, the 3X System page rows) with: no exception, nothing drawn from the pod, reports at most one per second.
+With the side pods switched ON in the settings a broken display draws the fixed muted-amber "unavailable" pair instead of nothing (a blank side means free);
+with them switched off, or never set up, nothing is drawn. The tests above the last section run with no stored preference, so they are the "off" case.
 Derived from the reviewer's experiment (rcfix/test_gateway_faults.py)."""
 import sys
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace as NS
 
 import pytest
 
 import openpilot.starpilot.sidepod.stock_api as api
 from openpilot.common import pod_isolation
+from openpilot.starpilot.sidepod import preferences
 from openpilot.starpilot.system.starport import birds_eye_hud as beh
 from openpilot.starpilot.ui import onroad_pod_calibration as widget
 from openpilot.starpilot.ui import pod_gateway, sidepod_owner
+from openpilot.starpilot.ui.onroad_customization import default_document
+from openpilot.starpilot.ui.onroad_state import AlertSize, OnroadAlert, OnroadState, SpeedLimitObservation
 from openpilot.starpilot.ui.tests.test_onroad_pod_calibration import Fonts, Rl, sides_of, state_for
 
 NAMES = ("ui_live_source", "ui_sides", "ui_present", "ui_texts", "ui_saved_pods", "ui_settings_input")
@@ -34,10 +39,12 @@ def clean(monkeypatch):
   pod_gateway._fns.clear()
   pod_gateway._throttles.clear()
   pod_gateway._budget.clear()
+  getattr(pod_gateway, "forget_setting", lambda: None)()
   yield NS(sent=sent, rl=recorder)
   pod_gateway._fns.clear()
   pod_gateway._throttles.clear()
   pod_gateway._budget.clear()
+  getattr(pod_gateway, "forget_setting", lambda: None)()
 
 
 def raising(*a, **k):
@@ -230,3 +237,137 @@ def test_normal_calls_stay_far_under_the_budget(monkeypatch, clean):
   assert sorted(wall)[len(wall) * 99 // 100] < pod_gateway.BUDGET_S / 5, sorted(wall)[len(wall) * 99 // 100]
   assert pod_gateway.budget_counts()["ui_present"] == (0, 0)
   assert pod_gateway.budget_counts()["ui_texts"] == (0, 0)
+
+
+# ---- pods switched ON: a broken display reads "unavailable", never blank
+class Saved:
+  """Params stand-in: the stored side-pod preference is one file."""
+
+  def __init__(self, path):
+    self.path = path
+
+  def get_param_path(self, key):
+    assert key == "SidePodPreferences"
+    return str(self.path)
+
+
+def saved(tmp_path, enabled):
+  path = tmp_path / "SidePodPreferences"
+  path.write_bytes(preferences.encode(preferences.Preferences(enabled=enabled)))
+  return Saved(path)
+
+
+AMBER = (204, 150, 56, 255)
+
+
+def break_display(monkeypatch, how):
+  if how == "package unimportable":
+    monkeypatch.setattr(pod_isolation, "API_MODULE", "openpilot.starpilot.sidepod.no_such_module")
+  elif how in ("live source raises", "sides raises", "present raises"):
+    monkeypatch.setattr(api, {"live source raises": "ui_live_source", "sides raises": "ui_sides", "present raises": "ui_present"}[how], raising)
+  elif how == "sides wrong type":
+    monkeypatch.setattr(api, "ui_sides", lambda *a: [object()])
+  elif how == "sides empty while on":
+    monkeypatch.setattr(api, "ui_sides", lambda *a: ())
+  elif how == "present wrong type":
+    monkeypatch.setattr(api, "ui_present", lambda *a: "junk")
+  elif how == "present nothing":
+    monkeypatch.setattr(api, "ui_present", lambda *a: None)
+  else:                                   # too slow: the gateway stops calling after STRIKES slow calls
+    import time
+    monkeypatch.setattr(pod_gateway, "BUDGET_S", 0.0005)
+    monkeypatch.setattr(pod_gateway, "BACKOFF_S", 1000.0)
+    real = api.ui_sides
+    monkeypatch.setattr(api, "ui_sides", lambda *a: time.sleep(0.005) or real(*a))
+
+
+BREAKS = ("package unimportable", "live source raises", "sides raises", "sides wrong type", "sides empty while on", "present raises",
+          "present wrong type", "present nothing", "too slow")
+
+
+def surfaces(clean, params, tmp_path, event="preLaneChangeLeft"):
+  """The live path of the three drawing surfaces, as the stock code runs it -> {name: draw calls}"""
+  sm = NS(seen={}, logMonoTime={})
+  ui = NS(params=params, sm=sm, replay_clock=None)
+  session = NS(adapter=NS(ui_state=ui))
+  source = pod_gateway.live_source(params)
+  if source is not None:
+    session.pod_source = source
+  for _ in range(pod_gateway.STRIKES + 2):
+    onroad = widget.update_pod_sides(session, state_snapshot(), onroad=True, now_ns=10**12).onroad
+  out = {}
+  for profile in ("large", "compact"):
+    clean.rl.calls.clear()
+    widget.render_pod_calibration(Fonts(), onroad, profile)
+    out[profile] = list(clean.rl.calls)
+  clean.rl.calls.clear()
+  widget.render_lane_change_tile(replace(onroad, alert=OnroadAlert("", "", AlertSize.SMALL, alert_type=f"{event}/warning")), "left")
+  out["tile"] = list(clean.rl.calls)
+  h = beh.BirdsEyeHud.__new__(beh.BirdsEyeHud)
+  h.rl = Rl()
+  h.text = NS(measure=lambda t, s: (10, 10), draw=lambda *a: None)
+  h._pods = lambda s, now: pod_gateway.sides(source, s, now)
+  h._fitted = lambda line, a, b: (10, 10, 10)
+  h._draw_pods(sm, 1920, 1080, 10**12)
+  out["starport"] = list(h.rl.calls)
+  return out
+
+
+def state_snapshot():
+  return Snapshot(OnroadState(False, True, 0, None, SpeedLimitObservation(), customization=default_document()))
+
+
+@dataclass(frozen=True)
+class Snapshot:
+  onroad: object
+
+
+def amber(calls):
+  return [c for c in calls if AMBER in c[1]]
+
+
+def bodies(calls):
+  """the fill colour of each icon body (rounded rectangle) drawn"""
+  return [c[1][-1] for c in calls if c[0] == "draw_rectangle_rounded" and c[1][-1] == AMBER]
+
+
+@pytest.mark.parametrize("how", BREAKS)
+def test_with_pods_on_a_broken_display_draws_the_amber_unavailable_pair(monkeypatch, clean, tmp_path, how):
+  break_display(monkeypatch, how)
+  out = surfaces(clean, saved(tmp_path, True), tmp_path)
+  for name in ("large", "compact", "starport"):
+    assert len(bodies(out[name])) == 2, (name, how)            # one pair, both halves muted amber
+  assert amber(out["tile"]), how                               # the lane-change tile of the signalled side
+
+
+@pytest.mark.parametrize("how", BREAKS)
+@pytest.mark.parametrize("stored", ["off", "absent"])
+def test_with_pods_off_a_broken_display_draws_nothing(monkeypatch, clean, tmp_path, how, stored):
+  break_display(monkeypatch, how)
+  params = saved(tmp_path, False) if stored == "off" else Saved(tmp_path / "nothing")
+  if how == "present raises" or how == "present wrong type" or how == "present nothing":
+    monkeypatch.setattr(api, "ui_sides", lambda *a: ())           # off: the pod code itself answers no statuses
+  out = surfaces(clean, params, tmp_path)
+  assert all(calls == [] for calls in out.values()), (how, {k: len(v) for k, v in out.items()})
+
+
+def test_the_unavailable_pair_is_drawn_without_calling_any_pod_code(monkeypatch, clean, tmp_path):
+  reached = []
+  for name in NAMES:
+    monkeypatch.setattr(api, name, lambda *a, _n=name, **k: reached.append(_n))
+  state = replace(state_snapshot().onroad, pod_sides=pod_gateway.UNAVAILABLE)
+  for profile in ("large", "compact"):
+    clean.rl.calls.clear()
+    widget.render_pod_calibration(Fonts(), state, profile)
+    assert len(bodies(clean.rl.calls)) == 2
+  assert hud_draw(lambda s, now: pod_gateway.UNAVAILABLE) > 0
+  assert reached == []
+
+
+def test_a_broken_stored_preference_keeps_what_was_last_known(monkeypatch, clean, tmp_path):
+  params = saved(tmp_path, True)
+  pod_gateway.live_source(params)
+  assert pod_gateway.pods_enabled()
+  params.path.write_bytes(b"{broken")
+  pod_gateway._setting["read_at"] = None
+  assert pod_gateway.pods_enabled()
