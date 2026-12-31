@@ -14,6 +14,7 @@ Scene: 30 m/s, lateral active and engaged, auto lane change on, left blinker fro
 """
 import json
 import sys
+import time
 from types import SimpleNamespace
 
 mode, out = sys.argv[1], sys.argv[2]
@@ -54,6 +55,7 @@ PHASE = {"manualRequired": Phase.MANUAL_REQUIRED, "waitingForDelay": Phase.WAITI
 frames = []
 for f in range(160):
   now = 10_000_000_000 + f * 50_000_000
+  pt.left.verdictTimeNs = pt.right.verdictTimeNs = time.clock_gettime_ns(time.CLOCK_BOOTTIME)    # as podtrackd states it
   sm = SM({"podTracks": pt}, {"podTracks": now - (500_000_000 if mode == "on_stale" else 10_000_000)})
   CS = SimpleNamespace(vEgo=30.0, leftBlinker=f >= 10, rightBlinker=False, steeringPressed=False, steeringTorque=0.0, leftBlindspot=False, rightBlindspot=False)
   DH.update(CS, True, 0.5 if f < 100 else 0.0, auto_evidence=True, engaged=True, pod_blindspot=hook(sm, now))

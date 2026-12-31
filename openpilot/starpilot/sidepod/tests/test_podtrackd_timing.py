@@ -205,14 +205,19 @@ def side_diffs(ref, got, side):
 
 
 # ================================================================ T-A1 / T-A2: one camera, constant latency, every phase
-def run_one_camera(period_ms, latency_ms, phase_ms, budget_ms=None):
+def run_one_camera(period_ms, latency_ms, phase_ms, budget_ms=None, healthy_second=False):
+  """`healthy_second`: the pod has both cameras; camera 1 delivers at once for the whole run, so the side is judged on camera 0's
+  loss alone (`handed` lists camera 0's frames only)."""
   FakeCore.instances.clear()
-  d = one_cam_daemon(**({} if budget_ms is None else dict(latency_budget_ms=budget_ms)))
-  cam = ("left", 0)
+  kw = {} if budget_ms is None else dict(latency_budget_ms=budget_ms)
+  d = podtrackd.PodTrackDaemon(prefs(right=None), loader, core_factory=fake_factory(), **kw) if healthy_second else one_cam_daemon(**kw)
+  cam, second = ("left", 0), ("left", 1)
+  cameras = (cam, second) if healthy_second else (cam,)
   until = S0 + 1_000 * MS                                 # frames with mid-exposure in the first second, then 0.6 s to drain
   handed = []
-  t = feed_stream(d, S0, until + 600 * MS, step_ns=MS, cameras=(cam,), period_ns=period_ms * MS, latency_ns=latency_ms * MS,
-                  phases_ns={cam: phase_ms * MS}, lanes=False, keep=lambda c, fid, mid: mid < until and not handed.append(mid))
+  t = feed_stream(d, S0, until + 600 * MS, step_ns=MS, cameras=cameras, period_ns=period_ms * MS, latency_ns={cam: latency_ms * MS},
+                  phases_ns=dict.fromkeys(cameras, phase_ms * MS), lanes=False,
+                  keep=lambda c, fid, mid: c == second or (mid < until and not handed.append(mid)))
   return d, handed, t
 
 
@@ -231,9 +236,10 @@ def test_TA1_every_frame_within_the_budget_is_used_whatever_its_phase(period_ms,
 @pytest.mark.parametrize("latency_ms", [110, 137, 170, 250])
 def test_TA2_frames_lost_equal_the_closed_form(period_ms, latency_ms):
   for phase in range(0, 100, 5):
-    d, handed, t = run_one_camera(period_ms, latency_ms, phase)
+    d, handed, t = run_one_camera(period_ms, latency_ms, phase, healthy_second=latency_ms == 250)
     lost = [m for m in handed if (m - S0) % W + latency_ms * MS > 200 * MS]          # offset in the window + latency > W + D
     seen = frames_seen(FakeCore.instances[-1]) if FakeCore.instances else []
+    seen = [f for f in seen if f[0] == "l0"]                                         # camera 0, the slow one
     assert d.counters.refused_late == len(lost) == d.counters.refused_late_by_cam[0], (phase, d.counters, len(lost))
     assert [m for _, m, _ in seen] == [m for m in handed if m not in lost], phase
     assert all(step == end_of(m) for _, m, step in seen), phase

@@ -49,9 +49,11 @@ def update_pod_sides(session, snapshot, *, onroad, now_ns=None):
     sides = pod_gateway.sides(source, ui.sm, time.monotonic_ns() if now_ns is None else now_ns)
     if sides == snapshot.onroad.pod_sides:
       return snapshot
-  except Exception as e:      # a pod fault never raises into the render loop: the snapshot stays as stock built it
+  except Exception as e:      # a pod fault never raises into the render loop; with the pods on, the pair then reads unavailable, never blank
     pod_gateway.fault("update_pod_sides", e)
-    return snapshot
+    if not pod_gateway.pods_enabled():
+      return snapshot
+    sides = pod_gateway.UNAVAILABLE
   return replace(snapshot, onroad=replace(snapshot.onroad, pod_sides=sides))
 
 
@@ -82,13 +84,9 @@ def render_pod_calibration(fonts, state, profile) -> None:
   number_size = pod_icon.NUMBER_SIZES[profile]
   gap = ICON_GAP * size / 64
   screen = "large" if profile == "large" else "compact"
-  try:       # everything that comes from the pod code is read here, before anything is drawn: a fault draws nothing and raises nothing
-    shown = {status.side: one for status in sides if (one := pod_gateway.present(status, screen)) is not None}
-    moved_text = pod_gateway.texts().get("moved_text")
-  except Exception as e:
-    pod_gateway.fault("render_pod_calibration", e)
-    return
-  if set(shown) != {"left", "right"}:
+  # everything that comes from the pod code is read here, before anything is drawn: a fault raises nothing and draws the fixed unavailable pair
+  shown, moved_text = pod_gateway.shown(sides, screen)
+  if not shown:
     return
   pair_x = left + (width - pod_icon.pair_width(size)) / 2
   icon_y = top if profile == "large" else top + (height - size) / 2
@@ -120,11 +118,7 @@ def render_lane_change_tile(state, side) -> None:
   event = state.alert.alert_type.split("/", 1)[0]
   if not state.pod_sides or side not in ARROW_SLOTS or event not in LANE_CHANGE_EVENTS:
     return
-  try:
-    one = next((pod_gateway.present(status, "compact") for status in state.pod_sides if status.side == side), None)
-  except Exception as e:
-    pod_gateway.fault("render_lane_change_tile", e)
-    return
+  one = pod_gateway.shown(state.pod_sides, "compact")[0].get(side)
   if one is None:
     return
   width, height = pod_icon.ZONE_SIZES["compact"]

@@ -1,0 +1,45 @@
+"""A side reads `free` only with a mounting that `podcalibd` has vouched for and camera fields that cover the zone. All values made up."""
+from openpilot.starpilot.sidepod import calibration, calsnap
+from openpilot.starpilot.sidepod.tests import test_podtrackd_util as U
+from openpilot.starpilot.sidepod.tests.test_record_live_gate import document, drive, record
+
+
+# No switch is set here: these run with the product's own calsnap.ALLOW_UNCHECKED (conftest.py does not list this file).
+
+def both(cals):
+  return [record(cals, "left"), record(cals, "right")]
+
+
+def test_a_file_without_a_pod_record_is_never_free_while_podcalibd_is_unheard():
+  _, msg, seen = drive(None, None)
+  assert seen == {"left": {"unknown"}, "right": {"unknown"}}
+  assert U.zone(msg, "left") == ("unknown", "uncalibrated") and not msg.podTracks.left.calibrationMeasured
+
+
+def test_a_file_without_a_pod_record_is_used_once_podcalibd_vouches():
+  _, _, seen = drive(None, None, live=both)
+  assert "free" in seen["left"] and "free" in seen["right"]
+
+
+def test_the_prototype_file_that_stands_in_for_the_factory_record_loads_as_before(tmp_path):
+  """the shape of the home-made lens file: a pod record with `standsInForFactory`"""
+  import json
+  doc = document("left", "used")
+  doc["podRecord"]["standsInForFactory"] = True
+  (tmp_path / "pod.json").write_text(json.dumps(doc))
+  cal = calibration.load("pod.json", "LSER", str(tmp_path))
+  assert cal is not None and cal.pod_record_error == "" and cal.pod_record.stands_in_for_factory
+  assert cal.digest == calibration.parse(doc).digest and sorted(cal.cameras) == [0, 1]
+  snap = calsnap.build(None, {"left": ("LSER", cal)}, {}, U.new_daemon().zone_wanted, 0)
+  assert not snap.cov_fail and snap.side["left"] == "uncalibrated"         # waits for podcalibd, as every record file did
+
+
+def test_a_pod_declared_with_one_camera_must_still_cover_the_zone():
+  full = calibration.parse(document("left", None))
+  one = calibration.parse(dict(document("left", None), cameras=document("left", None)["cameras"][:1]))
+  zone = U.new_daemon().zone_wanted
+  for cal, uncovered in ((full, False), (one, True)):
+    rec = calsnap.PodRec("LSER", "calibrated", "left", True, 0, cal.cameras[0].position,
+                         {c: (tuple(m.rotation().ravel()), 15.0, 0) for c, m in cal.cameras.items()}, 0)
+    snap = calsnap.build(None, {"left": ("LSER", cal)}, {"LSER": rec}, zone, 0)
+    assert (snap.side["left"] == "uncalibrated") == uncovered and ("left" in snap.cov_fail) == uncovered

@@ -49,6 +49,9 @@ def cal_message(pods):
   return msg.podCalibration
 
 
+BOOT = 9_000 * S          # the boot clock of the verdict times: a zone without a current one is never `free`
+
+
 def tracks_message(left="free", right="free", stale_mask=0, measured=True, left_reason="none", right_reason="none", range_covers=True):
   msg = messaging.new_message("podTracks")
   t = msg.podTracks
@@ -56,6 +59,7 @@ def tracks_message(left="free", right="free", stale_mask=0, measured=True, left_
     zone.state, zone.reason, zone.calibrationMeasured = state, reason, measured
     zone.rangeCoversZone = range_covers
     zone.sinceNs = NOW - 10 * S
+    zone.verdictTimeNs = BOOT
   t.health.staleCameraMask = stale_mask
   return t
 
@@ -81,7 +85,7 @@ def run(link_pods, cal_pods, tracks=None, enabled=True, link_age=0, cal_age=0, t
   link = Observed(link_message(link_pods), now - link_age) if link_pods is not None else None
   cal = Observed(cal_message(cal_pods), now - cal_age) if cal_pods is not None else None
   trk = Observed(tracks if tracks is not None else tracks_message(), now - tracks_age) if tracks is not False else None
-  return D.sides(enabled, link, cal, trk, now)
+  return D.sides(enabled, link, cal, trk, now, BOOT)
 
 
 def one(side_pair, side="left"):

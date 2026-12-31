@@ -7,12 +7,14 @@
   "files": [
    "openpilot/starpilot/sidepod/tests/test_bench_ego.py",
    "openpilot/starpilot/sidepod/tests/test_bench_inspector.py",
+   "openpilot/starpilot/sidepod/tests/test_blindspot_failsafe.py",
    "openpilot/starpilot/sidepod/tests/test_bodylearn_cut.py",
    "openpilot/starpilot/sidepod/tests/test_bodylearn_learner.py",
    "openpilot/starpilot/sidepod/tests/test_bodylearn_record.py",
    "openpilot/starpilot/sidepod/tests/test_bodylearn_static.py",
    "openpilot/starpilot/sidepod/tests/test_calibration_dir.py",
    "openpilot/starpilot/sidepod/tests/test_calibration_display.py",
+   "openpilot/starpilot/sidepod/tests/test_calsnap_unchecked.py",
    "openpilot/starpilot/sidepod/tests/test_comp_consumers.py",
    "openpilot/starpilot/sidepod/tests/test_daemon_stop.py",
    "openpilot/starpilot/sidepod/tests/test_device_portability.py",
@@ -169,7 +171,7 @@
    "openpilot/starpilot/ui/tests/test_pod_identity_base_tree.py",
    "openpilot/starpilot/ui/tests/test_sidepod_settings.py"
   ],
-  "min_tests": 4891
+  "min_tests": 4981
  },
  "gate": {
   "files": [],

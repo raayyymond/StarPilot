@@ -356,7 +356,7 @@ POD_AWARE_FILES = {
   "starpilot/analytics/settings.py": ("Params with a settings row", "skips the SidePod prefix (design Q4)"),
   # reviewed 2026-12-14 (cfix item 9): the UI side of the pod display.  None of these imports the pod package (test_import_...): the stock UI processes
   # reach it only through starpilot/ui/pod_gateway.py -> pod_isolation.resolve -> sidepod.stock_api, which answers a default on ANY failure.
-  "starpilot/ui/pod_gateway.py": ("pod_isolation.resolve of stock_api.ui_*", "default on any failure; failures go to the pod log only; draws nothing itself"),
+  "starpilot/ui/pod_gateway.py": ("pod_isolation.resolve of stock_api.ui_*", "default on any failure; failures go to the pod log only; draws nothing itself (a fixed unavailable pair as data)"),
   "starpilot/ui/sidepod_owner.py": ("pod status document (dict) from the gateway", "rows of the 3X System page on screen; writes nothing"),
   "starpilot/ui/runtime_app.py": ("builds SidePodOwner lazily", "adds the read-only Side pods rows to the System page"),
   "starpilot/system/starport/birds_eye_hud.py": ("pod statuses from the gateway (PodGeometry)", "draws the pod icon pair on screen"),

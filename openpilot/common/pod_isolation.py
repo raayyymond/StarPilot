@@ -11,10 +11,12 @@ one call boundary `call`. Stock files import only this module (never the pod pac
 """
 import importlib
 import functools
+import json
 import os
 import re
 import shutil
 import socket
+import stat
 import sys
 import time
 import traceback
@@ -361,6 +363,80 @@ def take_tombstone(path) -> bool:
   return pod
 
 
+# ---- the stored side-pod switch, readable without the pod package (fail-safe: what a stock process does when the pod code is broken)
+POD_PREFERENCE_KEY = POD_PARAM_PREFIX + "Preferences"
+POD_PREFERENCE_COPY = "prefs_last_good.json"               # in pod_root(): the manager's copy while the pods are on (sidepod/preferences.py)
+_PREFERENCE_MAX_BYTES = 8192
+
+
+def _switches(path: str):
+  """(enabled, blockLaneChange) of one document; None when it is not a readable one. FileNotFoundError passes. Never blocks."""
+  try:
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+      if not stat.S_ISREG(os.fstat(fd).st_mode):
+        return None
+      raw = os.read(fd, _PREFERENCE_MAX_BYTES + 1)
+    finally:
+      os.close(fd)
+    if len(raw) > _PREFERENCE_MAX_BYTES:
+      return None
+    doc = json.loads(raw.decode("utf-8"))
+    got = (doc["enabled"], doc["blockLaneChange"])
+    return got if all(type(v) is bool for v in got) else None
+  except FileNotFoundError:
+    raise
+  except Exception:
+    return None
+
+
+def stored_switches(path: str):
+  """(enabled, blockLaneChange) as stored at `path` (the preference's param file). No file: (False, False), never set up. A file that cannot be read
+  or is not a preference document: the manager's last good copy; without one, None = not known (never silently "off")."""
+  try:
+    got = _switches(path)
+  except FileNotFoundError:
+    return False, False
+  if got is None:
+    try:
+      got = _switches(os.path.join(pod_root(), POD_PREFERENCE_COPY))
+    except Exception:
+      got = None
+  return got
+
+
+def params_path(key: str) -> str:
+  """The file `Params` keeps `key` in (common/params.cc, hw.h), for the case where no Params object can be had; a test compares the two."""
+  root = os.environ.get("PARAMS_ROOT")
+  if root is None:
+    root = "/data/params" if os.path.isfile("/AGNOS") else os.path.join(os.path.expanduser("~"), ".comma" + os.environ.get("OPENPILOT_PREFIX", ""), "params")
+  return os.path.join(root, os.environ.get("OPENPILOT_PREFIX", "d"), key)
+
+
+LANE_CHANGE_HOLD = ("unknown", "unknown")     # (left, right) of the lane-change hook: neither side known free, no AUTOMATIC change starts
+
+
+def _lane_change_hold():
+  """Stands in for the lane-change hook when the pod code cannot run: LANE_CHANGE_HOLD while the stored preference says on (or cannot be read),
+  else None, the hook's "off". Re-read at most once a second; never raises."""
+  state = {"at": None, "value": None, "logged": False}
+
+  def hold(*args, **kwargs):
+    try:
+      now = time.monotonic()
+      if state["at"] is None or now - state["at"] >= 1.0:
+        state["at"] = now
+        got = stored_switches(params_path(POD_PREFERENCE_KEY))
+        state["value"] = LANE_CHANGE_HOLD if got is None or (got[0] and got[1]) else None
+        if got is None and not state["logged"]:
+          state["logged"] = True
+          report("side-pod preference unreadable and the lane-change hook not working: automatic lane changes are held")
+      return state["value"]
+    except Exception:
+      return LANE_CHANGE_HOLD
+  return hold
+
+
 # ---- the call boundary (S9)
 def report(text: str) -> None:
   """A line for the pod log (only the pod socket; never a stock logger). Best effort."""
@@ -406,7 +482,14 @@ def resolve(name: str, default=None, warm: str = "", throttle: "Throttle | None"
   """The init-time half of `call`, for a hot loop (modeld): the module is imported, and `warm` (a no-argument function of the API that builds the
   caller's state) is run, ONCE, here; the returned function runs `stock_api.<name>(*args)` with the contract of `call` (default on ANY failure,
   reported to the pod log only). An absent or broken package is cached as absent: the returned function then answers `default` with no lookup,
-  no import attempt and no report, so a frame costs one function call. Review 2: the lookup used to happen inside the first frame."""
+  no import attempt and no report, so a frame costs one function call. Review 2: the lookup used to happen inside the first frame.
+  Exception, fail-safe: for the lane-change hook (`blindspot_sample`, declared default None = off) a failure answers `_lane_change_hold`, so a broken
+  hook does not read as "off" while the stored preference says on."""
+  if name == "blindspot_sample" and default is None:
+    failed = _lane_change_hold()
+  else:
+    def failed(*args, **kwargs):
+      return default
   try:
     module = importlib.import_module(API_MODULE)
     fn = getattr(module, name)
@@ -414,14 +497,14 @@ def resolve(name: str, default=None, warm: str = "", throttle: "Throttle | None"
       getattr(module, warm)()
   except Exception as e:
     report(f"stock_api.{name} unavailable: {type(e).__name__}: {e}")
-    return lambda *args, **kwargs: default
+    return failed
 
   def run(*args, **kwargs):
     try:
       return fn(*args, **kwargs)
     except Exception as e:
       (throttle.report if throttle is not None else report)(f"stock_api.{name} failed: {type(e).__name__}: {e}")
-      return default
+      return failed(*args, **kwargs)
   return run
 
 

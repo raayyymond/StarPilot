@@ -1,7 +1,7 @@
 """Consumers of the compensated podTracks (docs/POD_TRACKER_LATENCY_ONE_STATE.md 2.8 and 10a, packages T9 and test T-C7).
 
 * the lane-change hook (blindspot.py): a verdict whose stated time is too old is not used (that side reads False, like a stale message: the hook can only
-  ever ADD a block, so an ignored verdict is never read as `free`); a verdict without a time (an old message, unknown) is judged as before;
+  ever ADD a block, so an ignored verdict is never read as `free`); an `occupied` without a time is judged by the message age alone, a `free` without one is not used;
 * the inspector (podinspect): the recorded log carries the new fields (to_dict of the message), `t` of a record is the measurement time, `valid_t` the
   reference time, the overlay of a camera frame uses published minus `comp`, a message without the new fields reads exactly as before.
 Needs cereal (`./dev pytest`).
@@ -20,7 +20,7 @@ BOOT = 50_000_000_000
 NOW = 7_000_000_000
 
 
-def message(left=("occupied", 0), right=("free", 0), measured=True, comp=None):
+def message(left=("occupied", 0), right=("free", BOOT - 100 * MS), measured=True, comp=None):
   m = messaging.new_message("podTracks")
   p = m.podTracks
   p.version = 1
@@ -56,7 +56,7 @@ def test_a_verdict_without_a_time_is_judged_by_the_message_age_alone():
   m = message(left=("occupied", 0))                                      # an old message / an unknown zone
   assert blocks(m) == (True, False)
   assert blocks(m, age_ms=400) == (False, False)                         # the 300 ms message-age rule is unchanged
-  assert blocks(message(left=("occupied", BOOT - 900 * MS)), boot_now=None) == (True, False)     # no boot clock: not judged
+  assert blocks(message(left=("occupied", BOOT - 900 * MS)), boot_now=None) == (True, "unknown")  # no boot clock: the car blocks, no `free`
 
 
 def test_the_hook_object_reads_the_boot_clock_and_a_consumer_without_the_fields_is_unchanged():
@@ -65,11 +65,11 @@ def test_the_hook_object_reads_the_boot_clock_and_a_consumer_without_the_fields_
   s = SM(podTracks=message(left=("occupied", BOOT - 450 * MS)))
   assert blindspot.PodBlindspot(None, read=lambda _p: True, boot_clock=lambda: BOOT).sample(s, NOW)[0] == "unknown"
   assert blindspot.PodBlindspot(None, read=lambda _p: True, boot_clock=lambda: BOOT - 400 * MS).sample(s, NOW) == (True, False)
-  assert blindspot.PodBlindspot(None, read=lambda _p: True, boot_clock=lambda: None).sample(s, NOW) == (True, False)
-  # a plain object that has no verdictTimeNs at all (an old writer / reader): fresh, as before
+  assert blindspot.PodBlindspot(None, read=lambda _p: True, boot_clock=lambda: None).sample(s, NOW) == (True, "unknown")    # no clock: no `free`
+  # a plain object that has no verdictTimeNs at all (an old writer / reader): the car still blocks, the `free` is not used
   old = types.SimpleNamespace(left=types.SimpleNamespace(state="occupied", calibrationMeasured=True),
                               right=types.SimpleNamespace(state="free", calibrationMeasured=True))
-  assert blindspot.pod_zone_blocks(old, NOW - 20 * MS, NOW, BOOT) == (True, False)
+  assert blindspot.pod_zone_blocks(old, NOW - 20 * MS, NOW, BOOT) == (True, "unknown")
 
 
 # ---------------------------------------------------------------- inspector and the recorded log
