@@ -338,6 +338,10 @@ def main(wanted):
     base = tmp / "openpilot/common/basedir.py"                # it follows links: a real copy, so that the tests read this tree
     base.unlink()
     shutil.copyfile(ROOT / "openpilot/common/basedir.py", base)
+    head = tmp / ".git/HEAD"                                  # a tree with its own git folder (the `./dev` copy): git needs a real HEAD
+    if head.is_symlink():
+      head.unlink()
+      shutil.copyfile(ROOT / ".git/HEAD", head)
     # git does not read a `.gitignore` that is a link: real copies, or a built tree shows its build output as new files
     for rel in subprocess.run(["git", "ls-files", "-z", "--", ".gitignore", "*/.gitignore"], cwd=ROOT, capture_output=True, check=True).stdout.decode().split("\0"):
       if rel and (ROOT / rel).is_file():
