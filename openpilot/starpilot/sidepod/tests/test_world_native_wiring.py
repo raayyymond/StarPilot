@@ -756,5 +756,6 @@ def test_the_unknown_reason_numbers_are_fixed():
   from openpilot.cereal import custom
   zone = custom.PodTracks.Zone
   assert dict(zone.UnknownReason.schema.enumerants) == dict(none=0, disconnected=1, stale=2, unsynced=3, uncalibrated=4, fault=5, warmup=6,
-                                                         ego=7, hidden=8, occluded=9, noEvidence=10)
+                                                         ego=7, hidden=8, occluded=9, noEvidence=10, noView=11)
+  assert dict(zone.Sight.schema.enumerants) == dict(none=0, alive=1, assumed=2)
   assert dict(zone.State.schema.enumerants) == dict(unknown=0, free=1, occupied=2)
