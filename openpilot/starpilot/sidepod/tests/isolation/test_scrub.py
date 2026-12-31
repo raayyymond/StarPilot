@@ -60,6 +60,11 @@ def test_the_bare_word_sidepod_is_not_an_identifier(podscrub):
   assert run(podscrub, text) == text
 
 
+def test_a_line_that_names_the_grey_picture_folder_is_dropped(podscrub):
+  text = b"a: open /dev/shm/sidepod_grey/x failed\nb: rm /dev/shm/sidepod_grey_w1\nstock: keeps\n"
+  assert run(podscrub, text) == b"stock: keeps\n"
+
+
 def test_the_params_prefix_is_case_sensitive(podscrub):
   assert run(podscrub, b"params: SidePodPreferences set\nparams: sidepodpreferences stays\n") == b"params: sidepodpreferences stays\n"
 

@@ -27,7 +27,7 @@ POD_USB_IDS = ((0x2207, 0x0020),)                          # development ids (Ro
 POD_USB_STRINGS = ("pppilot side pod",)                    # product / manufacturer strings, compared case-insensitively
 POD_EXE_NAMES = ("podlinkd",)                              # native pod executables (kernel comm); a test keeps it equal to the supervisor table
 POD_TREE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "starpilot", "sidepod")
-POD_PATH_TOKENS = ("starpilot/sidepod", "starpilot.sidepod", "starpilot_sidepod", "/podlog")
+POD_PATH_TOKENS = ("starpilot/sidepod", "starpilot.sidepod", "starpilot_sidepod", "/podlog", "sidepod_grey")
 # The pod's USB serial is the SoC serial: podd read_serial() (ppusb/pod/podd.cpp) takes the device-tree `serial-number`, else the `Serial` line of
 # /proc/cpuinfo (a Rockchip SoC: 16 hex digits), and the pod's USB serial string and HELLO TLV SERIAL (`char serial[24]`, POD_FACTORY_CAL.md) carry it.
 # `known_serials` is matched inside STOCK lines, so only a value of that shape is recorded or trusted: 10 to 23 letters / digits, both kinds
