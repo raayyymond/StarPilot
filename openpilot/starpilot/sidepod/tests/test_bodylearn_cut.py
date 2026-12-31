@@ -40,7 +40,7 @@ def worst_columns(model, side):
 
 def with_mask(mask, model, side, e=0.0):
   """a cut whose mask is set by the test."""
-  cut = LineCut(worst_columns(model, side), model, side, HALF, rpy(e))
+  cut = LineCut(worst_columns(model, side), model, side, HALF, S.ENDS, rpy(e))
   cut.mask = mask.copy()
   return cut
 
@@ -109,7 +109,7 @@ def test_20b_a_lens_standing_out_of_our_side(out):
     if out > 0.10:
       assert (inside & ~mask).sum() > 100
     # a curb 0.25 m from our side, whatever the line says
-    cut = LineCut(np.full(270, 0 if side == "left" else 479), m, side, HALF, rpy(0.0))
+    cut = LineCut(np.full(270, 0 if side == "left" else 479), m, side, HALF, S.ENDS, rpy(0.0))
     for u, v in road_line(m, side, 0.25, "front"):
       assert not cut._on_body(u, v)
 
@@ -154,7 +154,7 @@ def road_line(model, side, gap, role):
 @pytest.mark.parametrize("side,role", [("left", "front"), ("left", "rear"), ("right", "front"), ("right", "rear")])
 def test_22_the_worst_possible_line_never_cuts_a_curb(side, role):
   m = S.model(role, side)
-  cut = LineCut(worst_columns(m, side), m, side, HALF, rpy(0.0))
+  cut = LineCut(worst_columns(m, side), m, side, HALF, S.ENDS, rpy(0.0))
   for gap in (0.2, 0.3, 0.5):
     points = road_line(m, side, gap, role)
     assert len(points) > 30 and not any(cut._on_body(u, v) for u, v in points), gap
@@ -254,7 +254,8 @@ def test_26b_a_cut_without_the_masks_error_removes_nothing():
            (1.0, 1.0, PARAMS.gate_yaw_std_deg + 0.01), rpy(0.8), rpy(1.11), (1.0, 1.0, 1.2), (1.2, 1.0, 1.0)]
   for error in wrong:
     got = cut.cut(us, vs, error)
-    assert got.near_edge_unknown is True and got.outside == [] and [list(x) for x in got.pieces] == [list(range(10))], error
+    assert got.near_edge_unknown is True and got.outside == got.beside == got.above == [], error
+    assert [list(x) for x in got.pieces] == [list(range(10))], error
     assert cut.cut((), (), error).near_edge_unknown is True
   assert cut.cut(us, vs, (0.95, 1.3, 1.0)).pieces == []                          # the same rounded error; pitch does not enter the mask
   with pytest.raises(TypeError):
@@ -263,8 +264,8 @@ def test_26b_a_cut_without_the_masks_error_removes_nothing():
     cut.cut(us, vs[:-1], None)
   for error in wrong[:13]:
     with pytest.raises(ValueError):
-      LineCut(worst_columns(m, "left"), m, "left", HALF, error)
-  built = LineCut(worst_columns(m, "left"), m, "left", HALF, (0.3, 2.0, 0.7))
+      LineCut(worst_columns(m, "left"), m, "left", HALF, S.ENDS, error)
+  built = LineCut(worst_columns(m, "left"), m, "left", HALF, S.ENDS, (0.3, 2.0, 0.7))
   assert np.array_equal(built.mask, cut_mask(worst_columns(m, "left"), m, "left", HALF, 0.7))
 
 
@@ -329,7 +330,7 @@ def test_26c_one_call_gives_the_pieces_and_the_near_edge_flag():
   us, vs = zip(*points, strict=True)
   mask[ownmask.mask_cell(us[5], vs[5], 1920, 1080, mask.shape)] = True
   cut = with_mask(mask, m, "left")
-  pieces, unknown, outside = cut.cut(us, vs, rpy(0.0))             # all three, or the unpacking fails
+  pieces, unknown, outside, beside, above = cut.cut(us, vs, rpy(0.0))   # all five, or the unpacking fails
   off = [i for i, (u, v) in enumerate(points) if not cut._on_body(u, v)]
   assert [int(i) for x in pieces for i in x] == off and 5 not in off and len(pieces) == 2
   assert unknown is True and 5 in outside and len(outside) == len(points) - len(off)
@@ -337,6 +338,60 @@ def test_26c_one_call_gives_the_pieces_and_the_near_edge_flag():
   again = cut.cut(iter(us), iter(vs), rpy(0.0))                     # points that can be read only once
   assert again.outside == outside and [list(x) for x in again.pieces] == [list(x) for x in pieces]
   assert [n for n in dir(cut) if not n.startswith("_") and callable(getattr(cut, n)) and n != "model"] == ["cut"]
+
+
+def pixel(m, x, y):
+  """the sensor pixel of the road point (x, y)."""
+  ray = m.rotation().T @ (np.array([x, y, 0.0]) - np.array(m.position, float))
+  return m.ray_to_pixel(ray / np.linalg.norm(ray))
+
+
+def counts(got):
+  return len(got.outside), len(got.beside), len(got.above)
+
+
+def test_44_the_counts_are_those_of_the_line_given():
+  """0, 1, 2 and many listed points, a line wholly inside, one ahead of our car, one above the horizon: every line its own numbers, and any
+  listed point anywhere is the flag."""
+  m = S.model()
+  cut = with_mask(np.ones((270, 480), bool), m, "left", 0.5)
+  rear, front = S.ENDS
+  assert rear < m.position[0] < front - 1.0
+  near, far = m.position[0] + 1.0, front + 3.0                 # beside our car, ahead of it
+  out, inside = HALF + 0.3, HALF - 0.2
+  up = math.radians(0.2)                                       # just above the horizon, outward
+  horizon = m.ray_to_pixel(m.rotation().T @ np.array([math.cos(up) * math.cos(1.0), math.cos(up) * math.sin(1.0), math.sin(up)]))
+  lines = {"inside": [pixel(m, x, inside) for x in np.linspace(near, far, 9)],
+           "one": [pixel(m, near, out), *(pixel(m, x, inside) for x in (near, far))],
+           "two": [pixel(m, near, inside), pixel(m, near, out), pixel(m, near + 0.5, out)],
+           "many": [pixel(m, x, out) for x in np.linspace(near, front - 0.01, 12)],
+           "ahead": [pixel(m, x, out) for x in np.linspace(front + 0.01, far, 7)],
+           "across the front end": [pixel(m, x, out) for x in (front - 0.05, front - 0.01, front + 0.01, front + 0.05)],
+           "above": [horizon] * 3, "nothing": []}
+  want = {"inside": (0, 0, 0), "one": (1, 1, 0), "two": (2, 2, 0), "many": (12, 12, 0), "ahead": (7, 0, 0),
+          "across the front end": (4, 2, 0), "above": (3, 0, 3), "nothing": (0, 0, 0)}
+  total, flags = 0, []
+  for name, points in [*lines.items(), *reversed(lines.items())]:          # in both orders: nothing is carried from line to line
+    assert all(0 <= u < 1920 and 0 <= v < 1080 for u, v in points), name
+    us, vs = zip(*points, strict=True) if points else ((), ())
+    got = cut.cut(us, vs, rpy(0.5))
+    assert counts(got) == want[name], name
+    assert got.near_edge_unknown is (len(got.outside) > 0), name
+    total += len(got.outside)
+    flags.append(got.near_edge_unknown)
+  assert total == 2 * sum(w[0] for w in want.values()) and any(flags) is (total > 0)
+
+
+def test_44b_the_rear_end_and_the_ends_given():
+  m = S.model("rear", yaw=120.0)
+  rear, front = S.ENDS
+  points = [pixel(m, x, HALF + 0.3) for x in (rear + 0.05, rear - 0.05)]
+  us, vs = zip(*points, strict=True)
+  assert with_mask(np.ones((270, 480), bool), m, "left").cut(us, vs, rpy(0.0)).beside == [0]
+  for ends in (None, (1.0,), (1.0, 1.0), (4.0, -1.0), (-1.0, float("inf")), (float("nan"), 4.0), np.array([-1.0, 4.0]), (-1.0, "4"),
+               (np.float64(-1.0), 4.0), (-1.0, 4.0, 5.0)):
+    with pytest.raises(ValueError):
+      LineCut(worst_columns(m, "left"), m, "left", HALF, ends, rpy(0.0))
 
 
 CEILINGS = (PARAMS.gate_roll_std_deg, PARAMS.gate_pitch_std_deg, PARAMS.gate_yaw_std_deg)
@@ -383,7 +438,7 @@ def test_43_no_real_curb_point_is_cut_without_being_listed():
   cut_points = curbs = 0
   for n in range(120):
     side, role, told, true, std = made_up_mounting(rng)
-    cut = LineCut(worst_columns(told, side), told, side, HALF, std)
+    cut = LineCut(worst_columns(told, side), told, side, HALF, S.ENDS, std)
     for gap in (0.05, float(rng.uniform(0.05, 0.30)), 0.30):
       points = real_curb(true, side, role, gap, AHEAD)
       if not points:
@@ -393,6 +448,8 @@ def test_43_no_real_curb_point_is_cut_without_being_listed():
       gone = [i for i, (u, v) in enumerate(points) if cut._on_body(u, v)]
       assert set(gone) <= set(got.outside), (n, side, role, std, gap)
       assert got.near_edge_unknown is bool(got.outside) and (got.near_edge_unknown or not gone)
+      assert len(got.outside) > 0 or not gone                                  # the count of THIS line
+      assert set(got.beside) | set(got.above) <= set(got.outside) and not set(got.beside) & set(got.above)
       cut_points += len(gone)
       curbs += bool(gone)
   assert cut_points > 300 and curbs > 40, (cut_points, curbs)          # the case that is tested does happen
@@ -403,7 +460,7 @@ def test_43b_the_flag_is_not_always_on():
   for side, role in (("left", "front"), ("right", "rear")):
     m = S.model(role, side)
     prior = Prior(m, side)
-    cut = LineCut(worst_columns(m, side), m, side, HALF, CEILINGS)
+    cut = LineCut(worst_columns(m, side), m, side, HALF, S.ENDS, CEILINGS)
     deep = np.argwhere(cut.mask & (prior.a < -8.0))
     near = np.argwhere(cut.mask & (prior.a > -1.0) & (prior.el < -5.0))
     assert len(deep) > 1000 and len(near) > 10
@@ -458,7 +515,7 @@ def test_27_bad_inputs():
     with pytest.raises(ValueError):
       cut_mask(c, m, bad.get("side", "left"), bad.get("half_width", HALF), 0.0)
   with pytest.raises(ValueError):
-    LineCut(np.full(269, 300), m, "left", HALF, rpy(0.0))
+    LineCut(np.full(269, 300), m, "left", HALF, S.ENDS, rpy(0.0))
   with pytest.raises(ValueError):
     cut_mask(c, S.model(height=-1.0), "left", HALF, 0.0)
   with pytest.raises(ValueError):
@@ -477,7 +534,7 @@ def test_320_rows():
     lr.picture(1e6, 15.0, np.zeros((270, 480), np.uint8))
   mask = cut_mask(np.array(lr.columns), scene.model, "left", HALF, 0.0)
   assert mask.shape == (320, 480) and mask.any()
-  cut = LineCut(np.array(lr.columns), scene.model, "left", HALF, rpy(0.0))
+  cut = LineCut(np.array(lr.columns), scene.model, "left", HALF, S.ENDS, rpy(0.0))
   assert cut._on_body(1900.0, 1000.0) and len(to_polygon(np.array(lr.columns), True).corners) <= 256
   with pytest.raises(ValueError):
     cut_mask(np.full(270, 300), scene.model, "left", HALF, 0.0)

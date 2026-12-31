@@ -19,11 +19,19 @@ POLYGON_TOLERANCE_PX = 2.0
 
 class Cut(NamedTuple):
   """what one line gives after the cut, always together.  `pieces`: index arrays, each a run of at least 2 points that are not cut.
-  `near_edge_unknown`: True -> the near edge of that side must not be taken as known.  `outside`: indices of the cut points that may be
-  outside our side.  (As a tuple the result is always true, so it cannot pass for "nothing cut".)"""
+  `near_edge_unknown`: the conservative default over every kind of line, True when any point is listed (or the cut was refused).
+  `outside`: indices of the cut points of THIS line that may be road outside our side.  Two parts of them, for the near-edge signal:
+  `beside`, whose computed road point lies between our rear and front end, and `above`, computed above the horizon (no road point) but still
+  possibly road within the error.  The other listed points are computed ahead of or behind our car.
+
+  THE NEAR-EDGE CONSUMER MUST count per line, `len(beside) + len(above)`, for the kinds of line it uses, and MUST NOT act on
+  `near_edge_unknown` alone: any line with one listed point sets that, lines of a kind the consumer does not use too.
+  (As a tuple the result is always true, so it cannot pass for "nothing cut".)"""
   pieces: list
   near_edge_unknown: bool
   outside: list
+  beside: list
+  above: list
 
 
 @dataclass(frozen=True)
@@ -119,34 +127,42 @@ def cut_mask(columns, model, side, half_width, error_deg, params=PARAMS):
 class LineCut:
   """the cut of one camera applied to line points (sensor pixels).  It builds its own mask, so the error the mask was made with is known."""
 
-  def __init__(self, columns, model, side, half_width, rpy_std_deg, params=PARAMS):
-    """`rpy_std_deg`: the stated angle errors (roll, pitch, yaw) in force, degrees.  The mask takes the larger of roll and yaw
-    (`cut_mask`).  ValueError for what `cut_mask` refuses and for errors that are not three numbers inside the gates."""
+  def __init__(self, columns, model, side, half_width, ends, rpy_std_deg, params=PARAMS):
+    """`ends`: (rear, front) of our car along x, m in the vehicle frame, for `Cut.beside`.  `rpy_std_deg`: the stated angle errors (roll, pitch, yaw) in force, degrees.  The mask takes the larger of roll and yaw
+    (`cut_mask`).  ValueError for what `cut_mask` refuses, for errors that are not three numbers inside the gates and for ends that are not
+    two finite numbers, rear first."""
     if stated_errors(rpy_std_deg, params) is None:
       raise ValueError("rpy_std_deg")
+    if not (type(ends) in (tuple, list) and len(ends) == 2 and all(type(x) in (int, float) and math.isfinite(x) for x in ends) and
+            ends[0] < ends[1]):
+      raise ValueError("ends")
+    self.ends = tuple(ends)
     self.error_deg = max(rpy_std_deg[0], rpy_std_deg[2])
     self.mask = cut_mask(columns, model, side, half_width, self.error_deg, params)
     self.model, self.side, self.half_width, self.params = model, side, half_width, params
     self.R, self.p = np.asarray(model.rotation(), float), np.asarray(model.position, float)
 
   def cut(self, us, vs, rpy_std_deg):
-    """line points (sensor pixels, the decoder's order) -> `Cut`.  The only way to cut: the pieces never come without the near-edge flag.
+    """the points of ONE line (sensor pixels, the decoder's order) -> `Cut`.  One call per line: the counts in the result are that line's.  The only way to cut: the pieces never come without the near-edge flag.
 
     `rpy_std_deg`: the stated angle errors (roll, pitch, yaw) in force now.  REFUSED, when they are not three numbers inside the gates or
-    give another error than the mask was made with (the larger of roll and yaw, rounded up): then NOTHING is cut, `outside` is empty and
-    the near edge is unknown, also for no points.  The caller then builds a new `LineCut`.
+    give another error than the mask was made with (the larger of roll and yaw, rounded up): then NOTHING is cut, `outside`, `beside` and
+    `above` are empty and the near edge is unknown, also for no points.  The caller then builds a new `LineCut`.  (Nothing was removed, so
+    no curb is hidden; lines on our own body are then in what the caller gets.)
 
     `outside` lists the cut points that may be road outside our car's side: some error of the angles, each within the stated one, puts
-    the point there.  Any listed point makes the near edge unknown.  This holds for points computed above the horizon too.  It covers
+    the point there.  Any listed point sets `near_edge_unknown` (see `Cut` for what a consumer counts).  `beside` uses the road point
+    as computed with the angles told, so an angle error can move a point past our rear or front end: it is then in `outside` only.  This holds for points computed above the horizon too.  It covers
     angle errors only, not a wrong lens, lens position or half width, and only points on the road."""
     us, vs = list(us), list(vs)
     errors = stated_errors(rpy_std_deg, self.params)
     if errors is None or rounded_error(max(rpy_std_deg[0], rpy_std_deg[2]), self.params) != rounded_error(self.error_deg, self.params):
-      return Cut(self._pieces([False for _ in zip(us, vs, strict=True)]), True, [])
+      return Cut(self._pieces([False for _ in zip(us, vs, strict=True)]), True, [], [], [])
     on = [self._on_body(u, v) for u, v in zip(us, vs, strict=True)]
     outside = self._outside(us, vs, [i for i, b in enumerate(on) if b], errors)
     unknown = bool(outside)
-    return Cut(self._pieces(on), unknown, outside)
+    beside, above = self._split(us, vs, outside)
+    return Cut(self._pieces(on), unknown, outside, beside, above)
 
   def _on_body(self, u, v):
     c = ownmask.mask_cell(u, v, self.model.width, self.model.height, self.mask.shape)
@@ -178,6 +194,17 @@ class LineCut:
       if not d[2] >= off and not float(d @ normal) <= -off:                    # a ray that is not a number is listed
         out.append(i)
     return out
+
+  def _split(self, us, vs, listed):
+    """-> (beside, above) of the listed points; see `Cut`."""
+    beside, above = [], []
+    for i in listed:
+      d = self.R @ self.model.pixel_to_ray(float(us[i]), float(vs[i]))[0]
+      if not d[2] < -ownmask.ROAD_MIN_DOWN:                                    # no road point; a ray that is not a number too
+        above.append(i)
+      elif self.ends[0] <= self.p[0] + d[0] * self.p[2] / -d[2] <= self.ends[1]:
+        beside.append(i)
+    return beside, above
 
 
 def _simplify(points, tolerance):

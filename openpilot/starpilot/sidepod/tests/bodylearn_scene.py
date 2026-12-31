@@ -7,6 +7,7 @@ from openpilot.starpilot.sidepod import calibration, ownmask
 
 W = 480
 HALF_WIDTH = 0.9
+ENDS = (-1.0, 4.0)        # rear and front end of the made-up car along x, m
 
 
 def model(role="front", side="left", yaw=None, pitch=30.0, roll=0.0, height=0.9, lateral=0.95, cam=None, lines=1080):
