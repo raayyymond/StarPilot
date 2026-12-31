@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 from openpilot.starpilot.sidepod.bodylearn import record
-from openpilot.starpilot.sidepod.bodylearn.learner import Learner, Prior, horizon_bulge
+from openpilot.starpilot.sidepod.bodylearn.learner import Learner, Prior, horizon_bulge, path
 from openpilot.starpilot.sidepod.bodylearn.params import PARAMS
 from openpilot.starpilot.sidepod.tests import bodylearn_scene as S
 
@@ -106,22 +106,36 @@ def test_a_line_that_bulges_at_the_horizon_is_never_learned(side, corner):
 
 
 class Flat:
-  """a made-up prior: the body plane at column 100, the horizon at row 100, a tenth of a degree a cell"""
+  """a made-up prior: the body plane at column 100, the horizon at row 40 (above the rows the learner judges), a tenth of a degree a cell"""
   rows = np.arange(200)
   a = np.tile((100 - np.arange(200)) * 0.1, (200, 1))
-  el = np.tile((100 - np.arange(200))[:, None] * 0.1, (1, 200))
+  el = np.tile((40 - np.arange(200))[:, None] * 0.1, (1, 200))
   rim = np.zeros((200, 200), bool)
 
   def road_rows(self, columns):
-    return self.el[self.rows, columns] < 0
+    return (self.el[self.rows, columns] < 0) & (self.rows > 60)
+
+
+def test_near_the_horizon_only_the_edges_along_it_are_dropped():
+  scene = S.Scene("front", "left")
+  prior = Prior(scene.model, "left")
+  rows = np.flatnonzero(np.abs(prior.el[prior.rows, prior.plane.astype(int)]) < PARAMS.horizon_band_deg - 0.5)
+  assert len(rows) > 10
+  upright, lying = np.zeros((3, 270, 480), np.float32), np.zeros((3, 270, 480), np.float32)
+  assert prior.car_right
+  for r in range(270):                                  # xx: an edge standing upright in the picture, on the body plane
+    upright[0, r, int(prior.plane[r]) - 1:int(prior.plane[r]) + 2] = 0.65
+  lying[1, rows, :] = 0.65                              # yy: an edge running along the horizon
+  assert path(upright, prior)[1][rows].max() > 0.9
+  assert path(lying, prior)[1][rows].max() == 0.0
 
 
 def test_the_bulge_of_a_line():
   prior, line = Flat(), np.full(200, 100)
   assert horizon_bulge(line, prior) == 0.0
-  line[101:120] = 80                                   # 2 degrees farther out, in the rows just under the horizon only
+  line[41:60] = 80                                     # 2 degrees farther out, in the rows just under the horizon only
   assert horizon_bulge(line, prior) == pytest.approx(2.0)
-  line[101:120] = 120                                  # inward there: nothing to refuse
+  line[41:60] = 120                                    # inward there: nothing to refuse
   assert horizon_bulge(line, prior) == 0.0
   line[:] = 80                                         # farther out everywhere: not this check's matter
   assert horizon_bulge(line, prior) == 0.0

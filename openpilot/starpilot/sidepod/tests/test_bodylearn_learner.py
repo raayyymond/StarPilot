@@ -376,6 +376,13 @@ def test_19c_stretches_end_at_a_stop_and_after_400_m():
   assert stretch == 3
 
 
+def test_19d_a_long_gap_in_time_counts_as_one_step_at_most():
+  gate = Gate()
+  gate.accept(0.0, 10.0, False)
+  gate.accept(100.0, 10.0, False)
+  assert gate.d == 10.0 * PARAMS.max_step_s
+
+
 def test_20_gives_up_after_ten_kilometres_without_learning():
   scene = S.Scene(turn=6.0)                              # the told yaw is far wrong: the line is seen, and it does not fit
   drive = S.Drive(learner(scene), speed=50.0)
@@ -625,7 +632,7 @@ def test_46_contradictions_must_be_in_a_row():
 def test_47_a_learner_that_once_learned_never_gives_up():
   lr = learned_field()
   g = np.zeros((270, 480), np.uint8)
-  lr.gate.d = PARAMS.give_up_m + 1.0
+  lr.road = lr.block_from = PARAMS.give_up_m + 1.0
   lr.picture(1.0, 15.0, g)
   assert lr.state == "learned"
   lr.state = "learning"                                          # lost again

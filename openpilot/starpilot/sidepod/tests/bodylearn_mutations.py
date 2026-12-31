@@ -437,7 +437,7 @@ MUTATIONS += [
   ('slice3: a picture from the future remembered', SOURCE, 'if t_ns - now_ns > MAX_AHEAD_NS:    # before', 'if False:    # before'),
   ('slice3: a recorded picture from the future noted', SOURCE, '      self.count("greyFuture")\n      return\n', ''),
   ('slice3: dark road counts towards giving up', LEARNER, 'self.road = self.block_from = self.road - metres', 'pass'),
-  ('slice3: gives up on an unjudged block', LEARNER, 'self.block_from >= self.params.give_up_m', 'self.road >= self.params.give_up_m'),
+  ('round3: gives up on an unjudged block', LEARNER, 'self.block_from >= self.params.give_up_m', 'self.road >= self.params.give_up_m'),
   ('slice3: silence never noticed', DAEMON, 'if odo - self.asking.setdefault(key, odo) >= SILENT_M:', 'if False:'),
   ('slice3: an answer does not end the silence', DAEMON, '      self._heard(key)\n', ''),
   ('slice3: no note in the status file', DAEMON, '(*v[:2], self._note(s, r))', '(*v[:2], "")'),
