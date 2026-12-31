@@ -119,10 +119,18 @@ def test_the_calibrator_settles_its_bands_only_when_calibrated_and_again_after_a
 
 
 def test_no_flicker_once_calibrated(monkeypatch):
+  """a calibrated pod whose yaw then wavers over the full limit changes its band once, not with every step"""
   monkeypatch.setattr(budget, "trusted_range", lambda *a, **kw: 8.0)
   cal = facade.PodCalibrator("P0", **TRUE)
-  ps.drive(scenario(0.0), {"P0": cal})
-  assert cal.status.name == "calibrated" and all(b.settled for b in cal.bands.values())
+  res = ps.drive(scenario(0.0), {"P0": cal})
+  assert cal.status.name == "calibrated"
+  t, yaw = res.steps[-1][0], [11.8]
+  monkeypatch.setattr(mount, "attitude_error_deg", lambda r_vc, r_design: (0.0, 0.0, yaw[0]))
+  bands = []
+  for k in range(20):
+    yaw[0] = 12.2 if k % 2 else 11.8
+    bands.append({c.mountBand for c in cal.step(t + 0.25 * (k + 1)).cameras})
+  assert bands == [{MOUNT_FULL}] + [{MOUNT_REDUCED}] * 19
 
 
 def test_pitch_yaw_and_the_movement_checks_keep_their_values():
@@ -238,6 +246,9 @@ def test_the_trusted_range_is_the_formula_and_never_above_8_5(monkeypatch, formu
   ((0.0, 7.0, 3.0), 8.0, MOUNT_FULL, 8.0),             # inside the full pitch limit: a clipped detector window changes nothing
   ((0.0, 7.0, 3.0), 12.0, MOUNT_FULL, 8.5),
   ((0.0, 12.0, 3.0), 5.5, MOUNT_REDUCED, 5.5),
+  ((0.0, 7.0, -11.0), 8.0, MOUNT_FULL, 6.0),           # yaw 10-12 was reduced before: a clip still caps it
+  ((0.0, 3.0, 11.0), 8.0, MOUNT_FULL, 8.0),
+  ((0.0, 7.0, -9.0), 8.0, MOUNT_FULL, 8.0),
   ((0.0, 2.0, 3.0), 8.0, MOUNT_FULL, 8.0)])
 def test_a_reduced_band_is_capped_only_while_a_window_is_clipped(monkeypatch, dev, formula, band, published):
   monkeypatch.setattr(budget, "trusted_range", lambda *a, **kw: formula)
@@ -248,9 +259,46 @@ def test_a_reduced_band_is_capped_only_while_a_window_is_clipped(monkeypatch, de
   assert last.status.name == "calibrated"
   assert [(c.mountBand, c.trustedRangeM) for c in last.cameras] == [(band, published)] * 2
   assert cal.window_clip == (mount.DET_CLIPPED if dev[1] > 5.0 else 0) and set(cal.range_noresid.values()) == {published}
+  assert {lim.value for lim in cal.limiter.values()} == {published}      # the rise limiter is capped with it: no jump when the cap goes
   daemon = u.new_daemon()                              # and the clip is counted
   daemon._note_window_clip(podcalibd._Pod("P0", 0, cal))
   assert daemon.stats.get("detWindowClipped", 0) == (dev[1] > 5.0) and "laneWindowClipped" not in daemon.stats
+
+
+def test_a_clip_of_the_front_camera_alone_caps_both(monkeypatch):
+  monkeypatch.setattr(budget, "trusted_range", lambda *a, **kw: 8.0)
+  monkeypatch.setattr(budget, "RISE_M_PER_S", 100.0)
+  wanted = mount.wanted_window
+  monkeypatch.setattr(mount, "wanted_window", lambda lens, r_vc, r_design, role:
+                      (*wanted(lens, r_vc, r_design, role)[:3], mount.DET_CLIPPED if role == frames.ROLE_FORWARD else 0))
+  cal = facade.PodCalibrator("P0", **TRUE)
+  scn = ps.Scenario(profile="town", duration_s=odd.DRIVE_S, seed=3, pods=(odd.spec("left", dev_deg=(0.0, 3.0, 14.0)),))
+  last = ps.drive(scn, {"P0": cal}).steps[-1][1]["P0"]
+  assert [(c.mountBand, c.trustedRangeM) for c in last.cameras] == [(MOUNT_REDUCED, 6.0)] * 2
+
+
+def test_no_valid_pixel_counts_as_clipped():
+  class Blind:
+    def pixels(self, rays):
+      return np.full((len(rays), 2), np.nan)
+
+  nominal = frames.nominal_vehicle_from_camera(frames.LEFT, frames.ROLE_FORWARD)
+  assert mount.wanted_window(Blind(), nominal, nominal, frames.ROLE_FORWARD) == (0, 0, 0, mount.LANE_CLIPPED | mount.DET_CLIPPED)
+
+
+def test_the_yaw_cap_comes_back_only_half_a_degree_inside_once_settled():
+  band = mount.BandState()
+  band.update((0, 0, 10.3), frames.LEFT)
+  assert band.wide_yaw
+  band.update((0, 0, 9.8), frames.LEFT)
+  assert not band.wide_yaw                                   # not settled: no memory
+  band.update((0, 0, -10.3), frames.LEFT)
+  band.settle()
+  assert band.update((0, 0, -9.8), frames.LEFT)[0] == MOUNT_FULL and band.wide_yaw
+  band.update((0, 0, 9.4), frames.LEFT)
+  assert not band.wide_yaw
+  band.update((0, 0, 9.8), frames.LEFT)
+  assert not band.wide_yaw
 
 
 def test_a_clipped_lane_window_still_lowers_a_full_band(monkeypatch):

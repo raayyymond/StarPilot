@@ -12,6 +12,7 @@ import pytest
 
 from openpilot.cereal import log, messaging
 from openpilot.starpilot.sidepod import podcalibd
+from openpilot.starpilot.sidepod.podcal import mount
 from openpilot.starpilot.sidepod.podcal import msg as pm
 from openpilot.starpilot.sidepod.podcal import seat as seat_mod
 from openpilot.starpilot.sidepod.podcal.facade import PodCalibrator
@@ -591,3 +592,18 @@ def test_a_clipped_window_is_counted_when_it_starts(tmp_path):
     p.cal.window_clip = bits
     d._note_window_clip(p)
   assert (d.stats["detWindowClipped"], d.stats["laneWindowClipped"]) == (2, 1)
+
+
+def test_the_daemon_counts_a_clip_in_its_step(tmp_path, monkeypatch):
+  d, p = seated_pod(tmp_path)
+  real = p.cal.step
+
+  def clipped(t):
+    out = real(t)
+    p.cal.window_clip = mount.DET_CLIPPED
+    return out
+
+  monkeypatch.setattr(p.cal, "step", clipped)
+  d.step_pods(u.T0 + 2 * 10 ** 9)
+  d.step_pods(u.T0 + 3 * 10 ** 9)
+  assert d.stats["detWindowClipped"] == 1

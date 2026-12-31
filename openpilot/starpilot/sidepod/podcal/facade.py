@@ -1279,9 +1279,9 @@ class PodCalibrator:
       comp, comp_c = base_range, ceil_range
       comp_nr = base_range_nr
       # a reduced band alone costs no range (the sigmas say how good the angles are).  Reduced AND a clipped crop window (lane or
-      # detector) of either camera: the models may not see all of the target: capped.  Field coverage of the zone is judged where the zone is known (`calsnap.build`
+      # detector) of either camera: the models may not see all of the target: capped.  So is a full band above CLIPPED_YAW_CAP_DEG.  Field coverage of the zone is judged where the zone is known (`calsnap.build`
       # withholds the whole side when it fails, whatever the range).
-      if band == MOUNT_REDUCED and self.window_clip:
+      if self.window_clip and (band == MOUNT_REDUCED or self.bands[role].wide_yaw):
         comp, comp_c, comp_nr = min(comp, mount.CLIPPED_RANGE_CAP_M), min(comp_c, mount.CLIPPED_RANGE_CAP_M), min(comp_nr, mount.CLIPPED_RANGE_CAP_M)
       if self.height_suspect:
         comp, comp_c, comp_nr = min(comp, SUSPECT_RANGE_CAP_M), min(comp_c, SUSPECT_RANGE_CAP_M), min(comp_nr, SUSPECT_RANGE_CAP_M)

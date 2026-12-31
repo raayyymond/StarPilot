@@ -16,6 +16,7 @@ from .msg import MOUNT_FULL, MOUNT_INVALID, MOUNT_REDUCED, Reason
 LIMITS_DEG = {"pitch": (10.0, 18.0), "yaw": (12.0, 20.0), "roll": (limits.STATIC_LEAN_LIMIT_DEG, limits.STATIC_LEAN_LIMIT_DEG)}
 HYSTERESIS_DEG = 0.5                  # on every boundary
 CLIPPED_RANGE_CAP_M = 6.0             # [A] a reduced band while a crop window is clipped; unclipped, the range is what the sigmas allow
+CLIPPED_YAW_CAP_DEG = 10.0            # the same cap above this yaw while clipped: the full band's limit until 2026-12-30, so nothing gets looser
 
 # ---- window steering
 QUANT_PX = 8
@@ -41,6 +42,7 @@ class BandState:
   def reset(self):
     self.level = {"pitch": 0, "yaw": 0, "roll": 0}      # 0 full, 1 reduced, 2 invalid
     self.settled = False
+    self.wide_yaw = False       # yaw above CLIPPED_YAW_CAP_DEG (with the same 0.5 deg on the way back), whatever the band
 
   def settle(self):
     self.settled = True
@@ -63,6 +65,8 @@ class BandState:
         while lvl > 0 and m <= LIMITS_DEG[axis][lvl - 1] - HYSTERESIS_DEG:
           lvl -= 1
       self.level[axis] = lvl
+      if axis == "yaw":
+        self.wide_yaw = m > CLIPPED_YAW_CAP_DEG - (HYSTERESIS_DEG if self.settled and self.wide_yaw else 0.0)
       if lvl:
         if axis == "pitch":
           reasons.append(Reason.tiltedDown if a > 0 else Reason.tiltedUp)
