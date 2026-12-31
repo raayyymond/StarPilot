@@ -10,7 +10,7 @@ Objects the pod code returns (a live source) are passed through opaquely.
 
 FAIL-SAFE DISPLAY. A free side is drawn blank, so a display that cannot work must not be blank: while the side pods are switched on in the stored
 preference and the pod code gives no usable answer (absent, raises, wrong type, over its time budget), `sides` answers UNAVAILABLE, the fixed
-muted-amber "unavailable" pair. It is plain data of this module and is drawn without calling any pod code. Pods switched off: nothing, as before.
+"unavailable" pair: exactly what an unknown side of a working pod shows (gray slashed icon, muted-amber tile). It is plain data of this module and is drawn without calling any pod code. Pods switched off: nothing, as before.
 
 TIME BUDGET. The pod code must not slow a stock frame. A call cannot be interrupted, so the cost is bounded by what is learned from it: a call that takes
 longer than BUDGET_S counts as a strike; STRIKES in a row and the function is not called again for BACKOFF_S (it answers its default meanwhile, so the pod
@@ -41,7 +41,7 @@ _budget: dict = {}      # name -> [consecutive strikes, back-off until, over-bud
 class Unavailable:
   """One side of the fixed pair: the status and its own presentation in one (the fields the drawing surfaces read)."""
   side: str
-  colour: str = "amber"
+  colour: str = "gray"
   mark: str = "slash"
   number: int | None = None
   line: str | None = None

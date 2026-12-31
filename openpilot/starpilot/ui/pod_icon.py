@@ -20,8 +20,7 @@ NUMBER_SIZES = {"large": 56, "compact": 20}
 ZONE_SIZES = {"large": (64, 72), "compact": (30, 40), "starport": (50, 56)}     # the zone tile, width x height
 PAIR_GAP = -0.33                                               # the halves' boxes overlap so their bodies sit ~0.08 of a half apart: one glyph
 LINE_SIZE = {"large": 32}
-COLORS = {"gray": (140, 140, 140), "green": (22, 127, 64), "yellow": (255, 184, 0), "red": (201, 34, 49),
-          "amber": (204, 150, 56)}      # amber: the gateway's fixed "unavailable" pair (never a pod status colour)
+COLORS = {"gray": (140, 140, 140), "green": (22, 127, 64), "yellow": (255, 184, 0), "red": (201, 34, 49)}
 ROAD_PALETTE = {"gray": (140, 140, 140), "green": (64, 220, 120), "yellow": (255, 184, 0), "red": (255, 72, 72)}   # readable on a dark road view
 DARK = (20, 22, 26)
 WHITE = (255, 255, 255)
@@ -34,7 +33,7 @@ SLASH = ((9, 21), (21, 3))                        # on the outer part only, so t
 
 
 ZONE_PLATE = (20, 22, 26, 170)
-ZONE_DOUBT = COLORS["amber"]                    # muted amber
+ZONE_DOUBT = (204, 150, 56)                     # muted amber
 ZONE_ADVISORY = (255, 196, 64)
 ZONE_RING = (235, 225, 205, 255)
 ZONE_CAR_RED = (201, 34, 49, 255)               # the blind-spot red of the road view's border

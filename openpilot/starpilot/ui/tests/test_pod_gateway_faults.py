@@ -1,6 +1,6 @@
 """Every fault the pod display code can have (unimportable package, a function that raises, a WRONG RETURN TYPE) meets the three stock drawing surfaces
 (the on-road widget, the StarPort pod pair, the 3X System page rows) with: no exception, nothing drawn from the pod, reports at most one per second.
-With the side pods switched ON in the settings a broken display draws the fixed muted-amber "unavailable" pair instead of nothing (a blank side means free);
+With the side pods switched ON in the settings a broken display draws the fixed "unavailable" pair (gray slashed icons, muted-amber tiles) instead of nothing (a blank side means free);
 with them switched off, or never set up, nothing is drawn. The tests above the last section run with no stored preference, so they are the "off" case.
 Derived from the reviewer's experiment (rcfix/test_gateway_faults.py)."""
 import sys
@@ -12,9 +12,10 @@ import pytest
 import openpilot.starpilot.sidepod.stock_api as api
 from openpilot.common import pod_isolation
 from openpilot.starpilot.sidepod import preferences
+from openpilot.starpilot.sidepod.tests.test_calibration_display import cal_pod, link_pod, run, tracks_message
 from openpilot.starpilot.system.starport import birds_eye_hud as beh
 from openpilot.starpilot.ui import onroad_pod_calibration as widget
-from openpilot.starpilot.ui import pod_gateway, sidepod_owner
+from openpilot.starpilot.ui import pod_gateway, pod_icon, sidepod_owner
 from openpilot.starpilot.ui.onroad_customization import default_document
 from openpilot.starpilot.ui.onroad_state import AlertSize, OnroadAlert, OnroadState, SpeedLimitObservation
 from openpilot.starpilot.ui.tests.test_onroad_pod_calibration import Fonts, Rl, sides_of, state_for
@@ -258,6 +259,7 @@ def saved(tmp_path, enabled):
 
 
 AMBER = (204, 150, 56, 255)
+GRAY = (140, 140, 140, 255)
 
 
 def break_display(monkeypatch, how):
@@ -328,15 +330,22 @@ def amber(calls):
 
 def bodies(calls):
   """the fill colour of each icon body (rounded rectangle) drawn"""
-  return [c[1][-1] for c in calls if c[0] == "draw_rectangle_rounded" and c[1][-1] == AMBER]
+  return [c[1][-1] for c in calls if c[0] == "draw_rectangle_rounded"]
+
+
+def tiles(calls):
+  """the muted-amber "unavailable" tiles drawn: a plate with amber lines on it"""
+  plates = [c for c in calls if c[0] == "draw_rectangle_rec" and c[1][-1] == pod_icon.ZONE_PLATE]
+  return len(plates) if amber(calls) else 0
 
 
 @pytest.mark.parametrize("how", BREAKS)
-def test_with_pods_on_a_broken_display_draws_the_amber_unavailable_pair(monkeypatch, clean, tmp_path, how):
+def test_with_pods_on_a_broken_display_draws_the_unavailable_pair(monkeypatch, clean, tmp_path, how):
   break_display(monkeypatch, how)
   out = surfaces(clean, saved(tmp_path, True), tmp_path)
   for name in ("large", "compact", "starport"):
-    assert len(bodies(out[name])) == 2, (name, how)            # one pair, both halves muted amber
+    assert bodies(out[name]) == [GRAY, GRAY], (name, how)      # one pair, both halves the gray icon
+    assert tiles(out[name]) == 2, (name, how)                  # each with its amber "unavailable" tile
   assert amber(out["tile"]), how                               # the lane-change tile of the signalled side
 
 
@@ -359,9 +368,31 @@ def test_the_unavailable_pair_is_drawn_without_calling_any_pod_code(monkeypatch,
   for profile in ("large", "compact"):
     clean.rl.calls.clear()
     widget.render_pod_calibration(Fonts(), state, profile)
-    assert len(bodies(clean.rl.calls)) == 2
+    assert bodies(clean.rl.calls) == [GRAY, GRAY] and tiles(clean.rl.calls) == 2
   assert hud_draw(lambda s, now: pod_gateway.UNAVAILABLE) > 0
   assert reached == []
+
+
+@pytest.mark.parametrize("profile", ["large", "compact", "starport"])
+def test_the_unavailable_pair_looks_exactly_like_an_unknown_side_of_a_working_pod(clean, profile):
+  """no new drawing for a fault (owner: the icon colours are fixed): call for call the same as a calibrated pod whose zones have no verdict"""
+  unseen = tracks_message(left="unknown", right="unknown", left_reason="noEvidence", right_reason="noEvidence")
+  working = run([link_pod(), link_pod("right", 1)], [cal_pod(), cal_pod("right", 1)], unseen)
+  assert [(s.colour, s.row, s.zone) for s in working] == [("gray", 21, "unavailable")] * 2
+
+  def draw(sides):
+    if profile == "starport":
+      h = beh.BirdsEyeHud.__new__(beh.BirdsEyeHud)
+      h.rl = Rl()
+      h.text = NS(measure=lambda t, s: (10, 10), draw=lambda *a: None)
+      h._pods = lambda s, now: sides
+      h._fitted = lambda line, a, b: (10, 10, 10)
+      h._draw_pods(None, 1920, 1080, 0)
+      return list(h.rl.calls)
+    clean.rl.calls.clear()
+    widget.render_pod_calibration(Fonts(), replace(state_snapshot().onroad, pod_sides=sides), profile)
+    return list(clean.rl.calls)
+  assert draw(pod_gateway.UNAVAILABLE) == draw(working) != []
 
 
 def test_a_broken_stored_preference_keeps_what_was_last_known(monkeypatch, clean, tmp_path):
