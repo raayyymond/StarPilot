@@ -289,13 +289,16 @@ def _gray(side: str) -> PodSideStatus:
 
 
 def _verdict_current(zone: Any, boot_now_ns: int | None) -> bool:
-  """The zone's own verdict time, judged as the lane-change hook judges it (blindspot.verdict_fresh). A stated verdict
-  time that cannot be judged, for want of the boot clock, is not current; 0 = not stated: the message age alone decides."""
+  """The zone's own verdict time, judged as the lane-change hook judges it (blindspot.side_block): a verdict time that
+  cannot be judged (0 = not stated, unreadable, or no boot clock) is not current, so a `free` with it never blanks the
+  side while the hook holds. One exception, as in the hook: an `occupied` that states no time still shows."""
   try:
     stated = int(getattr(zone, "verdictTimeNs", 0)) > 0
-  except (TypeError, ValueError):
+  except (TypeError, ValueError, OverflowError):
     return False
-  return not stated or (boot_now_ns is not None and blindspot.verdict_fresh(zone, boot_now_ns))
+  if not stated:
+    return _name(getattr(zone, "state", "unknown")) == "occupied"
+  return boot_now_ns is not None and blindspot.verdict_fresh(zone, boot_now_ns)
 
 
 def _zoned(status: PodSideStatus, tracks: Any | None, fresh: bool, boot_now_ns: int | None) -> PodSideStatus:

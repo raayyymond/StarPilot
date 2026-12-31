@@ -7,7 +7,7 @@ import pytest
 
 from openpilot.starpilot.sidepod import blindspot, preferences, stock_api
 from openpilot.starpilot.sidepod import calibration_display as D
-from openpilot.starpilot.sidepod.tests.test_calibration_display import (NOW, ROWS, cal_message, cal_pod, left_case, link_message, link_pod, run,
+from openpilot.starpilot.sidepod.tests.test_calibration_display import (BOOT, NOW, ROWS, cal_message, cal_pod, left_case, link_message, link_pod, run,
                                                                         tracks_message)
 
 MS = 1_000_000
@@ -19,6 +19,11 @@ def both(tracks=None, **kw):
 
 def zones(pair):
   return [s.zone for s in pair]
+
+
+def live_source(**kw):
+  """a live source on the boot clock the made-up verdict times are stamped on"""
+  return D.LiveSource(None, boot_clock=lambda: BOOT, **kw)
 
 
 def test_each_side_takes_its_own_zone():
@@ -96,7 +101,7 @@ class SM:
 def live(monkeypatch):
   state = {"enabled": True}
   monkeypatch.setattr(preferences, "enabled", lambda params: state["enabled"])
-  source, now = D.LiveSource(None), [NOW]
+  source, now = live_source(), [NOW]
 
   def step(tracks=None, blinkers=(False, False), speed=20.0, car_age=0, car_valid=True, dt=100 * MS):
     now[0] += dt
@@ -136,8 +141,6 @@ def test_feature_off_forgets(live):
 
 # ---- the zone's own verdict time (the boot clock), judged as the lane-change hook judges it ------------------------------------------
 
-BOOT = 9_000 * 1_000_000_000
-
 
 def stamped(age_ns, left="free", right="free"):
   tracks = tracks_message(left=left, right=right)
@@ -158,9 +161,25 @@ def test_a_fresh_message_with_an_old_verdict_is_not_believed(state, believed):
   assert zones(pair_of(stamped(-blindspot.STALE_NS - 1, state, state))) == ["unavailable"] * 2       # from the future
 
 
-def test_without_the_boot_clock_a_stated_verdict_is_not_believed_and_an_unstated_one_goes_by_the_message():
-  assert zones(pair_of(stamped(0), boot=None)) == ["unavailable"] * 2
-  assert zones(pair_of(tracks_message(), boot=None)) == ["free"] * 2
+def unstated(state):
+  tracks = tracks_message(left=state, right=state)
+  tracks.left.verdictTimeNs = tracks.right.verdictTimeNs = 0
+  return tracks
+
+
+@pytest.mark.parametrize("boot", [BOOT, None])
+def test_a_free_that_cannot_be_judged_is_never_believed(boot):
+  """no time stated, or no boot clock: the hook holds such a side, so the screen must not leave it blank"""
+  for tracks in (unstated("free"), stamped(0)) if boot is None else (unstated("free"),):
+    assert blindspot.side_block(tracks.left, boot) is not False
+    assert zones(pair_of(tracks, boot=boot)) == ["unavailable"] * 2
+
+
+@pytest.mark.parametrize("boot", [BOOT, None])
+def test_an_occupied_that_states_no_time_still_shows_as_the_hook_still_blocks(boot):
+  tracks = unstated("occupied")
+  assert blindspot.side_block(tracks.left, boot) is True
+  assert zones(pair_of(tracks, boot=boot)) == ["occupied"] * 2
 
 
 @pytest.mark.parametrize("age,expected", [(0, "none"), (2 * 1_000_000_000, "unavailable")])
@@ -193,13 +212,13 @@ def test_an_invalid_message_is_not_read(name):
   sm.put("podLinkState", link_message([link_pod(), link_pod("right", 1)]), NOW)
   sm.put("podCalibration", cal_message([cal_pod(), cal_pod("right", 1)]), NOW)
   sm.put("podTracks", tracks_message(), NOW)
-  assert zones(D.sides_from_sm(True, sm, NOW)) == ["free", "free"]
+  assert zones(D.sides_from_sm(True, sm, NOW, BOOT)) == ["free", "free"]
   sm.valid[name] = False
   assert D.read_sm(sm, NOW)[["podLinkState", "podCalibration", "podTracks"].index(name)] is None
   if name == "podLinkState":
-    assert zones(D.sides_from_sm(True, sm, NOW)) == ["none", "none"]
+    assert zones(D.sides_from_sm(True, sm, NOW, BOOT)) == ["none", "none"]
   if name == "podTracks":
-    assert zones(D.sides_from_sm(True, sm, NOW)) == ["unavailable", "unavailable"]
+    assert zones(D.sides_from_sm(True, sm, NOW, BOOT)) == ["unavailable", "unavailable"]
 
 
 # ---- a pod known since the feature went on and lost ----------------------------------------------------------------------------------
@@ -212,7 +231,7 @@ def drive(monkeypatch):
   """A live source fed like a car: `how` says what became of the left (or every) pod."""
   state = {"enabled": True}
   monkeypatch.setattr(preferences, "enabled", lambda params: state["enabled"])
-  source, sm = D.LiveSource(None), SM()
+  source, sm = live_source(), SM()
 
   def step(at_ms, how="ok", pods=("left", "right"), blinkers=(False, False)):
     now = NOW + at_ms * MS
@@ -321,7 +340,7 @@ def switch(monkeypatch):
   ((("PODA", ""),), ["none", "none"]),                       # the saved side is not known: no side is claimed
   ((), ["none", "none"])])
 def test_a_pod_already_dead_at_start_is_known_from_the_saved_list(switch, saved, expected):
-  source = D.LiveSource(None, saved_pods=lambda: saved)
+  source = live_source(saved_pods=lambda: saved)
   for at in (0, 100, 5_000, 60_000):
     pair = feed(source, at)
     assert zones(pair) == expected and slots(pair) == expected, at
@@ -330,7 +349,7 @@ def test_a_pod_already_dead_at_start_is_known_from_the_saved_list(switch, saved,
 
 def test_the_saved_list_is_read_once_until_the_feature_goes_off(switch):
   reads = []
-  source = D.LiveSource(None, saved_pods=lambda: reads.append(1) or (("PODA", "left"),))
+  source = live_source(saved_pods=lambda: reads.append(1) or (("PODA", "left"),))
   for at in range(0, 3_000, 100):
     feed(source, at)
   assert len(reads) == 1
@@ -341,7 +360,7 @@ def test_the_saved_list_is_read_once_until_the_feature_goes_off(switch):
 
 
 def test_a_saved_list_that_cannot_be_read_costs_only_the_seeding(switch):
-  source = D.LiveSource(None, saved_pods=lambda: 1 / 0)
+  source = live_source(saved_pods=lambda: 1 / 0)
   assert zones(feed(source, 0)) == ["none", "none"]
   assert zones(feed(source, 100, pods=(0,), cal_sides={0: "left"}))[0] != "unavailable"
   assert zones(feed(source, 200))[0] == "unavailable"
@@ -356,7 +375,7 @@ def test_the_surfaces_source_is_given_the_saved_list(switch, monkeypatch):
 
 @pytest.mark.parametrize("says", ["cal_sides", "link_sides"])
 def test_a_single_right_pod_first_seen_in_slot_0_frees_the_left_side_once_decided(switch, says):
-  source = D.LiveSource(None)
+  source = live_source()
   first = feed(source, 0, pods=(0,))
   assert [status.pod_known for status in first] == [True, False]        # by its slot it is the left one so far
   pair = feed(source, 100, pods=(0,), **{says: {0: "right"}})
@@ -366,14 +385,14 @@ def test_a_single_right_pod_first_seen_in_slot_0_frees_the_left_side_once_decide
 
 
 def test_a_single_pod_lost_before_its_side_is_decided_leaves_the_slot_side_amber(switch):
-  source = D.LiveSource(None)
+  source = live_source()
   feed(source, 0, pods=(0,))
   assert zones(feed(source, 100)) == ["unavailable", "none"]
 
 
 def test_a_saved_side_is_not_moved_by_the_slot_the_pod_comes_back_in(switch):
   """a stored left pod reappears in the second slot, side not yet decided, and is lost: the saved side is a stated one"""
-  source = D.LiveSource(None, saved_pods=lambda: (("POD1", "left"),))
+  source = live_source(saved_pods=lambda: (("POD1", "left"),))
   assert feed(source, 0, pods=(1,))[0].zone == "unavailable"
   assert zones(feed(source, 100)) == ["unavailable", "none"]
 
@@ -381,7 +400,7 @@ def test_a_saved_side_is_not_moved_by_the_slot_the_pod_comes_back_in(switch):
 @pytest.mark.parametrize("says", ["cal_sides", "link_sides"])
 def test_the_slot_guess_after_a_decided_side_moves_nothing(switch, says):
   """the side is decided again at every link-up: until then the slot's side shows, which must not blank the decided one"""
-  source = D.LiveSource(None)
+  source = live_source()
   feed(source, 0, pods=(0,), **{says: {0: "right"}})
   again = feed(source, 100, pods=(0,))                                   # slot 0 again, side not yet decided
   assert again[1].zone == "unavailable" and not again[1].pod_known
@@ -389,29 +408,29 @@ def test_the_slot_guess_after_a_decided_side_moves_nothing(switch, says):
 
 
 def test_a_pod_that_changes_sides_leaves_its_old_side_unless_another_pod_was_there(switch):
-  source = D.LiveSource(None)
+  source = live_source()
   feed(source, 0, pods=(0,), cal_sides={0: "left"})
   feed(source, 100, pods=(0,), cal_sides={0: "right"})
   assert zones(feed(source, 200)) == ["none", "unavailable"]
-  source = D.LiveSource(None, saved_pods=lambda: (("OTHER", "left"),))
+  source = live_source(saved_pods=lambda: (("OTHER", "left"),))
   feed(source, 0, pods=(0,), cal_sides={0: "left"})
   feed(source, 100, pods=(0,), cal_sides={0: "right"})
   assert zones(feed(source, 200)) == ["unavailable", "unavailable"]
 
 
 def test_two_pods_are_unaffected_by_the_serials(switch):
-  source = D.LiveSource(None)
+  source = live_source()
   feed(source, 0, pods=(0, 1))
   feed(source, 100, pods=(0, 1), cal_sides={0: "left", 1: "right"})
   assert zones(feed(source, 200)) == ["unavailable", "unavailable"]
-  source = D.LiveSource(None)                                             # fitted the other way round than their slots
+  source = live_source()                                             # fitted the other way round than their slots
   feed(source, 0, pods=(0, 1))
   feed(source, 100, pods=(0, 1), cal_sides={0: "right", 1: "left"})
   assert zones(feed(source, 200)) == ["unavailable", "unavailable"]
 
 
 def test_a_side_conflict_still_errs_to_amber(switch):
-  source = D.LiveSource(None)
+  source = live_source()
   conflict = feed(source, 0, pods=(0,), cal_sides={0: "left"}, reasons=["sideConflict"])
   assert zones(conflict) == ["unavailable", "unavailable"]
   feed(source, 100, pods=(0,), cal_sides={0: "left"})
