@@ -16,7 +16,8 @@ The interface:
 
 Two sources:
   `PodGreyPictures`    THE PRODUCT PATH: the pod sends a small grey picture on request.  The link daemon hands it over in a small file in
-                       memory; this side asks with a small request file.  The layout below is a PROPOSAL until the link side confirms it.
+                       memory; this side asks with a small request file.  The layout below is the WORKING DRAFT agreed with the link side
+                       (binding only once their feature is reviewed); everything that knows it is in this module.
   `RecordedPictures`   OFF BY DEFAULT, for development and bring-up only: decodes recorded key pictures with ffmpeg, at most one in
                        `DECODE_EVERY_NS` for the whole process.
 """
@@ -37,7 +38,8 @@ GREY_DIR = "/dev/shm/sidepod_grey"
 REQUEST = struct.Struct("<4sHHIQ")
 REQUEST_MAGIC = b"PGRQ"
 # picture: magic, version, header bytes, camera, status, brightness form, 0, frame, request number, CAPTURE time (comma boot ns), width,
-# height, crc32 of the picture; padded to HEADER_BYTES, then width x height bytes
+# height, crc32 of the picture; padded to HEADER_BYTES, then width x height bytes.  Bytes 36-37 are the link side's (capture-time
+# uncertainty, 0.1 ms, 0 = not stated): not read here, any value accepted
 PICTURE = struct.Struct("<4sHHBBBBIIQHHI")
 PICTURE_MAGIC = b"PGRY"
 VERSION = 1
@@ -45,9 +47,16 @@ HEADER_BYTES = 48
 MAX_PICTURE_BYTES = HEADER_BYTES + 480 * 320
 FORM_CAMERA, FORM_FULL = 0, 1         # brightness form: the camera's limited range / full range already
 REQUEST_AGAIN_NS = 900_000_000        # an unanswered request is made anew after this
+MAX_AGE_NS = 2_000_000_000            # a picture captured longer ago than this is no picture
 DECODE_EVERY_NS = 7_500_000_000       # the bring-up decoder: 8 pictures a minute at most, over all cameras
 _DIRECTORY = re.compile(r"[^/\\]+--(0|[1-9][0-9]{0,5})")
 _FILE = re.compile(r"pod_[lr][fr]\.(hevc|h264)")
+
+
+def grey_dir():
+  """the hand-over folder; with `OPENPILOT_PREFIX` set it gets that suffix (several test worlds share one PC)"""
+  prefix = os.environ.get("OPENPILOT_PREFIX")
+  return f"{GREY_DIR}_{prefix}" if prefix else GREY_DIR
 
 
 def from_camera(plane):
@@ -66,8 +75,8 @@ class Shot:
 class PodGreyPictures:
   """the pod's small grey pictures, handed over by the link daemon"""
 
-  def __init__(self, directory=GREY_DIR, count=lambda key: None):
-    self.directory, self.count = directory, count
+  def __init__(self, directory=None, count=lambda key: None):
+    self.directory, self.count = grey_dir() if directory is None else directory, count
     self.asked = {}                     # key -> when
     self.taken = {}                     # key -> capture time of the newest picture taken
     self.number = 0
@@ -112,7 +121,8 @@ class PodGreyPictures:
     except (OSError, ValueError):
       return None
     try:
-      if not outline_status.safe_file(os.fstat(fd)):
+      st = os.fstat(fd)
+      if not outline_status.safe_file(st) or st.st_mode & 0o077:
         self.count("greyUnsafe")
         return None
       data = os.read(fd, MAX_PICTURE_BYTES + 1)
@@ -129,7 +139,11 @@ class PodGreyPictures:
         self.count("greyRefused")
       return None
     self.taken[key] = t_ns
-    self.asked.pop(key, None)           # answered: the next request may follow at once
+    if key in self.asked:               # answered: the next request may follow at once; the file is still ours to remove
+      self.asked[key] = -REQUEST_AGAIN_NS
+    if now_ns - t_ns > MAX_AGE_NS:
+      self.count("greyOld")
+      return None
     pixels = data[HEADER_BYTES:]
     if status != 0:
       self.count("greyDropped")

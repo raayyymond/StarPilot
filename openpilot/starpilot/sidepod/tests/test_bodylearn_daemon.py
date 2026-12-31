@@ -239,6 +239,19 @@ def test_a_counted_move_removes_the_evidence(tmp_path, scene):
   assert not list(tmp_path.glob("podoutline_evidence_*"))
 
 
+def test_the_blocks_since_the_last_store_are_stored_at_exit(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  while not w.d.cameras or w.camera().learner.blocks <= w.camera().saved_blocks:
+    w.drive(1)
+    assert w.n < 200
+  blocks = w.camera().learner.blocks
+  w.d.stop()
+  [path] = tmp_path.glob("podoutline_evidence_*.npz")
+  with np.load(path) as data:
+    assert int(data["scalars"][1]) == blocks
+
+
 @pytest.mark.parametrize("v,asked", [(0.0, False), (3.0, False), (3.5, True)])
 def test_a_picture_is_asked_for_only_while_moving(tmp_path, scene, v, asked):
   write_seat(tmp_path)
@@ -262,6 +275,23 @@ def test_the_request_is_private_withdrawn_when_not_needed_and_paced(tmp_path, sc
   assert req.read_bytes() != first                 # unanswered: asked anew
   w.step(0.0)
   assert not list(w.grey.glob("*.req"))
+
+
+def test_an_answered_request_is_removed_too(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.drive(3)
+  w.step(0.0)
+  assert not list(w.grey.glob("*.req"))
+
+
+@pytest.mark.parametrize("prefix,name", [(None, "sidepod_grey"), ("", "sidepod_grey"), ("w7", "sidepod_grey_w7")])
+def test_the_hand_over_folder_follows_the_prefix(monkeypatch, prefix, name):
+  if prefix is None:
+    monkeypatch.delenv("OPENPILOT_PREFIX", raising=False)
+  else:
+    monkeypatch.setenv("OPENPILOT_PREFIX", prefix)
+  assert outline_source.PodGreyPictures().directory == "/dev/shm/" + name
 
 
 def test_no_picture_is_asked_for_until_enough_road_is_driven(tmp_path, scene):
@@ -358,14 +388,32 @@ def test_a_picture_from_before_the_history_or_at_other_angles_is_dropped(tmp_pat
   w.drive(3)
   w.feed(15.0)
   w.d.tick(w.now)
+  w.d.pod_source.taken.clear()
   w.deliver(t_ns=900 * SEC)
-  assert not w.d.tick(w.now) and w.d.stats["stalePicture"] == 1
-  w.drive(3, rotation=turned(1.5), deliver=False)
+  assert not w.d.tick(w.now) and w.d.stats["greyOld"] == 1
+  w.now += SEC
+  w.drive(1, rotation=turned(1.5), deliver=False)
   captured = w.now - SEC
-  w.drive(3, deliver=False)
   w.feed(15.0)
+  before = w.d.stats.get("stalePicture", 0)
   write_grey(w.grey, 0, captured, w.plane(0, 0, 0.0).tobytes())
-  assert not w.d.tick(w.now) and w.d.stats["stalePicture"] == 2
+  assert not w.d.tick(w.now) and w.d.stats["stalePicture"] == before + 1
+
+
+@pytest.mark.parametrize("age,taken", [(2 * SEC, True), (2 * SEC + 1, False)])
+def test_a_picture_older_than_two_seconds_is_no_picture(tmp_path, age, taken):
+  source = outline_source.PodGreyPictures(str(tmp_path / "grey"))
+  write_grey(tmp_path / "grey", 0, 100 * SEC - age, bytes(480 * 270))
+  assert (source.take((SERIAL, 0), 100 * SEC) is not None) is taken
+
+
+def test_the_link_sides_two_spare_bytes_are_accepted(tmp_path):
+  source = outline_source.PodGreyPictures(str(tmp_path / "grey"))
+  write_grey(tmp_path / "grey", 0, SEC, bytes(480 * 270))
+  path = tmp_path / "grey" / f"{SERIAL}.0.pic"
+  data = path.read_bytes()
+  path.write_bytes(data[:36] + b"\x21\x43" + data[38:])
+  assert source.take((SERIAL, 0), SEC) is not None
 
 
 # ---- the hand-over file
@@ -374,27 +422,33 @@ def test_a_picture_from_before_the_history_or_at_other_angles_is_dropped(tmp_pat
 def test_a_wrong_or_dropped_picture_is_not_learned_from(tmp_path, scene, kw):
   write_seat(tmp_path)
   w = World(tmp_path, scene)
+  w.drive(3)
   w.feed(15.0)
   w.d.tick(w.now)
-  w.deliver(**kw)
-  assert not w.d.tick(w.now) or w.d.stats.get("decodeFailed")
-  assert not w.d.cameras or w.camera().learner.k == 0
+  k = w.camera().learner.k
+  assert k and w.deliver(**kw) == [0]
+  w.d.tick(w.now)
+  assert w.camera().learner.k == k
 
 
-@pytest.mark.parametrize("how", ["mode", "link", "big"])
+@pytest.mark.parametrize("how", ["mode", "readable", "link", "big"])
 def test_an_unsafe_hand_over_file_is_not_read(tmp_path, scene, how):
   write_seat(tmp_path)
   w = World(tmp_path, scene)
+  w.drive(3)
   w.feed(15.0)
   w.d.tick(w.now)
+  k = w.camera().learner.k
   w.deliver(**(dict(plane=np.zeros((400, 480), np.uint8)) if how == "big" else {}))
   path = w.grey / f"{SERIAL}.0.pic"
   if how == "mode":
     os.chmod(path, 0o602)
+  elif how == "readable":
+    os.chmod(path, 0o640)
   elif how == "link":
     os.rename(path, tmp_path / "real")
     os.symlink(tmp_path / "real", path)
-  assert not w.d.tick(w.now) and w.camera().learner.k == 0
+  assert not w.d.tick(w.now) and w.camera().learner.k == k
 
 
 def test_the_same_picture_is_taken_once(tmp_path, scene):
@@ -469,6 +523,13 @@ def test_the_library_counts_only_road_near_delivered_pictures(scene):
   assert learner.road == learner.params.step_learned_m
 
 
+def test_the_metres_of_the_evidence_count_only_road_near_delivered_pictures(scene):
+  learner = Learner(Prior(scene.model, "left"))
+  for i in range(2 * learner.params.block):
+    learner.picture(float(i), 15.0, scene.picture(i, 15.0 * i), road=1000.0 * i)           # a kilometre between two pictures
+  assert learner.blocks == 2 and learner.metres <= 2 * learner.params.block * learner.params.step_learned_m < learner.gate.d / 10
+
+
 # ---- the bring-up source
 def test_the_recorded_source_is_off_unless_its_own_switch_is_on(tmp_path, scene):
   write_seat(tmp_path)
@@ -517,10 +578,15 @@ def test_switching_sources_withdraws_the_requests(tmp_path, scene):
 def test_only_a_written_key_picture_is_noted(tmp_path, scene, kw):
   write_seat(tmp_path)
   w = World(tmp_path, scene, recorded=True)
+  w.drive(2)                                       # the source is in place and knows the pod's slot
+  w.d.recorded_source.newest.clear()
   w.feed(15.0)
   w.d.tick(w.now)
+  w.encode()
+  assert w.d.recorded_source.newest                # a good one is noted ...
+  w.d.recorded_source.newest.clear()
   w.encode(**kw)
-  assert not w.d.recorded_source.newest
+  assert not w.d.recorded_source.newest            # ... this one is not
 
 
 def test_a_cropped_video_is_not_learned_from(tmp_path, scene):
@@ -701,6 +767,19 @@ def test_an_outline_stored_at_other_angles_is_written_anew_once_judged(tmp_path,
   assert not w.camera().learner.restored and np.allclose(w.entries()[0]["cams"][0]["rotation"], turned(1.2).ravel())
 
 
+def test_a_judged_line_with_the_same_columns_takes_the_angles_it_was_seen_at(tmp_path, learned):
+  stored(tmp_path, learned)
+  w = World(tmp_path, learned[0])
+  w.drive(3)
+  cam = w.camera()
+  cam.learner.restored, cam.seen = False, tuple(float(x) for x in turned(0.5).ravel())
+  w.d._sync(cam)
+  assert (tmp_path / st.OUTLINE_NAME).read_bytes() == learned[1]                      # within a degree: kept as stored
+  cam.seen = tuple(float(x) for x in turned(1.2).ravel())
+  w.d._sync(cam)
+  assert np.allclose(w.entries()[0]["cams"][0]["rotation"], turned(1.2).ravel())
+
+
 def test_a_stored_outline_refused_at_start_is_taken_when_the_angles_return(tmp_path, learned):
   stored(tmp_path, learned)
   w = World(tmp_path, learned[0])
@@ -821,6 +900,7 @@ def test_a_knock_drops_the_waiting_picture_and_the_unfinished_block(tmp_path, sc
   assert w.d.held
   w.feed(15.0, disturbances=1)
   assert learner.k == 0 and not learner.paused and not w.d.held and learner.gate.fast_until > learner.gate.d
+  assert not list(w.grey.glob("*.req"))                                        # the source dropped what it had asked for
   assert w.camera().learner is learner
 
 def test_pictures_of_an_ended_seat_are_not_learned(tmp_path, scene):
@@ -869,6 +949,7 @@ def test_both_cameras_of_a_pod_learn(tmp_path, scene):
   w.drive(400)
   assert [c["role"] for c in w.entries()[0]["cams"]] == ["front", "rear"]
   assert set(w.status()[0][SERIAL]["cams"]) == {"front", "rear"} and {k[1] for k in w.d.cameras} == {"front", "rear"}
+  assert sorted(c.key.cam for c in w.d.cameras.values()) == [0, 1]                       # the wire camera is part of the key
 
 def test_a_swapped_camera_order_starts_again(tmp_path, scene):
   write_seat(tmp_path)
@@ -1322,6 +1403,7 @@ class Real:
     self.d.outline.boot_id, self.d.outline.executor = BOOT, Now()
     self.d.record_files[SERIAL] = (None, NS(cameras={learned[0].model.cam: learned[0].model}), "")
     self.now, self.out = feeder.t, pod_out(learned[0])
+    self.d.pods[SERIAL].cal.factory_crc = 5                       # not zero: it has to be passed on
     self.tick()
     self.seat = self.d.seats.usable(SERIAL)
     assert self.seat is not None

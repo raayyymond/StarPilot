@@ -152,7 +152,7 @@ def turn_deg(a, b):
 
 class OutlineDaemon:
   def __init__(self, params, root, lens_of, decode=outline_video.decode_key_picture, clock_ns=boot_ns, boot_id=None, log=None,
-               grey_dir=outline_source.GREY_DIR):
+               grey_dir=None):
     """`lens_of(serial)` -> the cameras of that pod's calibration file ({wire camera: CameraModel}) or None"""
     self.params, self.root, self.lens_of, self.clock_ns, self.log = params, root, lens_of, clock_ns, log
     self.boot_id = outline_status.boot_id() if boot_id is None else boot_id
