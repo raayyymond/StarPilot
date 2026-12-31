@@ -1,5 +1,6 @@
 """A calibration file with a `podRecord` block is not usable by the tracker until a live `podCalibration` record of that pod exists: the file's
-angles are then what `podcalibd` still has to check. A file without the block is used as before. All values made up."""
+angles are then what `podcalibd` still has to check. A file without the block waits the same way (test_calsnap_unchecked.py); the tests here
+run with calsnap.ALLOW_UNCHECKED (conftest.py), the replay case, where it is used as it is. All values made up."""
 import numpy as np
 import pytest
 

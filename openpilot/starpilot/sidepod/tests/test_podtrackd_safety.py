@@ -298,15 +298,14 @@ def test_camera_that_returns_goes_through_warmup_before_the_side_is_free_again()
   assert zone(d.build(t), "left")[0] == "free"
 
 
-def test_a_pod_calibrated_with_one_camera_needs_only_that_camera():
+def test_a_pod_calibrated_with_one_camera_that_does_not_cover_the_zone_is_never_free():
   documents = docs()
   documents["LSER.json"]["cameras"] = documents["LSER.json"]["cameras"][:1]
   d = daemon_with(documents)
   t = feed_stream(d, T0, T0 + 2000 * MS, dets=DET, cameras=(("left", 0), ("right", 0), ("right", 1)))
   m = d.build(t)
-  assert zone(m, "left")[0] == "free" and m.podTracks.health.staleCameraMask == 0
-  t = feed_stream(d, t, t + 1000 * MS, dets=DET, cameras=(("right", 0), ("right", 1)))      # its only camera goes silent
-  assert zone(d.build(t), "left") == ("unknown", "stale")
+  assert zone(m, "left") == ("unknown", "uncalibrated") and zone(m, "right")[0] == "free"
+  assert m.podTracks.health.coverageFailMask == 1
 
 
 # ================================================================ M4: gyro bias

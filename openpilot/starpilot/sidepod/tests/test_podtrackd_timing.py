@@ -240,7 +240,7 @@ def test_TA2_frames_lost_equal_the_closed_form(period_ms, latency_ms):
     if latency_ms == 250:
       assert len(lost) == len(handed) > 0
       m = d.build(t)                                       # 0.6 s after the last frame: all lost, the camera stale, its late bit set
-      assert zone(m, "left") == ("unknown", "stale") and d.stale_cameras("left") == [0]
+      assert zone(m, "left") == ("unknown", "uncalibrated") and d.stale_cameras("left") == [0]     # one camera does not cover the zone
       assert m.podTracks.health.lateCameraMask == 0b0001 and list(m.podTracks.health.refusedLateByCamera)[0] == len(lost)
 
 

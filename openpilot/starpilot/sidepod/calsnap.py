@@ -6,8 +6,8 @@ there is one (else from the file), the trusted range, and whether the camera may
 two snapshots to the one core (`set_camera` / `remove_camera`) between two steps.
 
 Rules fixed here (every number is the design's):
-  * a pod whose file carries a `podRecord` block (used or refused) is one `podcalibd` has to vouch for: until a `podCalibration` record of
-    that pod has arrived its file's mounting is NOT usable (without the block the file is used as it is, with no range limit);
+  * until a `podCalibration` record of a pod has arrived, its file's mounting is NOT usable, with or without a `podRecord` block: nothing has
+    checked it, so it must not make a side `free` (offline replays and tests that feed files without `podcalibd` set ALLOW_UNCHECKED);
   * a pod is USABLE (fed to the core, counted by the zones, allowed to feed the lane-change hook) only when its status is `calibrated`, its
     side is confirmed, the side of the message is the side it is used on, and no camera of it has mountBand `invalid`;
   * an update of a camera in the core is REFINE (all kept, plane filter re-based) unless: it is new, the seat changed (serial, side, or the
@@ -15,7 +15,7 @@ Rules fixed here (every number is the design's):
     REFINE_MAX_DEG or the position moved by more than REFINE_MAX_M against the one applied; those are RESEAT.  A RESEAT that no mount event
     announced is counted as `calibJumpUnannounced` by the daemon;
   * a pod without a usable calibration is `uncalibrated`; so is one whose two camera fields do not cover the zone (uncovered ground
-    larger than COVERAGE_MAX_UNCOVERED_M2: a car cannot hide in less);
+    larger than COVERAGE_MAX_UNCOVERED_M2: a car cannot hide in less), also when it is declared with one camera;
   * the zone reach of a camera is the largest ground distance from it to the part of the zone it covers (forward-role camera: the part
     ahead of it, rear-role: behind it); `trustedRangeM` below the reach withholds `free` (never `occupied` from a track inside the range).
 """
@@ -36,6 +36,7 @@ COVERAGE_MAX_UNCOVERED_M2 = 1.0
 SIDE_YAW_TOLERANCE_DEG = 30.0
 STATUSES = ("uncalibrated", "calibrating", "calibrated", "recalibrating", "invalid")
 MAX_RANGE_M = 1000.0
+ALLOW_UNCHECKED = False      # offline replays / tests only: use a file WITHOUT a `podRecord` block before any live record (no product code sets it)
 
 
 @dataclass(frozen=True)
@@ -176,11 +177,8 @@ def build(prev, cals, pcal, zone_cfg, msg_ns):
     rect = _zone_rect(zone_cfg, side)
     why = None
     specs = []
-    # The wait for a live record covers RECORD files only (a `podRecord` block, used or refused): those are made for `podcalibd`, which
-    # checks them against the pod. A file without the block is still used as it is with no live message, with no range limit, so its
-    # side can read `free` although nothing has checked the mounting. Left so on purpose: offline replays and tools feed such files
-    # without `podcalibd`; changing it is a separate decision.
-    waits = getattr(cal, "pod_record", None) is not None or bool(getattr(cal, "pod_record_error", ""))
+    # Without a live record nothing has checked the file's mounting: its side must not read `free`, with or without a `podRecord` block.
+    waits = not ALLOW_UNCHECKED or getattr(cal, "pod_record", None) is not None or bool(getattr(cal, "pod_record_error", ""))
     for cam, model in cal.cameras.items():
       name = camera_name(side, cam)
       file_calib = None
@@ -212,7 +210,7 @@ def build(prev, cals, pcal, zone_cfg, msg_ns):
       specs.append(spec)
       if not usable:
         why = "uncalibrated"
-    if len(specs) >= 2 and uncovered_m2(rect, specs) > COVERAGE_MAX_UNCOVERED_M2:     # a pod declared with one camera keeps the old rule: the core decides what it covers
+    if specs and uncovered_m2(rect, specs) > COVERAGE_MAX_UNCOVERED_M2:
       cov_fail.add(side)
       why = "uncalibrated"
     side_state[side] = why

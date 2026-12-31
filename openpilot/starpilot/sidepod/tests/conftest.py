@@ -9,6 +9,41 @@ Also: a failing podlinkd test keeps the daemon's log and exit status in a folder
 """
 import pytest
 
+from openpilot.starpilot.sidepod import calsnap
+
+# Files whose daemon tests (or replays) feed calibration files without a `podRecord` block and without `podcalibd`, to test something else. In the
+# product such a file is not used before `podcalibd` has vouched for it (calsnap.ALLOW_UNCHECKED, default False; test_calsnap_unchecked.py).
+UNCHECKED_CALIBRATION_FILES = frozenset({
+  "test_owncar_filter",
+  "test_ownmask",
+  "test_podtrackd_comp",
+  "test_podtrackd_daemon",
+  "test_podtrackd_ego_gravity",
+  "test_podtrackd_frame",
+  "test_podtrackd_frame_comp",
+  "test_podtrackd_frame_measure",
+  "test_podtrackd_handover",
+  "test_podtrackd_hook",
+  "test_podtrackd_publish_path",
+  "test_podtrackd_replay",
+  "test_podtrackd_safety",
+  "test_podtrackd_timing",
+  "test_podtrackd_verify",
+  "test_record_live_gate",
+  "test_track_nearedge",
+  "test_withheld",
+  "test_world_gate",
+  "test_world_native_wiring",
+  "test_world_shadow_proc",
+  "test_world_wiring",
+})
+
+
+@pytest.fixture(autouse=True)
+def unchecked_calibration_files(request, monkeypatch):
+  if request.path.stem in UNCHECKED_CALIBRATION_FILES:
+    monkeypatch.setattr(calsnap, "ALLOW_UNCHECKED", True)
+
 
 def pytest_configure(config):
   config.addinivalue_line("markers", "python_reference: compares against, or replays, the Python reference tracker core (slow on the device)")
