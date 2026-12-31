@@ -460,6 +460,15 @@ def test_a_process_counts_under_every_program_it_shows_after_the_mark(lives, row
   assert {r: n for r, n in got.items() if r[0] not in test_world.STOCK_DAEMONS} == dict.fromkeys(rows, 1)
 
 
+def test_the_filter_sees_the_whole_command_line_and_only_the_failure_text_is_cut():
+  """a long folder name used to turn `sidepod` into `sidepo`: the word the pod-row filter looks for must survive any path length"""
+  cmd = "/" + "x" * 112 + "/sidepod/helper"                                   # "pod" starts after character 114 and ends after 120
+  got = test_world.persistent_rows(proclog_result({}, lives=[(1.0, shows((("h", cmd), "S", 20)))]))
+  rows = [r for r in got if r[0] == "h"]
+  assert rows == [("h", cmd)] and test_world.POD_ROW.search(" ".join(rows[0])) and not test_world.POD_ROW.search("h " + cmd[:120])
+  assert test_world.short(got)[("h", cmd[:120])] == 1
+
+
 def test_a_child_caught_before_its_exec_does_not_show_itself_yet():
   r, w = os.pipe()
   pid = os.fork()                                                            # a copy of this process that waits before its exec
