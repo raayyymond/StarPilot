@@ -1,13 +1,14 @@
-"""podoutlined: learns, per pod camera, where our own car ends in the picture.  It runs while the car is started and the switch
-`SidePodOutlineLearner` is on (default off), never with the car switched off.  Nothing in the tracker reads what it learns.
+"""podoutlined: learns, per pod camera, where our own car ends in the picture, WHILE DRIVING.  It runs while the car is started and the
+switch `SidePodOutlineLearner` is on (default off), never with the car switched off.  Nothing in the tracker reads what it learns.
 
-The owner requires learning WHILE DRIVING.  This is NOT met yet: the pictures come from `outline_source.py`, the one replaceable part, and
-the source in place delivers only while the car stands.  Evidence and noted pictures live in this process: they are lost when it stops.
+Pictures come from `outline_source.py`, the one replaceable part: the pod's small grey pictures (product; the pod and link side of it do
+not exist yet), or, only with `SidePodOutlineRecordedSource` (default off), decoded recorded pictures at 8 a minute at most for bring-up.
+Speed, road and angles are taken AT THE CAPTURE TIME of a picture, interpolated between the messages.
 
 Inputs: `podCalibration` (status, side, mounting, stated errors, band, reasons), the seat file of podcalibd, the pod's calibration file
-(lens), `carState` (speed, standstill), and what the picture source watches (`podLinkState`, `podEncodeIdx`).
-Writes, both under the pod root, atomically, mode 0600: the outline file (one entry per pod) and the status file (`podcal/outline_status.py`,
-with a heartbeat).  Publishes no message and writes no Params.  Never logs an outline, a serial or a path.
+(lens), `carState` (speed), and what the picture source watches (`podLinkState`, `podEncodeIdx`).
+Writes, under the pod root, atomically, mode 0600: the outline file (one entry per pod), the status file (`podcal/outline_status.py`,
+with a heartbeat), and per camera that has no line yet its evidence (so that short trips add up); the picture requests in memory.  Publishes no message and writes no Params.  Never logs an outline, a serial or a path.
 
 Refusals, all closed: no fresh calibration, not calibrated, side not confirmed, invalid mount band, disagreeing sources, suspect height,
 stated angle error above its ceiling, no usable seat, a redo not yet applied, no lens.  A reduced mount band is usable.
@@ -15,10 +16,14 @@ A STORED outline is removed only when its seat ends or changes, the pod is count
 of the angles or one mount band: while they are off, podcalibd publishes no id and the outline is kept.  The learner keeps its evidence while
 the angles stay within max(`max_turn_deg`, stated error) of its own; beyond that for `TURN_HOLD_NS` it starts a new one beside the stored one.
 """
+from collections import deque
 from dataclasses import asdict, dataclass
 import math
 import os
 import signal
+import zlib
+
+import numpy as np
 import time
 
 import numpy as np
@@ -33,6 +38,7 @@ from openpilot.starpilot.sidepod.podcal import seat as seat_mod
 
 KEY_SWITCH = outline_status.KEY_SWITCH
 KEY_RESET = "SidePodCalibrationReset"
+KEY_RECORDED = "SidePodOutlineRecordedSource"      # bring-up only
 SEAT_NAME = "podcalibd_seat.json"
 
 SNAPSHOT_STALE_NS = 2_000_000_000     # `podCalibration` comes at 4 Hz
@@ -40,7 +46,11 @@ SPEED_STALE_NS = 500_000_000
 HOUSEKEEPING_NS = 1_000_000_000
 HEARTBEAT_NS = 2_000_000_000
 TURN_HOLD_NS = 60_000_000_000         # the angles must stay far off this long before a new learner starts
-ITEMS_PER_PASS = 200                  # pictures looked at in one pass (at most one of them is loaded)
+HISTORY_NS = 15_000_000_000           # speed and angles kept for pictures that arrive late
+EVIDENCE_EVERY = 2                    # evidence is stored every this many judged blocks, and at exit
+MAX_EVIDENCE_BYTES = 8 * 2 ** 20
+EVIDENCE_NAME = "podoutline_evidence_{}_{}.npz"
+SMALL_CORES = {0, 1, 2, 3}            # the comma's slow cores
 SOURCE_SILENT = 20                    # pictures in a row that did not arrive: counted as `sourceSilent`
 
 
@@ -119,6 +129,20 @@ class Camera:
   seen: tuple = ()                    # the rotation of the newest picture it took
   turned_ns: int | None = None        # since when the angles in force are far from `rotation`
   tried: str = ""                     # the stored part already refused by `validate`
+  stops: int = 0                      # stops seen when the newest picture was taken
+  road_at: float = 0.0                # the odometer then
+  saved_blocks: int = 0
+
+
+def pin_to_small_cores(device, setaffinity=None):
+  """on the device only.  -> True when pinned"""
+  if not device:
+    return False
+  try:
+    (setaffinity or os.sched_setaffinity)(0, SMALL_CORES)
+    return True
+  except OSError:
+    return False
 
 
 def turn_deg(a, b):
@@ -127,13 +151,20 @@ def turn_deg(a, b):
 
 
 class OutlineDaemon:
-  def __init__(self, params, root, lens_of, decode=outline_video.decode_key_picture, clock_ns=boot_ns, boot_id=None, log=None):
+  def __init__(self, params, root, lens_of, decode=outline_video.decode_key_picture, clock_ns=boot_ns, boot_id=None, log=None,
+               grey_dir=outline_source.GREY_DIR):
     """`lens_of(serial)` -> the cameras of that pod's calibration file ({wire camera: CameraModel}) or None"""
     self.params, self.root, self.lens_of, self.clock_ns, self.log = params, root, lens_of, clock_ns, log
     self.boot_id = outline_status.boot_id() if boot_id is None else boot_id
     self.outline_path = os.path.join(root, outline_status.OUTLINE_NAME)
     self.status_path = os.path.join(root, outline_status.STATUS_NAME)
-    self.source = outline_source.RecordedPictures(root, decode, self.count)
+    self.pod_source = outline_source.PodGreyPictures(grey_dir, self.count)
+    self.recorded_source = outline_source.RecordedPictures(root, decode, self.count)
+    self.source = self.pod_source
+    self.motion = deque()               # (ns, speed, odometer m, stops so far)
+    self.angles = {}                    # (serial, wire camera) -> deque of (ns, Condition | None)
+    self.held = {}                      # (serial, wire camera) -> a picture waiting for the messages after its capture
+    self.served = {}                    # (serial, wire camera) -> when a picture of it was last loaded
     self.missed = 0
     self.seat_path = os.path.join(root, SEAT_NAME)
     self.on = False
@@ -142,7 +173,7 @@ class OutlineDaemon:
     self.snaps, self.lenses = {}, {}
     self.events, self.disturbances = {}, {}
     self.seats = None                   # the seat file as last read; None: cannot be read
-    self.speed, self.standstill, self.speed_ns = 0.0, False, 0
+    self.speed, self.speed_ns = 0.0, 0
     self.cameras = {}                   # (serial, role) -> Camera
     self.status = self._previous_status()
     self.status_written, self.status_ns = None, 0
@@ -183,10 +214,17 @@ class OutlineDaemon:
       if s.disturbances > self.disturbances.get(s.serial, s.disturbances):
         self.knock(s.serial)
       self.disturbances[s.serial] = s.disturbances
+      for physical in s.cams:
+        h = self.angles.setdefault((s.serial, physical), deque())
+        h.append((now_ns, self.condition(s.serial, physical, now_ns)))
+        while h and now_ns - h[0][0] > HISTORY_NS:
+          h.popleft()
 
   def knock(self, serial):
     """the pod was disturbed: the unfinished block and the pictures not yet taken go, sampling is fast again"""
     self.source.drop(serial)
+    for key in [k for k in self.held if k[0] == serial]:
+      del self.held[key]
     for (s, _), cam in self.cameras.items():
       if s == serial:
         cam.learner.pause(True)
@@ -194,17 +232,28 @@ class OutlineDaemon:
         cam.learner.knock()
 
   def on_car_state(self, msg, now_ns):
-    cs = msg.carState
-    v = float(cs.vEgo)
-    if math.isfinite(v):
-      self.speed, self.standstill, self.speed_ns = abs(v), bool(cs.standstill), now_ns
+    speed = float(msg.carState.vEgo)
+    if not math.isfinite(speed):
+      return
+    speed = abs(speed)
+    odo, stops = 0.0, 0
+    if self.motion:
+      t, v, odo, stops = self.motion[-1]
+      if now_ns < t:
+        return
+      odo += speed * min((now_ns - t) / 1e9, PARAMS.max_step_s)           # one time step counts as at most this long
+      stops += speed < PARAMS.stop_speed <= v
+    self.speed, self.speed_ns = speed, now_ns
+    self.motion.append((now_ns, speed, odo, stops))
+    while self.motion and now_ns - self.motion[0][0] > HISTORY_NS:
+      self.motion.popleft()
 
   def on_link_state(self, msg, now_ns):
     self.source.on_link_state(msg)
 
   def on_encode(self, msg, now_ns):
     if self.on:
-      self.source.on_encode(msg, now_ns, self.speed if now_ns - self.speed_ns <= SPEED_STALE_NS else None, self.condition)
+      self.source.on_encode(msg, now_ns)
 
   # ---------------------------------------------------------------- the conditions
   def _read_seats(self):
@@ -313,6 +362,10 @@ class OutlineDaemon:
     for key in [k for k in self.cameras if k[0] == serial]:
       del self.cameras[key]
     self.source.drop(serial)
+    for key in [k for k in self.held if k[0] == serial]:
+      del self.held[key]
+    for role in outline_status.ROLES:
+      self._remove_evidence(serial, role)
     self.status.pop(serial, None)
     if not self._put(serial, None, None, None):
       self.unsynced.add((serial, None))
@@ -335,7 +388,8 @@ class OutlineDaemon:
       self.count("restarted")
       del self.cameras[(k.serial, k.role)]
     cam = Camera(k, cond.rotation, Learner(Prior(cond.model, k.side)), seen=cond.rotation)
-    self._restore(cam, cond)
+    if not self._restore(cam, cond):
+      self._load_evidence(cam, cond)
     self.cameras[(k.serial, k.role)] = cam
     self._sync(cam)
     return cam
@@ -382,37 +436,146 @@ class OutlineDaemon:
       self.unsynced.discard((k.serial, k.role))
     else:
       self.unsynced.add((k.serial, k.role))
+    if cam.owned:
+      self._remove_evidence(k.serial, k.role)
+    elif learner.blocks >= cam.saved_blocks + EVIDENCE_EVERY:
+      self._save_evidence(cam)
     pod = self.status.get(k.serial)
     if pod is None or pod["seat"] != k.seat:
       pod = self.status[k.serial] = {"seat": k.seat, "cams": {}}
     pod["cams"][k.role] = (learner.state, learner.progress)
 
+  # ---------------------------------------------------------------- evidence over a restart
+  def _evidence_path(self, serial, role):
+    return os.path.join(self.root, EVIDENCE_NAME.format(f"{zlib.crc32(serial.encode()):08x}", role))
+
+  def _remove_evidence(self, serial, role):
+    try:
+      os.unlink(self._evidence_path(serial, role))
+    except FileNotFoundError:
+      pass
+    except OSError:
+      self.count("evidenceUnwritable")
+
+  def _save_evidence(self, cam):
+    path = self._evidence_path(cam.key.serial, cam.key.role)
+    try:
+      os.makedirs(self.root, exist_ok=True)
+      fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+      with os.fdopen(fd, "wb") as f:
+        np.savez(f, key=np.array(repr(cam.key)), rotation=np.array(cam.seen), **cam.learner.dump())
+      os.replace(path + ".tmp", path)
+      cam.saved_blocks = cam.learner.blocks
+    except OSError:
+      self.count("evidenceUnwritable")
+
+  def _load_evidence(self, cam, cond):
+    """the evidence of the same seat, lens, side and camera, seen at the same angles.  Anything else is left alone or ignored."""
+    path = self._evidence_path(cam.key.serial, cam.key.role)
+    try:
+      fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+      with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not outline_status.safe_file(st) or st.st_size > MAX_EVIDENCE_BYTES:
+          self.count("evidenceRefused")
+          return
+        with np.load(f, allow_pickle=False) as data:
+          rotation = tuple(float(v) for v in data["rotation"])
+          if str(data["key"]) != repr(cam.key) or turn_deg(rotation, cond.rotation) > max(PARAMS.max_turn_deg, *cond.std):
+            return
+          cam.learner.load(data)
+      cam.rotation = cam.seen = rotation
+      cam.saved_blocks = cam.learner.blocks
+      self.count("continued")
+    except FileNotFoundError:
+      pass
+    except Exception:
+      self.count("evidenceRefused")
+
+  def stop(self):
+    """at exit: the evidence collected since the last store"""
+    for cam in self.cameras.values():
+      if not cam.owned and cam.learner.blocks > cam.saved_blocks:
+        self._save_evidence(cam)
+    self.source.clear()
+
   # ---------------------------------------------------------------- the pictures
-  def may_deliver(self, now_ns):
-    return self.on and self.source.ready(self.speed, self.standstill, now_ns - self.speed_ns <= SPEED_STALE_NS)
+  def wanted(self, now_ns):
+    """the (serial, wire camera) that want a picture NOW: everything right, the car fast enough, and enough road since the newest one"""
+    if not self.on or now_ns - self.speed_ns > SPEED_STALE_NS or self.speed <= PARAMS.speed_min:
+      return set()
+    out = set()
+    odo = self.motion[-1][2]
+    for serial, s in self.snaps.items():
+      for physical in s.cams:
+        cond = self.condition(serial, physical, now_ns)
+        if cond is None:
+          continue
+        cam = self.cameras.get((serial, cond.key.role))
+        if cam is not None and cam.key == cond.key:
+          if cam.learner.state == "gaveUp" or cam.learner.paused:
+            continue
+          if cam.learner.gate.road is not None and 0 <= odo - cam.road_at < cam.learner.spacing:
+            continue
+        out.add((serial, physical))
+    return out
+
+  def motion_at(self, t_ns):
+    """-> (speed, odometer, stops) at `t_ns`; "wait" when the message after it has not come yet; None when it cannot be known"""
+    return self._at(self.motion, t_ns, SPEED_STALE_NS,
+                    lambda a, b, f: (a[1] + f * (b[1] - a[1]), a[2] + f * (b[2] - a[2]), a[3]))
+
+  def condition_at(self, key, t_ns):
+    """-> the Condition in force at `t_ns`, angles interpolated; "wait"; None"""
+    def mix(a, b, f):
+      x, y = a[1], b[1]
+      if x is None or y is None or x.key != y.key:
+        return None
+      return Condition(x.key, tuple(p + f * (q - p) for p, q in zip(x.rotation, y.rotation, strict=True)), y.std, y.band, y.model)
+    return self._at(self.angles.get(key, ()), t_ns, SNAPSHOT_STALE_NS, mix)
+
+  @staticmethod
+  def _at(history, t_ns, gap_ns, mix):
+    if not history or t_ns > history[-1][0]:
+      return "wait" if history and t_ns - history[-1][0] <= gap_ns else None
+    after = None
+    for sample in reversed(history):
+      if sample[0] == t_ns:
+        return mix(sample, sample, 0.0)
+      if sample[0] < t_ns:
+        if after[0] - sample[0] > gap_ns:
+          return None
+        return mix(sample, after, (t_ns - sample[0]) / (after[0] - sample[0]) if after[0] > sample[0] else 0.0)
+      after = sample
+    return None
 
   def process(self, now_ns):
-    """take pictures from the source, at most one loaded.  -> True when one was"""
-    if not self.may_deliver(now_ns):
+    """ask for pictures and take at most one.  -> True when one was loaded"""
+    if not self.on:
       return False
-    self._read_seats()
-    for key in self.source.waiting():
-      current = self.condition(*key, now_ns)
-      if current is None:                                           # waits: nothing is learned while something is wrong
+    self.source.want(self.wanted(now_ns), now_ns)
+    keys = [(serial, physical) for serial, s in self.snaps.items() for physical in s.cams]
+    for key in sorted(keys, key=lambda k: self.served.get(k, 0)):              # the one served longest ago first
+      shot = self.held.pop(key, None) or self.source.take(key, now_ns)
+      if shot is None:
         continue
-      for _ in range(ITEMS_PER_PASS):
-        shot = self.source.take(key)
-        if shot is None:
-          break
-        if shot.cond.key != current.key or turn_deg(shot.cond.rotation, current.rotation) > PARAMS.max_turn_deg:
-          self.count("stalePicture")
-          continue
-        if self._picture(shot, current, now_ns):
-          return True
+      motion, then = self.motion_at(shot.t_ns), self.condition_at(key, shot.t_ns)
+      if motion == "wait" or then == "wait":
+        self.held[key] = shot
+        continue
+      current = self.condition(*key, now_ns)
+      if motion is None or then is None or current is None or then.key != current.key \
+         or turn_deg(then.rotation, current.rotation) > PARAMS.max_turn_deg:
+        self.count("stalePicture")
+        continue
+      if self._picture(shot, then, current, motion, now_ns):
+        self.served[key] = now_ns
+        return True
     return False
 
-  def _picture(self, shot, current, now_ns):
+  def _picture(self, shot, then, current, motion, now_ns):
     k = current.key
+    speed, odo, stops = motion
     used = []
     try:
       cam = self._camera_for(current, now_ns)
@@ -428,13 +591,14 @@ class OutlineDaemon:
           if self.missed == SOURCE_SILENT:
             self.count("sourceSilent")
         else:
-          self.missed, cam.seen = 0, shot.cond.rotation
+          self.missed, cam.seen = 0, then.rotation
         return grey
 
-      if cam.learner.picture(shot.t, shot.speed, load) is not None:
+      stopped, cam.stops, cam.road_at = stops != cam.stops, stops, odo
+      if cam.learner.picture(shot.t_ns / 1e9, speed, load, road=odo, stopped=stopped) is not None:
         self._sync(cam)
       else:
-        self.status[k.serial]["cams"][k.role] = (cam.learner.state, cam.learner.progress)
+        self.status.get(k.serial, {}).get("cams", {})[k.role] = (cam.learner.state, cam.learner.progress)
     except (ValueError, KeyError):                    # e.g. no open road in the picture, the body plane not in it
       self.count("pictureRefused")
     return bool(used)
@@ -443,8 +607,12 @@ class OutlineDaemon:
   def housekeeping(self, now_ns):
     """once a second: the switch, the seat file, the lenses, restored outlines, failed writes"""
     self.on = outline_status.switched_on(self.params.get(KEY_SWITCH))
+    source = self.recorded_source if outline_status.switched_on(self.params.get(KEY_RECORDED)) else self.pod_source
+    if not self.on or source is not self.source:
+      self.source.clear()                              # not needed any more: nothing is asked for or decoded
+      self.held = {}
+    self.source = source
     if not self.on:
-      self.source.clear()
       self.cameras = {}
       return
     self._read_seats()
@@ -541,6 +709,7 @@ def main():  # pragma: no cover - needs sockets
   from openpilot.common.params import Params
   from openpilot.starpilot.sidepod.podlog.log import podlog
   os.nice(19)                                     # this process and the decoder it starts run behind everything else
+  pin_to_small_cores(os.path.isfile("/TICI"))
   params = Params()
   daemon = OutlineDaemon(params, pod_isolation.pod_root(), lens_reader(params), log=podlog.info)
   socks = {n: messaging.sub_sock(n, conflate=n in ("podCalibration", "carState")) for n in HANDLERS}
@@ -558,6 +727,7 @@ def main():  # pragma: no cover - needs sockets
     if time.monotonic() - last_log > 10.0 and daemon.stats != last_stats:
       last_stats, last_log = dict(daemon.stats), time.monotonic()
       podlog.info(f"podoutlined stats {last_stats}")
+  daemon.stop()
   podlog.info(f"podoutlined stopped by signal {stopped[0]}")
 
 

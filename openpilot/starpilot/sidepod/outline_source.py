@@ -1,35 +1,51 @@
-"""THE PICTURE SOURCE of the outline learner: the one replaceable part of `podoutlined`.  Which source it will be is not decided yet; this
-one reads the pod's recorded video and delivers only while the car STANDS, so the learner does not yet learn while driving.
+"""THE PICTURE SOURCE of the outline learner: the one replaceable part of `podoutlined`.
 
 THE LEARNER'S INPUT, stated here and nowhere else: uint8 grey of (height/4, width/4), the whole picture area-averaged, nothing cropped, in
-FULL RANGE made from the camera's limited-range brightness plane: 16 -> 0, 235 -> 255, clipped.  The stretch is applied once, inside the
-source, by `from_camera`: every source hands it the camera's own shrunk values (a video decoder's brightness plane, or what a pod sends).
-How the video is marked does not matter.
+FULL RANGE made from the camera's limited-range brightness plane: 16 -> 0, 235 -> 255, clipped.  The stretch is applied exactly once, in
+`load` of a source, by `from_camera`; a picture whose header says it is full range already is taken as it is.
 
-Pictures may be irregular and dropped: each carries the time, speed and condition of its CAPTURE, a source may hand over only its newest,
-and `load` returning None is normal.  Road without a delivered picture does not count towards giving up.
+Pictures are irregular and droppable.  Each carries its CAPTURE time (comma boot time); the process takes speed, road and angles of that
+time, never of the arrival.  A source may hand over only its newest, and `load` returning None is normal.
 
-What the learner process needs from a source:
-  on_link_state(msg), on_encode(msg, now_ns, speed, condition)   the messages it may watch (speed None: no fresh speed)
-  ready(speed, standstill, fresh) -> may pictures be delivered now
-  waiting() -> the (serial, wire camera) that have something; take(key) -> Shot or None
-  load(shot, width, height) -> uint8 (height, width) grey, or None (the picture did not arrive)
+The interface:
+  want(cameras, now_ns)     the (serial, wire camera) that want a picture now
+  take(key, now_ns)         -> Shot or None
+  load(shot, width, height) -> the learner's input, or None
   drop(serial), clear()
+  on_link_state(msg), on_encode(msg, now_ns)    for a source that watches the recorder
 
-A `Shot` carries the condition in force when its picture was taken (`cond.key`, `cond.rotation`), its time, speed and whatever the source
-needs to load it.
+Two sources:
+  `PodGreyPictures`    THE PRODUCT PATH: the pod sends a small grey picture on request.  The link daemon hands it over in a small file in
+                       memory; this side asks with a small request file.  The layout below is a PROPOSAL until the link side confirms it.
+  `RecordedPictures`   OFF BY DEFAULT, for development and bring-up only: decodes recorded key pictures with ffmpeg, at most one in
+                       `DECODE_EVERY_NS` for the whole process.
 """
-from collections import deque
 from dataclasses import dataclass
 import os
 import re
+import struct
+import zlib
 
 import numpy as np
 
 from openpilot.starpilot.sidepod import outline_video
+from openpilot.starpilot.sidepod.podcal import outline_status
+from openpilot.starpilot.sidepod.podcal import seat as seat_mod
 
-QUEUE_MAX = 4000                      # noted pictures per camera; the oldest go first
-STAND_SPEED = 0.3                     # m/s: below this, and `standstill`, the car stands
+GREY_DIR = "/dev/shm/sidepod_grey"
+# little endian.  Request: magic, version, wire camera, request number, comma boot time ns
+REQUEST = struct.Struct("<4sHHIQ")
+REQUEST_MAGIC = b"PGRQ"
+# picture: magic, version, header bytes, camera, status, brightness form, 0, frame, request number, CAPTURE time (comma boot ns), width,
+# height, crc32 of the picture; padded to HEADER_BYTES, then width x height bytes
+PICTURE = struct.Struct("<4sHHBBBBIIQHHI")
+PICTURE_MAGIC = b"PGRY"
+VERSION = 1
+HEADER_BYTES = 48
+MAX_PICTURE_BYTES = HEADER_BYTES + 480 * 320
+FORM_CAMERA, FORM_FULL = 0, 1         # brightness form: the camera's limited range / full range already
+REQUEST_AGAIN_NS = 900_000_000        # an unanswered request is made anew after this
+DECODE_EVERY_NS = 7_500_000_000       # the bring-up decoder: 8 pictures a minute at most, over all cameras
 _DIRECTORY = re.compile(r"[^/\\]+--(0|[1-9][0-9]{0,5})")
 _FILE = re.compile(r"pod_[lr][fr]\.(hevc|h264)")
 
@@ -41,46 +57,151 @@ def from_camera(plane):
 
 @dataclass
 class Shot:
-  cond: object
-  t: float
-  speed: float
-  place: tuple                        # (slot, wire camera, segment number) until the file is known
-  offset: int
-  length: int
-  codec: str
-  path: str | None
+  t_ns: int                           # capture, comma boot time
+  cam: int
+  data: object                        # what `load` of the source needs
+  size: tuple                         # (width, height) of the picture or video it comes from
+
+
+class PodGreyPictures:
+  """the pod's small grey pictures, handed over by the link daemon"""
+
+  def __init__(self, directory=GREY_DIR, count=lambda key: None):
+    self.directory, self.count = directory, count
+    self.asked = {}                     # key -> when
+    self.taken = {}                     # key -> capture time of the newest picture taken
+    self.number = 0
+
+  def _path(self, key, kind):
+    serial, cam = key
+    if not seat_mod._SERIAL.fullmatch(serial) or cam not in (0, 1):
+      raise ValueError("key")
+    return os.path.join(self.directory, f"{serial}.{cam}.{kind}")
+
+  def _remove(self, key):
+    self.asked.pop(key, None)
+    try:
+      os.unlink(self._path(key, "req"))
+    except (OSError, ValueError):
+      pass
+
+  def want(self, cameras, now_ns):
+    for key in [k for k in self.asked if k not in cameras]:
+      self._remove(key)
+    for key in cameras:
+      if now_ns - self.asked.get(key, -REQUEST_AGAIN_NS) < REQUEST_AGAIN_NS:
+        continue
+      try:
+        os.makedirs(self.directory, mode=0o700, exist_ok=True)
+        path = self._path(key, "req")
+        self.number = (self.number + 1) & 0xffffffff
+        fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        try:
+          os.write(fd, REQUEST.pack(REQUEST_MAGIC, VERSION, key[1], self.number, now_ns))
+        finally:
+          os.close(fd)
+        os.replace(path + ".tmp", path)
+        self.asked[key] = now_ns
+      except (OSError, ValueError):
+        self.count("requestUnwritable")
+
+  def take(self, key, now_ns):
+    """the newest picture of this camera, once"""
+    try:
+      fd = os.open(self._path(key, "pic"), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except (OSError, ValueError):
+      return None
+    try:
+      if not outline_status.safe_file(os.fstat(fd)):
+        self.count("greyUnsafe")
+        return None
+      data = os.read(fd, MAX_PICTURE_BYTES + 1)
+    except OSError:
+      return None
+    finally:
+      os.close(fd)
+    if len(data) < HEADER_BYTES or len(data) > MAX_PICTURE_BYTES:
+      self.count("greyRefused")
+      return None
+    magic, version, header, cam, status, form, _, _, _, t_ns, width, height, crc = PICTURE.unpack_from(data)
+    if magic != PICTURE_MAGIC or version != VERSION or header != HEADER_BYTES or cam != key[1] or t_ns <= self.taken.get(key, -1):
+      if magic != PICTURE_MAGIC or version != VERSION or header != HEADER_BYTES or cam != key[1]:
+        self.count("greyRefused")
+      return None
+    self.taken[key] = t_ns
+    self.asked.pop(key, None)           # answered: the next request may follow at once
+    pixels = data[HEADER_BYTES:]
+    if status != 0:
+      self.count("greyDropped")
+      return None
+    if form not in (FORM_CAMERA, FORM_FULL) or len(pixels) != width * height or zlib.crc32(pixels) != crc:
+      self.count("greyRefused")
+      return None
+    return Shot(t_ns, cam, (form, pixels), (width, height))
+
+  def load(self, shot, width, height):
+    if shot.size != (width, height):
+      return None
+    form, pixels = shot.data
+    plane = np.frombuffer(pixels, np.uint8).reshape(height, width)
+    return from_camera(plane) if form == FORM_CAMERA else plane
+
+  def drop(self, serial):
+    for key in [k for k in self.asked if k[0] == serial]:
+      self._remove(key)
+
+  def clear(self):
+    for key in list(self.asked):
+      self._remove(key)
+
+  def on_link_state(self, msg):
+    pass
+
+  def on_encode(self, msg, now_ns):
+    pass
 
 
 class RecordedPictures:
-  """notes where recorded key pictures lie (`podEncodeIdx`, `podLinkState`) and decodes them later"""
+  """BRING-UP ONLY.  Notes where the newest recorded key picture of each wanted camera lies (`podEncodeIdx`, `podLinkState`) and decodes it."""
 
   def __init__(self, root, decode=outline_video.decode_key_picture, count=lambda key: None):
     self.root, self.decode, self.count = root, decode, count
     self.slots = {}
     self.route, self.paths = "", {}     # (slot, wire camera, segment) -> video file
-    self.queues = {}                    # (serial, wire camera) -> deque of Shot
+    self.wanted = set()
+    self.newest = {}                    # (serial, wire camera) -> (place, t_ns, offset, length, codec, size)
+    self.next_ns = 0
 
   def clear(self):
-    self.queues = {}
+    self.wanted, self.newest = set(), {}
 
   def drop(self, serial):
-    for key in [k for k in self.queues if k[0] == serial]:
-      del self.queues[key]
+    for key in [k for k in self.newest if k[0] == serial]:
+      del self.newest[key]
 
-  def waiting(self):
-    return [k for k, q in self.queues.items() if q]
+  def want(self, cameras, now_ns):
+    self.wanted = set(cameras)
+    for key in [k for k in self.newest if k not in self.wanted]:       # not needed: nothing is held or decoded
+      del self.newest[key]
 
-  def take(self, key):
-    q = self.queues.get(key)
-    return q.popleft() if q else None
-
-  def ready(self, speed, standstill, fresh):
-    return fresh and standstill and speed < STAND_SPEED
+  def take(self, key, now_ns):
+    got = self.newest.get(key)
+    if got is None or now_ns < self.next_ns:
+      return None
+    place, t_ns, offset, length, codec, size = got
+    path = self.paths.get(place)
+    if path is None:
+      return None
+    del self.newest[key]
+    self.next_ns = now_ns + DECODE_EVERY_NS
+    return Shot(t_ns, place[1], (path, offset, length, codec), size)
 
   def load(self, shot, width, height):
-    if shot.path is None:
+    if shot.size[0] * height != shot.size[1] * width:          # a cropped video would put the outline elsewhere
+      self.count("videoShape")
       return None
-    plane = self.decode(shot.path, shot.offset, shot.length, shot.codec, shot.place[1], width, height)
+    path, offset, length, codec = shot.data
+    plane = self.decode(path, offset, length, codec, shot.cam, width, height)
     return None if plane is None else from_camera(plane)
 
   def on_link_state(self, msg):
@@ -93,40 +214,19 @@ class RecordedPictures:
         continue
       route, _, number = directory.rpartition("--")
       if route != self.route:
-        self.route, self.paths = route, {}
-        for q in self.queues.values():             # a segment number of another drive must not find this drive's file
-          for shot in q:
-            if shot.path is None:
-              shot.place = (-1, -1, -1)
-      segment = int(number)
+        self.route, self.paths, self.newest = route, {}, {}       # a segment number of another drive must not find this drive's file
       for cam, name in enumerate(rec.files):
         name = str(name)
-        if cam > 1 or not _FILE.fullmatch(name) or (slot, cam, segment) in self.paths:
+        if cam > 1 or not _FILE.fullmatch(name):
           continue
-        path = self.paths[(slot, cam, segment)] = os.path.join(self.root, directory, name)
-        for q in self.queues.values():
-          for shot in q:
-            if shot.path is None and shot.place == (slot, cam, segment):
-              shot.path = path
+        self.paths.setdefault((slot, cam, int(number)), os.path.join(self.root, directory, name))
 
-  def on_encode(self, msg, now_ns, speed, condition):
-    """note one recorded key picture, when everything is right at this moment.  `condition(serial, cam, now_ns)` -> Condition or None"""
+  def on_encode(self, msg, now_ns):
     m = msg.podEncodeIdx
-    if speed is None or not m.written or int(m.flags) & 3 != 3 or int(m.segmentNum) < 0:
+    if not m.written or int(m.flags) & 3 != 3 or int(m.segmentNum) < 0:
       return
-    serial, cam = self.slots.get(int(m.pod)), int(m.cam)
-    codec = str(m.codec)
-    if serial is None or cam not in (0, 1) or codec not in outline_video.CODECS:
+    serial, cam, codec = self.slots.get(int(m.pod)), int(m.cam), str(m.codec)
+    if (serial, cam) not in self.wanted or codec not in outline_video.CODECS:
       return
-    cond = condition(serial, cam, now_ns)
-    if cond is None:
-      return
-    if int(m.width) * cond.key.height != int(m.height) * cond.key.width:          # a cropped video would put the outline elsewhere
-      self.count("videoShape")
-      return
-    place = (int(m.pod), cam, int(m.segmentNum))
-    q = self.queues.get((serial, cam))
-    if q is None:
-      q = self.queues[(serial, cam)] = deque(maxlen=QUEUE_MAX)
-    t = (int(m.midExposureNs) or int(m.rxNs) or now_ns) / 1e9
-    q.append(Shot(cond, t, speed, place, int(m.fileOffset), int(m.length), codec, self.paths.get(place)))
+    self.newest[(serial, cam)] = ((int(m.pod), cam, int(m.segmentNum)), int(m.midExposureNs) or int(m.rxNs) or now_ns, int(m.fileOffset),
+                                  int(m.length), codec, (int(m.width), int(m.height)))

@@ -1,5 +1,5 @@
 """One recorded key picture of a pod video file -> a small grey picture, for the outline learner.  Fail closed: anything unexpected
-gives None.  Today's source never calls it while the car moves (`outline_source.ready`)."""
+gives None.  Only the off-by-default bring-up source calls it (`outline_source.RecordedPictures`)."""
 import os
 import stat
 import subprocess
@@ -9,7 +9,7 @@ import numpy as np
 CODECS = {"h265": "hevc", "h264": "h264"}
 CAM_XATTR = "user.sidepod.cam"        # podlinkd marks every video file with its camera number
 MAX_UNIT_BYTES = 4 * 2 ** 20
-TIMEOUT_S = 5.0                       # shorter than the status heartbeat's staleness
+TIMEOUT_S = 1.0                       # one small decode; longer means something is wrong
 
 
 def ffmpeg_path():

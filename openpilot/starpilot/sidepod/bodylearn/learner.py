@@ -206,6 +206,7 @@ class Gate:
   def __init__(self, params=PARAMS):
     self.params = params
     self.t = None
+    self.road = None
     self.d = 0.0                        # road driven, m
     self.last_d, self.last_t = -math.inf, -math.inf
     self.stretch, self.stretch_d = 0, 0.0
@@ -215,7 +216,9 @@ class Gate:
   def hurry(self):
     self.fast_until = self.d + self.params.fast_m
 
-  def accept(self, t, speed, learned):
+  def accept(self, t, speed, learned, road=None, stopped=False):
+    """`road`: an odometer reading at `t`, m, when the caller has one (then the road is its difference, not speed x time).  `stopped`: the
+    car stood since the picture before."""
     p = self.params
     if not (math.isfinite(t) and math.isfinite(speed) and speed >= 0):
       return None
@@ -223,9 +226,14 @@ class Gate:
       if t < self.t:                    # the clock went back: start timing again, count no road
         self.t, self.last_t = t, -math.inf
         return None
-      self.d += speed * min(t - self.t, p.max_step_s)
+      if road is None:
+        self.d += speed * min(t - self.t, p.max_step_s)
+    if road is not None:
+      if math.isfinite(road):
+        self.d += max(0.0, road - self.road) if self.road is not None else 0.0
+        self.road = road
     self.t = t
-    if speed < p.stop_speed:
+    if stopped or speed < p.stop_speed:
       self.stopped = True
     spacing = p.step_learned_m if learned and self.d > self.fast_until else p.step_m
     if speed <= p.speed_min or self.d - self.last_d < spacing or t - self.last_t < p.step_s:
@@ -273,7 +281,7 @@ class Learner:
     self.gate = Gate(self.params)
     self.reason = reason
     self.ever_learned = False
-    self.lost = 0.0
+    self.road, self.road_at = 0.0, 0.0       # road covered by delivered pictures, and `gate.d` at the newest of them
     self._clear()
 
   def _clear(self):
@@ -297,43 +305,50 @@ class Learner:
     self.cur = np.zeros((3, self.prior.height, self.prior.width), np.float32)
     self.k = 0
     self.cur_stretches = set()
-    self.block_from = self.gate.d
+    self.block_from = self.road
 
   def pause(self, flag):
     if flag and not self.paused:
       self._drop_block()
     elif self.paused and not flag:
-      self.block_from = self.gate.d
+      self.block_from = self.road
     self.paused = bool(flag)
 
   def knock(self):
     self.gate.hurry()
 
-  def picture(self, t, speed, grey):
+  @property
+  def spacing(self):
+    """road wanted between two pictures now, m"""
+    p = self.params
+    return p.step_learned_m if self.state == "learned" and self.gate.d > self.gate.fast_until else p.step_m
+
+  def picture(self, t, speed, grey, road=None, stopped=False):
     """-> None, "block", "dark", "learned", "learning" or "rejected".  `grey` may be a function that returns the picture: it is called
-    only when the gate takes this picture (None from it: the picture is skipped)."""
+    only when the gate takes this picture (None from it: the picture is skipped).  `road`, `stopped`: see `Gate.accept`."""
     lazy = callable(grey)
     if not lazy:
       self._check_grey(grey)
     if self.paused or self.state == "gaveUp":
       return None
-    taken = self.gate.last_d
-    stretch = self.gate.accept(t, speed, self.state == "learned")
+    stretch = self.gate.accept(t, speed, self.state == "learned", road, stopped)
     event = None
     if stretch is not None and lazy:
       grey = grey()
       if grey is None:
         stretch = None
-        self.lost += self.gate.d - taken if math.isfinite(taken) else self.gate.d      # road without a picture does not count to giving up
       else:
         self._check_grey(grey)
+    if stretch is not None:                        # road without pictures never counts: one covers at most this much
+      self.road += min(self.gate.d - self.road_at, max(self.params.step_learned_m, speed * self.params.max_step_s))
+      self.road_at = self.gate.d
     if stretch is not None:
       self.k += 1
       self.cur += (picture_evidence(grey, self.prior, self.params) - self.cur) / self.k
       self.cur_stretches.add(stretch)
       if self.k >= self.params.block:
         event = self._block()
-    if not self.ever_learned and self.gate.d - self.lost >= self.params.give_up_m:
+    if not self.ever_learned and self.road >= self.params.give_up_m:
       self.state = "gaveUp"
     return event
 
@@ -372,7 +387,7 @@ class Learner:
 
   def _block(self):
     p = self.params
-    T, n, stretches, metres = self.cur.copy(), self.k, self.cur_stretches, self.gate.d - self.block_from
+    T, n, stretches, metres = self.cur.copy(), self.k, self.cur_stretches, self.road - self.block_from
     self._drop_block()
     b, support = path(T, self.prior, p)
     road = self.prior.road_rows(b)
@@ -439,6 +454,28 @@ class Learner:
     elif self.good >= p.hold:
       self.state, self.line, self.used = "learned", b, self.latest
       self.ever_learned = True
+
+  # ---- the evidence of a learner that has no line yet, kept over a restart
+  def dump(self):
+    """-> dict of arrays, without the unfinished block"""
+    g = self.gate
+    return {"halves": self.halves.astype(np.float16), "n": np.array(self.n), "stretches": np.array(sorted(self.stretches), np.int64),
+            "scalars": np.array([self.metres, self.blocks, self.good, self.bad, self.road, g.d, g.stretch, g.fast_until], np.float64)}
+
+  def load(self, data):
+    """take what `dump` gave, into a fresh learner of the same prior.  ValueError for anything else."""
+    halves, n, stretches, x = data["halves"], data["n"], data["stretches"], data["scalars"]
+    if halves.shape != self.halves.shape or halves.dtype != np.float16 or n.shape != (2,) or x.shape != (8,) or stretches.ndim != 1 \
+       or not np.isfinite(x).all() or not np.isfinite(halves).all() or (x < 0).any() or (n < 0).any() or n.sum() > self.params.max_pictures:
+      raise ValueError("not evidence of this learner")
+    self.reset("continued")
+    self.halves, self.n = halves.astype(np.float32), [int(v) for v in n]
+    self.stretches = {int(v) for v in stretches}
+    self.metres, self.blocks, self.good, self.bad, self.road = float(x[0]), int(x[1]), int(x[2]), int(x[3]), float(x[4])
+    g = self.gate
+    g.d, g.stretch, g.fast_until = float(x[5]), int(x[6]), float(x[7])
+    self.road_at = self.block_from = g.d
+    self.block_from = self.road
 
   # ---- what comes out
   @property

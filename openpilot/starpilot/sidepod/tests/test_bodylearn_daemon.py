@@ -7,6 +7,7 @@ import math
 import os
 import stat
 from types import SimpleNamespace as NS
+import zlib
 
 import numpy as np
 import pytest
@@ -54,34 +55,52 @@ def cap(scene, status="calibrated", side="left", confirmed=True, reasons=(), eve
 
 
 class World:
-  """a daemon fed a made-up drive: one key picture per second, the files replaced by a decoder that renders the scene"""
+  """a daemon fed a made-up drive, one step a second.  The test is the link daemon: for every request file it hands over a grey picture of
+  the scene, as camera values (limited range), captured at that moment.  `recorded`: the bring-up source instead (recorded pictures)."""
 
-  def __init__(self, root, scene, params=None, others=(), **cal):
-    self.root, self.scene, self.cal = root, scene, cal
+  def __init__(self, root, scene, params=None, others=(), recorded=False, **cal):
+    self.root, self.scene, self.cal, self.recorded = root, scene, cal, recorded
+    self.grey = root / "grey"
     self.scenes = {sc.model.cam: sc for sc in (scene, *others)}
-    self.params = params or Params()
+    self.params = params or Params(**({"SidePodOutlineRecordedSource": True} if recorded else {}))
     self.now, self.travel, self.n = 1000 * SEC, 0.0, 0
     self.pictures = {}                    # offset -> (index, distance)
-    self.decodes = []
+    self.loads, self.answered = [], {}
     self.d = podoutlined.OutlineDaemon(self.params, str(root), lambda serial: {c: sc.model for c, sc in self.scenes.items()}, decode=self.decode,
-                                       clock_ns=lambda: self.now, boot_id=BOOT)
+                                       clock_ns=lambda: self.now, boot_id=BOOT, grey_dir=str(self.grey))
+
+  def plane(self, cam, i, travel):
+    return np.round(16 + self.scenes[cam].picture(i, travel) * (219 / 255)).astype(np.uint8)
 
   def decode(self, path, offset, length, codec, cam, width, height):
-    self.decodes.append((path, offset, codec, cam, width, height))
+    self.loads.append((path, offset, codec, cam, width, height))
     i, travel = self.pictures[offset]
-    return self.scenes[cam].picture(i, travel)
+    return self.plane(cam, i, travel)
 
-  def feed(self, v, standstill=False, **cal):
+  def feed(self, v, **cal):
     d = self.d
     msg = cap(self.scene, **{**self.cal, **cal})
     for sc in list(self.scenes.values())[1:]:
       msg.podCalibration.pods[0].cameras += cap(sc, **{**self.cal, **cal}).podCalibration.pods[0].cameras
+    d.ingest(d.on_car_state, NS(carState=NS(vEgo=v)), self.now)
     d.ingest(d.on_calibration, msg, self.now)
-    d.ingest(d.on_car_state, NS(carState=NS(vEgo=v, standstill=standstill)), self.now)
     files = ["", ""]
     for c in self.scenes:
       files[c] = ("pod_lf.hevc", "pod_lr.hevc")[c]
     d.ingest(d.on_link_state, NS(podLinkState=NS(pods=[NS(serial=SERIAL, slot=0, recording=NS(directory=ROUTE + "--0", files=files))])), self.now)
+
+  def deliver(self, t_ns=None, form=0, status=0, plane=None, **header):
+    """answer every request not answered yet.  -> the cameras answered"""
+    out = []
+    for path in sorted(self.grey.glob("*.req")):
+      _, _, cam, number, _ = outline_source.REQUEST.unpack(path.read_bytes())
+      if self.answered.get(cam) == number:
+        continue
+      self.answered[cam] = number
+      pixels = (self.plane(cam, self.n, self.travel) if plane is None else plane).tobytes()
+      write_grey(self.grey, cam, self.now if t_ns is None else t_ns, pixels, number=number, form=form, status=status, **header)
+      out.append(cam)
+    return out
 
   def encode(self, **kw):
     self.pictures[self.n] = (self.n, self.travel)
@@ -90,22 +109,23 @@ class World:
                height=1080, midExposureNs=self.now, rxNs=self.now)
       self.d.ingest(self.d.on_encode, NS(podEncodeIdx=NS(**{**m, **kw})), self.now)
 
-  def drive(self, seconds, v=15.0, **cal):
-    for _ in range(seconds):
-      self.feed(v, **cal)
-      self.d.tick(self.now)
+  def step(self, v=15.0, deliver=True, **cal):
+    self.feed(v, **cal)
+    self.d.tick(self.now)                       # asks
+    if self.recorded:
       self.encode()
-      self.now += SEC
-      self.travel += v
-      self.n += 1
+    elif deliver:
+      for cam in self.deliver():
+        self.loads.append((cam,))
+    while self.d.tick(self.now):                # takes, one a pass
+      pass
+    self.now += SEC
+    self.travel += v
+    self.n += 1
 
-  def stop(self, passes=2000, **cal):
-    for _ in range(passes):
-      self.feed(0.0, True, **cal)
-      decoded = self.d.tick(self.now)
-      self.now += 10_000_000
-      if not decoded and not any(self.d.source.queues.values()):
-        break
+  def drive(self, seconds, v=15.0, **kw):
+    for _ in range(seconds):
+      self.step(v, **kw)
 
   def camera(self):
     return self.d.cameras[(SERIAL, self.scene.role)]
@@ -115,6 +135,18 @@ class World:
 
   def entries(self):
     return record.read(str(self.root / st.OUTLINE_NAME))[0]
+
+
+def write_grey(directory, cam, t_ns, pixels, width=480, height=270, number=1, form=0, status=0, magic=b"PGRY", version=1, header_bytes=48,
+               head_cam=None, crc=None, serial=SERIAL):
+  directory.mkdir(mode=0o700, exist_ok=True)
+  head = outline_source.PICTURE.pack(magic, version, header_bytes, cam if head_cam is None else head_cam, status, form, 0, number, number,
+                                     t_ns, width, height, zlib.crc32(pixels) if crc is None else crc)
+  path = directory / f"{serial}.{cam}.pic"
+  tmp = directory / "tmp"
+  tmp.write_bytes(head.ljust(48, b"\x00") + pixels)
+  os.chmod(tmp, 0o600)
+  os.replace(tmp, path)
 
 
 @pytest.fixture
@@ -129,7 +161,6 @@ def learned(tmp_path_factory):
   write_seat(root)
   w = World(root, S.Scene())
   w.drive(400)
-  w.stop()
   assert w.camera().learner.state == "learned"
   return w.scene, (root / st.OUTLINE_NAME).read_bytes(), w.entries()[0]
 
@@ -143,61 +174,375 @@ def stored(root, learned, progress=100):
 
 
 # ======================================================================================== the learner process
-def test_learns_only_while_standing_and_persists(tmp_path, scene):
+def test_learns_while_driving_without_a_single_stop_and_persists(tmp_path, scene):
   write_seat(tmp_path)
   w = World(tmp_path, scene)
   w.drive(400)
-  assert w.decodes == [] and not (tmp_path / st.OUTLINE_NAME).exists()          # nothing is decoded while the car moves
-  assert w.status()[0][SERIAL]["cams"]["front"] == ("learning", 0)
-  w.stop()
-  assert w.camera().learner.state == "learned" and w.decodes[0][0] == os.path.join(str(tmp_path), ROUTE + "--0", "pod_lf.hevc")
-  assert w.decodes[0][2:] == ("h265", 0, 480, 270)
+  assert w.camera().learner.state == "learned" and w.loads
   entry = w.entries()[0]
   assert (entry["serial"], entry["seat"], entry["side"], entry["car"]) == (SERIAL, 99, "left", "MADE_UP_CAR")
   assert w.status()[0][SERIAL] == {"seat": 99, "cams": {"front": ("learned", 100)}}
   for name in (st.OUTLINE_NAME, st.STATUS_NAME):
     assert stat.S_IMODE(os.stat(tmp_path / name).st_mode) == 0o600
   assert w.params.puts == []
+  cols = np.array(entry["cams"][0]["columns"])
+  assert np.percentile(np.abs(cols - scene.true_columns())[Prior(scene.model, "left").road_rows(cols)], 90) * 4 <= 24
 
 
-@pytest.mark.parametrize("v,standstill", [(0.0, False), (5.0, True)])
-def test_no_decode_unless_the_car_stands(tmp_path, scene, v, standstill):
+def test_39_km_without_a_stop_stays_learned_and_never_gives_up(tmp_path, scene):
   write_seat(tmp_path)
   w = World(tmp_path, scene)
-  w.drive(30)
-  w.feed(v, standstill)
-  assert not w.d.tick(w.now) and w.decodes == []
+  w.drive(1300, v=30.0)
+  learner = w.camera().learner
+  assert learner.state == "learned" and learner.gate.d > 38_000
 
 
-def test_a_stale_speed_is_not_standing(tmp_path, scene):
+def test_short_trips_add_up(tmp_path, scene):
+  write_seat(tmp_path)
+  trips = 0
+  for trips in range(1, 9):
+    w = World(tmp_path, scene)
+    w.now += trips * 1000 * SEC
+    w.drive(45)                                     # under 700 m: too little for one trip
+    w.d.stop()
+    if w.camera().learner.state == "learned":
+      break
+  assert 1 < trips < 8 and w.d.stats["continued"] == 1
+  assert not list(tmp_path.glob("podoutline_evidence_*"))          # learned: the evidence is not needed any more
+
+
+@pytest.mark.parametrize("change", ["seat", "angles", "mode", "junk"])
+def test_evidence_of_something_else_is_not_continued(tmp_path, scene, change):
   write_seat(tmp_path)
   w = World(tmp_path, scene)
-  w.drive(30)
-  w.feed(0.0, True)
-  assert not w.d.may_deliver(w.now + SEC) and w.d.may_deliver(w.now)
+  w.drive(45)
+  w.d.stop()
+  [path] = tmp_path.glob("podoutline_evidence_*.npz")
+  assert stat.S_IMODE(path.stat().st_mode) == 0o600
+  if change == "seat":
+    write_seat(tmp_path, seat=100)
+  elif change == "mode":
+    os.chmod(path, 0o620)
+  elif change == "junk":
+    path.write_bytes(b"junk")
+  w = World(tmp_path, scene)
+  w.drive(3, **(dict(rotation=turned(1.5)) if change == "angles" else {}))
+  assert "continued" not in w.d.stats and w.camera().learner.blocks == 0 and not w.d.stats.get("fault")
+
+
+def test_a_counted_move_removes_the_evidence(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.drive(60)
+  assert list(tmp_path.glob("podoutline_evidence_*.npz"))                        # stored on the way, not only at exit
+  w.feed(15.0, events=1)
+  assert not list(tmp_path.glob("podoutline_evidence_*"))
+
+
+@pytest.mark.parametrize("v,asked", [(0.0, False), (3.0, False), (3.5, True)])
+def test_a_picture_is_asked_for_only_while_moving(tmp_path, scene, v, asked):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.step(v, deliver=False)
+  assert bool(list(w.grey.glob("*.req"))) is asked
+
+
+def test_the_request_is_private_withdrawn_when_not_needed_and_paced(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.step(deliver=False)
+  [req] = w.grey.glob("*.req")
+  assert stat.S_IMODE(req.stat().st_mode) == 0o600 and stat.S_IMODE(w.grey.stat().st_mode) == 0o700
+  first = req.read_bytes()
+  w.now -= SEC - 100_000_000                       # 0.1 s later
+  w.d.tick(w.now)
+  assert req.read_bytes() == first                 # not asked anew so soon
+  w.now += SEC
+  w.step(deliver=False)
+  assert req.read_bytes() != first                 # unanswered: asked anew
+  w.step(0.0)
+  assert not list(w.grey.glob("*.req"))
+
+
+def test_no_picture_is_asked_for_until_enough_road_is_driven(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.drive(3)
+  w.drive(3, v=3.5)                                 # 3.5 m a second against 8 m wanted
+  assert 3 < len(w.loads) <= 5
+
+
+def test_a_stale_speed_asks_for_nothing(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.drive(3)
+  w.feed(15.0)
+  assert w.d.wanted(w.now + SEC) == set()
 
 
 @pytest.mark.parametrize("pitch,yaw,roll", [(48.0, 65.0, 20.0), (12.0, 25.0, -20.0)])
 def test_off_nominal_mountings_at_the_error_gates_learn_the_right_line(tmp_path, pitch, yaw, roll):
   """pitch 30+-18, yaw 45+-20, lean 20, with a stated error at the gates"""
-  scene = S.Scene.__new__(S.Scene)
-  plain = S.model
-  S.model = lambda role="front", side="left", yaw=yaw, pitch=pitch, roll=roll, height=0.9, lateral=0.95, cam=None, lines=1080: \
-      plain(role, side, yaw, pitch, roll, height, lateral, cam, lines)
-  try:
-    scene.__init__()
-  finally:
-    S.model = plain
+  scene = S.Scene(mounting=(yaw - 45.0, pitch - 30.0, roll))
   write_seat(tmp_path)
   w = World(tmp_path, scene, std=(2.2, 2.2, 1.9))
   w.drive(400)
-  w.stop()
   assert w.camera().learner.state == "learned" and not w.d.stats.get("fault")
   cols = np.array(w.entries()[0]["cams"][0]["columns"])
   road = Prior(scene.model, "left").road_rows(cols)
   assert np.percentile(np.abs(cols - scene.true_columns())[road], 90) * 4 <= 24
 
 
+# ---- speed, road and angles at the time of CAPTURE
+def test_speed_and_road_are_taken_at_the_capture_time(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.feed(10.0)
+  w.now += 400_000_000
+  w.feed(20.0)
+  speed, odo, _ = w.d.motion_at(1000 * SEC + 100_000_000)
+  assert speed == pytest.approx(12.5) and odo == pytest.approx(2.0)
+  assert w.d.motion_at(w.now + 1) == "wait" and w.d.motion_at(999 * SEC) is None and w.d.motion_at(w.now + 2 * SEC) is None
+  w.now += 3 * SEC
+  w.feed(20.0)
+  assert w.d.motion_at(w.now - SEC) is None             # a hole in the speed: not known
+
+
+def test_angles_are_taken_at_the_capture_time(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.feed(10.0)
+  w.d.tick(w.now)                                       # reads the seat
+  w.feed(10.0)
+  w.now += SEC
+  w.feed(10.0, rotation=turned(0.8))
+  got = w.d.condition_at((SERIAL, 0), w.now - SEC // 2)
+  want = (np.array(S.model().rotation()) + turned(0.8)).ravel() / 2
+  assert np.allclose(got.rotation, want)
+
+
+def test_a_late_picture_is_judged_by_the_speed_of_its_capture(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.drive(3)
+  seen = []
+  learner = w.camera().learner
+  real = learner.picture
+  learner.picture = lambda t, speed, grey, **kw: seen.append((t, speed, kw["road"])) or real(t, speed, grey, **kw)
+  w.step(10.0, deliver=False)
+  captured = w.now - SEC
+  w.feed(20.0)
+  w.d.tick(w.now)
+  write_grey(w.grey, 0, captured, w.plane(0, 0, 0.0).tobytes())
+  w.d.tick(w.now)
+  assert len(seen) == 1 and seen[0][0] == captured / 1e9 and seen[0][1] == 10.0
+
+
+def test_a_picture_newer_than_the_messages_waits_for_them(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.drive(3)
+  w.feed(15.0)
+  w.d.tick(w.now)
+  n = len(w.loads)
+  w.deliver(t_ns=w.now + 100_000_000)
+  assert not w.d.tick(w.now) and w.d.held
+  w.now += 200_000_000
+  w.feed(15.0)
+  assert w.d.tick(w.now) and not w.d.held and len(w.loads) == n
+
+
+def test_a_picture_from_before_the_history_or_at_other_angles_is_dropped(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.drive(3)
+  w.feed(15.0)
+  w.d.tick(w.now)
+  w.deliver(t_ns=900 * SEC)
+  assert not w.d.tick(w.now) and w.d.stats["stalePicture"] == 1
+  w.drive(3, rotation=turned(1.5), deliver=False)
+  captured = w.now - SEC
+  w.drive(3, deliver=False)
+  w.feed(15.0)
+  write_grey(w.grey, 0, captured, w.plane(0, 0, 0.0).tobytes())
+  assert not w.d.tick(w.now) and w.d.stats["stalePicture"] == 2
+
+
+# ---- the hand-over file
+@pytest.mark.parametrize("kw", [dict(magic=b"XXXX"), dict(version=2), dict(header_bytes=40), dict(head_cam=1), dict(crc=1), dict(form=2),
+                                dict(width=479), dict(height=269), dict(status=1)])
+def test_a_wrong_or_dropped_picture_is_not_learned_from(tmp_path, scene, kw):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.feed(15.0)
+  w.d.tick(w.now)
+  w.deliver(**kw)
+  assert not w.d.tick(w.now) or w.d.stats.get("decodeFailed")
+  assert not w.d.cameras or w.camera().learner.k == 0
+
+
+@pytest.mark.parametrize("how", ["mode", "link", "big"])
+def test_an_unsafe_hand_over_file_is_not_read(tmp_path, scene, how):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.feed(15.0)
+  w.d.tick(w.now)
+  w.deliver(**(dict(plane=np.zeros((400, 480), np.uint8)) if how == "big" else {}))
+  path = w.grey / f"{SERIAL}.0.pic"
+  if how == "mode":
+    os.chmod(path, 0o602)
+  elif how == "link":
+    os.rename(path, tmp_path / "real")
+    os.symlink(tmp_path / "real", path)
+  assert not w.d.tick(w.now) and w.camera().learner.k == 0
+
+
+def test_the_same_picture_is_taken_once(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.drive(3)
+  n = w.camera().learner.k
+  for _ in range(3):
+    w.feed(15.0)
+    w.d.tick(w.now)
+    w.now += SEC
+  assert w.camera().learner.k == n
+
+
+def test_the_stretch_is_applied_once_and_only_to_camera_values(tmp_path):
+  source = outline_source.PodGreyPictures(str(tmp_path / "grey"))
+  plane = np.tile(np.arange(16, 256, dtype=np.uint8), (270, 2))
+  for form, want in ((0, outline_source.from_camera(plane)), (1, plane)):
+    write_grey(tmp_path / "grey", 0, 10 + form, plane.tobytes(), form=form)
+    got = source.load(source.take((SERIAL, 0), 0), 480, 270)
+    assert (got == want).all()
+
+
+def test_what_the_learner_finds_is_the_same_from_a_pod_picture_and_a_decoded_one(tmp_path, scene):
+  av = pytest.importorskip("av")
+  pod, video = outline_source.PodGreyPictures(str(tmp_path / "grey")), outline_source.RecordedPictures(str(tmp_path))
+  learners = [Learner(Prior(scene.model, "left")) for _ in range(2)]
+  travel = 0.0
+  for i in range(130):
+    plane = np.round(16 + scene.picture(i, travel) * (219 / 255)).astype(np.uint8)
+    write_grey(tmp_path / "grey", 0, i + 1, plane.tobytes())
+    enc = av.CodecContext.create("libx265", "w")
+    enc.width, enc.height, enc.pix_fmt, enc.framerate = 480, 270, "yuv420p", 20
+    enc.options = {"x265-params": "log-level=none:repeat-headers=1", "preset": "ultrafast", "crf": "18"}
+    frame = av.VideoFrame(480, 270, "yuv420p")
+    for k, data in enumerate((plane, np.full((135, 240), 128, np.uint8), np.full((135, 240), 128, np.uint8))):
+      buf = np.frombuffer(frame.planes[k], np.uint8).reshape(data.shape[0], frame.planes[k].line_size)
+      buf[:, :data.shape[1]] = data
+    unit = b"".join(bytes(p) for p in [*enc.encode(frame), *enc.encode(None)])
+    (tmp_path / "pod_lf.hevc").write_bytes(unit)
+    shot = outline_source.Shot(0, 0, (str(tmp_path / "pod_lf.hevc"), 0, len(unit), "h265"), (480, 270))
+    for learner, grey in zip(learners, (pod.load(pod.take((SERIAL, 0), 0), 480, 270), video.load(shot, 480, 270)), strict=True):
+      learner.picture(float(i), 15.0, grey)
+    travel += 15.0
+    if all(x.state == "learned" for x in learners):
+      break
+  raw, decoded = learners
+  assert raw.state == decoded.state == "learned"
+  road = raw.prior.road_rows(np.array(raw.columns))
+  assert np.percentile(np.abs(np.array(raw.columns) - decoded.columns)[road], 90) <= 2
+  assert abs(raw.evidence.support - decoded.evidence.support) <= 0.05 and abs(raw.evidence.share - decoded.evidence.share) <= 0.02
+
+
+def test_road_driven_without_delivered_pictures_never_counts_to_giving_up(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.drive(900, deliver=False)
+  assert not w.d.cameras or w.camera().learner.road == 0
+  w.drive(3)
+  w.drive(900, deliver=False)
+  w.drive(1)
+  learner = w.camera().learner
+  assert learner.state == "learning" and learner.gate.d > 10_000 and learner.road <= 5 * learner.params.step_learned_m
+
+
+def test_the_library_counts_only_road_near_delivered_pictures(scene):
+  learner = Learner(Prior(scene.model, "left"))
+  for i in range(900):
+    learner.picture(float(i), 15.0, lambda: None, road=15.0 * i)
+  assert learner.state == "learning" and learner.road == 0 and learner.gate.d > 10_000
+  learner.picture(900.0, 15.0, scene.picture(0, 0.0), road=13_500.0)
+  assert learner.road == learner.params.step_learned_m
+
+
+# ---- the bring-up source
+def test_the_recorded_source_is_off_unless_its_own_switch_is_on(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.step(deliver=False)
+  w.encode()
+  assert w.d.source is w.d.pod_source and not w.d.recorded_source.newest and w.loads == []
+
+
+def test_the_recorded_source_learns_while_moving_at_eight_pictures_a_minute_at_most(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene, recorded=True)
+  w.drive(120)
+  assert 14 <= len(w.loads) <= 17 and not list(w.grey.glob("*"))
+  assert w.loads[0][0] == os.path.join(str(tmp_path), ROUTE + "--0", "pod_lf.hevc") and w.loads[0][2:] == ("h265", 0, 480, 270)
+  assert w.camera().learner.k == len(w.loads)
+
+
+def test_two_cameras_share_the_bring_up_rate_in_turn(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene, others=(S.Scene("rear", "left"),), recorded=True)
+  w.drive(120)
+  cams = [x[3] for x in w.loads]
+  assert len(cams) <= 17 and abs(cams.count(0) - cams.count(1)) <= 1
+
+
+def test_the_recorded_source_holds_nothing_when_not_needed(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene, recorded=True)
+  w.drive(3)
+  w.step(0.0)
+  assert not w.d.recorded_source.newest and not w.d.recorded_source.wanted
+
+
+def test_switching_sources_withdraws_the_requests(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.step(deliver=False)
+  w.params.values["SidePodOutlineRecordedSource"] = True
+  w.step(deliver=False)
+  assert not list(w.grey.glob("*.req")) and w.d.source is w.d.recorded_source
+
+
+@pytest.mark.parametrize("kw", [dict(written=False), dict(flags=1), dict(flags=2), dict(segmentNum=-1), dict(codec="unknown"), dict(cam=3),
+                                dict(pod=4)])
+def test_only_a_written_key_picture_is_noted(tmp_path, scene, kw):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene, recorded=True)
+  w.feed(15.0)
+  w.d.tick(w.now)
+  w.encode(**kw)
+  assert not w.d.recorded_source.newest
+
+
+def test_a_cropped_video_is_not_learned_from(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene, recorded=True)
+  w.step(deliver=False)
+  w.d.recorded_source.clear()
+  w.d.recorded_source.next_ns = 0
+  w.feed(15.0)
+  w.d.tick(w.now)
+  w.encode(height=960)
+  w.d.tick(w.now)
+  assert w.loads == [] and w.d.stats["videoShape"] == 1
+
+
+def test_the_process_is_pinned_to_the_small_cores_on_the_device_only():
+  asked = []
+  assert not podoutlined.pin_to_small_cores(False, lambda *a: asked.append(a)) and asked == []
+  assert podoutlined.pin_to_small_cores(True, lambda *a: asked.append(a)) and asked == [(0, {0, 1, 2, 3})]
+
+
+# ---- conditions, deletion, restore
 REFUSALS = [dict(status="calibrating"), dict(status="invalid"), dict(confirmed=False), dict(side="unknown"), dict(band=2),
             dict(reasons=(pm.Reason.sourcesDisagree,)), dict(reasons=(pm.Reason.heightSuspect,)), dict(std=(2.3, 0.5, 0.5)),
             dict(std=(0.5, 2.3, 0.5)), dict(std=(0.5, 0.5, 2.1)), dict(std=(float("nan"), 0.5, 0.5))]
@@ -208,50 +553,27 @@ def test_every_refusal_of_the_calibration_fails_closed(tmp_path, scene, cal):
   write_seat(tmp_path)
   w = World(tmp_path, scene, **cal)
   w.drive(20)
-  assert not any(len(q) > 1 for q in w.d.source.queues.values()) and w.d.condition(SERIAL, scene.model.cam, w.now - SEC) is None
-  w.stop(20)
-  assert not any(w.d.source.queues.values()) and w.decodes == [] and not (tmp_path / st.OUTLINE_NAME).exists()
+  assert w.d.condition(SERIAL, scene.model.cam, w.now - SEC) is None
+  assert w.loads == [] and not w.grey.exists() and not (tmp_path / st.OUTLINE_NAME).exists()
 
 
 @pytest.mark.parametrize("seat", [None, dict(seat=0), dict(side="right"), dict(serial="OTHER")])
-def test_without_a_usable_seat_nothing_is_noted(tmp_path, scene, seat):
+def test_without_a_usable_seat_nothing_is_asked_for(tmp_path, scene, seat):
   if seat is not None:
     write_seat(tmp_path, **seat)
   w = World(tmp_path, scene)
   w.drive(20)
-  assert not any(w.d.source.queues.values()) and not (tmp_path / st.STATUS_NAME).exists()
+  assert not w.grey.exists() and not (tmp_path / st.STATUS_NAME).exists()
 
 
 def test_a_redo_not_yet_applied_refuses(tmp_path, scene):
   write_seat(tmp_path)
   w = World(tmp_path, scene, params=Params(SidePodCalibrationReset="g2:all"))
   w.drive(10)
-  assert not any(w.d.source.queues.values())
+  assert w.loads == []
   write_seat(tmp_path, redo=seat_mod.redo_crc("g2"))
   w.drive(10)
-  assert any(w.d.source.queues.values())
-
-
-@pytest.mark.parametrize("kw", [dict(written=False), dict(flags=1), dict(flags=2), dict(segmentNum=-1), dict(codec="unknown"), dict(cam=3),
-                                dict(pod=4), dict(height=960)])
-def test_only_a_written_key_picture_of_the_right_shape_is_noted(tmp_path, scene, kw):
-  write_seat(tmp_path)
-  w = World(tmp_path, scene)
-  w.drive(3)
-  before = sum(map(len, w.d.source.queues.values()))
-  w.feed(15.0)
-  w.encode(**kw)
-  assert sum(map(len, w.d.source.queues.values())) == before
-
-
-def test_pictures_wait_while_something_is_wrong_and_go_after(tmp_path, scene):
-  write_seat(tmp_path)
-  w = World(tmp_path, scene)
-  w.drive(30)
-  w.stop(50, reasons=(pm.Reason.heightSuspect,))
-  assert w.decodes == [] and any(w.d.source.queues.values())
-  w.stop()
-  assert w.decodes
+  assert w.loads
 
 
 def test_a_moved_pod_drops_everything(tmp_path, learned):
@@ -260,7 +582,7 @@ def test_a_moved_pod_drops_everything(tmp_path, learned):
   w.drive(3)
   assert w.entries() and w.camera().learner.state == "learned"
   w.feed(15.0, events=1)
-  assert w.entries() == [] and not w.d.cameras and SERIAL not in w.d.status and not w.d.source.queues
+  assert w.entries() == [] and not w.d.cameras and SERIAL not in w.d.status
 
 
 def test_an_invalid_mount_band_keeps_the_stored_outline(tmp_path, learned):
@@ -318,7 +640,6 @@ def test_angles_off_for_a_few_seconds_never_delete_and_never_restart(tmp_path, l
   w.drive(3)
   first = w.camera()
   w.drive(30, rotation=turned(deg), std=std)
-  w.stop(rotation=turned(deg), std=std)
   w.drive(3)
   assert w.camera() is first and first.learner.state == "learned" and "restarted" not in w.d.stats
   assert (tmp_path / st.OUTLINE_NAME).read_bytes() == learned[1]
@@ -338,6 +659,17 @@ def test_angles_far_off_for_long_start_a_new_learner_beside_the_stored_outline(t
   assert w.camera().learner.state == "learned" and w.camera().owned             # back again: restored
 
 
+def test_the_hold_starts_again_after_the_angles_return(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.drive(3)
+  first = w.camera()
+  for _ in range(2):
+    w.drive(40, rotation=turned(5.0))
+    w.drive(3)
+  assert w.camera() is first
+
+
 def test_within_the_stated_error_the_learner_keeps_its_evidence(tmp_path, scene):
   write_seat(tmp_path)
   w = World(tmp_path, scene)
@@ -349,22 +681,11 @@ def test_within_the_stated_error_the_learner_keeps_its_evidence(tmp_path, scene)
   assert w.camera() is not first
 
 
-def test_a_picture_noted_more_than_a_degree_off_is_dropped(tmp_path, scene):
-  write_seat(tmp_path)
-  w = World(tmp_path, scene)
-  w.drive(30, rotation=turned(1.2))
-  first = w.camera()
-  w.stop()
-  assert w.decodes == [] and w.d.stats["stalePicture"] >= 25 and w.camera() is first
-
-
 def test_a_refined_angle_within_the_error_writes_the_line_with_the_angles_it_was_seen_at(tmp_path, scene):
   write_seat(tmp_path)
   w = World(tmp_path, scene)
   w.drive(3)
-  kw = dict(rotation=turned(1.2), std=(0.5, 0.5, 2.0))
-  w.drive(400, **kw)
-  w.stop(**kw)
+  w.drive(400, rotation=turned(1.2), std=(0.5, 0.5, 2.0))
   assert w.camera().learner.state == "learned"
   assert np.allclose(w.entries()[0]["cams"][0]["rotation"], turned(1.2).ravel())
 
@@ -375,10 +696,8 @@ def test_an_outline_stored_at_other_angles_is_written_anew_once_judged(tmp_path,
   w.drive(3)
   kw = dict(rotation=turned(1.2), std=(0.5, 0.5, 2.0))
   w.drive(3, **kw)
-  w.stop(**kw)
   assert (tmp_path / st.OUTLINE_NAME).read_bytes() == learned[1]                # restored, not yet judged: kept as stored
   w.drive(400, **kw)
-  w.stop(**kw)
   assert not w.camera().learner.restored and np.allclose(w.entries()[0]["cams"][0]["rotation"], turned(1.2).ravel())
 
 
@@ -406,8 +725,7 @@ def test_restart_restores_the_learned_outline_and_keeps_it(tmp_path, learned):
   w.drive(3)
   c = w.camera()
   assert c.learner.state == "learned" and list(c.learner.columns) == learned[2]["cams"][0]["columns"]
-  w.drive(40)
-  w.stop()                                        # little new evidence: the restored line stands
+  w.drive(40)                                       # little new evidence: the restored line stands
   assert w.camera().learner.state == "learned" and (tmp_path / st.OUTLINE_NAME).read_bytes() == learned[1]
 
 
@@ -478,11 +796,8 @@ def test_switched_off_the_process_reads_and_writes_nothing(tmp_path, scene):
   write_seat(tmp_path)
   before = sorted(os.listdir(tmp_path))
   w = World(tmp_path, scene, params=Params(on=False))
-  w.drive(50)
-  w.stop(20)
-  assert sorted(os.listdir(tmp_path)) == before and w.decodes == [] and not w.d.source.queues and not w.d.cameras
-  assert set(w.params.asked) == {"SidePodOutlineLearner"} and w.params.puts == []
-
+  w.drive(20)
+  assert sorted(os.listdir(tmp_path)) == before and w.loads == [] and not w.d.cameras and not w.d.recorded_source.newest
 
 def test_nothing_the_loop_meets_escapes_it(tmp_path, scene):
   write_seat(tmp_path)
@@ -493,39 +808,33 @@ def test_nothing_the_loop_meets_escapes_it(tmp_path, scene):
   assert w.d.tick(w.now + 5 * SEC) is False and w.d.stats["fault"] == 1
 
 
-def test_a_knock_drops_the_noted_pictures_and_the_unfinished_block(tmp_path, scene):
+def test_a_knock_drops_the_waiting_picture_and_the_unfinished_block(tmp_path, scene):
   write_seat(tmp_path)
   w = World(tmp_path, scene)
   w.drive(30)
-  w.stop()
-  assert w.camera().learner.k > 0
-  w.drive(30)
-  w.feed(15.0, disturbances=1)
   learner = w.camera().learner
-  assert learner.k == 0 and not learner.paused and not w.d.source.queues and learner.gate.fast_until > learner.gate.d
+  assert learner.k > 0
+  w.feed(15.0)
+  w.d.tick(w.now)
+  w.deliver(t_ns=w.now + 100_000_000)
+  w.d.tick(w.now)
+  assert w.d.held
+  w.feed(15.0, disturbances=1)
+  assert learner.k == 0 and not learner.paused and not w.d.held and learner.gate.fast_until > learner.gate.d
   assert w.camera().learner is learner
-
-
-def test_a_note_taken_with_an_old_speed_is_not_kept(tmp_path, scene):
-  write_seat(tmp_path)
-  w = World(tmp_path, scene)
-  w.drive(3)
-  before = sum(map(len, w.d.source.queues.values()))
-  w.d.ingest(w.d.on_calibration, cap(scene), w.now + SEC)
-  w.now += SEC
-  w.encode()
-  assert sum(map(len, w.d.source.queues.values())) == before
-
 
 def test_pictures_of_an_ended_seat_are_not_learned(tmp_path, scene):
   write_seat(tmp_path)
   w = World(tmp_path, scene)
   w.drive(30)
+  captured = w.now - SEC
   write_seat(tmp_path, seat=100)
-  w.stop()
-  assert w.decodes == [] and w.d.stats["stalePicture"] >= 25
+  w.drive(1, deliver=False)
+  w.d.pod_source.taken.clear()
+  write_grey(w.grey, 0, captured, w.plane(0, 0, 0.0).tobytes())
+  w.feed(15.0)
+  assert not w.d.tick(w.now) and w.d.stats["stalePicture"] >= 1
   assert w.camera().key.seat == 100 and w.camera().learner.k == 0 and w.d.status[SERIAL]["seat"] == 100
-
 
 def test_an_ended_seat_takes_evidence_and_status(tmp_path, scene):
   write_seat(tmp_path)
@@ -547,7 +856,6 @@ def test_the_other_pod_and_the_other_camera_keep_their_entries(tmp_path, learned
   w = World(tmp_path, learned[0])
   w.drive(3)
   w.drive(400)
-  w.stop()
   got = {e["serial"]: e for e in w.entries()}
   assert got["SYNTH2"] == other_entry(learned) and [c["role"] for c in got[SERIAL]["cams"]] == ["front", "rear"]
   w.feed(15.0, events=1)
@@ -559,10 +867,8 @@ def test_both_cameras_of_a_pod_learn(tmp_path, scene):
   rear = S.Scene("rear", "left")
   w = World(tmp_path, scene, others=(rear,))
   w.drive(400)
-  w.stop(5000)
   assert [c["role"] for c in w.entries()[0]["cams"]] == ["front", "rear"]
   assert set(w.status()[0][SERIAL]["cams"]) == {"front", "rear"} and {k[1] for k in w.d.cameras} == {"front", "rear"}
-
 
 def test_a_swapped_camera_order_starts_again(tmp_path, scene):
   write_seat(tmp_path)
@@ -580,7 +886,7 @@ def test_the_heartbeat_goes_on_while_nothing_changes_and_is_not_synced(tmp_path,
   w.drive(3)
   first = w.status()[2]
   monkeypatch.setattr(os, "fsync", lambda fd: synced.append(fd) or real(fd))
-  w.drive(20)
+  w.drive(20, v=0.0)
   assert w.status()[2] >= first + 18 * SEC and synced == []
   write_seat(tmp_path, seat=100)
   synced.clear()
@@ -607,22 +913,13 @@ def test_a_failed_deletion_is_tried_again(tmp_path, learned, monkeypatch):
   assert w.entries() == [] and not w.d.unsynced
 
 
-def test_a_source_that_delivers_nothing_never_gives_up(tmp_path, scene):
+def test_pictures_that_do_not_load_are_counted_and_never_lead_to_giving_up(tmp_path, scene):
   write_seat(tmp_path)
   w = World(tmp_path, scene)
-  w.d.source.decode = lambda *a: None
+  w.d.pod_source.load = lambda *a: None
   w.drive(900)
-  w.stop(5000)
   assert w.camera().learner.state == "learning" and w.camera().learner.gate.d > 10_000
   assert w.d.stats["sourceSilent"] == 1 and w.d.stats["decodeFailed"] > 100
-
-
-def test_road_without_pictures_does_not_count_to_giving_up(scene):
-  learner = Learner(Prior(scene.model, "left"))
-  for i in range(900):
-    learner.picture(float(i), 15.0, lambda: None)
-  assert learner.state == "learning" and learner.gate.d > 10_000 and learner.gate.d - learner.lost < 100
-
 
 # ======================================================================================== the status file and the decoder
 @pytest.mark.parametrize("name,mode", [(st.STATUS_NAME, 0o620), (st.STATUS_NAME, 0o602), (st.OUTLINE_NAME, 0o620), (st.OUTLINE_NAME, 0o602),
@@ -711,19 +1008,12 @@ def test_both_kinds_of_source_give_the_same_picture_of_the_same_scene(tmp_path, 
   unit = b"".join(bytes(p) for p in [*enc.encode(frame), *enc.encode(None)])
   path = tmp_path / "pod_lf.hevc"
   path.write_bytes(unit)
-  shot = outline_source.Shot(None, 0.0, 0.0, (0, 0, 0), 0, len(unit), "h265", str(path))
+  shot = outline_source.Shot(0, 0, (str(path), 0, len(unit), "h265"), (1920, 1080))
   video = outline_source.RecordedPictures(str(tmp_path)).load(shot, 480, 270)
   shrunk = (plane.reshape(270, 4, 480, 4).mean((1, 3)) + 0.5).astype(np.uint8)                                 # what a pod would send
   camera = outline_source.from_camera(shrunk)
   assert np.abs(video.astype(int) - camera).max() <= 1
   assert outline_source.from_camera(np.array([0, 16, 235, 255], np.uint8)).tolist() == [0, 0, 255, 255]
-
-
-def test_road_between_rare_pictures_does_not_count_to_giving_up(scene):
-  learner = Learner(Prior(scene.model, "left"))
-  for i in range(200):
-    learner.picture(100.0 * i, 15.0, lambda: None)                              # one (lost) picture per 1.5 km of road
-  assert learner.state == "learning" and learner.gate.d <= 200 * 15.0 * learner.params.max_step_s
 
 
 def test_the_decoder_reads_no_unit_over_its_limit(tmp_path):

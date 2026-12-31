@@ -424,6 +424,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"SidePodMountOverride", {PERSISTENT | DONT_LOG, JSON}},
     {"SidePodImuOnlyZones", {PERSISTENT | DONT_LOG, BOOL, "0"}},
     {"SidePodOutlineLearner", {PERSISTENT | DONT_LOG, BOOL, "0"}},
+    {"SidePodOutlineRecordedSource", {PERSISTENT | DONT_LOG, BOOL, "0"}},
     {"LaneChangePreferences", {PERSISTENT | DONT_LOG, JSON}},
     {"SLCPriority1", {PERSISTENT, STRING, "Vision"}},
     {"SLCPriority2", {PERSISTENT, STRING, "Map Data"}},
