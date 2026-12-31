@@ -378,6 +378,24 @@ def product_problems(root, policy, device):
   return out
 
 
+def lane_model_problems(root, policy, pv):
+  """the lane model the pod bundle ships must have a mounting-range row (podcal/lane_range.py), else it runs under the strictest one of the
+  others without anyone having said that this is right.  `pod_versions.json` names it as lane_model.sha256 (of the model file).  Nothing is
+  checked while the file does not carry it: the pod build does not write it yet"""
+  model = pv.get("lane_model") if isinstance(pv, dict) else None
+  if model is None:
+    return []
+  sha = model.get("sha256") if isinstance(model, dict) else None
+  if sha is None:
+    return []
+  if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+    return ["REL:pod_versions.json lane_model.sha256 is not a sha256"]
+  table = load_module(Path(root) / policy["scan_root"] / "podcal/lane_range.py", "sidepod_lane_range")
+  if not table.has_row(table.model_id_of(sha)):
+    return [f"REL:lane model {sha[:8]} of pod_versions.json has no mounting-range row in podcal/lane_range.py"]
+  return []
+
+
 def release_problems(root, policy, device, publish):
   root = Path(root)
   rel_mod = load_module(root / policy["scan_root"] / "release.py", "sidepod_release_switch")
@@ -412,6 +430,7 @@ def release_problems(root, policy, device, publish):
           out.append("REL:pod application bundle does not match pod_versions.json")
         elif f"{fw}/podapp.pab" not in listed:
           out.append("REL:podapp.pab is not recorded in the release file")
+      out += lane_model_problems(root, policy, pv)
     except (ValueError, KeyError, AttributeError, TypeError):
       out.append("REL:pod_versions.json unreadable")
   if publish:

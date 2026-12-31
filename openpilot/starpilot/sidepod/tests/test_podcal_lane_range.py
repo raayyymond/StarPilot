@@ -31,7 +31,8 @@ def test_the_table_row_of_the_product_model():
 def test_release_the_shipped_lane_model_has_its_own_row():
   """the model file is not in this repository: its id is pinned here (the first 4 bytes of its sha256, as the pod puts them in a message)"""
   shipped = int.from_bytes(bytes.fromhex("43963046"), "little")
-  assert shipped == PRODUCT != 0 and shipped in lane_range.TABLE
+  assert shipped == PRODUCT != 0 and lane_range.has_row(shipped)
+  assert lane_range.model_id_of("43963046" + "5" * 56) == shipped and not lane_range.has_row(None) and not lane_range.has_row(shipped ^ 1)
 
 
 @pytest.mark.parametrize("model", [None, 0, 1, PRODUCT ^ 1])
