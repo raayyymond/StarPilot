@@ -48,18 +48,23 @@ def read_unit(path, offset, length, cam):
 
 
 def decode_key_picture(path, offset, length, codec, cam, width, height):
-  """-> uint8 (height, width): the camera's brightness plane as recorded, NOT stretched (`outline_source.from_camera` does that), else None.
-  The whole picture is shrunk (area average), nothing is cropped."""
+  """-> (uint8 (height, width): the brightness plane as recorded, NOT stretched; True if the video is marked full range), else None.
+  The caller stretches (`outline_source.from_camera`).  The whole picture is shrunk (area average), nothing is cropped."""
   fmt = CODECS.get(codec)
   data = read_unit(path, offset, length, cam) if fmt else None
   if data is None:
     return None
-  args = [ffmpeg_path(), "-hide_banner", "-loglevel", "error", "-threads", "1", "-f", fmt, "-i", "pipe:0", "-an", "-frames:v", "1",
+  args = [ffmpeg_path(), "-hide_banner", "-nostats", "-loglevel", "info", "-threads", "1", "-f", fmt, "-i", "pipe:0", "-an", "-frames:v", "1",
           "-vf", f"scale={width}:{height}:flags=area", "-threads", "1", "-f", "rawvideo", "pipe:1"]
   try:
-    out = subprocess.run(args, input=data, capture_output=True, timeout=TIMEOUT_S, check=True).stdout
+    run = subprocess.run(args, input=data, capture_output=True, timeout=TIMEOUT_S, check=True)
   except (OSError, subprocess.SubprocessError):
+    return None
+  out = run.stdout
+  # the mark, from the decoder's line about its input, e.g. "... Video: hevc (Main), yuvj420p(pc), ..."
+  stream = next((line for line in run.stderr.split(b"\n") if b"Video:" in line), None)
+  if stream is None:
     return None
   if len(out) != width * height + 2 * ((width + 1) // 2) * ((height + 1) // 2):      # 4:2:0 as decoded: no format or range conversion
     return None
-  return np.frombuffer(out, np.uint8, width * height).reshape(height, width)
+  return np.frombuffer(out, np.uint8, width * height).reshape(height, width), b"(pc" in stream or b"yuvj" in stream

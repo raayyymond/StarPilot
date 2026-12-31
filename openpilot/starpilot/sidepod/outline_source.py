@@ -1,8 +1,11 @@
 """THE PICTURE SOURCE of the outline learner: the one replaceable part of `podoutlined`.
 
 THE LEARNER'S INPUT, stated here and nowhere else: uint8 grey of (height/4, width/4), the whole picture area-averaged, nothing cropped, in
-FULL RANGE made from the camera's limited-range brightness plane: 16 -> 0, 235 -> 255, clipped.  The stretch is applied exactly once, in
-`load` of a source, by `from_camera`; a picture whose header says it is full range already is taken as it is.
+FULL RANGE made from the camera's limited-range brightness plane: 16 -> 0, 235 -> 255, clipped (a marked range is not trusted to hold:
+values outside it are cut to 0 or 255, never wrapped).  The stretch is applied at most once, in `load` of a source, by `from_camera`.
+What says whether it is applied: a pod picture's brightness-form header; for the bring-up source the video's range mark.  A picture said
+to be full range is taken as it is.  A wrong mark in the other direction (camera values taken as full range) is only a brightness scale,
+which the evidence does not depend on.
 
 Pictures are irregular and droppable.  Each carries its CAPTURE time (comma boot time); the process takes speed, road and angles of that
 time, never of the arrival.  A source may hand over only its newest, and `load` returning None is normal.
@@ -215,8 +218,11 @@ class RecordedPictures:
       self.count("videoShape")
       return None
     path, offset, length, codec = shot.data
-    plane = self.decode(path, offset, length, codec, shot.cam, width, height)
-    return None if plane is None else from_camera(plane)
+    got = self.decode(path, offset, length, codec, shot.cam, width, height)
+    if got is None:
+      return None
+    plane, full = got
+    return plane if full else from_camera(plane)
 
   def on_link_state(self, msg):
     for lp in msg.podLinkState.pods:

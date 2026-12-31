@@ -75,7 +75,7 @@ class World:
   def decode(self, path, offset, length, codec, cam, width, height):
     self.loads.append((path, offset, codec, cam, width, height))
     i, travel = self.pictures[offset]
-    return self.plane(cam, i, travel)
+    return self.plane(cam, i, travel), False
 
   def feed(self, v, **cal):
     d = self.d
@@ -1062,8 +1062,8 @@ def test_the_real_decoder_reads_one_recorded_key_picture(tmp_path):
   unit = b"".join(bytes(p) for p in [*enc.encode(frame), *enc.encode(None)])
   path = tmp_path / "pod_lf.hevc"
   path.write_bytes(b"junk" + unit)
-  got = outline_video.decode_key_picture(str(path), 4, len(unit), "h265", 0, 480, 270)
-  assert got.shape == (270, 480) and got.dtype == np.uint8 and got[:, :230].mean() < 30 < 170 < got[:, 250:].mean()
+  got, full = outline_video.decode_key_picture(str(path), 4, len(unit), "h265", 0, 480, 270)
+  assert not full and got.shape == (270, 480) and got.dtype == np.uint8 and got[:, :230].mean() < 30 < 170 < got[:, 250:].mean()
   for offset, length in ((0, len(unit)), (4, len(unit) + 1), (4, 0), (-1, 5), (4, outline_video.MAX_UNIT_BYTES + 1)):
     assert outline_video.decode_key_picture(str(path), offset, length, "h265", 0, 480, 270) is None
   assert outline_video.decode_key_picture(str(path), 4, len(unit), "mjpeg", 0, 480, 270) is None
@@ -1092,9 +1092,45 @@ def test_both_kinds_of_source_give_the_same_picture_of_the_same_scene(tmp_path, 
   shot = outline_source.Shot(0, 0, (str(path), 0, len(unit), "h265"), (1920, 1080))
   video = outline_source.RecordedPictures(str(tmp_path)).load(shot, 480, 270)
   shrunk = (plane.reshape(270, 4, 480, 4).mean((1, 3)) + 0.5).astype(np.uint8)                                 # what a pod would send
-  camera = outline_source.from_camera(shrunk)
+  camera = shrunk if marked == ":range=full" else outline_source.from_camera(shrunk)
   assert np.abs(video.astype(int) - camera).max() <= 1
   assert outline_source.from_camera(np.array([0, 16, 235, 255], np.uint8)).tolist() == [0, 0, 255, 255]
+
+
+def test_levels_outside_the_marked_range_are_cut_not_wrapped(tmp_path, scene):
+  """marked limited, levels 7..252: both kinds of source cut them to 0 / 255 and give the learner the same picture and the same outline"""
+  av = pytest.importorskip("av")
+  pod, video = outline_source.PodGreyPictures(str(tmp_path / "grey")), outline_source.RecordedPictures(str(tmp_path))
+  learners = [Learner(Prior(scene.model, "left")) for _ in range(2)]
+  travel = 0.0
+  for i in range(130):
+    picture = scene.picture(i, travel).astype(np.float32)
+    low, high = float(picture.min()), float(picture.max())
+    plane = np.round(7 + (picture - low) * (245 / (high - low))).astype(np.uint8)
+    assert plane.min() == 7 and plane.max() == 252
+    write_grey(tmp_path / "grey", 0, i + 1, plane.tobytes())
+    enc = av.CodecContext.create("libx265", "w")
+    enc.width, enc.height, enc.pix_fmt, enc.framerate = 480, 270, "yuv420p", 20
+    enc.options = {"x265-params": "log-level=none:repeat-headers=1:lossless=1:range=limited", "preset": "ultrafast"}
+    frame = av.VideoFrame(480, 270, "yuv420p")
+    for k, data in enumerate((plane, np.full((135, 240), 128, np.uint8), np.full((135, 240), 128, np.uint8))):
+      buf = np.frombuffer(frame.planes[k], np.uint8).reshape(data.shape[0], frame.planes[k].line_size)
+      buf[:, :data.shape[1]] = data
+    unit = b"".join(bytes(p) for p in [*enc.encode(frame), *enc.encode(None)])
+    (tmp_path / "pod_lf.hevc").write_bytes(unit)
+    shot = outline_source.Shot(0, 0, (str(tmp_path / "pod_lf.hevc"), 0, len(unit), "h265"), (480, 270))
+    greys = pod.load(pod.take((SERIAL, 0), 0), 480, 270), video.load(shot, 480, 270)
+    assert np.abs(greys[0].astype(int) - greys[1]).max() <= 1
+    assert (greys[1][plane <= 16] <= 1).all() and (greys[1][plane >= 235] >= 254).all()
+    for learner, grey in zip(learners, greys, strict=True):
+      learner.picture(float(i), 15.0, grey)
+    travel += 15.0
+    if all(x.state == "learned" for x in learners):
+      break
+  raw, decoded = learners
+  assert raw.state == decoded.state == "learned"
+  road = raw.prior.road_rows(np.array(raw.columns))
+  assert np.abs(np.array(raw.columns) - np.array(decoded.columns))[road].max() <= 4
 
 
 def test_the_decoder_reads_no_unit_over_its_limit(tmp_path):
@@ -1112,7 +1148,8 @@ def pod_out(scene, rotation=None, std=STD, status=pm.Status.calibrated, side="le
   cams = [pm.Camera(0, 0, r, tuple(math.radians(x) for x in std), 8.0, band, 0, 0, 0, 0, 0),
           pm.Camera(1, 1, eye, (0.01,) * 3, 8.0, band, 0, 0, 0, 0, 0)]
   return pm.Pod(serial, 0, True, status, 100 if status == pm.Status.calibrated else 50, list(reasons), side, pm.SideSource.none, confirmed,
-                (0.0, 0.0, 0.0), (0.01,) * 3, tuple(m.position), (0.1,) * 3, pm.Source.prior, 0, "", cams, [], [], 0, 0)
+                (0.0, 0.0, 0.0), (0.01,) * 3, tuple(m.position), (0.1,) * 3, pm.Source.prior, 0, "", cams, [], [], 0, 0,
+                laneMount=pm.LaneMount.inRange if status == pm.Status.calibrated else pm.LaneMount.notJudged)
 
 
 class Now:
