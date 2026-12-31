@@ -1,7 +1,7 @@
 {
  "clink": {
   "files": 0,
-  "min_tests": 160
+  "min_tests": 163
  },
  "full": {
   "files": [
@@ -204,6 +204,7 @@
    "openpilot/starpilot/sidepod/tests/test_podlinkd_events.py",
    "openpilot/starpilot/sidepod/tests/test_podlinkd_factory.py",
    "openpilot/starpilot/sidepod/tests/test_podlinkd_grant.py",
+   "openpilot/starpilot/sidepod/tests/test_podlinkd_grey.py",
    "openpilot/starpilot/sidepod/tests/test_podlinkd_imuhold.py",
    "openpilot/starpilot/sidepod/tests/test_podlinkd_inspect.py",
    "openpilot/starpilot/sidepod/tests/test_podlinkd_keep.py",
@@ -220,7 +221,7 @@
    "openpilot/starpilot/sidepod/tests/test_podlinkd_truth.py",
    "openpilot/starpilot/sidepod/tests/test_podlinkd_usbevents.py"
   ],
-  "min_tests": 162
+  "min_tests": 168
  },
  "release": {
   "files": [
