@@ -28,12 +28,12 @@ import math
 
 import numpy as np
 
-from . import budget, frames, lane_direction as ld, limits, mount, rot, side as sd
+from . import budget, frames, lane_direction as ld, lane_range, limits, mount, rot, side as sd
 from .fusion import NEED, Fusion
 from .imu_align import (A1_MIN_SPEED, A2_CLOSE, COMMA_POS_V, QUIET_RATE, A1Gate, Aligner, Gravity, GravityRoll, GyroBlock, HeadingBinner, HeadingBlock,
                         TiltTracker, wrap)
 from .lens import Lens
-from .msg import MOUNT_FULL, MOUNT_INVALID, MOUNT_REDUCED, Camera, Pod, Reason, Req, Requirement, SideSource, Source, Status
+from .msg import MOUNT_FULL, MOUNT_INVALID, MOUNT_REDUCED, Camera, LaneMount, Pod, Reason, Req, Requirement, SideSource, Source, Status
 from .store import PodRecord
 
 D = math.pi / 180.0
@@ -132,6 +132,7 @@ class PodCalibrator:
     self.m1_reading_deg = None                     # [4.3] the gravity change read at the last counted link-up (None: none / skipped); published as m1ReadingDeg
     self.turn_log = []                             # [4.3] turns applied by S2 or the direction step, [(t, yaw deg, kind)]: empty while neither is built (published as turnsApplied)
     self.rest_turn_max = 0.0                       # [4.3] S2's largest reading over its threshold (published as restTurnMax)
+    self.lane_model_id = None                      # of the pod's lane messages; None: none seen.  The pod's, not learned: a redo keeps it
     self._full_reset()
 
   # ================================================================== state
@@ -155,6 +156,8 @@ class PodCalibrator:
     self.a_held = False                             # [4.4 E3] 6.4 (a) is held once the pod is `calibrated`: set in the step that reads `calibrated`, cleared with a2_recent
     self.pair_deltas = deque(maxlen=50)             # (delta_az, delta_el) of the pair blocks: the lane model's range bias, in the stats
     self.window_clip = 0                            # mount.LANE_CLIPPED / DET_CLIPPED of the last step, both cameras together
+    self.lane_range = lane_range.LaneRange()        # `Pod.laneMount` with its hysteresis
+    self.lane_step_delta = None                     # deg (roll, pitch, yaw): the attitude with the lanes minus without, None: no lanes used
     self.bands = {r: mount.BandState() for r in self.acc}
     self.steer = {r: mount.WindowSteer() for r in self.acc}
     self.limiter = {r: budget.RangeLimiter() for r in self.acc}
@@ -193,6 +196,26 @@ class PodCalibrator:
     self.side_confirmed = False
     self.flipped = 0
     self._event_flag = False
+
+  def set_lane_model(self, model_id):
+    """the model id of the pod's lane messages"""
+    self.lane_model_id = int(model_id)
+
+  def _lane_mount(self, est, side, status):
+    """`Pod.laneMount`, and what the lane step changes on the motion sensors' attitude (for the log)"""
+    self.lane_step_delta = None
+    if side is None:
+      return LaneMount.notJudged
+    nominal = frames.vehicle_from_body_nominal(side)     # of the unit: the two cameras are one rigid body, so one answer
+    if est.r_vb is not None and est.r_vb_motion is not None and est.b_pitch:
+      a, b = mount.attitude_error_deg(est.r_vb, nominal), mount.attitude_error_deg(est.r_vb_motion, nominal)
+      self.lane_step_delta = tuple(x - y for x, y in zip(a, b, strict=True))
+    if status != Status.calibrated:
+      return LaneMount.notJudged
+    if est.r_vb_motion is None or est.sigma_motion is None:
+      return LaneMount.outside                       # a calibrated pod always has them; if not, nothing shows that it is inside
+    return self.lane_range.judge(self.lane_model_id, side, mount.attitude_error_deg(est.r_vb_motion, nominal),
+                                 tuple(math.degrees(float(s)) for s in est.sigma_motion))
 
   @property
   def disturbed(self):
@@ -250,6 +273,8 @@ class PodCalibrator:
     self.a_held = False
     for b in self.bands.values():                     # learned anew: not settled again until `calibrated`
       b.reset()
+    self.lane_range.reset()
+    self.lane_step_delta = None
     self.r_pub, self.prev_out = None, None
     self.vision_block_bad = False
     for s_ in self.steer.values():
@@ -1302,7 +1327,8 @@ class PodCalibrator:
                tuple(float(x) for x in rpy), tuple(float(x) for x in sigma_pub), tuple(float(x) for x in pos), tuple(float(x) for x in pos_std),
                pos_src, int(self.factory_crc), self.factory_source or "", out_cams, reqs, waiting, self.fusion.mount_events,
                int(round(self.status_since * 1e9)), refinement, float(self.tilt_log_max), float(self.handling_max_deg), int(self.stats.get("disturbances", 0)),
-               float("nan") if self.m1_reading_deg is None else float(self.m1_reading_deg), len(self.turn_log), float(self.rest_turn_max))
+               float("nan") if self.m1_reading_deg is None else float(self.m1_reading_deg), len(self.turn_log), float(self.rest_turn_max),
+               self._lane_mount(est, side, status))
 
   def _a2_medoid(self):
     """the yaw (rad, in V) of the closed A2 block with the smallest summed distance to the others: an outlier first block cannot be the centre"""

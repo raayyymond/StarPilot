@@ -10,6 +10,7 @@ import numpy as np
 from openpilot.starpilot.sidepod import podcalibd
 from openpilot.starpilot.sidepod.podcal import frames
 from openpilot.starpilot.sidepod.podcal.facade import PodCalibrator
+from openpilot.starpilot.sidepod.podcal.lane_range import PRODUCT_LANE_MODEL_ID
 from openpilot.starpilot.sidepod.preferences import Preferences
 
 MS = 1_000_000
@@ -95,17 +96,18 @@ def imu_msg(slot, t_ns, accel, gyro, real=False, sync="locked", converted=True):
   return NS(podImu=NS(pod=slot, timesConverted=converted, syncState=sync, sampleNs=t_ns, accel=flat(accel), gyro=flat(gyro)))
 
 
-def lanes_msg(slot, cam, mid_ns, lines, side="unassigned", real=False, sync="locked", converted=True, valid=True):
+def lanes_msg(slot, cam, mid_ns, lines, side="unassigned", real=False, sync="locked", converted=True, valid=True, model=PRODUCT_LANE_MODEL_ID):
   """lines: [(kind, score, xs, ys)]"""
   if real:
     m = _real("podLanes")
     b = m.podLanes
     b.pod, b.cam, b.side, b.midExposureNs, b.timesConverted, b.midExposureValid, b.syncState = slot, cam, side, mid_ns, converted, valid, sync
+    b.modelId = model
     lst = b.init("lines", len(lines))
     for o, (kind, score, xs, ys) in zip(lst, lines, strict=True):
       o.kind, o.score, o.xs, o.ys = kind, score, list(xs), list(ys)
     return m
-  return NS(podLanes=NS(pod=slot, cam=cam, side=side, midExposureNs=mid_ns, timesConverted=converted, midExposureValid=valid, syncState=sync,
+  return NS(podLanes=NS(pod=slot, cam=cam, side=side, modelId=model, midExposureNs=mid_ns, timesConverted=converted, midExposureValid=valid, syncState=sync,
                         lines=[NS(kind=k, score=s, xs=list(x), ys=list(y)) for k, s, x, y in lines]))
 
 

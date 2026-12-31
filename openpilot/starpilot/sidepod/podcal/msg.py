@@ -73,6 +73,12 @@ class OutlineState(IntEnum):
   gaveUp = 4
 
 
+class LaneMount(IntEnum):
+  notJudged = 0
+  inRange = 1
+  outside = 2
+
+
 MOUNT_FULL, MOUNT_REDUCED, MOUNT_INVALID = 0, 1, 2
 
 
@@ -132,6 +138,7 @@ class Pod:
   m1ReadingDeg: float = float("nan")  # [4.3] gravity change read at the last counted link-up (NaN: none / skipped)
   turnsApplied: int = 0              # [4.3] turns applied by S2 or the direction step (never events)
   restTurnMax: float = 0.0           # [4.3] largest S2 reading this drive divided by its threshold (no turn: under 0.7)
+  laneMount: LaneMount = LaneMount.notJudged     # judged whenever calibrated, else notJudged (`lane_range.py`)
 
 
 @dataclass

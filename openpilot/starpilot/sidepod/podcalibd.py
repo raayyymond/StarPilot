@@ -50,6 +50,7 @@ import numpy as np
 
 from openpilot.starpilot.sidepod.podcal import car as car_mod
 from openpilot.starpilot.sidepod.podcal import factory as fac
+from openpilot.starpilot.sidepod.podcal import lane_range
 from openpilot.starpilot.sidepod.podcal import mount
 from openpilot.starpilot.sidepod.podcal import msg as pm
 from openpilot.starpilot.sidepod.podcal import record as record_mod
@@ -65,6 +66,7 @@ STEP_PERIOD_NS = 250_000_000          # 4 Hz
 STEP_SLACK_NS = 1_000_000             # a pass this early still steps (grid jitter of the caller)
 SLOW_PERIOD_S = 1.0                   # preferences and redo key
 SEAT_RETRY_S, SEAT_RETRY_MAX_S = 1.0, 60.0      # the wait before a failed seat file access is tried again: first, longest
+LANE_DELTA_LOG_NS = 60 * 10 ** 9                  # the lane-step line in the log: at most one per pod in this time
 FAULT_HOLD_NS = 2_000_000_000         # a pod reads invalid this long after its handler / the library raised (podtrackd: 2 publish periods; here 2 s)
 PAST_NS = 1_000_000_000               # a sample stamp more than this behind its arrival is refused
 FUTURE_NS = 100_000_000               # ... or this far ahead of it
@@ -240,6 +242,8 @@ def validate_pod(p):
       return "progress"
     if (p.progress == 100) != (p.status == pm.Status.calibrated):
       return "progressStatus"
+    if not isinstance(p.laneMount, pm.LaneMount) or (p.laneMount != pm.LaneMount.notJudged) != (p.status == pm.Status.calibrated):
+      return "laneMount"
     if len(p.rpy) != 3 or len(p.rpyStd) != 3 or len(p.position) != 3 or len(p.positionStd) != 3:
       return "shape"
     if not _finite(*p.rpy, *p.rpyStd, *p.position, *p.positionStd) or abs(p.rpy[0]) > math.pi + 1e-6 or abs(p.rpy[1]) > math.pi / 2 + 1e-6 \
@@ -311,6 +315,7 @@ def fill_message(b, cal):
     o.mountEvents, o.sinceNs, o.refinement = int(p.mountEvents), int(p.sinceNs), int(p.refinement)
     o.tiltMaxDeg, o.handlingMaxDeg, o.disturbances = float(p.tiltMaxDeg), float(p.handlingMaxDeg), int(p.disturbances)
     o.m1ReadingDeg, o.turnsApplied, o.restTurnMax = float(p.m1ReadingDeg), int(p.turnsApplied), float(p.restTurnMax)
+    o.laneMount = p.laneMount.name
 
 
 def _read_outline(c):
@@ -321,6 +326,14 @@ def _read_outline(c):
   except ValueError:
     return pm.OutlineState.off, 0, 0
   return state, int(c.outlineProgress), int(c.outlineId)
+
+
+def _read_lane_mount(o):
+  """a value this code does not know (a newer writer) reads as `outside`: nothing shows that the lanes may be used"""
+  try:
+    return pm.LaneMount(o.laneMount.raw)
+  except ValueError:
+    return pm.LaneMount.outside
 
 
 def read_message(r):
@@ -335,7 +348,7 @@ def read_message(r):
                        side[str(o.side)], pm.SideSource[str(o.sideSource)], bool(o.sideConfirmed), tuple(o.rpy), tuple(o.rpyStd), tuple(o.position),
                        tuple(o.positionStd), pm.Source[str(o.positionSource)], int(o.factoryCrc), str(o.factorySource), cams, reqs,
                        [pm.Req[str(x)] for x in o.waitingFor], int(o.mountEvents), int(o.sinceNs), int(o.refinement), float(o.tiltMaxDeg),
-                       float(o.handlingMaxDeg), int(o.disturbances), float(o.m1ReadingDeg), int(o.turnsApplied), float(o.restTurnMax)))
+                       float(o.handlingMaxDeg), int(o.disturbances), float(o.m1ReadingDeg), int(o.turnsApplied), float(o.restTurnMax), _read_lane_mount(o)))
   return pm.PodCalibration(int(r.version), str(r.resetGeneration), bool(r.commaCalibrated), pods)
 
 
@@ -355,6 +368,8 @@ class _Pod:
     self.blocks_written = 0
     self.physical = (cal.flip, 1 - cal.flip)          # wire camera of role 0 / 1 while the side is unknown
     self.window_clip = 0                              # the clip bits last counted
+    self.lane_model_counted = -1                      # the unknown lane model id last counted (None: no id seen), -1: nothing yet
+    self.lane_outside, self.lane_log_ns = False, None
     self.events_of, self.events = cal, 0              # the calibrator whose "moved" events are counted, and how many were seen (0: none yet)
 
 
@@ -790,6 +805,27 @@ class PodCalibDaemon:
         why = self._seat_of(p, out, car) or "noOutline"
       self._note_outline(p.serial, c.role, why)
 
+  def _note_lane_mount(self, p, out, now_ns):
+    """the lane-range answer in the statistics and, at a low rate, how far the lane step moves the motion sensors' attitude.  Changes nothing"""
+    model = p.cal.lane_model_id
+    judged = out.laneMount != pm.LaneMount.notJudged
+    if model not in lane_range.TABLE and (model is not None or judged) and p.lane_model_counted != model:
+      p.lane_model_counted = model
+      self.count("laneModelUnknown")
+      if self.log is not None:
+        name = "none" if model is None else f"{model:08x}"
+        self.log(f"podcalibd: lane model id {name} of the pod in slot {p.slot} has no mounting range: the strictest applies")
+    outside = out.laneMount == pm.LaneMount.outside
+    if outside and not p.lane_outside:
+      self.count("laneMountOutside")
+    if judged:
+      p.lane_outside = outside
+    delta = p.cal.lane_step_delta
+    if delta is not None and self.log is not None and (p.lane_log_ns is None or now_ns - p.lane_log_ns >= LANE_DELTA_LOG_NS):
+      p.lane_log_ns = now_ns
+      roll, pitch, yaw = delta
+      self.log(f"podcalibd: lane step minus motion, slot {p.slot}: roll {roll:.2f} pitch {pitch:.2f} yaw {yaw:.2f} deg")
+
   def _note_window_clip(self, p):
     """the statistics line says which crop window of a pod is clipped (the message does not), counted when it starts"""
     bits = p.cal.window_clip
@@ -1213,6 +1249,8 @@ class PodCalibDaemon:
     if cam not in (0, 1):
       self.count("noPhysical")
       return
+    model = int(b.modelId)                              # which model runs does not depend on the picture's times
+    self._one(p, now_ns, lambda q: q.cal.set_lane_model(model), "feed")
     if not bool(b.timesConverted) or not bool(b.midExposureValid) or sync not in VALID_SYNC:
       self.count("refusedUnsynced:podLanes")
       return
@@ -1297,6 +1335,11 @@ class PodCalibDaemon:
       except Exception:
         for role in (0, 1):
           self._note_outline(p.serial, role, "checkError")
+      try:
+        if real:
+          self._note_lane_mount(p, out, now_ns)
+      except Exception:
+        self.count("laneMountError")
       p.out = out
       pods.append(out)
       if self.shadow is not None:

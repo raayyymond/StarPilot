@@ -237,6 +237,7 @@ def test_pod_calibration_empty_message_is_the_safe_default():
   assert body.version == 0 and list(body.pods) == [] and not body.commaCalibrated
   pod = messaging.new_message("podCalibration").podCalibration.init("pods", 1)[0]
   assert pod.status == "uncalibrated" and pod.side == "unassigned" and pod.sideSource == "none"
+  assert pod.laneMount == "notJudged"
   assert pod.positionSource == "prior" and pod.progress == 0 and not pod.sideConfirmed and list(pod.reasons) == []
 
 
@@ -244,7 +245,7 @@ def test_podcal_python_enums_equal_the_capnp_enums():
   from openpilot.starpilot.sidepod.podcal import msg as pymsg
   pairs = ((pymsg.Status, custom.PodCalibration.Status), (pymsg.SideSource, custom.PodCalibration.SideSource),
            (pymsg.Source, custom.PodCalibration.Source), (pymsg.Req, custom.PodCalibration.Req),
-           (pymsg.Reason, custom.PodCalibration.Reason))
+           (pymsg.Reason, custom.PodCalibration.Reason), (pymsg.LaneMount, custom.PodCalibration.LaneMount))
   for py_enum, capnp_enum in pairs:
     capnp_values = dict(capnp_enum.schema.enumerants)
     assert {e.name: int(e) for e in py_enum} == capnp_values, py_enum.__name__
@@ -263,6 +264,7 @@ def test_podcal_ids_and_ordinals_are_append_only_as_designed():
   assert custom.PodCalibration.schema.node.id == 0x94fc195041b90f22
   pod = custom.PodCalibration.Pod.schema.fields
   assert pod["refinement"].proto.ordinal.explicit == 21 and pod["tiltMaxDeg"].proto.ordinal.explicit == 22
+  assert pod["laneMount"].proto.ordinal.explicit == 28
   assert custom.PodCalibration.Requirement.schema.fields["group"].proto.ordinal.explicit == 3
   assert SERVICE_LIST["podCalibration"].frequency == 4.
 

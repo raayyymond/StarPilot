@@ -2373,6 +2373,13 @@ struct PodCalibration @0x94fc195041b90f22 {
     m1ReadingDeg @25 :Float32;           # [4.3] gravity change read at the last counted link-up (NaN: none / skipped)
     turnsApplied @26 :UInt16;            # [4.3] turns applied by S2 or the direction step (never events)
     restTurnMax @27 :Float32;            # [4.3] largest S2 reading this drive divided by its threshold (no turn: under 0.7)
+    laneMount @28 :LaneMount;            # is the pod mounted inside its lane model's range (podcal/lane_range.py)
+  }
+
+  enum LaneMount {
+    notJudged @0;                        # whenever the pod is not calibrated (and in messages older than the field)
+    inRange @1;
+    outside @2;
   }
 
   struct Camera {

@@ -5,6 +5,9 @@ Numbers are rounded to 6 decimals before hashing, so a last-bit difference of an
 
 The outline fields of a published camera came after the values were taken: they are left out of the digest, and must be at their defaults
 (there is no learned outline yet).
+
+So did `laneMount` of a pod.  It has no default to stay at: it is judged whenever the pod is calibrated.  It is left out of the digest after
+a check of what these pods must read: `inRange` when calibrated (they are mounted close to the design), else its default `notJudged`.
 """
 import dataclasses
 import enum
@@ -28,6 +31,8 @@ def _plain(x):
     d = {f.name: _plain(getattr(x, f.name)) for f in dataclasses.fields(x)}
     for name, value in OUTLINE.items():
       assert d.pop(name, value) == value
+    if "laneMount" in d:
+      assert d.pop("laneMount") == ("inRange" if d["status"] == "calibrated" else "notJudged")
     return d
   if isinstance(x, dict):
     return {str(k): _plain(v) for k, v in x.items()}

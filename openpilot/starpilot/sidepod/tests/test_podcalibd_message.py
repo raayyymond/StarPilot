@@ -20,7 +20,8 @@ def populated():
   for i, s in enumerate(("S0", "S1")):
     pods.append(pm.Pod(s, i + 1, i == 0, pm.Status.recalibrating, 77, [r for r in pm.Reason if r != pm.Reason.none], "left" if i == 0 else "right",
                        pm.SideSource.manual, i == 0, (0.1, -0.2, 0.3), (0.01, 0.02, 0.03), (1.5, -0.9, 0.95), (0.3, 0.1, 0.1), pm.Source.override, 0xDEADBEEF,
-                       "jig-7", cams, reqs, list(pm.Req), 12, 123_456_789_012, 44, 1.25, 2.25, 17, 0.75 if i == 0 else float("nan"), 3, 0.5))
+                       "jig-7", cams, reqs, list(pm.Req), 12, 123_456_789_012, 44, 1.25, 2.25, 17, 0.75 if i == 0 else float("nan"), 3, 0.5,
+                       pm.LaneMount.outside if i == 0 else pm.LaneMount.inRange))
   return pm.PodCalibration(2, "gen-42", True, pods)
 
 
@@ -99,7 +100,8 @@ def test_library_output_from_a_quiet_world_publishes_and_validates():
 ])
 def test_validate_pod_refuses_each_kind_of_bad_output(why, edit):
   good = populated().pods[0]
-  good = dataclasses.replace(good, status=pm.Status.calibrating, progress=77, cameras=[dataclasses.replace(c, outlineId=0) for c in good.cameras])
+  good = dataclasses.replace(good, status=pm.Status.calibrating, progress=77, laneMount=pm.LaneMount.notJudged,
+                             cameras=[dataclasses.replace(c, outlineId=0) for c in good.cameras])
   assert podcalibd.validate_pod(good) == ""
   assert podcalibd.validate_pod(edit(good)) == why
 

@@ -151,6 +151,8 @@ class Estimate:
   bias: np.ndarray = None            # [4.3 D2] the measured, uncorrected steps per axis (roll, pitch, yaw, rad): ring-disagreement steps and the pending tilt
   sigma_settled_rss: np.ndarray = None
   sigma_unwatched: np.ndarray = None  # sigma without the knock watches' addition; `estimate` always sets it (None: an Estimate built elsewhere)
+  r_vb_motion: np.ndarray = None     # r_vb as the motion sensors alone give it (before the lane direction) ...
+  sigma_motion: np.ndarray = None    # ... and its `bare_sigma` (rad).  What `lane_range` judges: it must not depend on what the lanes say
 
   @property
   def bare_sigma(self):
@@ -332,9 +334,9 @@ class Fusion:
       return _rot_cen(self.a1.items), "a1"
     return None, "none"
 
-  def estimate(self, r_vw, prelim_wb=None, g_b=None):
+  def estimate(self, r_vw, prelim_wb=None, g_b=None, lanes=True):
     """g_b: the pod's gravity direction in B from `GravityRoll.vector()` (None until it has its 10 blocks): roll is the inverse-variance
-    mean of A1 and G (design 3.4)"""
+    mean of A1 and G (design 3.4).  lanes False: as if there were no lane blocks"""
     est = Estimate()
     r_wb0, src = self._r_wb0()
     if r_wb0 is None:
@@ -363,7 +365,7 @@ class Fusion:
     # [4.2] A1 keeps the yaw through later SMALL tilts: B is stale while its own replacement is open and A1's is not (was: while kn["a1"] == 0,
     # which the next small tilt ended)
     b_stale = self.kn_big["b"] and not self.kn_big["a1"] and self.a1.count >= NEED["a1"]
-    full = n_b >= NEED["b"]
+    full = lanes and n_b >= NEED["b"]
     if full:
       a = np.array([_angles(r_vb, d, 1.0, chi) for d, chi in self.bp.items])
       az, el = irls_mean(a)
@@ -467,4 +469,6 @@ class Fusion:
     est.sigma_settled = settled * D if not floor else np.maximum(settled * D, FLOOR["design_lens"] * D)
     est.sigma_rss, est.bias = np.array(rss) * D, bias * D
     est.sigma_settled_rss, est.bias_settled = settled_rss * D, bias_settled * D
+    motion = self.estimate(r_vw, prelim_wb, g_b, lanes=False) if full else est
+    est.r_vb_motion, est.sigma_motion = motion.r_vb, motion.bare_sigma
     return est
