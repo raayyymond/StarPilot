@@ -66,6 +66,7 @@ inline const char* msg_name(uint16_t t) {
         case PL_MSG_DET: return "DET"; case PL_MSG_LANE: return "LANE"; case PL_MSG_TRACKS: return "TRACKS";
         case PL_MSG_IMU: return "IMU"; case PL_MSG_HEALTH: return "HEALTH"; case PL_MSG_EVENT: return "EVENT";
         case PL_MSG_VIDEO_AU: return "VIDEO_AU"; case PL_MSG_KEYFRAME_REQ: return "KEYFRAME_REQ";
+        case PL_MSG_GREY_REQ: return "GREY_REQ"; case PL_MSG_GREY_PIC: return "GREY_PIC";
         default: return "?";
     }
 }
@@ -428,6 +429,51 @@ inline bool parse_video_au(const uint8_t* p, size_t n, AuView* v) {
     v->data = p + sizeof(pl_video_au);
     v->len = n - sizeof(pl_video_au);
     return true;
+}
+
+// ---- GREY_REQ, GREY_PIC -------------------------------------------------------------------------------------
+// The comma asks only a pod that advertises the feature; the pod answers only what it was asked.
+inline bool pod_offers_grey(const HelloInfo& h) { return h.has_features && (h.features & PL_FEAT_GREY) != 0; }
+
+inline size_t build_grey_req(uint8_t* out, size_t cap, uint8_t cam, uint32_t request, uint16_t valid_ms) {
+    pl_grey_req r = {}; r.struct_version = 1; r.cam = cam; r.request = request; r.valid_ms = valid_ms;
+    return build_fixed(out, cap, r);
+}
+// A longer payload is accepted (tail ignored), like every fixed layout. False for a camera or a validity outside the range.
+inline bool parse_grey_req(const uint8_t* p, size_t n, pl_grey_req* r) {
+    return parse_fixed(p, n, r) && r->struct_version >= 1 && r->cam < 2 && r->valid_ms >= PL_GREY_VALID_MS_MIN &&
+           r->valid_ms <= PL_GREY_VALID_MS_MAX;
+}
+
+// The layout rule of GREY_PIC: a picture has exactly width x height (> 0, at most PL_GREY_MAX_PIXEL_BYTES) pixel bytes, any other
+// status has no size and no bytes.
+inline bool grey_size_ok(const pl_grey_pic& h, size_t len) {
+    const uint64_t px = static_cast<uint64_t>(h.width) * h.height;
+    if (h.status != PL_GREY_PICTURE) return h.width == 0 && h.height == 0 && len == 0;
+    return px > 0 && px <= PL_GREY_MAX_PIXEL_BYTES && len == px;
+}
+// Header (struct_version and header_bytes set here) followed by the pixels. 0 if the sizes do not agree or cap is too small.
+inline size_t build_grey_pic(uint8_t* out, size_t cap, const pl_grey_pic& h, const void* pixels, size_t len) {
+    if (!grey_size_ok(h, len) || cap < sizeof h || cap - sizeof h < len) return 0;
+    pl_grey_pic hh = h;
+    hh.struct_version = 1;
+    hh.header_bytes = static_cast<uint16_t>(sizeof hh);
+    memcpy(out, &hh, sizeof hh);
+    if (len) memcpy(out + sizeof hh, pixels, len);
+    return sizeof hh + len;
+}
+struct GreyView {
+    pl_grey_pic h = {};
+    const uint8_t* data = nullptr;
+    size_t len = 0;
+};
+// Strict: the header is 48 bytes and the length is exact. What needs the receiver's state (camera, shrink, request, sensor size)
+// is the receiver's to check.
+inline bool parse_grey_pic(const uint8_t* p, size_t n, GreyView* v) {
+    if (!parse_fixed(p, n, &v->h) || v->h.struct_version < 1 || v->h.header_bytes != sizeof(pl_grey_pic)) return false;
+    v->data = p + sizeof(pl_grey_pic);
+    v->len = n - sizeof(pl_grey_pic);
+    return grey_size_ok(v->h, v->len);
 }
 
 // ---- EVENT, LOG ---------------------------------------------------------------------------------------------

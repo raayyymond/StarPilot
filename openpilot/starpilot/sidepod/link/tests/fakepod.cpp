@@ -35,6 +35,13 @@
 //   ignore-clear N           the next N CLEAR_FAULTS are lost: acknowledged, nothing changes
 //   pairstats                print "PAIRSTATS written=N skipped=N min_ns=N max_ns=N" (the (RAW, BOOTTIME) pairs of the truth file)
 //   quit
+// Grey pictures (PL_FEAT_GREY) only when --features names bit 12 (the default features do not): each GREY_REQ is answered once, with a
+// made-up marker picture from the camera's next frame, or with a status. Without the bit a request is ignored, as by an older pod.
+// Every GREY_REQ received prints "grey-req ...", every GREY_PIC queued "grey-pic ...".
+//   grey status N            answer every following request with that status and no picture (0 = pictures again)
+//   grey drop N              give no answer to the next N requests
+//   grey bad WHAT            spoil the next picture: cam, shrink, range, header, size (width), short, long, request or frame
+//   grey unasked [CAM]       send one picture nobody asked for (a pod that breaks the rule)
 // stdout: READY (listening), CONNECTED, DISCONNECTED, and one line per command that was understood.
 // The truth file (format version 2, see rawboot.hpp) holds "origin_ns offset_ns drift_ppm v2", one "P raw_ns boot_ns width_ns" pair every 20 ms
 // (the narrowest of 16 readings, written with its bracket width) and one "S comma_ns delta_ns" line per clock step / restart.
@@ -135,12 +142,100 @@ struct Pod {
         uint32_t bw_next = 0, bw_ok = 0, bw_bad = 0, bw_missing = 0;
         uint64_t bw_bytes = 0, bw_t0 = 0, bw_t1 = 0;
         std::vector<std::thread> workers;
+        std::mutex greymu;                     // below: the grey requests and the one outgoing slot per camera (newest wins)
+        bool grey_open[2] = {false, false};
+        uint32_t grey_request[2] = {0, 0};
+        std::vector<uint8_t> grey_slot[2];
     };
     Session* ss = nullptr;
     uint32_t kept_faults = 0;   // a link drop does not clear podd's fault bits (a restart does)
     Caps caps;
 
     rawboot::Counters pair_counters;
+    std::atomic<int> grey_status{PL_GREY_PICTURE}, grey_drop{0}, grey_unasked{-1};
+    std::mutex greybad_mu;
+    std::string grey_bad;                      // "grey bad WHAT": applies to the next picture
+    std::atomic<uint32_t> grey_sent[2] = {{0}, {0}}, grey_given_up[2] = {{0}, {0}};
+    bool offers_grey() const { return (opt.features & PL_FEAT_GREY) != 0; }
+
+    // A made-up picture nobody can take for a camera's: a text marker, then a ramp, all inside the limited range 16..235.
+    static std::vector<uint8_t> grey_pixels(unsigned cam, uint32_t frame_id, unsigned w, unsigned h) {
+        std::vector<uint8_t> px(static_cast<size_t>(w) * h);
+        for (size_t i = 0; i < px.size(); i++) px[i] = static_cast<uint8_t>(16 + (i % w + 3 * (i / w) + frame_id + 100 * cam) % 220);
+        static const char mark[] = "FAKEPOD-GREY-PIC";
+        memcpy(px.data(), mark, std::min(px.size(), sizeof mark - 1));
+        return px;
+    }
+    // Queue the one answer to a request: a picture (status 0) or the header alone.
+    void grey_answer(Session& s, unsigned cam, int status, uint32_t request, uint32_t frame_id, uint64_t t_sof) {
+        pl_grey_pic h = {};
+        h.cam = static_cast<uint8_t>(cam); h.status = static_cast<uint8_t>(status); h.shrink = PL_GREY_SHRINK; h.request = request;
+        h.frame_id = frame_id; h.t_sof_ns = t_sof;
+        std::vector<uint8_t> px;
+        if (status == PL_GREY_PICTURE) {
+            h.width = 1920 / PL_GREY_SHRINK; h.height = 1080 / PL_GREY_SHRINK; h.job_us = 3200;
+            px = grey_pixels(cam, frame_id, h.width, h.height);
+            grey_sent[cam]++;
+        } else if (status == PL_GREY_GIVEN_UP) {
+            grey_given_up[cam]++;
+        }
+        h.sent = grey_sent[cam]; h.given_up = grey_given_up[cam];
+        std::vector<uint8_t> m(sizeof h + px.size());
+        build_grey_pic(m.data(), m.size(), h, px.data(), px.size());
+        std::string bad;
+        if (status == PL_GREY_PICTURE) { std::lock_guard<std::mutex> lk(greybad_mu); bad.swap(grey_bad); }
+        if (bad == "cam") m[offsetof(pl_grey_pic, cam)] = 2;
+        else if (bad == "shrink") m[offsetof(pl_grey_pic, shrink)] = 2;
+        else if (bad == "range") m[offsetof(pl_grey_pic, range)] = 2;
+        else if (bad == "header") m[offsetof(pl_grey_pic, header_bytes)] = 52;
+        else if (bad == "size") m[offsetof(pl_grey_pic, width)] ^= 1;
+        else if (bad == "short") m.resize(m.size() - 1);
+        else if (bad == "long") m.push_back(0);
+        else if (bad == "request") m[offsetof(pl_grey_pic, request) + 3] ^= 0x80;
+        else if (bad == "frame") m[offsetof(pl_grey_pic, frame_id) + 3] ^= 0x80;
+        char ln[96];
+        snprintf(ln, sizeof ln, "grey-pic cam=%u status=%d request=%u frame=%u", cam, status, request, frame_id);
+        say(ln);
+        std::lock_guard<std::mutex> lk(s.greymu);
+        s.grey_slot[cam] = std::move(m);
+    }
+    void on_grey_req(Session& s, const Frame& f) {
+        pl_grey_req r;
+        const bool ok = parse_grey_req(f.payload, f.h.payload_len, &r);
+        char ln[96];
+        snprintf(ln, sizeof ln, "grey-req cam=%u request=%u valid=%u ok=%d", ok ? r.cam : 0u, ok ? r.request : 0u, ok ? r.valid_ms : 0u, ok ? 1 : 0);
+        say(ln);
+        if (!offers_grey() || !ok) return;
+        if (grey_drop.load() > 0) { grey_drop--; return; }
+        uint8_t state;
+        { std::lock_guard<std::mutex> lk(s.mu); state = s.state; }
+        if (grey_status.load() != PL_GREY_PICTURE) { grey_answer(s, r.cam, grey_status.load(), r.request, 0, 0); return; }
+        if (state != PL_STATE_ACTIVE) { grey_answer(s, r.cam, PL_GREY_NOT_RUNNING, r.request, 0, 0); return; }
+        std::lock_guard<std::mutex> lk(s.greymu);
+        s.grey_open[r.cam] = true;
+        s.grey_request[r.cam] = r.request;
+    }
+    // generator: the camera's frame is out; answer an open request from it
+    void grey_frame(Session& s, const pl_config& c, unsigned cam, uint32_t frame_id, uint64_t t_sof) {
+        if (!offers_grey()) return;
+        int unasked = static_cast<int>(cam);
+        if (grey_unasked.compare_exchange_strong(unasked, -1)) grey_answer(s, cam, PL_GREY_PICTURE, 0, frame_id, t_sof);
+        uint32_t request;
+        {
+            std::lock_guard<std::mutex> lk(s.greymu);
+            if (!s.grey_open[cam]) return;
+            s.grey_open[cam] = false;
+            request = s.grey_request[cam];
+        }
+        const bool models = (c.ml_cam_mask & (1u << cam)) && (c.streams & (PL_STREAM_DET | PL_STREAM_LANE));
+        const bool warm = temp_c10.load() >= 950;   // throttle level above 0
+        grey_answer(s, cam, !models || warm ? PL_GREY_NOT_RUNNING : PL_GREY_PICTURE, request, frame_id, t_sof);
+    }
+    // leaving ACTIVE, a restart: requests and unsent pictures are gone
+    void grey_clear(Session& s) {
+        std::lock_guard<std::mutex> lk(s.greymu);
+        for (unsigned cam = 0; cam < 2; cam++) { s.grey_open[cam] = false; s.grey_slot[cam].clear(); }
+    }
     void truth_raw(const char* s) {
         std::lock_guard<std::mutex> lk(truth_mu);
         if (!truth) return;
@@ -338,6 +433,7 @@ struct Pod {
                     }
                     break;
                 }
+                case PL_MSG_GREY_REQ: on_grey_req(s, f); break;
                 case PL_MSG_KEYFRAME_REQ: {
                     pl_keyframe_req k;
                     if (parse_keyframe_req(f.payload, f.h.payload_len, &k)) {
@@ -379,6 +475,19 @@ struct Pod {
             size_t n = 0;
             if (have) n = frame_encode(buf.data(), buf.size(), sd.first, s.vq.take_seq(), sd.second.data(), sd.second.size());
             else n = s.vq.pop_frame(buf.data(), buf.size(), 2);
+            if (!n && !have) {   // a grey picture goes only when neither the side queue nor the video queue holds anything
+                std::vector<uint8_t> g;
+                {
+                    std::lock_guard<std::mutex> lk(s.greymu);
+                    for (auto& slot : s.grey_slot)
+                        if (!slot.empty()) { g.swap(slot); break; }
+                }
+                if (!g.empty()) {
+                    n = frame_encode(buf.data(), buf.size(), PL_MSG_GREY_PIC, s.vq.take_seq(), g.data(), g.size());
+                    if (s.tp->send(Ep::BulkIn, buf.data(), n, 5000) < 0 && !s.tp->connected()) break;
+                    continue;
+                }
+            }
             if (!n) continue;
             if (!have && drop_au_left.load() > 0) { drop_au_left--; continue; }
             if (s.tp->send(Ep::BulkIn, buf.data(), n, 5000) < 0 && !s.tp->connected()) break;
@@ -464,6 +573,7 @@ struct Pod {
         uint32_t frame_id[2] = {0, 0}, au_seq[2] = {0, 0}, frames_since_key[2] = {1u << 30, 1u << 30}, batch_seq = 0, tick = 1000;
         uint32_t my_epoch = epoch.load();
         int64_t active_since = 0;
+        bool was_active = false;
         std::vector<uint8_t> pl(65536), au(PL_MAX_MSG_BULK_IN - PL_HDR_SIZE - 1 - sizeof(pl_video_au)), payload;
         struct Late { int64_t due; uint16_t type; std::vector<uint8_t> data; };
         std::deque<Late> late;   // the frame messages held back by rt-late
@@ -495,6 +605,8 @@ struct Pod {
                 c = s.cfg; st = s.state; faults = s.fault_bits;
             }
             const bool active = st == PL_STATE_ACTIVE;
+            if (was_active && !active) grey_clear(s);
+            was_active = active;
             if (!active) active_since = 0;
             else if (!active_since) { active_since = now; next_frame[0] = now + 5000000; next_frame[1] = now + 5000000 + 1000000000 / c.cam_fps / 2; next_imu = now + 10000000; }
             const uint8_t cams = cameras_running(c);
@@ -552,6 +664,7 @@ struct Pod {
                         build_video_au(payload.data(), payload.size(), h, au.data(), len);
                         s.vq.push(payload.data(), payload.size());
                     }
+                    grey_frame(s, c, cam, fid, static_cast<uint64_t>(t_sof));
                 }
                 if ((c.streams & PL_STREAM_IMU) && now >= next_imu) {
                     next_imu += static_cast<int64_t>(c.imu_batch_ms) * 1000000;
@@ -577,6 +690,7 @@ struct Pod {
                 h.struct_version = 1; h.state = st; h.fault_bits = faults; h.usb_speed = 3; h.uptime_s = static_cast<uint32_t>(now / 1000000000ll);
                 h.cpu_temp_c10 = static_cast<int16_t>(temp_c10.load());
                 h.throttle_level = static_cast<uint8_t>(hot() ? 3 : temp_c10.load() >= 1000 ? 2 : temp_c10.load() >= 950 ? 1 : 0); h.mem_available_kb = 600000; h.cam_fps_c10[0] = h.cam_fps_c10[1] = static_cast<uint16_t>(c.cam_fps * 10);
+                if (offers_grey()) h.reserved[0] = grey_status.load() == PL_GREY_SWITCHED_OFF ? PL_GREY_HEALTH_OFF : PL_GREY_HEALTH_READY;
                 const RtQueueStats rs = s.rtq.stats();
                 for (int i = 0; i < 5; i++) h.rt_dropped[i] = rs.dropped[i];
                 h.crc_errors = static_cast<uint32_t>(s.tp->stats(Ep::RtOut).bad_frames + s.tp->stats(Ep::BulkOut).bad_frames);
@@ -601,6 +715,9 @@ struct Pod {
         }
         s->rtq.reset();
         s->vq.reset();
+        grey_clear(*s);
+        for (int i = 0; i < 2; i++) grey_sent[i] = grey_given_up[i] = 0;
+        grey_status = PL_GREY_PICTURE;   // the switch-off lasts until the pod program restarts
         send_hello(*s);
     }
 
@@ -680,6 +797,18 @@ struct Pod {
             return;
         }
         Session* s = ss;
+        if (k == "grey") {
+            char what[16] = {}, arg[16] = {};
+            const int m = sscanf(line.c_str(), "%*s %15s %15s", what, arg);
+            const std::string w = what;
+            if (w == "status" && m == 2) grey_status = atoi(arg);
+            else if (w == "drop" && m == 2) grey_drop = atoi(arg);
+            else if (w == "bad" && m == 2) { std::lock_guard<std::mutex> lk(greybad_mu); grey_bad = arg; }
+            else if (w == "unasked") grey_unasked = m == 2 ? atoi(arg) : 0;
+            else { fprintf(stderr, "fakepod: bad command '%s'\n", line.c_str()); return; }
+            say("ok grey");
+            return;
+        }
         if (k == "delay" && n >= 2) { base_delay_ns = a * 1000; base_jitter_ns = n >= 3 ? b * 1000 : 0; }
         else if (k == "down" && n >= 2) down_extra_ns = a * 1000;
         else if (k == "corrupt" && n >= 2) corrupt_ppm = static_cast<uint32_t>(a);

@@ -1,0 +1,15 @@
+{
+  "msg": "GREY_REQ",
+  "msg_type": 770,
+  "seq": 30,
+  "t_tx_ns": 4000000000,
+  "pad": 0,
+  "payload": {
+    "struct_version": 1,
+    "cam": 1,
+    "reserved0": 0,
+    "request": 9,
+    "valid_ms": 1000,
+    "reserved1": "000000000000"
+  }
+}

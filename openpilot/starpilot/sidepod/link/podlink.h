@@ -97,6 +97,8 @@ enum pl_msg {
     PL_MSG_EVENT = 0x0231,
     PL_MSG_VIDEO_AU = 0x0300,
     PL_MSG_KEYFRAME_REQ = 0x0301,
+    PL_MSG_GREY_REQ = 0x0302, /* comma -> pod, RT_OUT: one small grey picture, please (PL_FEAT_GREY) */
+    PL_MSG_GREY_PIC = 0x0303, /* pod -> comma, BULK_IN: the answer; never sent unasked */
     PL_MSG_EXPERIMENTAL_FIRST = 0x7000, /* never in product builds */
     PL_MSG_EXPERIMENTAL_LAST = 0x7FFF,
 };
@@ -159,6 +161,7 @@ enum pl_feature {
     PL_FEAT_IMU = 1u << 9,
     PL_FEAT_INTR_RT = 1u << 10,
     PL_FEAT_STANDBY = 1u << 11,
+    PL_FEAT_GREY = 1u << 12, /* answers GREY_REQ; bits 7 and 8 stay unused */
 };
 
 struct pl_tlv_max_payload {
@@ -497,6 +500,63 @@ PL_STATIC_ASSERT(offsetof(struct pl_video_au, flags) == 4 && offsetof(struct pl_
                  "pl_video_au offsets");
 
 /* ---- HEALTH, EVENT, LOG --------------------------------------------------------------------------------- */
+
+/* ---- GREY_REQ / GREY_PIC (PL_FEAT_GREY) ------------------------------------------------------------------ */
+
+#define PL_GREY_SHRINK 4u                 /* each axis of the sensor picture */
+#define PL_GREY_MAX_PIXEL_BYTES 153600u   /* width x height */
+#define PL_GREY_VALID_MS_MIN 100u
+#define PL_GREY_VALID_MS_MAX 2000u
+
+enum pl_grey_status {
+    PL_GREY_PICTURE = 0,      /* width x height bytes follow the header */
+    PL_GREY_GIVEN_UP = 1,     /* no suitable moment within valid_ms */
+    PL_GREY_NOT_RUNNING = 2,  /* standby, camera or models off, too warm */
+    PL_GREY_SWITCHED_OFF = 3, /* after failures, until the pod program restarts */
+    PL_GREY_UNSUPPORTED = 4,  /* picture size not supported */
+};
+
+/* HEALTH reserved[0] of a pod that knows PL_FEAT_GREY; 0 = not stated (every older pod). The size of pl_health does not change. */
+enum pl_grey_health { PL_GREY_HEALTH_NOT_STATED = 0, PL_GREY_HEALTH_READY = 1, PL_GREY_HEALTH_OFF = 2 };
+
+struct pl_grey_req {
+    uint16_t struct_version; /* 1 */
+    uint8_t cam;
+    uint8_t reserved0;
+    uint32_t request;        /* the sender's own count, echoed by the answer */
+    uint16_t valid_ms;       /* PL_GREY_VALID_MS_MIN..MAX */
+    uint8_t reserved1[6];
+} PL_PACKED;
+PL_STATIC_ASSERT(sizeof(struct pl_grey_req) == 16, "pl_grey_req size");
+PL_STATIC_ASSERT(offsetof(struct pl_grey_req, cam) == 2 && offsetof(struct pl_grey_req, request) == 4 &&
+                     offsetof(struct pl_grey_req, valid_ms) == 8,
+                 "pl_grey_req offsets");
+
+struct pl_grey_pic {
+    uint16_t struct_version; /* 1 */
+    uint8_t cam;
+    uint8_t status;          /* pl_grey_status; only PL_GREY_PICTURE carries pixels, else width = height = 0 */
+    uint8_t range;           /* 0 the camera's limited range 16..235, 1 full range */
+    uint8_t shrink;          /* PL_GREY_SHRINK */
+    uint16_t header_bytes;   /* 48 */
+    uint32_t frame_id;
+    uint32_t request;        /* the request answered */
+    uint64_t t_sof_ns;       /* pod clock, the value of this frame's FRAME_META */
+    uint16_t width;
+    uint16_t height;
+    uint32_t sent;           /* pictures sent since start, this camera */
+    uint32_t given_up;       /* requests given up since start, this camera */
+    uint32_t failures;       /* scaler failures since start, both cameras */
+    uint32_t job_us;         /* job time of this picture */
+    uint32_t reserved0;
+    /* followed by width x height bytes, no padding between rows */
+} PL_PACKED;
+PL_STATIC_ASSERT(sizeof(struct pl_grey_pic) == 48, "pl_grey_pic size");
+PL_STATIC_ASSERT(offsetof(struct pl_grey_pic, status) == 3 && offsetof(struct pl_grey_pic, header_bytes) == 6 &&
+                     offsetof(struct pl_grey_pic, frame_id) == 8 && offsetof(struct pl_grey_pic, t_sof_ns) == 16 &&
+                     offsetof(struct pl_grey_pic, width) == 24 && offsetof(struct pl_grey_pic, sent) == 28 &&
+                     offsetof(struct pl_grey_pic, job_us) == 40,
+                 "pl_grey_pic offsets");
 
 struct pl_health {
     uint16_t struct_version; /* 1 */

@@ -82,6 +82,13 @@ LAYOUT(L_video_au, pl_video_au, FD(pl_video_au, struct_version, 'H', 1), FD(pl_v
        FD(pl_video_au, flags, 'H', 1), FD(pl_video_au, reserved0, 'H', 1), FD(pl_video_au, frame_id, 'I', 1), FD(pl_video_au, au_seq, 'I', 1),
        FD(pl_video_au, t_sof_ns, 'Q', 1), FD(pl_video_au, t_enc_ns, 'Q', 1), FD(pl_video_au, width, 'H', 1), FD(pl_video_au, height, 'H', 1),
        FD(pl_video_au, reserved1, 'I', 1));
+LAYOUT(L_grey_req, pl_grey_req, FD(pl_grey_req, struct_version, 'H', 1), FD(pl_grey_req, cam, 'B', 1), FD(pl_grey_req, reserved0, 'B', 1),
+       FD(pl_grey_req, request, 'I', 1), FD(pl_grey_req, valid_ms, 'H', 1), FD(pl_grey_req, reserved1, 'X', 6));
+LAYOUT(L_grey_pic, pl_grey_pic, FD(pl_grey_pic, struct_version, 'H', 1), FD(pl_grey_pic, cam, 'B', 1), FD(pl_grey_pic, status, 'B', 1),
+       FD(pl_grey_pic, range, 'B', 1), FD(pl_grey_pic, shrink, 'B', 1), FD(pl_grey_pic, header_bytes, 'H', 1), FD(pl_grey_pic, frame_id, 'I', 1),
+       FD(pl_grey_pic, request, 'I', 1), FD(pl_grey_pic, t_sof_ns, 'Q', 1), FD(pl_grey_pic, width, 'H', 1), FD(pl_grey_pic, height, 'H', 1),
+       FD(pl_grey_pic, sent, 'I', 1), FD(pl_grey_pic, given_up, 'I', 1), FD(pl_grey_pic, failures, 'I', 1), FD(pl_grey_pic, job_us, 'I', 1),
+       FD(pl_grey_pic, reserved0, 'I', 1));
 LAYOUT(L_health, pl_health, FD(pl_health, struct_version, 'H', 1), FD(pl_health, state, 'B', 1), FD(pl_health, usb_speed, 'B', 1),
        FD(pl_health, uptime_s, 'I', 1), FD(pl_health, fault_bits, 'I', 1), FD(pl_health, cpu_temp_c10, 'h', 1),
        FD(pl_health, cpu_load_pct, 'B', 1), FD(pl_health, npu_load_pct, 'B', 1), FD(pl_health, mem_available_kb, 'I', 1),
@@ -154,6 +161,8 @@ static const Desc kDescs[] = {
     {PL_MSG_EVENT, "EVENT", &L_event, T_TEXT, nullptr, 0, 0},
     {PL_MSG_VIDEO_AU, "VIDEO_AU", &L_video_au, T_HEX, nullptr, 0, 0},
     {PL_MSG_KEYFRAME_REQ, "KEYFRAME_REQ", &L_keyframe_req, T_NONE, nullptr, 0, 0},
+    {PL_MSG_GREY_REQ, "GREY_REQ", &L_grey_req, T_NONE, nullptr, 0, 0},
+    {PL_MSG_GREY_PIC, "GREY_PIC", &L_grey_pic, T_HEX, nullptr, 0, 0},
 };
 constexpr size_t kNumDescs = sizeof(kDescs) / sizeof(kDescs[0]);
 

@@ -443,6 +443,82 @@ TEST(config_capabilities_unsupported) {
     c = good(); c.ml_cam_mask = 2; CHECK_EQ(config_validate(c, caps, 0, false).bad_offset, 10);
 }
 
+TEST(grey_request_lengths_and_values) {
+    uint8_t b[64] = {};
+    CHECK_EQ(build_grey_req(b, sizeof b, 1, 77, 1000), 16u);
+    CHECK_EQ(build_grey_req(b, 15, 1, 77, 1000), 0u);
+    pl_grey_req r;
+    CHECK(parse_grey_req(b, 16, &r));
+    CHECK(r.cam == 1 && r.request == 77 && r.valid_ms == 1000);
+    CHECK(!parse_grey_req(b, 15, &r));   // short
+    CHECK(!parse_grey_req(b, 0, &r));
+    CHECK(parse_grey_req(b, 24, &r));    // long: the tail is ignored (3.2)
+    const uint16_t ms[] = {0, 99, 100, 2000, 2001};
+    const bool ok[] = {false, false, true, true, false};
+    for (int i = 0; i < 5; i++) {
+        build_grey_req(b, sizeof b, 0, 1, ms[i]);
+        CHECK_EQ(parse_grey_req(b, 16, &r), ok[i]);
+    }
+    build_grey_req(b, sizeof b, 2, 1, 1000);
+    CHECK(!parse_grey_req(b, 16, &r));   // no such camera
+    build_grey_req(b, sizeof b, 0, 1, 1000);
+    b[0] = 0;
+    CHECK(!parse_grey_req(b, 16, &r));   // struct_version 0
+}
+
+TEST(grey_picture_lengths) {
+    uint8_t px[64], b[256] = {};
+    for (size_t i = 0; i < sizeof px; i++) px[i] = static_cast<uint8_t>(i + 16);
+    pl_grey_pic h = {};
+    h.cam = 1; h.shrink = PL_GREY_SHRINK; h.width = 16; h.height = 4; h.request = 5; h.t_sof_ns = 123;
+    CHECK_EQ(build_grey_pic(b, sizeof b, h, px, 64), 112u);
+    CHECK_EQ(build_grey_pic(b, sizeof b, h, px, 63), 0u);
+    CHECK_EQ(build_grey_pic(b, 111, h, px, 64), 0u);
+    GreyView v;
+    CHECK(parse_grey_pic(b, 112, &v));
+    CHECK(v.len == 64 && memcmp(v.data, px, 64) == 0 && v.h.header_bytes == 48 && v.h.request == 5);
+    CHECK(!parse_grey_pic(b, 111, &v));   // short
+    CHECK(!parse_grey_pic(b, 113, &v));   // long
+    CHECK(!parse_grey_pic(b, 47, &v));
+    b[6] = 52;
+    CHECK(!parse_grey_pic(b, 112, &v));   // another header size
+    b[6] = 48; b[3] = PL_GREY_GIVEN_UP;
+    CHECK(!parse_grey_pic(b, 112, &v));   // a refusal carries no picture
+    // every refusal: header only, no size
+    pl_grey_pic e = {};
+    e.status = PL_GREY_NOT_RUNNING;
+    CHECK_EQ(build_grey_pic(b, sizeof b, e, nullptr, 0), 48u);
+    CHECK(parse_grey_pic(b, 48, &v) && v.len == 0);
+    CHECK(!parse_grey_pic(b, 49, &v));
+    e.width = 16;
+    CHECK_EQ(build_grey_pic(b, sizeof b, e, nullptr, 0), 0u);
+    // a picture without a size, or over the limit
+    pl_grey_pic z = {};
+    CHECK_EQ(build_grey_pic(b, sizeof b, z, nullptr, 0), 0u);
+    z.width = 640; z.height = 241;   // 154240 > 153600
+    std::vector<uint8_t> big(48 + 640 * 241);
+    CHECK_EQ(build_grey_pic(big.data(), big.size(), z, big.data(), 640 * 241), 0u);
+    z.height = 240;
+    CHECK_EQ(build_grey_pic(big.data(), big.size(), z, big.data() + 48, 640 * 240), 48u + 153600u);
+}
+
+TEST(grey_old_pod_is_not_asked_and_keeps_its_health) {
+    CHECK_EQ(static_cast<uint32_t>(PL_FEAT_GREY), 0x1000u);
+    HelloInfo h;
+    CHECK(!pod_offers_grey(h));
+    h.has_features = true; h.features = 0xFFFFFFFFu & ~static_cast<uint32_t>(PL_FEAT_GREY);
+    CHECK(!pod_offers_grey(h));
+    h.features = PL_FEAT_GREY;
+    CHECK(pod_offers_grey(h));
+    // HEALTH keeps its 112 bytes: an old pod's message parses and states nothing about grey pictures
+    uint8_t b[112] = {};
+    b[0] = 1;
+    pl_health hl;
+    CHECK(parse_health(b, sizeof b, &hl));
+    CHECK_EQ(hl.reserved[0], PL_GREY_HEALTH_NOT_STATED);
+    CHECK_EQ(sizeof hl, 112u);
+}
+
 TEST(config_payload_checks_and_helpers) {
     const Caps caps;
     uint8_t b[128];

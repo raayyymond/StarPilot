@@ -67,3 +67,7 @@ R"J({"msg": "EVENT", "seq": 35, "t_tx_ns": 4000500000, "payload": {"struct_versi
 R"J({"msg": "VIDEO_AU", "seq": 5, "t_tx_ns": 4000600000, "payload": {"struct_version": 1, "cam": 0, "codec": 2, "flags": 3, "frame_id": 123456, "au_seq": 600,
   "t_sof_ns": 3999000000, "t_enc_ns": 4000550000, "width": 1920, "height": 1080, "data_hex": "000000014001"}})J",
 R"J({"msg": "KEYFRAME_REQ", "seq": 23, "t_tx_ns": 3000000300, "payload": {"cam_mask": 3}})J",
+R"J({"msg": "GREY_REQ", "seq": 30, "t_tx_ns": 4000000000, "payload": {"struct_version": 1, "cam": 1, "request": 9, "valid_ms": 1000}})J",
+R"J({"msg": "GREY_PIC", "seq": 31, "t_tx_ns": 4000000100, "payload": {"struct_version": 1, "cam": 1, "status": 0, "range": 0, "shrink": 4,
+  "header_bytes": 48, "frame_id": 1234, "request": 9, "t_sof_ns": 3999000000, "width": 16, "height": 2, "sent": 3, "given_up": 1, "failures": 0,
+  "job_us": 3200, "data_hex": "10171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9"}})J",
