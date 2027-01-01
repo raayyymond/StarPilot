@@ -91,7 +91,7 @@ class ZoneConfig(C.Structure):
 class Config(C.Structure):
   _fields_ = [('params', Params), ('rect', RectTrackerConfig), ('lane', LaneConfig), ('zone', ZoneConfig), ('plane_enabled', I),
               ('plane_imu', I), ('plane_scene', I), ('kconf', D), ('use_rect_img', I), ('min_score', D), ('imu_window_s', D),
-              ('has_frame_dt', I), ('frame_dt', D), ('view_max_age_s', D)]
+              ('has_frame_dt', I), ('frame_dt', D), ('view_max_age_s', D), ('box_guard_n', I)]
 
 
 class CamCalib(C.Structure):
@@ -213,8 +213,8 @@ class TimingStateC(C.Structure):
 
 TIMING_ABI = 1        # PT_TIMING_ABI of podtrack_timing.h: the per-frame entry points are ADDITIVE to ABI_VERSION (probed by symbol, sizes checked)
 REASONS = (None, 'camera', 'ego', 'time', 'future', 'age', 'not_newer', 'closed_bin', 'ring', 'replay_cost')
-ABI_VERSION = 6       # PT_ABI_VERSION of podtrack.h this binding was written against (2: pt_set_camera / pt_remove_camera, trusted_range_m;
-                      # 3: camera group, rect_consistency; 4: pt_track_out.rect_withheld / gate_d / gate_thr; pt_config.rect_consistency removed; 5: pt_set_zone)
+ABI_VERSION = 7       # PT_ABI_VERSION of podtrack.h this binding was written against (2: pt_set_camera / pt_remove_camera, trusted_range_m;
+                      # 3: camera group, rect_consistency; 4: pt_track_out.rect_withheld / gate_d / gate_thr; pt_config.rect_consistency removed; 5: pt_set_zone; 6: pt_zone_out.vanished_t; 7: pt_config.box_guard_n)
 # pt_sizeof(which) order, all ten exported by the library.  A library that answers -1 (an older build) for any is rejected as stale;
 # tests/test_track_native_abi.py checks header-vs-binding for all ten at compile time.
 PT_ERR_ARG, PT_ERR_FULL = -1, -4
@@ -318,6 +318,7 @@ def make_config(cfg):
   c.kconf, c.use_rect_img, c.min_score, c.imu_window_s = float(cfg.kconf), int(cfg.use_rect_img), float(cfg.min_score), float(cfg.imu_window_s)
   c.has_frame_dt, c.frame_dt = int(cfg.frame_dt is not None), float(cfg.frame_dt or 0.0)
   c.view_max_age_s = float(cfg.view_max_age_s)
+  c.box_guard_n = int(cfg.box_guard_n)
   return c
 
 

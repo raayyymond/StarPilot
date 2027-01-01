@@ -549,6 +549,14 @@ struct GravSample {
   double g[3];
 };
 
+// zone.py: the raw-box guard (BOX_GUARD_* and boxes_block)
+struct BoxVote {
+  double t, x, y;
+};
+bool boxes_block(const std::vector<BoxVote>& votes, double t, const pt_zone_config& zc, int side, int n);
+void add_box_vote(std::vector<BoxVote>& votes, double t, int cls, double score, double x, double y);
+void prune_box_votes(std::vector<BoxVote>& votes, double t);
+
 struct SideZoneState {
   bool has_last_on = false;
   double last_on_t = 0.0;
@@ -612,6 +620,7 @@ struct Core {
   pt_output* out = nullptr;
   // scratch
   std::vector<Meas> meas_buf;
+  std::vector<BoxVote> box_votes;   // pod_tracker.py box_votes (captured and restored by a replay)
   std::vector<int> order;
   struct Done {
     const pt_camera_frame* f;
@@ -678,6 +687,7 @@ struct Core {
     MapR lm, em;
     NearEdges near;
     SideZoneState zones[2];
+    std::vector<BoxVote> box_votes;
     CamPlaneEstimator pe[MAXC];
     bool pe_init[MAXC];
     std::vector<GravSample> ghist[MAXC];

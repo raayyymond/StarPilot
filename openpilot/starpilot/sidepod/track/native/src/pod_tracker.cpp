@@ -71,6 +71,7 @@ void Core::reset() {
   has_em = L.edges != 0;
   if (has_em) em.init(2, E_NOM, L.confirm, L.q_miss, false, L.spacing, L.carry_info != 0, L.edge_max_gap, L.edge_max_extrap);
   near.reset();
+  box_votes.clear();
   zones[0] = SideZoneState();
   zones[1] = SideZoneState();
   out_zone[0] = SideZoneState();
@@ -243,6 +244,7 @@ void Core::restart(double t) {
   lm.init(4, NOMINAL, L.confirm, L.q_miss, true, L.spacing, L.carry_info != 0, L.lane_max_gap, L.lane_max_extrap);
   if (has_em) em.init(2, E_NOM, L.confirm, L.q_miss, false, L.spacing, L.carry_info != 0, L.edge_max_gap, L.edge_max_extrap);
   near.reset();
+  box_votes.clear();
   zones[0] = SideZoneState();
   zones[1] = SideZoneState();
   out_zone[0] = SideZoneState();
@@ -334,6 +336,7 @@ void Core::cycle_run(double t, const pt_measurements* meas) {
       cam_geom(calib, T, nullptr, nullptr, g);
     }
     meas_buf.clear();
+    prune_box_votes(box_votes, f.t);
     for (const DetIn& d : dets) {
       MeasureOut mo;
       if (!measure(d.box, d.score, d.cls, d.kpts, g, C.kconf, C.use_rect_img != 0, false, mo)) continue;
@@ -367,6 +370,7 @@ void Core::cycle_run(double t, const pt_measurements* meas) {
       m.kind = mo.kind;
       for (int k = 0; k < 5; k++) for (int q = 0; q < 3; q++) m.kpts[k][q] = d.kpts[k][q];
       m.has_cons = false;
+      add_box_vote(box_votes, f.t, m.cls, m.score, m.zv[0], m.zv[1]);
       meas_buf.push_back(m);
     }
     // ---- predict / update
@@ -675,6 +679,7 @@ void Core::build_output(double t, double t_start_local, const char* unk_left, co
     bool has_reason = reason != nullptr;
     if (!has_reason && t - t_start < zc.warmup_s) { reason = "warmup"; has_reason = true; }
     if (!has_reason && unseen && !Z.on_hold) { reason = unseen == 1 ? "hidden" : "occluded"; has_reason = true; }
+    if (!has_reason && !Z.on_hold && boxes_block(box_votes, t, zc, sd, C.box_guard_n)) { reason = "noEvidence"; has_reason = true; }
     Z.state = has_reason ? 2 : (Z.on_hold ? 0 : 1);
     Z.has_reason = has_reason;
     if (has_reason) {

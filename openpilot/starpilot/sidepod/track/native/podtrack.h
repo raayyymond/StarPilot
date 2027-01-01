@@ -31,14 +31,15 @@ extern "C" {
 #define PT_API
 #endif
 
-#define PT_ABI_VERSION 6   /* 2: pt_set_camera / pt_remove_camera, trusted_range_m, calib_seq / reseat_retired;
+#define PT_ABI_VERSION 7   /* 2: pt_set_camera / pt_remove_camera, trusted_range_m, calib_seq / reseat_retired;
                               3: pt_camera_calib.group (camera group = pod, duplicate-merge examination), pt_config.rect_consistency
                                  (rectangle start gate + either-state zone probability); docs/POD_TRACKER_TIMING.md D, G
                               4: pt_track_out.rect_withheld / gate_d / gate_thr (publish-time gate P); pt_config.rect_consistency REMOVED (the start gate and the
                                  either-state zone rule are gone: one published estimate, one zone footprint per track);
                                  docs/POD_TRACKER_LATENCY_ONE_STATE.md S1', S3
                               5: pt_set_zone (the per-car zone arrives after the core exists, design 8.3);
-                              6: pt_zone_out.vanished_t */
+                              6: pt_zone_out.vanished_t;
+                              7: pt_config.box_guard_n (the zone's raw-box guard, zone.boxes_block) */
 
 /* ---- capacities (bounded containers; the Python reference has no hard caps, these are generous) ------------------- */
 #define PT_MAX_CAMERAS 8        /* calibrated cameras in one tracker */
@@ -127,6 +128,7 @@ typedef struct {               /* types.TrackerConfig */
   int has_frame_dt;            /* 0: frame_dt is None (real elapsed time) */
   double frame_dt;
   double view_max_age_s;
+  int box_guard_n;             /* TrackerConfig.box_guard_n; 0: the guard is off */
 } pt_config;
 
 PT_API void pt_config_default(pt_config* cfg);

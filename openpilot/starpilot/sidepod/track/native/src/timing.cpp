@@ -120,6 +120,7 @@ bool Core::prepare(const pt_camera_frame& f, const double T[12], CamGeom& g) {
     cam_geom(calib, T, nullptr, nullptr, g);
   }
   meas_buf.clear();
+  prune_box_votes(box_votes, f.t);
   for (const DetIn& d : dets) {
     MeasureOut mo;
     if (!measure(d.box, d.score, d.cls, d.kpts, g, C.kconf, C.use_rect_img != 0, false, mo)) continue;
@@ -153,6 +154,7 @@ bool Core::prepare(const pt_camera_frame& f, const double T[12], CamGeom& g) {
     m.kind = mo.kind;
     for (int k = 0; k < 5; k++) for (int q = 0; q < 3; q++) m.kpts[k][q] = d.kpts[k][q];
     m.has_cons = false;
+    add_box_vote(box_votes, f.t, m.cls, m.score, m.zv[0], m.zv[1]);
     meas_buf.push_back(m);
   }
   return true;
@@ -187,6 +189,7 @@ std::unique_ptr<Core::CoreSnap> Core::capture() const {
   s->lm = lm;
   s->em = em;
   s->near = near;
+  s->box_votes = box_votes;
   for (int i = 0; i < 2; i++) {
     s->zones[i] = zones[i];
     s->zone_last[i] = zone_last[i];
@@ -216,6 +219,7 @@ void Core::restore(const CoreSnap& s) {
   lm = s.lm;
   em = s.em;
   near = s.near;
+  box_votes = s.box_votes;
   for (int i = 0; i < 2; i++) {
     zones[i] = s.zones[i];
     zone_last[i] = s.zone_last[i];
@@ -300,6 +304,7 @@ void Core::zone_eval(int zi, double tz, pt_zone_out& Z, bool& changed) {
   bool has_reason = reason != nullptr;
   if (!has_reason && tz - t_start < zc.warmup_s) { reason = "warmup"; has_reason = true; }
   if (!has_reason && unseen && !Z.on_hold) { reason = unseen == 1 ? "hidden" : "occluded"; has_reason = true; }
+  if (!has_reason && !Z.on_hold && boxes_block(box_votes, tz, zc, sd, cfg.box_guard_n)) { reason = "noEvidence"; has_reason = true; }
   Z.state = has_reason ? 2 : (Z.on_hold ? 0 : 1);
   Z.has_reason = has_reason;
   if (has_reason) {
@@ -651,6 +656,7 @@ void Core::restart_timing(long long b_last) {
   lm.init(4, NOMINAL_, L.confirm, L.q_miss, true, L.spacing, L.carry_info != 0, L.lane_max_gap, L.lane_max_extrap);
   if (has_em) em.init(2, E_NOM_, L.confirm, L.q_miss, false, L.spacing, L.carry_info != 0, L.edge_max_gap, L.edge_max_extrap);
   near.reset();
+  box_votes.clear();
   zones[0] = SideZoneState();
   zones[1] = SideZoneState();
   out_zone[0] = SideZoneState();

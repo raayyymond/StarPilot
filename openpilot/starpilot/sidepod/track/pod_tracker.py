@@ -42,7 +42,7 @@ from .tracker import CONFIRMED, TENTATIVE
 from .types import (BIN_S, CLOCK_BOUND_S, CYCLE_REF_S, FRAME_AGE_MAX_S, GAP_RESET_S, SLOW_LAG_S, CameraCalib, CameraFrame, FrameResult, Health,
                     LaneBoundaryOut, Measurements, SideZoneOut, TrackerConfig, TrackerOutput, TrackOut)
 from .views import CamView, make_fov_fn, make_vis_fn
-from .zone import SideZone
+from .zone import BOX_GUARD_CLASSES, BOX_GUARD_SCORE, BOX_GUARD_WINDOW_S, SideZone, boxes_block
 
 MAX_CAMERAS = 8                    # PT_MAX_CAMERAS of the native core: set_camera refuses a ninth camera
 REPLAY_MAX_EVENTS = 4              # a late frame whose replay would apply more than this many events again (frames and bin closes after it) is REFUSED ('replay_cost'):
@@ -128,6 +128,7 @@ class PodTracker:
     self.zones = {sd: SideZone(sd, cfg.zone) for sd in SIDES}
     self._t_hold = dict.fromkeys(SIDES)       # per side: the newest hold time (reference time) given to the zone, monotone
     self._out_zone = {sd: SideZone(sd, cfg.zone) for sd in SIDES}   # the per-frame path's output-only hold timers (never captured, never replayed)
+    self.box_votes = []                # (time, x, y) of the vehicle boxes the zone guard counts (zone.boxes_block)
 
   def _restart(self, t):
     """docs/POD_TRACKER_TIMING.md E.3: a step more than GAP_RESET_S after the previous cycle.  Every track is retired (reason 'gap', ids are
@@ -292,7 +293,11 @@ class PodTracker:
         yv = math.atan2(dv[1], dv[0])
       meas.append(dict(zv=zv, Rv=Rv, hb=hb, Rtot=Rv + MM.B_SIGMA ** 2 * np.outer(hb, hb), score=det['score'], cls=det['cls'], box=det['box'],
                        cam=f.cam, kind=m['kind'], yaw_v=yv, z_cam=m['z'], R_cam=m['R'], kpts=det['kpts']))
-    return g, MM.select_meas(meas)
+    meas = MM.select_meas(meas)
+    self.box_votes = [v for v in self.box_votes if v[0] > f.t - 2 * BOX_GUARD_WINDOW_S]
+    self.box_votes += [(f.t, float(m['zv'][0]), float(m['zv'][1])) for m in meas
+                       if m['score'] >= BOX_GUARD_SCORE and m['cls'] in BOX_GUARD_CLASSES]
+    return g, meas
 
   # ---------------------------------------------------------------- one cycle (the cycle path: replay, tests, and the daemon's windows)
   def add_ego(self, samples):
@@ -537,10 +542,16 @@ class PodTracker:
     calib = self.cams.get(f.cam)
     return FrameResult(False, reason, None if calib is None else SIDES[self.side_of(calib)], False, float(f.t) if math.isfinite(f.t) else 0.0, self.t_prev)
 
+  def _guarded(self, sd, t, z):
+    """the raw-box guard on a verdict `z` of side `sd` at time `t`: it only ever turns `free` into `unknown`."""
+    if z['state'] == 'free' and boxes_block(self.box_votes, t, self.cfg.zone, sd, self.cfg.box_guard_n):
+      return dict(z, state='unknown', unknown_reason='noEvidence')
+    return z
+
   def _zone_eval(self, sd, tz, outs):
     """the verdict of side `sd` (+1 / -1) at time tz from the published records `outs` -> SideZoneOut; recorded as the side's newest verdict."""
     name = SIDES[sd]
-    z = self.zones[sd].update(tz, self.t_start, outs, self.unknown.get(name))
+    z = self._guarded(sd, tz, self.zones[sd].update(tz, self.t_start, outs, self.unknown.get(name)))
     lz = self.lane_last[sd]
     zo = SideZoneOut(side=name, state=z['state'], p_occupied=z['p'], raw_on=z['raw_on'], occupying_ids=tuple(z['ids']),
                      unknown_reason=z['unknown_reason'], lane_mode=lz['mode'], lane_occupied=bool(lz['occ']), vanished_t=z['vanished_t'])
@@ -556,7 +567,7 @@ class PodTracker:
   # and bin closes, with their inputs) is applied again in the order of the log.  The result is what in-order processing of the same frames gives;
   # there is no retrodiction and no touched / untouched distinction.
   _STATE = ('tracker', 'lm', 'em', 'zones', 'pe', 'ghist', 'last_frame', 't_prev', 't_lane', 't_cycle', 't_start', 'cycle', 'st', 'bin_closed',
-            'lane_last', 'zone_last', 'last_close_frames', 'near')
+            'lane_last', 'zone_last', 'last_close_frames', 'near', 'box_votes')
 
   def _capture(self):
     """the state every event can change (the log keeps one before each event)."""
@@ -908,7 +919,7 @@ class PodTracker:
         lm_ = lz[sd]['mode'] if lanes_fresh else self.lane_last[sd]['mode']
         lo_ = bool(lz[sd]['occ']) if lanes_fresh else self.lane_last[sd]['occ']
         out_only = ref is not None and sd not in zsides
-        z = (self._out_zone[sd] if out_only else self.zones[sd]).update(tz, self.t_start, outs, unknown.get(name), t_hold=th)
+        z = self._guarded(sd, tz, (self._out_zone[sd] if out_only else self.zones[sd]).update(tz, self.t_start, outs, unknown.get(name), t_hold=th))
         zraw[sd] = z
         zones[name] = SideZoneOut(side=name, state=z['state'], p_occupied=z['p'], raw_on=z['raw_on'], occupying_ids=tuple(z['ids']),
                                   unknown_reason=z['unknown_reason'], lane_mode=lm_, lane_occupied=lo_,
