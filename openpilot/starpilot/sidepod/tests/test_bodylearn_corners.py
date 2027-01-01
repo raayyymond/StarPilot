@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 from openpilot.starpilot.sidepod.bodylearn import record
-from openpilot.starpilot.sidepod.bodylearn.learner import Learner, Prior, horizon_bulge, path
+from openpilot.starpilot.sidepod.bodylearn.learner import Learner, Prior, horizon_bulge, path, region
 from openpilot.starpilot.sidepod.bodylearn.params import PARAMS
 from openpilot.starpilot.sidepod.tests import bodylearn_scene as S
 
@@ -25,6 +25,7 @@ REFUSED = set()
 SLOW = {("rear", (-20, -18, -20), -1), ("rear", (-20, 18, 20), 0), ("front", (20, 18, -20), 0)}
 # learned lines reach at most this far (sensor px) outward of the true edge
 OUTWARD_PX = 20
+BESIDE_M = 0.05          # ... and the road it claims lies at most this far beside our side
 # the region of rear mountings where the line used to slide along the horizon (yaw, pitch, lean), at 70 % and 100 % of the ceilings, away
 # from nominal
 HORIZON_REGION = list(itertools.product((-20, -17), (12, 18), (10, 20)))
@@ -57,6 +58,34 @@ def test_mount_corner(side, role, corner, sign):
   diff = (columns - scene.true_columns())[prior.road_rows(columns)] * 4
   outward = -diff if (role == "front") == (side == "left") else diff
   assert outward.max() <= OUTWARD_PX
+  # in strongly tilted mountings the body lies on both sides of a row and the distance above cannot fail: every claimed cell as well
+  plane_deg, beside_m = claimed_outside(columns, scene, prior)
+  assert plane_deg <= 0.0 and beside_m <= BESIDE_M
+
+
+def claimed_outside(columns, scene, prior):
+  """over the cells the line claims in the judged rows that are not body (below the horizon, inside the lens circle): -> (how far outside
+  our true body plane the farthest lies, degrees; negative: inside.  How far beside our side the farthest road point lies, m)"""
+  wrong = region(columns, prior.car_right, prior.width) & ~scene.body & (prior.el < 0) & ~prior.rim & prior.road_rows(columns)[:, None]
+  if not wrong.any():
+    return -90.0, 0.0
+  plane = np.degrees(np.arcsin(np.clip(scene.sign * scene.rays[..., 1], -1, 1)))
+  road = wrong & scene.road
+  return float(plane[wrong].max()), float((scene.lat[road] - S.HALF_WIDTH).max()) if road.any() else 0.0
+
+
+@pytest.mark.parametrize("role,corner", [("front", (20, 18, -20)), ("rear", (-20, 18, 20))])
+def test_the_cell_measure_fails_for_a_wide_line_where_the_edge_distance_cannot(role, corner):
+  learner, scene, prior = run(role, "left", corner, 1)
+  columns = np.asarray(learner.columns)
+  toward_world = -25 if prior.car_right else 25                                          # 100 px outward
+  edge = (columns - scene.true_columns()) * (4 if prior.car_right else -4)               # how far the line lies inside the first body cell
+  both_sides = prior.road_rows(columns) & (edge > 200)                                   # there the edge distance is far on the safe side
+  assert both_sides.sum() > 5
+  wide = np.where(both_sides, columns + toward_world, columns).clip(0, prior.width - 1)
+  assert outward_px(wide, scene, prior, "left", role) <= OUTWARD_PX
+  plane_deg, beside_m = claimed_outside(wide, scene, prior)
+  assert plane_deg > 0.0 or beside_m > BESIDE_M
 
 
 def learn(scene, side, params=PARAMS):
