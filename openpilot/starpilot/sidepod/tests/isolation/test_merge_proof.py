@@ -5,6 +5,7 @@ counters come from a program of the test, and the world locks are files of the t
 import json
 import os
 import pickle
+import re
 import shutil
 import signal
 import subprocess
@@ -102,7 +103,10 @@ class ProofRepo:
     write(self.repo / ".gitignore", "__pycache__/\n")
     subprocess.run([*GIT, "init", "-q"], cwd=self.repo, check=True)
     subprocess.run([*GIT, "add", "."], cwd=self.repo, check=True)
-    subprocess.run([*GIT, "commit", "-q", "-m", "x"], cwd=self.repo, check=True)
+    self.commit()
+
+  def commit(self):
+    subprocess.run([*GIT, "commit", "-q", "-am", "x", "--allow-empty"], cwd=self.repo, check=True)
     self.head = subprocess.run(["git", "rev-parse", "--short=10", "HEAD"], cwd=self.repo, check=True, capture_output=True, text=True).stdout.strip()
     self.out = self.proofs / f"proof_{self.head}.txt"
 
@@ -119,7 +123,7 @@ class ProofRepo:
 
   def busy(self, shares: dict, other: int = 0):
     """Per cent busy of each CPU of the made-up /proc/stat: `shares` by CPU number, every other CPU `other`."""
-    n = max(max(os.sched_getaffinity(0)) + 1, os.cpu_count())
+    n = max(max(os.sched_getaffinity(0)) + 1, os.cpu_count(), 4)
     self.busy_file.write_text(" ".join(str(shares.get(c, other)) for c in range(n)) + "\n")
 
   def files(self, part: str) -> list[str]:
@@ -230,16 +234,13 @@ def test_load_on_other_cpus_does_not_stop_the_proof(proof_repo, monkeypatch):
 
 def test_one_busy_cpu_of_its_own_stops_the_proof_though_the_mean_is_low(proof_repo, monkeypatch):
   monkeypatch.delenv("PROOF_ALLOW_LOADED", raising=False)
-  mine = sorted(os.sched_getaffinity(0))
-  assert len(mine) >= 4, "this test needs four CPUs"
-  four = mine[:4]
-  proof_repo.busy({four[0]: 100, **{c: 0 for c in four[1:]}})              # mean of the four: 25 %, not over the limit of the mean
-  before = os.sched_getaffinity(0)
-  os.sched_setaffinity(0, set(four))
-  try:
-    code, out = proof_repo.run("world1")
-  finally:
-    os.sched_setaffinity(0, before)
+  script = proof_repo.repo / "tools/sidepod_merge_proof.sh"                 # four CPUs of its own, whatever this test is pinned to
+  text, n = re.subn(r'(?m)^CPUS="\$\(python3 .*\)"$', "CPUS=0,1,2,3", script.read_text())
+  assert n == 1, "the script no longer reads its CPUs that way: adapt this test"
+  script.write_text(text)
+  proof_repo.commit()
+  proof_repo.busy({0: 100, 1: 0, 2: 0, 3: 0})                               # mean of the four: 25 %, not over the limit of the mean
+  code, out = proof_repo.run("world1")
   assert code == 5 and out.rstrip().endswith(f"PROOF REFUSED {proof_repo.head} load"), out
   assert "busy 25.0 % over 0 s, limit 25 %; busiest of them 100.0 %, limit 50 %" in out, out
 
@@ -251,9 +252,7 @@ def all_steps_pass(proof_repo):
   sets["full"] = {"min_tests": len(WORLD_FILES) + len(OTHER_FILES), "files": []}
   write(proof_repo.repo / "tools/sidepod_proof_baseline.json", json.dumps({**sets, "clink": one, "gate": one}))
   write(proof_repo.ctl / "fake.py", FAKE + 'print("LINK_CPP tests 1")\nprint("1 of 1 behave as expected")\n')
-  subprocess.run([*GIT, "commit", "-q", "-am", "every set"], cwd=proof_repo.repo, check=True)
-  proof_repo.head = subprocess.run(["git", "rev-parse", "--short=10", "HEAD"], cwd=proof_repo.repo, check=True, capture_output=True, text=True).stdout.strip()
-  proof_repo.out = proof_repo.proofs / f"proof_{proof_repo.head}.txt"
+  proof_repo.commit()
   subprocess.run([*GIT, "update-ref", "refs/remotes/origin/dev", "HEAD"], cwd=proof_repo.repo, check=True)   # the dry build's FORK_BASE
   (proof_repo.ctl / "records.json").write_text(json.dumps({"pods": 3, "branch": 2, "nofilter": 1, "grey": 1}))
 
