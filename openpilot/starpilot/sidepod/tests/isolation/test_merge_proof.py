@@ -1,7 +1,7 @@
 """The merge proof script itself (tools/sidepod_merge_proof.sh), run for real in a throw-away repository whose steps are stubs: each test takes seconds.
 
-The copy of the script differs from the committed one in two places only (`proof_repo` asserts both): no wait for a quiet machine, and the world locks are
-files of the test."""
+The copy of the script differs from the committed one in three places only (`proof_repo` asserts them): no wait for a quiet machine, the machine's load is
+read from a file of the test, and the world locks are files of the test."""
 import json
 import os
 import pickle
@@ -69,9 +69,11 @@ def write(path: Path, text: str, mode: int = 0o644):
 class ProofRepo:
   def __init__(self, tmp: Path):
     self.repo, self.ctl, self.proofs = tmp / "repo", tmp / "control", tmp / "proofs"
+    self.load = tmp / "load"
+    self.load.write_text("0.00\n")
     src = Path(BASEDIR)
     text = (src / "tools/sidepod_merge_proof.sh").read_text()
-    for old, new in (("seq 1 36", "seq 1 0"), ("/tmp/sidepod_", f"{tmp}/lock_")):
+    for old, new in (("seq 1 36", "seq 1 0"), ("/tmp/sidepod_", f"{tmp}/lock_"), ("cut -d' ' -f1 /proc/loadavg", f"cat {tmp}/load")):
       assert old in text, f"the script no longer holds {old!r}: adapt this test"
       text = text.replace(old, new)
     write(self.repo / "tools/sidepod_merge_proof.sh", text, 0o755)
@@ -187,3 +189,20 @@ def test_term_or_int_during_a_step_kills_its_processes_and_the_result_says_inter
   assert p.returncode == status
   assert proof_repo.out.read_text().rstrip().endswith(f"PROOF FAIL {proof_repo.head} interrupted")
   assert not (proof_repo.proofs / f"work_{proof_repo.head}" / "disktmp").exists()
+
+
+def test_a_loaded_machine_stops_the_proof_before_any_step(proof_repo, monkeypatch):
+  monkeypatch.delenv("PROOF_ALLOW_LOADED", raising=False)
+  proof_repo.load.write_text("9.50\n")
+  code, out = proof_repo.run("world1")
+  assert code == 5 and out.rstrip().endswith(f"PROOF REFUSED {proof_repo.head} load"), out
+  assert "load 9.50" in out and "PROOF_ALLOW_LOADED=1" in out and "world1  " not in out, out
+  assert not list(proof_repo.proofs.glob("work_*"))
+
+
+def test_the_override_runs_on_a_loaded_machine_and_says_so(proof_repo, monkeypatch):
+  monkeypatch.setenv("PROOF_ALLOW_LOADED", "1")
+  proof_repo.load.write_text("9.50\n")
+  (proof_repo.ctl / "records.json").write_text(json.dumps({"pods": 3, "branch": 2, "nofilter": 1, "grey": 1}))
+  code, out = proof_repo.run("world1")
+  assert code == 0 and "quiet before timing steps: NO" in out and "PROOF_ALLOW_LOADED=1" in out, out

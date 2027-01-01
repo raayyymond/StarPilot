@@ -10,14 +10,15 @@
 # TERM / INT stop the running step (its whole process group) and end the result file with `PROOF FAIL <head> interrupted`.
 # Disk: podlogd records nothing below its free-space floor, so the proof does not start, and no step that writes much or runs worlds starts, with less than
 # that floor + 10 GiB free (exit 4 at the start).
-# A refused start (dirty tree: exit 3; disk: exit 4) writes PROOF REFUSED into the result file, so an older PASS of the commit does not stay.
+# Load: it does not start either on a machine that stays loaded (exit 5; PROOF_ALLOW_LOADED=1 overrides).
+# A refused start (dirty tree: exit 3; disk: exit 4; load: exit 5) writes PROOF REFUSED into the result file, so an older PASS of the commit does not stay.
 set -u
 SELF="$(readlink -f "$0")"
 REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
 if [ -z "${MPROOF_CLEAN:-}" ]; then            # no debug variable of the caller (PODTRACK_SLOW, PODTRACK_LIB, LD_PRELOAD, PYTHONPATH ...) gets into the proof
   exec env -i HOME="$HOME" USER="${USER:-$(id -un)}" LOGNAME="${LOGNAME:-$(id -un)}" LANG=C.UTF-8 TERM=dumb \
     PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PROOF_EXTRA_PATH:+:$PROOF_EXTRA_PATH}" \
-    PROOF_DIR="${PROOF_DIR:-}" PROOF_STEPS="${PROOF_STEPS:-}" PROOF_WORKERS="${PROOF_WORKERS:-}" MPROOF_CLEAN=1 bash "$SELF" "$@"
+    PROOF_DIR="${PROOF_DIR:-}" PROOF_STEPS="${PROOF_STEPS:-}" PROOF_WORKERS="${PROOF_WORKERS:-}" PROOF_ALLOW_LOADED="${PROOF_ALLOW_LOADED:-}" MPROOF_CLEAN=1 bash "$SELF" "$@"
 fi
 cd "$REPO" || exit 2
 HEAD_SHA="$(git rev-parse --short=10 HEAD)"
@@ -47,6 +48,19 @@ PY
 DISK_START="$(diskcheck)" || {
   echo "PROOF REFUSED: $DISK_START" >&2
   refuse_file "$DISK_START" "PROOF REFUSED $HEAD_SHA disk"; exit 4; }
+# ---- a quiet machine: wait (at most 180 s); on a loaded one the timing-sensitive steps would fail for no fault of the commit, so the proof does not start.
+# PROOF_ALLOW_LOADED=1 runs it anyway; the result file says so.
+loadnow() { cut -d' ' -f1 /proc/loadavg; }
+LOAD_START=$(loadnow); QUIET=yes
+for i in $(seq 1 36); do awk "BEGIN{exit !($(loadnow) < 3.0)}" && break; sleep 5; done
+if ! awk "BEGIN{exit !($(loadnow) < 3.0)}"; then
+  if [ "${PROOF_ALLOW_LOADED:-}" != 1 ]; then
+    MSG="load $(loadnow) (1 min average) is not under 3.0 after 180 s: stop the other jobs and start again, or set PROOF_ALLOW_LOADED=1"
+    echo "PROOF REFUSED: $MSG" >&2
+    refuse_file "$MSG" "PROOF REFUSED $HEAD_SHA load"; exit 5
+  fi
+  QUIET="NO (loaded by other jobs; run because PROOF_ALLOW_LOADED=1)"
+fi
 mkdir -p "$PROOF_DIR"; : > "$OUT"       # from here on the result file is this run's
 say() { echo "$*" >> "$OUT"; }
 STEP=""
@@ -82,7 +96,6 @@ T0=$(date +%s)
 # worker counts: ONE place. Default min(6, cores this process may use per nproc), so a CPU pinning is followed and a lifted limit goes back to 6.
 NC=$(nproc); W=${PROOF_WORKERS:-$(( NC < 6 ? NC : 6 ))}; [ "$W" -ge 1 ] || W=1
 W3=$(( W < 3 ? W : 3 ))
-loadnow() { cut -d' ' -f1 /proc/loadavg; }
 
 # ---- steps: each writes $WORK/<name>.{log,rc,wall,count,load}
 stepcmd() {
@@ -174,11 +187,6 @@ ET.ElementTree(out).write(sys.argv[1] + "/full.xml")
 PY
   setcheck full
 }
-
-# ---- load check before the timing-sensitive steps: wait (at most 180 s) until the machine is quiet, record the figure either way
-LOAD_START=$(loadnow); QUIET=yes
-for i in $(seq 1 36); do awk "BEGIN{exit !($(loadnow) < 3.0)}" && break; sleep 5; done
-awk "BEGIN{exit !($(loadnow) < 3.0)}" || QUIET="NO (loaded by other jobs; timing-sensitive steps ran anyway)"
 
 runstep build 1800
 if [ "$(cat "$WORK/build.rc" 2>/dev/null || echo 0)" = 0 ]; then
