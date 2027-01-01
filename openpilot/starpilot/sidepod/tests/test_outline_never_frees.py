@@ -8,6 +8,9 @@ because of a cut that removes it, where the same scene without any line does not
   newer zone           track/world/zone.py (development only): an edge removes places from the question unless `free_all_cells`, which is the
                        default; with `no_lane` on, an edge that is not known is not "no edge".  Python and C++
 
+Nothing in the product applies `LineCut` yet: these tests apply it themselves.  The slice that first does must keep them true for what it feeds
+the trackers.
+
 Everything is made here from round numbers; nothing comes from a car or a recording.
 """
 from dataclasses import replace
@@ -203,6 +206,20 @@ def test_with_no_lane_on_a_cut_or_missing_edge_is_not_no_edge(side):
   assert zone_states(side, ZoneRules(), cfg, own_body_edge(6.0), see_all)[-1] == "free"      # not vacuous: a far edge that is known
 
 
+def test_no_lane_is_off_by_default():
+  """the switch under which the case below exists.  The release check `locked_switches` takes module-level constants and parameter defaults only,
+  not a field of WorldConfig, so this test is what keeps it off."""
+  assert WorldConfig().no_lane is False
+  assert WorldTracker(ZONE, sides=("left",)).cfg.no_lane is False
+  lib = NW.load()
+  names = [lib.pw_config_name(i).decode() for i in range(lib.pw_config_count())]
+  assert lib.pw_config_default(names.index("no_lane")) == 0.0                         # the C++ has its own default list
+
+
+# FOUND by slice C0, not fixed here.  The condition: only in the development-only zone (track/world), only with `no_lane` switched on (off by
+# default), and our own sill taken for a road edge.  The zone then reads `free` for up to 1 s at a time (until `noLane` has been steady that long)
+# where the same scene without any line stays unknown.  No vehicle is hidden: every place of the zone was seen empty.  The fix belongs to the slice
+# that first applies `LineCut`, or to whoever switches `no_lane` on.
 @pytest.mark.xfail(strict=True, reason="FOUND by slice C0, not fixed: with no_lane on (off by default), our own sill taken for a road edge counts as "
                                        "a known edge, and the zone reads `free` until noLane has been steady for edge_no_lane_steady_s")
 @pytest.mark.parametrize("side", [1, -1])

@@ -40,6 +40,7 @@ S = "openpilot/starpilot/sidepod/tests/isolation/"
 ST, SK, RG, SU, BL, WD = (S + n for n in ("test_static.py", "test_sinks.py", "test_registry.py", "test_supervisor.py", "test_bootlog.py", "test_world.py"))
 SC = S + "test_scrub.py"
 GREY = "openpilot/starpilot/sidepod/tests/test_podlinkd_grey.py"
+OUTLINE_TEST = "openpilot/starpilot/sidepod/tests/test_outline_never_frees.py"
 LINK, GREYH = "starpilot/sidepod/podlinkd/link.cc", "starpilot/sidepod/podlinkd/grey.h"
 LC, MH, SN = (S + n for n in ("test_lane_change_diff.py", "test_modeld_hook.py", "test_scan.py"))
 
@@ -233,6 +234,12 @@ MUTATIONS = [
   M("X36", "the tracker daemon starts lenient whatever the tree is: a release could publish `assumed`",
     [("starpilot/sidepod/podtrackd.py", "self.sight = sight.Sight(sight.strict_mode())", "self.sight = sight.Sight(False)")],
     [S + "test_release_switch.py::test_a_release_never_publishes_assumed"], design="sight: a release is strict"),
+  M("C0a", "an edge removes places from the newer zone's question: our own sill, not cut, could help it read free",
+    [("starpilot/sidepod/track/world/rules.py", "free_all_cells: bool = True", "free_all_cells: bool = False")],
+    [OUTLINE_TEST + "::test_our_own_body_taken_for_a_road_edge_does_not_free_the_newer_zone"], design="learner on the pod, C0"),
+  M("C0b", "with no_lane on, a missing edge (line cut away) is read as no edge",
+    [("starpilot/sidepod/track/world/zone.py", "if empty and not why and not (c.no_lane and not (edge is not None and edge.valid)):", "if empty and not why:")],
+    [OUTLINE_TEST + "::test_with_no_lane_on_a_cut_or_missing_edge_is_not_no_edge"], design="learner on the pod, C0"),
 ]
 
 
