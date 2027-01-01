@@ -88,7 +88,7 @@ class Params:
   off_support: float = 0.40
   off_p90_px: float = 24.0
   off_ratio: float = 0.5
-  give_up_m: float = 10000.0
+  give_up_m: float = 20000.0
   # use: the gate on the stated angle uncertainty (one standard deviation).  It is separate from the cutting limits below, which have shrunk
   # to nothing outward at 1 degree of error whatever the gate lets through
   # fixed ceilings, read only from here (the tests too), so that they can be widened without touching logic.  They leave room of at least

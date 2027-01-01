@@ -21,7 +21,8 @@ MAX_BYTES = 8192
 STALE_NS = 10_000_000_000                   # a heartbeat older than this: nothing is believed
 ROLES = ("front", "rear")
 STATES = ("learning", "learned", "rejected", "gaveUp")      # `off` is the absence of an entry
-NOTES = ("sourceSilent", "frontFit", "horizon")      # no pictures arrive / why it gave up
+NOTES = ("sourceSilent", "unconfirmed", "frontFit", "horizon")      # no pictures arrive / none yet since the start / why it gave up
+WITHHOLD = NOTES[:2]                        # with one of these a learned line gets no id: nothing has looked at it lately
 BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
 
 

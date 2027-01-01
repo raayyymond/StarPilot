@@ -1,6 +1,6 @@
 """Every corner of the mount band (yaw +-20, pitch +-18, lean +-20), both cameras, both pod sides: told mounting = true mounting, and the true
 angles off from the told ones by the stated-error ceilings (both directions).  SYNTHETIC scenes.  Every one learns.  Three learn late (over 3 km,
-one of them at 9.6 km, close to the 10 km give-up): the made-up body covers the whole width in the lowest rows.
+one of them at 9.6 km; give-up is at 20 km): the made-up body covers the whole width in the lowest rows.
 
 Also here: the region of rear mountings where the line used to slide along the horizon and end far outward, the refusal that stands behind the
 fix, and the front camera at the NOMINAL mounting with errors in every direction."""
@@ -128,6 +128,16 @@ def test_near_the_horizon_only_the_edges_along_it_are_dropped():
   lying[1, rows, :] = 0.65                              # yy: an edge running along the horizon
   assert path(upright, prior)[1][rows].max() > 0.9
   assert path(lying, prior)[1][rows].max() == 0.0
+
+
+@pytest.mark.parametrize("degrees,why", [(0.8, ""), (1.6, "horizon")])
+def test_how_much_a_stored_line_may_bulge(monkeypatch, degrees, why):
+  """the limit itself, on a good line: the measured bulge is made up, `test_the_bulge_of_a_line` holds the measure"""
+  scene = S.Scene("rear", "left")
+  monkeypatch.setattr(record, "horizon_bulge", lambda columns, prior, params: degrees)
+  entry = {"side": "left", "cams": [{"role": "rear", "width": scene.model.width, "height": scene.model.height,
+                                     "columns": [int(x) for x in scene.true_columns()]}]}
+  assert record.check_geometry(entry, "rear", SimpleNamespace(model=scene.model, side="left")) == why
 
 
 def test_the_bulge_of_a_line():

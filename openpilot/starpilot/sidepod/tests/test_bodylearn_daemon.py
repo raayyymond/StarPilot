@@ -541,9 +541,9 @@ def test_a_picture_stamped_in_the_future_is_refused_and_does_not_deafen_the_came
   w.deliver(t_ns=w.now + 10_000 * SEC)
   assert not w.d.tick(w.now) and w.d.stats["greyFuture"] == 1 and not w.d.held
   w.now += SEC
-  n = len(w.loads)
+  k = w.camera().learner.k
   w.drive(5)
-  assert len(w.loads) == n + 5
+  assert w.camera().learner.k == k + 5                      # learned from, not only handed over
 
 
 @pytest.mark.parametrize("ahead,taken", [(200_000_000, True), (200_000_001, False)])
@@ -572,7 +572,7 @@ def test_a_silent_source_is_counted_logged_and_noted_after_a_kilometre(tmp_path,
   w.d.log = said.append
   w.drive(3)
   w.step(0.0)
-  w.drive(60, deliver=False)                                                   # 900 m
+  w.drive(590, deliver=False)
   assert "sourceSilent" not in w.d.stats and len(w.status()[0][SERIAL]["cams"]["front"]) == 2
   w.drive(20, deliver=False)
   assert w.d.stats["sourceSilent"] == 1 and len(said) == 1 and "front" in said[0] and SERIAL not in said[0]
@@ -588,7 +588,7 @@ def test_standing_and_answering_are_not_silence(tmp_path, scene):
   write_seat(tmp_path)
   w = World(tmp_path, scene)
   w.drive(300)
-  w.drive(100, v=0.0, deliver=False)
+  w.drive(1000, v=0.0, deliver=False)                       # standing: nothing is asked for, so nothing is silent
   w.drive(3)
   assert "sourceSilent" not in w.d.stats
 
@@ -598,7 +598,7 @@ def test_why_a_camera_gave_up_is_in_the_status(tmp_path, note, kw):
   scene = S.Scene(**kw)
   write_seat(tmp_path)
   w = World(tmp_path, scene)
-  w.drive(250, v=50.0)
+  w.drive(500, v=50.0)
   assert w.camera().learner.state == "gaveUp"
   assert w.status()[0][SERIAL]["cams"]["front"] == ("gaveUp", w.camera().learner.progress, note)
   w.drive(3, v=50.0)
@@ -628,7 +628,11 @@ def test_the_seam_counts_and_logs_a_note_once_and_gives_it_as_the_reason(tmp_pat
   assert s.stats["outlineNote:sourceSilent"] == 1 and s.stats["outlineNote:frontFit"] == 1 and len(said) == 2
   st.write(str(tmp_path / st.STATUS_NAME), {SERIAL: {"seat": 99, "cams": {"front": ("learned", 100, "sourceSilent")}}}, BOOT, 1010 * SEC)
   s.pub.next_read_ns = 0
-  assert fields(s.step(1010 * SEC))[2] and s.pub.why[(SERIAL, "front")] == ""          # a learned line stays in use
+  assert fields(s.step(1010 * SEC)) == ("learned", 100, 0) and s.pub.why[(SERIAL, "front")] == "sourceSilent"
+  for now, note, kept in ((1011, "unconfirmed", False), (1012, "", True)):
+    st.write(str(tmp_path / st.STATUS_NAME), {SERIAL: {"seat": 99, "cams": {"front": ("learned", 100, note)}}}, BOOT, now * SEC)
+    s.pub.next_read_ns = 0
+    assert bool(fields(s.step(now * SEC))[2]) is kept and s.pub.why[(SERIAL, "front")] == note
   with pytest.raises(ValueError):
     st.dumps({SERIAL: {"seat": 99, "cams": {"front": ("learning", 4, "anything")}}}, BOOT, 1)
 
@@ -639,6 +643,102 @@ def test_dark_blocks_are_counted(tmp_path, scene):
   w.plane = lambda cam, i, travel: np.full((270, 480), 16, np.uint8)
   w.drive(45)
   assert w.d.stats["darkBlock"] == 2 and w.camera().learner.road < 100
+
+
+def published(w, tmp_path, learned):
+  s = Seam(tmp_path, learned[0])
+  s.pub.boot_id = BOOT
+  return fields(s.step(w.now))
+
+
+def test_a_learned_line_has_no_id_while_the_source_is_silent_and_gets_it_back(tmp_path, learned):
+  w = World(tmp_path, learned[0])
+  stored(tmp_path, learned)
+  w.drive(3)
+  note = lambda: w.status()[0][SERIAL]["cams"]["front"][2:]
+  assert w.camera().learner.state == "learned" and note() == () and published(w, tmp_path, learned)[2]
+  line = w.entries()
+  w.drive(1200, deliver=False)
+  assert note() == ("sourceSilent",) and published(w, tmp_path, learned) == ("learned", 100, 0) and w.entries() == line
+  w.drive(40)
+  assert note() == () and published(w, tmp_path, learned)[2]
+
+
+def test_after_a_restart_without_pictures_there_is_no_id_until_one_loads(tmp_path, learned):
+  w = World(tmp_path, learned[0])
+  stored(tmp_path, learned)
+  w.drive(3)
+  for start in (2000, 3000, 4000):                        # short drives, each shorter than the silent time
+    w = World(tmp_path, learned[0])
+    w.now = start * SEC
+    w.drive(100, deliver=False)
+    assert w.status()[0][SERIAL]["cams"]["front"] == ("learned", 100, "unconfirmed")
+    assert published(w, tmp_path, learned) == ("learned", 100, 0) and w.entries()
+  w.d.pod_source.load = lambda *a: None                   # a picture that does not load confirms nothing
+  w.drive(20)
+  assert published(w, tmp_path, learned)[2] == 0
+  del w.d.pod_source.load
+  w.drive(20)
+  assert w.status()[0][SERIAL]["cams"]["front"] == ("learned", 100) and published(w, tmp_path, learned)[2]
+
+
+def test_a_slow_source_that_loses_most_pictures_is_never_called_silent(tmp_path, scene):
+  """one opportunity in 15 s (two cameras sharing 8 a minute), 80 % lost, and once 38 lost in a row"""
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  rng = np.random.default_rng(3)
+  for second in range(5400):
+    w.step(15.0, deliver=False)
+    lost = 1500 < second <= 1500 + 38 * 15
+    if second % 15 == 0 and not lost and (rng.random() < 0.2 or second in (1500, 1500 + 39 * 15)):
+      w.now -= SEC
+      w.deliver()
+      w.d.tick(w.now)
+      w.now += SEC
+    elif second % 15 == 0:                                # that request is lost: the next opportunity is 15 s on
+      for path in w.grey.glob("*.req"):
+        w.answered[0] = w.answered[1] = outline_source.REQUEST.unpack(path.read_bytes())[3]
+  assert "sourceSilent" not in w.d.stats and w.camera().learner.k + w.camera().learner.blocks > 0
+
+
+@pytest.mark.parametrize("heard", [0, 1])
+def test_one_camera_answering_does_not_end_the_silence_of_the_other(tmp_path, scene, heard):
+  cameras = (scene, S.Scene("rear", "left"))
+  write_seat(tmp_path)
+  w = World(tmp_path, scene, others=cameras[1:])
+  w.drive(3)
+  answer, silent = cameras[heard], cameras[1 - heard]
+  for _ in range(700):
+    w.step(15.0, deliver=False)
+    w.now -= SEC
+    for path in w.grey.glob("*.req"):
+      if outline_source.REQUEST.unpack(path.read_bytes())[2] != answer.model.cam:
+        w.answered[silent.model.cam] = outline_source.REQUEST.unpack(path.read_bytes())[3]
+    w.deliver()
+    w.d.tick(w.now)
+    w.now += SEC
+  cams = w.status()[0][SERIAL]["cams"]
+  assert cams[silent.role][2:] == ("sourceSilent",) and cams[answer.role][2:] == ()
+
+
+def test_a_camera_that_is_not_asked_is_not_silent(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  w.drive(3)
+  w.drive(5, deliver=False)                                 # a request is open when it stops being asked
+  w.camera().learner.state = "gaveUp"
+  w.drive(900, deliver=False)
+  assert "sourceSilent" not in w.d.stats and not w.d.silent
+
+
+def test_a_note_in_a_status_too_old_to_be_believed_is_not_shown(tmp_path, learned):
+  stored(tmp_path, learned)
+  said = []
+  s = Seam(tmp_path, learned[0], log=said.append)
+  st.write(str(tmp_path / st.STATUS_NAME), {SERIAL: {"seat": 99, "cams": {"front": ("gaveUp", 40, "frontFit")}}}, BOOT, 1000 * SEC)
+  s.pub.next_read_ns = 0
+  assert fields(s.step(1020 * SEC)) == ("off", 0, 0)
+  assert s.pub.why[(SERIAL, "front")] == "stale" and not said and "outlineNote:frontFit" not in s.stats
 
 
 # ---- what mutations got through the second review
@@ -1222,7 +1322,7 @@ def test_pictures_that_do_not_load_are_counted_and_never_lead_to_giving_up(tmp_p
   w.d.pod_source.load = lambda *a: None
   w.drive(900)
   assert w.camera().learner.state == "learning" and w.camera().learner.gate.d > 10_000
-  assert w.d.stats["sourceSilent"] == 1 and w.d.stats["decodeFailed"] > 100
+  assert w.d.stats["sourceSilent"] == 2 and w.d.stats["decodeFailed"] > 100      # 20 failures in a row, and ten minutes
 
 # ======================================================================================== the status file and the decoder
 @pytest.mark.parametrize("name,mode", [(st.STATUS_NAME, 0o620), (st.STATUS_NAME, 0o602), (st.OUTLINE_NAME, 0o620), (st.OUTLINE_NAME, 0o602),

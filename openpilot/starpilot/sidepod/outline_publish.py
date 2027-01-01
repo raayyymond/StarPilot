@@ -7,6 +7,7 @@ Rules (each has its own test):
   * a status entry applies only to the pod id AND the seat in force now, and to the camera role after the camera order has settled;
   * nothing is believed, `learned` least of all, without a young heartbeat of this boot;
   * a note of the learner (no pictures arrive, why it gave up) is counted and logged when it appears, and is the reason when there is no id;
+  * no id for a learned line noted `sourceSilent` or `unconfirmed` (no picture yet since the learner started); the stored line stays;
   * every camera has a reason when there is no id (`why`, counted by podcalibd when it changes);
   * a check that has not answered for `CHECK_TIMEOUT_NS` gives id 0;
   * `outlineId` only for `learned`, and only when `record.validate` accepts the stored outline with exactly the stated errors the same
@@ -162,7 +163,9 @@ class OutlinePublisher:
         why = "stale" if state == "off" else "notLearned"
         if state != "off":
           oid = 0
-          if state == "learned":
+          if state == "learned" and note in outline_status.WITHHOLD:
+            why = note
+          elif state == "learned":
             oid, why = self._check(now_ns, (out.serial, role), out, c, role, seat, lenses, disturbed)
           c, changed = dataclasses.replace(c, outlineState=pm.OutlineState[state], outlineProgress=progress, outlineId=oid), True
       self._note(out.serial, role, note)

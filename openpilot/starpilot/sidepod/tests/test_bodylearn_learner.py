@@ -383,10 +383,10 @@ def test_19d_a_long_gap_in_time_counts_as_one_step_at_most():
   assert gate.d == 10.0 * PARAMS.max_step_s
 
 
-def test_20_gives_up_after_ten_kilometres_without_learning():
+def test_20_gives_up_after_twenty_kilometres_without_learning():
   scene = S.Scene(turn=6.0)                              # the told yaw is far wrong: the line is seen, and it does not fit
   drive = S.Drive(learner(scene), speed=50.0)
-  drive.run(scene, 180)
+  drive.run(scene, 380)
   assert drive.learner.state == "learning"
   drive.run(scene, 40)
   assert drive.learner.state == "gaveUp" and drive.learner.columns is None
@@ -402,6 +402,10 @@ def test_20b_dark_road_does_not_count_towards_giving_up_and_daylight_still_teach
   assert lr.state == "learning" and lr.road <= PARAMS.step_m * PARAMS.block * 10 and "dark" in drive.events
   drive.run(scene, FULL)
   assert lr.state == "learned"
+
+
+def test_20e_giving_up_takes_twenty_kilometres():
+  assert PARAMS.give_up_m == 20000.0
 
 
 def test_20d_an_unjudged_block_does_not_give_up():

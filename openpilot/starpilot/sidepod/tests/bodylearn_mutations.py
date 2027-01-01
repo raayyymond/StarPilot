@@ -438,8 +438,8 @@ MUTATIONS += [
   ('slice3: a recorded picture from the future noted', SOURCE, '      self.count("greyFuture")\n      return\n', ''),
   ('slice3: dark road counts towards giving up', LEARNER, 'self.road = self.block_from = self.road - metres', 'pass'),
   ('round3: gives up on an unjudged block', LEARNER, 'self.block_from >= self.params.give_up_m', 'self.road >= self.params.give_up_m'),
-  ('slice3: silence never noticed', DAEMON, 'if odo - self.asking.setdefault(key, odo) >= SILENT_M:', 'if False:'),
-  ('slice3: an answer does not end the silence', DAEMON, '      self._heard(key)\n', ''),
+  ('slice3: silence never noticed', DAEMON, 'if self.asking[key] >= SILENT_NS:', 'if False:'),
+  ('slice3: an answer does not end the silence', DAEMON, '    self.silent.discard((key[0], role))\n', ''),
   ('slice3: no note in the status file', DAEMON, '(*v[:2], self._note(s, r))', '(*v[:2], "")'),
   ('slice3: the seam ignores notes', PUBLISH, '      self._note(out.serial, role, note)\n', ''),
   ('slice3: front fit not named', DAEMON, 'return "frontFit"', 'pass'),
@@ -451,6 +451,17 @@ MUTATIONS += [
   ('round3: a stored bulge accepted', RECORD, '      return "horizon"\n', '      pass\n'),
   ('round3: the old inward window', PARAMS, 'front_fit_min_deg: float = -4.5', 'front_fit_min_deg: float = -3.0'),
   ('round3: the old outward window', PARAMS, 'front_fit_max_deg: float = 1.4', 'front_fit_max_deg: float = 1.0'),
+  ('slice3: a silent learned line keeps its id', PUBLISH, 'state == "learned" and note in outline_status.WITHHOLD', 'False'),
+  ('slice3: an unconfirmed line gets its id', DAEMON, 'return "unconfirmed" if learned', 'return "unconfirmed" if False'),
+  ('slice3: heard without a picture that loads', DAEMON, '      current = self.condition(*key, now_ns)\n',
+   '      self._heard(key, self._role_of(key))\n      current = self.condition(*key, now_ns)\n'),
+  ('slice3: future stamp checked after it is remembered', SOURCE, "    if t_ns - now_ns > MAX_AHEAD_NS:    #", "    self.taken[key] = t_ns\n    if t_ns - now_ns > MAX_AHEAD_NS:    #"),
+  ('round3: a wide bulge passes', PARAMS, 'horizon_bulge_deg: float = 1.0', 'horizon_bulge_deg: float = 3.0'),
+  ('slice3: silent after one minute', DAEMON, 'SILENT_NS = 600_000_000_000', 'SILENT_NS = 60_000_000_000'),
+  ('slice3: one answer clears every silence', DAEMON, '    self.silent.discard((key[0], role))\n', '    self.silent.clear()\n'),
+  ('slice3: silence counted when not asked', DAEMON, '    for key in wanted:\n      self.asking[key]', '    for key in set(self.asking) | wanted:\n      self.asking[key]'),
+  ('slice3: a note from a stale status is shown', PUBLISH, ' and state != "off" else ""', ' else ""'),
+  ('round3: gives up at 10 km', PARAMS, 'give_up_m: float = 20000.0', 'give_up_m: float = 10000.0'),
 ]
 
 

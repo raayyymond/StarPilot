@@ -51,7 +51,10 @@ MAX_EVIDENCE_BYTES = 8 * 2 ** 20
 EVIDENCE_NAME = "podoutline_evidence_{}_{}.npz"
 SMALL_CORES = {0, 1, 2, 3}            # the comma's slow cores
 SOURCE_SILENT = 20                    # pictures in a row that did not load: counted as `sourceSilent`
-SILENT_M = 1000.0                     # this much road asking and nothing arriving: the source is silent (counted, logged, noted)
+# This long ASKING (only while a picture is wanted, so standing does not count) without one that loads: the source is silent, and a learned
+# line gets no id.  Ten minutes, so that the worst source we know does not make it flap: two cameras sharing 8 pictures a minute with 80 % lost
+# are 40 lost requests in a row per camera, chance 0.8 ** 40, about once in 150 hours of driving
+SILENT_NS = 600_000_000_000
 DEVICE_MARKER = "/AGNOS"              # the tree's own mark of the comma
 
 
@@ -167,7 +170,9 @@ class OutlineDaemon:
     self.held = {}                      # (serial, wire camera) -> a picture waiting for the messages after its capture
     self.served = {}                    # (serial, wire camera) -> when a picture of it was last loaded
     self.missed = 0
-    self.asking = {}                    # (serial, wire camera) -> the odometer when a picture was first asked and none has come since
+    self.asking = {}                    # (serial, wire camera) -> ns it has been asked since a picture of it last loaded
+    self.listened_ns = None             # when `asking` was last counted up
+    self.heard = set()                  # (serial, role) a picture of which has loaded since its learner was made
     self.silent = set()                 # (serial, role) whose pictures do not come
     self.seat_path = os.path.join(root, SEAT_NAME)
     self.on = False
@@ -364,6 +369,10 @@ class OutlineDaemon:
     """the pod is not where it was: its evidence, its noted pictures and its stored outline go"""
     for key in [k for k in self.cameras if k[0] == serial]:
       del self.cameras[key]
+    for key in [k for k in self.asking if k[0] == serial]:
+      del self.asking[key]
+    self.silent = {k for k in self.silent if k[0] != serial}
+    self.heard = {k for k in self.heard if k[0] != serial}
     self.source.drop(serial)
     for key in [k for k in self.held if k[0] == serial]:
       del self.held[key]
@@ -390,6 +399,7 @@ class OutlineDaemon:
     if cam is not None:
       self.count("restarted")
       del self.cameras[(k.serial, k.role)]
+    self.heard.discard((k.serial, k.role))
     cam = Camera(k, cond.rotation, Learner(Prior(cond.model, k.side)), seen=cond.rotation)
     if not self._restore(cam, cond):
       self._load_evidence(cam, cond)
@@ -558,13 +568,12 @@ class OutlineDaemon:
       return False
     wanted = self.wanted(now_ns)
     self.source.want(wanted, now_ns)
-    self._listen(wanted)
+    self._listen(wanted, now_ns)
     keys = [(serial, physical) for serial, s in self.snaps.items() for physical in s.cams]
     for key in sorted(keys, key=lambda k: self.served.get(k, 0)):              # the one served longest ago first
       shot = self.held.pop(key, None) or self.source.take(key, now_ns)
       if shot is None:
         continue
-      self._heard(key)
       motion, then = self.motion_at(shot.t_ns), self.condition_at(key, shot.t_ns)
       if motion == "wait" or then == "wait":
         self.held[key] = shot
@@ -574,36 +583,38 @@ class OutlineDaemon:
          or turn_deg(then.rotation, current.rotation) > PARAMS.max_turn_deg:
         self.count("stalePicture")
         continue
-      if self._picture(shot, then, current, motion, now_ns):
+      if self._picture(key, shot, then, current, motion, now_ns):
         self.served[key] = now_ns
         return True
     return False
 
-  def _listen(self, wanted):
-    """requests that nothing answers are normal for a while; over `SILENT_M` of road they are a fact to report.  Never a fault, and the
+  def _listen(self, wanted, now_ns):
+    """requests that nothing answers are normal for a while; over `SILENT_NS` of asking they are a fact to report.  Never a fault, and the
     learner counts no road for them"""
-    odo = self.motion[-1][2] if self.motion else 0.0
-    for key in [k for k in self.asking if k not in wanted and wanted]:
-      del self.asking[key]
+    step = 0 if self.listened_ns is None else max(0, min(now_ns - self.listened_ns, int(PARAMS.max_step_s * 1e9)))
+    self.listened_ns = now_ns
     for key in wanted:
-      if odo - self.asking.setdefault(key, odo) >= SILENT_M:
+      self.asking[key] = self.asking.get(key, 0) + step
+      if self.asking[key] >= SILENT_NS:
         role = self._role_of(key)
         if role is not None and (key[0], role) not in self.silent:
           self.silent.add((key[0], role))
           self.count("sourceSilent")
           if self.log is not None:
-            self.log(f"podoutlined: no pictures from the {role} camera over {SILENT_M:.0f} m")
+            self.log(f"podoutlined: no pictures from the {role} camera in {SILENT_NS / 60e9:.0f} minutes of asking")
 
-  def _heard(self, key):
+  def _heard(self, key, role):
+    """a picture of this camera has loaded"""
     self.asking.pop(key, None)
-    self.silent.discard((key[0], self._role_of(key)))
+    self.silent.discard((key[0], role))
+    self.heard.add((key[0], role))
 
   def _role_of(self, key):
     s = self.snaps.get(key[0])
     return None if s is None or key[1] not in s.cams else outline_status.role_of(s.cams[key[1]][0])
 
   def _note(self, serial, role):
-    """why this camera is not getting on, for the status file"""
+    """why this camera is not getting on, or why its line is not to be used now, for the status file"""
     cam = self.cameras.get((serial, role))
     if cam is not None and cam.learner.state == "gaveUp":
       learner = cam.learner
@@ -611,9 +622,13 @@ class OutlineDaemon:
         return "frontFit"
       if learner.candidate is not None and horizon_bulge(learner.candidate, learner.prior) > PARAMS.horizon_bulge_deg:
         return "horizon"
-    return "sourceSilent" if (serial, role) in self.silent else ""
+    if (serial, role) in self.silent:
+      return "sourceSilent"
+    # a learned line nothing has been looked at with since this process or this learner began (the pod may have been turned while parked)
+    learned = self.status.get(serial, {}).get("cams", {}).get(role, ("",))[0] == "learned"
+    return "unconfirmed" if learned and (serial, role) not in self.heard else ""
 
-  def _picture(self, shot, then, current, motion, now_ns):
+  def _picture(self, shot_key, shot, then, current, motion, now_ns):
     k = current.key
     speed, odo, stops = motion
     used = []
@@ -632,6 +647,7 @@ class OutlineDaemon:
             self.count("sourceSilent")
         else:
           self.missed, cam.seen = 0, then.rotation
+          self._heard(shot_key, k.role)
         return grey
 
       stopped, cam.stops, cam.road_at = stops != cam.stops, stops, odo
@@ -657,6 +673,7 @@ class OutlineDaemon:
     self.source = source
     if not self.on:
       self.cameras = {}
+      self.asking, self.silent, self.heard, self.listened_ns = {}, set(), set(), None
       return
     self._read_seats()
     for serial in list(self.snaps):
