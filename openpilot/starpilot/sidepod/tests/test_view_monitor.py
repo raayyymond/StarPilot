@@ -336,6 +336,17 @@ def test_the_length_of_the_hold_is_one_edit(monkeypatch, core, hold_s):
   assert COVER_S + hold_s - 0.2 <= first_free(seen) <= COVER_S + hold_s + 0.3
 
 
+@pytest.mark.parametrize("mode, warned", [("old", False), ("shadow", False), ("new", True)])
+def test_the_new_tracker_mode_says_it_has_no_memory_of_vanished_road_users(monkeypatch, mode, warned):
+  from openpilot.starpilot.sidepod.podlog.log import podlog
+  from openpilot.starpilot.sidepod.track.world import wiring
+  said = []
+  monkeypatch.setattr(wiring, "make_wiring", lambda mode, **kw: None)
+  monkeypatch.setattr(podlog, "warning", lambda text, *a: said.append(text))
+  U.new_daemon().set_tracker_mode(mode)
+  assert (podtrackd.WORLD_MEMORY_WARNING in said) is warned
+
+
 def test_a_release_is_strict_and_a_development_tree_is_lenient(tmp_path):
   assert not sight.strict_mode(tmp_path, {}) and sight.strict_mode(tmp_path, {"PODTRACKD_SIGHT": "strict"})
   assert sight.strict_mode(tmp_path, {"PODTRACKD_SIGHT": "anything else"})

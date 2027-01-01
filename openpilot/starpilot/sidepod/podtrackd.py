@@ -87,6 +87,7 @@ CYCLE_S = 0.100            # PROVISIONAL: one tracker step per window of this le
 COMP_ENV = "PODTRACKD_COMP"                            # delay compensation of the output (2.8): on unless this is "0" (main() only; the constructor default is off)
 OWNCAR_ENV = "PODTRACKD_OWNCAR"                          # boxes on our own car are ignored (ownmask.py) unless this is "0" (development trees only)
 NO_VIEW_REASON = "noView"                                # `_sight_gate`
+WORLD_MEMORY_WARNING = "podtrackd: tracker mode new: no memory of vanished road users (its zones do not report one)"      # development only
 SIGHT_WARNING = ("podtrackd: sight not checked (development tree): `free` is published as `assumed`; with blockLaneChange on, an assumed `free` "
                  "releases no automatic lane change")      # blindspot.side_block
 WITHHELD_REASON = "occluded"                              # the nearest schema reason ("its place cannot be seen") for `_withheld_block`
@@ -440,6 +441,8 @@ class PodTrackDaemon:
       from openpilot.starpilot.sidepod.podlog.log import podlog
       from openpilot.starpilot.sidepod.track.world.wiring import make_wiring
       self.world = make_wiring(mode, log=podlog.info, **kw)
+      if mode == "new":
+        podlog.warning(WORLD_MEMORY_WARNING)
 
   def stop_tracker(self):
     """the process is stopping: end the new tracker (shadow: its child process), quickly and without ever raising."""

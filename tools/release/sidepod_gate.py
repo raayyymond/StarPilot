@@ -391,7 +391,8 @@ def lane_model_problems(root, policy, pv):
   model = pv.get("lane_model") if isinstance(pv, dict) else None
   sha = model.get("sha256") if isinstance(model, dict) else None
   if sha is None:
-    return ["REL:pod_versions.json of a filled slot has no lane_model.sha256"] if slot_filled(root, policy, pv) else []
+    return ["REL:pod_versions.json of a filled slot has no lane_model.sha256: the pod build must write it there (the sha256 of the lane model "
+            "file in the bundle)"] if slot_filled(root, policy, pv) else []
   if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
     return ["REL:pod_versions.json lane_model.sha256 is not a sha256"]
   path = Path(root) / policy["scan_root"] / "podcal/lane_range.py"

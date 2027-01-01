@@ -50,7 +50,8 @@ def test_the_placeholder_has_nothing_to_check(pv):
 
 
 FILLED = {"pod_os": "1", "pod_app": {"version": "1", "build": "b", "sha256": "cd" * 32, "size": 3, "needs_os": "1"}}
-NO_FINGERPRINT = "REL:pod_versions.json of a filled slot has no lane_model.sha256"
+NO_FINGERPRINT = ("REL:pod_versions.json of a filled slot has no lane_model.sha256: the pod build must write it there (the sha256 of the lane model "
+                  "file in the bundle)")
 
 
 @pytest.mark.parametrize("extra", [{}, {"lane_model": None}, {"lane_model": {}}, {"lane_model": {"sha256": None}},
