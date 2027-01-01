@@ -43,8 +43,8 @@ def test_a_warning_is_believed_with_a_camera_down_but_free_is_not():
   assert left_case({"faultBits": 1})[0].zone == "unavailable"
 
 
-@pytest.mark.parametrize("age,expected", [(0, "free"), (500 * MS, "free"), (501 * MS, "unavailable")])
-def test_a_tracker_message_older_than_half_a_second_is_not_believed(age, expected):
+@pytest.mark.parametrize("age,expected", [(0, "free"), (300 * MS, "free"), (301 * MS, "unavailable")])
+def test_a_tracker_message_older_than_the_hook_believes_is_not_believed(age, expected):
   pair = both(tracks_age=age)
   assert pair[0].zone == expected and pair[0].row == 19          # the icon keeps its own, longer limit
 
@@ -159,6 +159,27 @@ def test_a_fresh_message_with_an_old_verdict_is_not_believed(state, believed):
   assert zones(pair_of(stamped(blindspot.VERDICT_MAX_NS, state, state))) == [believed] * 2
   assert zones(pair_of(stamped(blindspot.VERDICT_MAX_NS + 1, state, state))) == ["unavailable"] * 2
   assert zones(pair_of(stamped(-blindspot.STALE_NS - 1, state, state))) == ["unavailable"] * 2       # from the future
+
+
+@pytest.mark.parametrize("state", ["free", "occupied", "unknown"])
+def test_screen_and_hook_never_disagree_over_the_ages(state):
+  """a side reads free (blank) exactly while the hook does not hold it: every message age and verdict age around both limits, on the live path of each."""
+  ages = [*range(0, 700, 20), 299, 300, 301, 399, 400, 401]
+  good = stamped(0)
+  for message_ms in ages:
+    for verdict_ms in ages:
+      tracks = stamped(verdict_ms * MS, state, state)
+      for z in (tracks.left, tracks.right):
+        z.sight = "alive"
+      hook = blindspot.PodBlindspot(None, read=lambda _p: True, boot_clock=lambda: BOOT)
+      for msg, stamp in ((good, NOW - message_ms * MS), (tracks, NOW - message_ms * MS)):     # a usable message first: the side is watched
+        msg.left.sight = msg.right.sight = "alive"
+        sm = type("SM", (dict,), {"logMonoTime": {"podTracks": stamp}})(podTracks=msg)
+        blocks = hook.sample(sm, stamp if msg is good else NOW)
+      screen = D.sides(True, D.Observed(link_message([link_pod(), link_pod("right", 1)]), NOW),
+                       D.Observed(cal_message([cal_pod(), cal_pod("right", 1)]), NOW), D.Observed(tracks, NOW - message_ms * MS), NOW, BOOT)
+      fresh = message_ms <= 300 and verdict_ms <= 400
+      assert [s.zone == "free" for s in screen] == [b is False for b in blocks] == [fresh and state == "free"] * 2, (message_ms, verdict_ms)
 
 
 def unstated(state):

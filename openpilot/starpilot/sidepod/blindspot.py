@@ -29,9 +29,9 @@ import time
 
 from openpilot.common import pod_isolation
 from openpilot.starpilot.sidepod import preferences
-from openpilot.starpilot.sidepod.limits import latency_budget_ns, verdict_max_ns
+from openpilot.starpilot.sidepod.limits import ZONE_MESSAGE_MAX_AGE_NS, latency_budget_ns, verdict_max_ns
 
-STALE_NS = 300_000_000
+STALE_NS = ZONE_MESSAGE_MAX_AGE_NS
 VERDICT_MAX_NS = verdict_max_ns(latency_budget_ns())     # the daemon's own limit (CYCLE + D + 2 x PUBLISH_PERIOD, same constants and the same
 # PODTRACKD_LATENCY_BUDGET_MS setting: limits.py) plus a 100 ms allowance: 400 ms at the default budget, 550 ms at D = 250 ms
 PREFERENCE_PERIOD_NS = 1_000_000_000

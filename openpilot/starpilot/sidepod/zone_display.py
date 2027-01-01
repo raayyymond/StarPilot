@@ -10,13 +10,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from openpilot.starpilot.sidepod.limits import ZONE_MESSAGE_MAX_AGE_NS
+
 NONE, UNAVAILABLE, ADVISORY, OCCUPIED = "none", "unavailable", "advisory", "occupied"
 FREE = "free"          # base_intent only: a believed `free`; ZoneMemory turns it into NONE (at once, or after the hold)
 SHOWN = (NONE, UNAVAILABLE, ADVISORY, OCCUPIED)       # what a surface may be told to draw
 
 FREE_ROWS = frozenset({14, 15, 16, 17, 19})           # status rows (calibration_display) in which a "free" may be believed
 OCCUPIED_ROWS = FREE_ROWS | {9, 11, 12, 20}           # a warning is believed in more rows
-ZONE_MAX_AGE_NS = 500_000_000
+ZONE_MAX_AGE_NS = ZONE_MESSAGE_MAX_AGE_NS     # the tracker's zone: the same limit as the lane-change hook's
+CAR_STATE_MAX_AGE_NS = 500_000_000            # carState, for the advisory only (turn signal, speed)
 
 FREE_HOLD_NS = 1_000_000_000          # UNAVAILABLE goes away only after this much continuous free
 ADVISORY_NS = 3_000_000_000

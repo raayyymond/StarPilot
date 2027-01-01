@@ -404,7 +404,7 @@ def _driving(sm: Any, now_ns: int) -> tuple[tuple[bool, bool], float | None]:
   """(left, right) turn signals and the speed from a current carState; ((False, False), None) without one."""
   try:
     if sm.seen["carState"] and getattr(sm, "alive", {}).get("carState") is not False and getattr(sm, "valid", {}).get("carState") is not False:
-      if 0 <= now_ns - int(sm.logMonoTime["carState"]) <= zone_display.ZONE_MAX_AGE_NS:
+      if 0 <= now_ns - int(sm.logMonoTime["carState"]) <= zone_display.CAR_STATE_MAX_AGE_NS:
         car = sm["carState"]
         return (bool(car.leftBlinker), bool(car.rightBlinker)), float(car.vEgo)
   except (AttributeError, KeyError, TypeError, ValueError):
