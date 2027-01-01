@@ -10,11 +10,11 @@ MS, T0 = U.MS, U.T0
 FREE_ZONES = dict(left="free", right="free")
 
 
-def run(end_ns, keep=None, latency_ns=60 * MS, period_ns=50 * MS, per_frame=False, publish_at_once=True):
+def run(end_ns, keep=None, latency_ns=60 * MS, period_ns=50 * MS, per_frame=False, publish_at_once=True, zones=FREE_ZONES):
   """-> (daemon, [(t, left, right, stale mask)]) of every publication: the 50 ms grid, and at once when the daemon asks for it."""
   def real(config, calibs, which=None):       # the per-frame path needs a real core
     return podtrackd.make_core(config, calibs, "python")
-  d = U.new_daemon(core_factory=real if per_frame else U.fake_factory(zones=dict(FREE_ZONES)), per_frame=per_frame)
+  d = U.new_daemon(core_factory=real if per_frame else U.fake_factory(zones=dict(zones)), per_frame=per_frame)
   out, nxt = [], [T0]
 
   def tick(t):
@@ -70,6 +70,25 @@ def test_it_is_published_at_once_and_only_once():
   assert off_grid == [change]
   _, slow = run(T0 + 2400 * MS, stops({("left", 0), ("left", 1)}, T0 + 1500 * MS)[0], publish_at_once=False)
   assert first_not_free(slow, T0 + 1500 * MS) > change
+
+
+def test_a_side_that_reads_occupied_says_at_once_that_it_went_silent():
+  keep, _ = stops({("left", 0), ("left", 1)}, T0 + 1500 * MS)
+  _, out = run(T0 + 2400 * MS, keep, zones=dict(left="occupied", right="free"))
+  assert any(left == ("occupied", "none") for _, left, _, _ in out)
+  change = next(t for t, left, _, _ in out if t > T0 + 1500 * MS and left != ("occupied", "none"))
+  assert change % (50 * MS) != 0 and [t for t, *_ in out if t > T0 + 1500 * MS and t % (50 * MS)] == [change]
+
+
+def test_lane_messages_do_not_stand_in_for_detections():
+  """a dead detector whose lane head still delivers is a dead detector."""
+  end = T0 + 1500 * MS
+  d, _ = run(end)
+  assert d.silent_cameras("left", end) == []
+  for k in range(1, 11):
+    for cam in (0, 1):
+      d.on_lanes(U.lane_msg("left", cam, 1000 + k, end + k * 50 * MS - 60 * MS, (), "locked", 100_000), end + k * 50 * MS)
+  assert d.silent_cameras("left", end + 500 * MS) == [0, 1]
 
 
 @pytest.mark.parametrize("per_frame", [False, True], ids=["window", "per frame"])

@@ -263,6 +263,13 @@ def test_the_memory_of_the_daemon_outlives_the_core():
   assert d._sight_gate("left", "free", None, None, 110 * S, 110 * S)[1] == "free"
 
 
+def test_each_side_keeps_its_own_vanished_road_user():
+  d = U.new_daemon()
+  d.sight = sight.Sight(False)
+  assert d._sight_gate("left", "free", None, NS(vanished_t=99.0), 100 * S, 100 * S)[1] == "unknown"
+  assert d._sight_gate("right", "free", None, NS(vanished_t=None), 100 * S, 100 * S)[1] == "free"
+
+
 def test_a_release_is_strict_and_a_development_tree_is_lenient(tmp_path):
   assert not sight.strict_mode(tmp_path, {}) and sight.strict_mode(tmp_path, {"PODTRACKD_SIGHT": "strict"})
   assert sight.strict_mode(tmp_path, {"PODTRACKD_SIGHT": "anything else"})
