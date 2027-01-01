@@ -1441,6 +1441,8 @@ class PodTrackDaemon:
 
   def _note_sighting(self, out):
     """per side, the time of the newest result in which an occupant of the zone was detected: what `_drop_core` remembers it by."""
+    if out is None:       # refused as corrupt: the fault dropped the core and kept what the output before it showed (`_drop_core`)
+      return
     for s in SIDES:
       zo = out.zones.get(s)
       if zo is None or not (zo.state == "occupied" or zo.unknown_reason == "hidden"):
