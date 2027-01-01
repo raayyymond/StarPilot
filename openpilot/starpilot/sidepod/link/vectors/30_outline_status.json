@@ -31,7 +31,7 @@
         "attempts": 1,
         "pictures": 100000,
         "wanted_unserved_s": 3,
-        "last_pic_age_s": 65535,
+        "last_pic_age_s": 4,
         "judgement_age_s": 4294967295,
         "line_checksum": 0
       }
