@@ -93,10 +93,13 @@ class Sight:
       return NONE
     return ASSUMED if ASSUMED in states else ALIVE
 
-  def withholds_free(self, side, cams, now_ns, ref_ns, vanished_ns) -> tuple[str, bool]:
+  def withholds_free(self, side, cams, now_ns, ref_ns, vanished_ns, outside_range=False) -> tuple[str, bool]:
     """-> (sight state, `free` must read unknown/noView).  ref_ns: the time the verdict refers to; vanished_ns: the last sighting of a road user
-    that vanished in the zone, or None."""
+    that vanished in the zone, or None.  outside_range: the side's pod is mounted outside its lane model's proven range (`laneMount`): it is not
+    believed to see more than `assumed`, so no automatic lane change starts on it (blindspot.side_block); the warning is not affected."""
     state = self.side(side, cams, now_ns)
+    if outside_range and state == ALIVE:
+      state = ASSUMED
     if state == NONE:
       return state, True
     if vanished_ns is None:

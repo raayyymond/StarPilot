@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from openpilot.cereal import messaging
-from openpilot.starpilot.sidepod import blindspot, calibration_display, calsnap, podtrackd
+from openpilot.starpilot.sidepod import sight, blindspot, calibration_display, calsnap, podtrackd
 from openpilot.starpilot.sidepod.podlog import log as podlog_mod
 from openpilot.starpilot.sidepod.tests import test_podtrackd_util as U
 
@@ -224,6 +224,44 @@ def test_zones_icons_and_the_lane_change_hook_do_not_change(monkeypatch, core):
       observed = [calibration_display.Observed(x, t) for x in (link.podLinkState, cal_msg(both(lanes)(0)).podCalibration, m.podTracks)]
       seen.append((calibration_display.sides(True, *observed, t, t), blindspot.pod_zone_blocks(m.podTracks, t, t, t)))
     assert seen[0] == seen[1], t
+
+
+# ======================================================================================== the sight of a pod outside the range
+@pytest.mark.parametrize("outside", SIDES)
+def test_a_pod_outside_the_range_is_at_most_assumed_and_holds_the_automatic_change(outside):
+  """the pods say they see; only the side inside the range is believed `alive`.  The warning is the same on both sides."""
+  d = U.new_daemon()
+  d.sight = sight.Sight(False)
+  d.on_pod_calibration(cal_msg({s: OUT if s == outside else IN for s in SIDES}), U.T0)
+  for side in SIDES:
+    for cam in (0, 1):
+      assert d.sight.add(sight.Statement(side, cam, U.T0))
+  zo = NS(vanished_t=None)
+  for side in SIDES:
+    sighted, state, _ = d._sight_gate(side, "free", None, zo, U.T0, U.T0)
+    assert (sighted, state) == ("assumed" if side == outside else "alive", "free")
+    held = blindspot.side_block(NS(state=state, reason="none", calibrationMeasured=True, verdictTimeNs=U.T0, sight=sighted), U.T0)
+    assert held == (blindspot.NO_VIEW if side == outside else False)
+    assert d._sight_gate(side, "occupied", None, zo, U.T0, U.T0)[1:] == ("occupied", None)
+    assert blindspot.side_block(NS(state="occupied", reason="none", calibrationMeasured=True, verdictTimeNs=U.T0, sight=sighted), U.T0) is True
+
+
+@pytest.mark.parametrize("value, capped", [(NOT, False), (IN, False), (OUT, True), ("a newer value", True)])
+def test_the_published_sight_follows_the_lane_mount(value, capped):
+  d = U.new_daemon()
+  d.sight = sight.Sight(False)
+  m = cal_msg(both(IN)(0))
+  if value == "a newer value":                  # what `enum_name` says of a number this schema does not know is None
+    rec = calsnap.parse_pod(m.podCalibration.pods[0], U.T0, lambda v: None if str(v) == IN else str(v))
+    assert rec.lane_ok is False
+    d.on_pod_calibration(m, U.T0)
+    d.pcal[rec.serial] = rec
+    d._rekey(U.T0)
+  else:
+    d.on_pod_calibration(cal_msg(both(value)(0)), U.T0)
+  for cam in (0, 1):
+    d.sight.add(sight.Statement("left", cam, U.T0))
+  assert d._sight_gate("left", "free", None, NS(vanished_t=None), U.T0, U.T0)[0] == ("assumed" if capped else "alive")
 
 
 def test_a_change_of_the_answer_re_seats_nothing_and_needs_no_warm_up(monkeypatch):

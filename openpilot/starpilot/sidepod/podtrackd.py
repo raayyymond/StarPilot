@@ -1762,7 +1762,8 @@ class PodTrackDaemon:
     _, cal = self._pod_of(side)
     cams = sorted(cal.cameras) if cal is not None else []
     gone = self.vanished_ns.get(side)
-    sighted, withheld = self.sight.withholds_free(side, cams, now_ns, ref_ns, gone)
+    outside = any(sp.side == side and not sp.lane_ok for sp in self.snap.cams.values())       # `laneMount`: anything but inRange / notJudged
+    sighted, withheld = self.sight.withholds_free(side, cams, now_ns, ref_ns, gone, outside)
     if gone is not None and not withheld:       # waited out: one odd picture later must not start the wait again
       self.spent_ns[side] = self.vanished_ns.pop(side)
     if (state == "free" and withheld) or (state == "unknown" and reason == "noEvidence" and sighted == sight.NONE):
