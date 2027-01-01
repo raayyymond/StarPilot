@@ -431,6 +431,116 @@ inline bool parse_video_au(const uint8_t* p, size_t n, AuView* v) {
     return true;
 }
 
+// ---- the outline learner: EGO_STATE, OUTLINE_CONTEXT, OUTLINE_STATUS, OUTLINE -------------------------------
+// Unlike the messages above, these are refused whole unless the length is exact and every check holds (3.2's "ignore
+// the tail" does not apply): nothing here is ever partly read. A builder returns 0 for what its parser would refuse.
+inline bool pod_offers_outline(const HelloInfo& h) { return h.has_features && (h.features & PL_FEAT_OUTLINE) != 0; }
+
+// n floats from wire bytes (any alignment), all finite
+inline bool wire_floats_finite(const void* p, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (!isfinite(rdf32(static_cast<const uint8_t*>(p) + 4 * i))) return false;
+    return true;
+}
+inline bool all_zero(const void* p, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (static_cast<const uint8_t*>(p)[i]) return false;
+    return true;
+}
+template <class T> inline bool parse_exact(const uint8_t* p, size_t n, T* out) { return n == sizeof(T) && parse_fixed(p, n, out); }
+
+inline bool ego_state_ok(const pl_ego_state& s) {
+    return s.struct_version == PL_OUTLINE_VERSION && !(s.flags & ~PL_EGO_FORWARD) && s.speed_mm_s <= PL_EGO_SPEED_MAX && s.reserved == 0;
+}
+inline bool parse_ego_state(const uint8_t* p, size_t n, pl_ego_state* s) { return parse_exact(p, n, s) && ego_state_ok(*s); }
+inline size_t build_ego_state(uint8_t* out, size_t cap, const pl_ego_state& s) {
+    pl_ego_state c = s;
+    c.struct_version = PL_OUTLINE_VERSION;
+    return ego_state_ok(c) ? build_fixed(out, cap, c) : 0;
+}
+
+// cameras is a bit mask, never 0; block i is wire camera i and all zero when its bit is not set
+template <class T> inline bool outline_blocks_ok(uint8_t cameras, const T (&cam)[2]) {
+    if (cameras == 0 || (cameras & ~PL_OUTLINE_CAM_MASK)) return false;
+    for (unsigned i = 0; i < 2; i++)
+        if (!(cameras & (1u << i)) && !all_zero(&cam[i], sizeof(T))) return false;
+    return true;
+}
+inline bool outline_context_ok(const pl_outline_context& c) {
+    if (c.struct_version != PL_OUTLINE_VERSION || (c.flags & ~PL_CONTEXT_LEARN) || c.pad != 0 || c.reserved != 0) return false;
+    if (c.side < 1 || c.side > 2) return false;
+    pl_outline_context_cam blocks[2];
+    memcpy(blocks, c.cam, sizeof blocks);
+    if (!outline_blocks_ok(c.cameras, blocks)) return false;
+    for (unsigned i = 0; i < 2; i++) {
+        if (!(c.cameras & (1u << i))) continue;
+        const uint8_t* b = reinterpret_cast<const uint8_t*>(&c.cam[i]);
+        static_assert(offsetof(pl_outline_context_cam, width) == 4 * (9 + 3 + 3 + 8), "the floats of a camera come first");
+        if (!wire_floats_finite(b, 9 + 3 + 3 + 8)) return false;
+        const pl_outline_context_cam& k = c.cam[i];
+        if (k.width < 1 || k.width > PL_OUTLINE_WIDTH_MAX || k.height < 1 || k.height > PL_OUTLINE_HEIGHT_MAX) return false;
+        if (k.role > 1 || k.verdict > PL_VERDICT_REFUSED) return false;
+    }
+    return true;
+}
+inline bool parse_outline_context(const uint8_t* p, size_t n, pl_outline_context* c) { return parse_exact(p, n, c) && outline_context_ok(*c); }
+inline size_t build_outline_context(uint8_t* out, size_t cap, const pl_outline_context& c) {
+    pl_outline_context v = c;
+    v.struct_version = PL_OUTLINE_VERSION;
+    return outline_context_ok(v) ? build_fixed(out, cap, v) : 0;
+}
+
+inline bool outline_status_ok(const pl_outline_status& s) {
+    pl_outline_status_cam blocks[2];
+    memcpy(blocks, s.cam, sizeof blocks);
+    return s.struct_version == PL_OUTLINE_VERSION && outline_blocks_ok(s.cameras, blocks) && s.storage <= PL_STORE_ERROR &&
+           s.session != 0 && s.run != 0;
+}
+inline bool parse_outline_status(const uint8_t* p, size_t n, pl_outline_status* s) { return parse_exact(p, n, s) && outline_status_ok(*s); }
+inline size_t build_outline_status(uint8_t* out, size_t cap, const pl_outline_status& s) {
+    pl_outline_status v = s;
+    v.struct_version = PL_OUTLINE_VERSION;
+    return outline_status_ok(v) ? build_fixed(out, cap, v) : 0;
+}
+
+struct OutlineView {
+    pl_outline h = {};
+    const uint8_t* cols = nullptr;  // h.count x u16
+};
+inline uint16_t outline_column(const OutlineView& v, unsigned i) { return rd16(v.cols + 2 * static_cast<size_t>(i)); }
+// Length exactly header + 2 * count, count = height / 4, every column inside the picture (width / 4), the checksum right.
+inline bool parse_outline(const uint8_t* p, size_t n, OutlineView* v) {
+    if (!parse_fixed(p, n, &v->h)) return false;
+    const pl_outline& h = v->h;
+    if (h.struct_version != PL_OUTLINE_VERSION || h.camera > 1 || h.run == 0 || h.pad != 0 || h.pad2 != 0 || h.role > 1 || h.side < 1 || h.side > 2)
+        return false;
+    if (h.width > PL_OUTLINE_WIDTH_MAX || h.height > PL_OUTLINE_HEIGHT_MAX) return false;
+    if (h.count < 1 || h.count != h.height / 4 || n != sizeof(pl_outline) + 2 * static_cast<size_t>(h.count)) return false;
+    if (h.checksum != crc32(p + PL_OUTLINE_CHECKED_FROM, n - PL_OUTLINE_CHECKED_FROM)) return false;
+    static_assert(offsetof(pl_outline, metres) == offsetof(pl_outline, pictures) + 4, "evidence layout");
+    if (!wire_floats_finite(p + offsetof(pl_outline, rotation), 9) || !wire_floats_finite(p + offsetof(pl_outline, metres), 1) ||
+        !wire_floats_finite(p + offsetof(pl_outline, half90), 4))
+        return false;
+    v->cols = p + sizeof(pl_outline);
+    for (unsigned i = 0; i < h.count; i++)
+        if (outline_column(*v, i) >= h.width / 4) return false;
+    return true;
+}
+// struct_version, count (= height / 4) and checksum are set here; `columns` holds that many values.
+inline size_t build_outline(uint8_t* out, size_t cap, const pl_outline& h, const uint16_t* columns) {
+    pl_outline v = h;
+    v.struct_version = PL_OUTLINE_VERSION;
+    v.count = static_cast<uint16_t>(v.height / 4);
+    if (v.height > PL_OUTLINE_HEIGHT_MAX) return 0;
+    const size_t n = sizeof v + 2 * static_cast<size_t>(v.count);
+    if (cap < n) return 0;
+    memcpy(out, &v, sizeof v);
+    for (unsigned i = 0; i < v.count; i++) wr16(out + sizeof v + 2 * static_cast<size_t>(i), columns[i]);
+    wr32(out + offsetof(pl_outline, checksum), crc32(out + PL_OUTLINE_CHECKED_FROM, n - PL_OUTLINE_CHECKED_FROM));
+    OutlineView check;
+    return parse_outline(out, n, &check) ? n : 0;
+}
+
 // ---- GREY_REQ, GREY_PIC -------------------------------------------------------------------------------------
 // The comma asks only a pod that advertises the feature; the pod answers only what it was asked.
 inline bool pod_offers_grey(const HelloInfo& h) { return h.has_features && (h.features & PL_FEAT_GREY) != 0; }

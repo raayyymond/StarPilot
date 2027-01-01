@@ -1,0 +1,16 @@
+{
+  "msg": "EGO_STATE",
+  "msg_type": 32,
+  "seq": 40,
+  "t_tx_ns": 5000200040,
+  "pad": 1,
+  "payload": {
+    "struct_version": 1,
+    "flags": 1,
+    "speed_mm_s": 27000,
+    "t_ns": 5000000000,
+    "road_mm": 5000000000,
+    "zero_count": 2,
+    "reserved": 0
+  }
+}

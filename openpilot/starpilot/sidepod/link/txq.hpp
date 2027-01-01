@@ -1,6 +1,6 @@
 // txq.hpp - bounded transmit queues of section 2.3.
 //
-//   RtQueue    : priority queue for the interrupt IN endpoint. 5 classes, FIFO inside a class, 64 messages /
+//   RtQueue    : priority queue for the interrupt IN endpoint. 6 classes, FIFO inside a class, 64 messages /
 //                256 KiB. When full: ML messages (DET, LANE) older than 100 ms go first, then the oldest message of
 //                the lowest class present (the new message itself if it is the lowest). Per-class drop counters.
 //   VideoQueue : FIFO of VIDEO_AU payloads for the bulk IN endpoint, limit max(1 MiB, 0.5 s at the configured rate),
@@ -174,7 +174,8 @@ enum RtClass : int {
     kClsMl = 2,      // FRAME_META, DET, LANE
     kClsImu = 3,
     kClsHealth = 4,  // HEALTH (and anything unknown)
-    kNumRtClasses = 5
+    kClsOutline = 5, // OUTLINE_STATUS, OUTLINE: below HEALTH, so a full queue drops them first. HEALTH's rt_dropped does not carry it
+    kNumRtClasses = 6
 };
 
 // Class of a message type.
@@ -184,6 +185,7 @@ inline int rt_class_of(uint16_t t) {
         case PL_MSG_CONFIG_STATE: case PL_MSG_ACK: case PL_MSG_EVENT: case PL_MSG_HELLO: case PL_MSG_BLOB_STATUS: return kClsControl;
         case PL_MSG_FRAME_META: case PL_MSG_DET: case PL_MSG_LANE: return kClsMl;
         case PL_MSG_IMU: return kClsImu;
+        case PL_MSG_OUTLINE_STATUS: case PL_MSG_OUTLINE: return kClsOutline;
         default: return kClsHealth;
     }
 }

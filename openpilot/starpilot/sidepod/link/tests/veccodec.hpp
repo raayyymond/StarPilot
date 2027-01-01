@@ -10,6 +10,7 @@
 #include <stddef.h>
 
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "../frame.hpp"
@@ -112,6 +113,26 @@ LAYOUT(L_blob_chunk, pl_blob_chunk, FD(pl_blob_chunk, struct_version, 'H', 1), F
 LAYOUT(L_blob_end, pl_blob_end, FD(pl_blob_end, struct_version, 'H', 1), FD(pl_blob_end, reserved, 'H', 1), FD(pl_blob_end, total_bytes, 'I', 1));
 LAYOUT(L_blob_status, pl_blob_status, FD(pl_blob_status, struct_version, 'H', 1), FD(pl_blob_status, state, 'B', 1), FD(pl_blob_status, status, 'B', 1),
        FD(pl_blob_status, bytes_received, 'I', 1), FD(pl_blob_status, total_bytes, 'I', 1));
+// the outline messages: the tables are made from the field lists of podlink.h
+template <class T> constexpr char wire_code() {
+    return std::is_same<T, float>::value ? 'f' : sizeof(T) == 1 ? 'B' : sizeof(T) == 2 ? 'H' : sizeof(T) == 4 ? 'I' : 'Q';
+}
+#define VC_F(t, n) {#n, static_cast<uint16_t>(offsetof(S, n)), wire_code<t>(), 1, nullptr},
+#define VC_A(t, n, c) {#n, static_cast<uint16_t>(offsetof(S, n)), wire_code<t>(), c, nullptr},
+#define VC_LAYOUT(name, st, list)                                                           \
+    namespace name##_ns { using S = st; static const Fd f[] = {list(VC_F, VC_A)}; }         \
+    static const Layout name = {name##_ns::f, sizeof(name##_ns::f) / sizeof(Fd), sizeof(st)}
+// the same with the two per-camera blocks behind the head
+#define VC_LAYOUT_CAMS(name, st, list, sub)                                                 \
+    namespace name##_ns { using S = st; static const Fd f[] = {list(VC_F, VC_A){"cam", offsetof(S, cam), 'N', 2, &sub}}; } \
+    static const Layout name = {name##_ns::f, sizeof(name##_ns::f) / sizeof(Fd), sizeof(st)}
+VC_LAYOUT(L_ego_state, pl_ego_state, PL_EGO_STATE_FIELDS);
+VC_LAYOUT(L_context_cam, pl_outline_context_cam, PL_OUTLINE_CONTEXT_CAM_FIELDS);
+VC_LAYOUT_CAMS(L_context, pl_outline_context, PL_OUTLINE_CONTEXT_FIELDS, L_context_cam);
+VC_LAYOUT(L_status_cam, pl_outline_status_cam, PL_OUTLINE_STATUS_CAM_FIELDS);
+VC_LAYOUT_CAMS(L_status, pl_outline_status, PL_OUTLINE_STATUS_FIELDS, L_status_cam);
+VC_LAYOUT(L_outline, pl_outline, PL_OUTLINE_FIELDS);
+
 // HELLO TLV values
 LAYOUT(L_tlv_features, uint32_t, {"features", 0, 'I', 1, nullptr});
 LAYOUT(L_tlv_max, pl_tlv_max_payload, FD(pl_tlv_max_payload, rt, 'I', 1), FD(pl_tlv_max_payload, bulk, 'I', 1));
@@ -163,6 +184,10 @@ static const Desc kDescs[] = {
     {PL_MSG_KEYFRAME_REQ, "KEYFRAME_REQ", &L_keyframe_req, T_NONE, nullptr, 0, 0},
     {PL_MSG_GREY_REQ, "GREY_REQ", &L_grey_req, T_NONE, nullptr, 0, 0},
     {PL_MSG_GREY_PIC, "GREY_PIC", &L_grey_pic, T_HEX, nullptr, 0, 0},
+    {PL_MSG_EGO_STATE, "EGO_STATE", &L_ego_state, T_NONE, nullptr, 0, 0},
+    {PL_MSG_OUTLINE_CONTEXT, "OUTLINE_CONTEXT", &L_context, T_NONE, nullptr, 0, 0},
+    {PL_MSG_OUTLINE_STATUS, "OUTLINE_STATUS", &L_status, T_NONE, nullptr, 0, 0},
+    {PL_MSG_OUTLINE, "OUTLINE", &L_outline, T_HEX, nullptr, 0, 0},
 };
 constexpr size_t kNumDescs = sizeof(kDescs) / sizeof(kDescs[0]);
 
@@ -200,7 +225,13 @@ inline bool put_fields(const Layout& L, const Value& obj, uint8_t* base, std::st
         if (!v) continue;
         uint8_t* p = base + f.off;
         if (f.type == 'N') {
-            if (!put_fields(*f.sub, *v, p, err)) return false;
+            if (f.n > 1) {   // an array of structs
+                if (v->type != Value::Arr || v->a.size() != f.n) { *err = std::string("bad array ") + f.name; return false; }
+                for (unsigned i = 0; i < f.n; i++)
+                    if (!put_fields(*f.sub, v->a[i], p + i * f.sub->size, err)) return false;
+            } else if (!put_fields(*f.sub, *v, p, err)) {
+                return false;
+            }
         } else if (f.type == 'S') {
             if (v->type != Value::Str || v->s.size() > f.n) { *err = std::string("bad string ") + f.name; return false; }
             memcpy(p, v->s.data(), v->s.size());
@@ -230,7 +261,13 @@ inline Value get_fields(const Layout& L, const uint8_t* base) {
     for (size_t k = 0; k < L.nf; k++) {
         const Fd& f = L.f[k];
         const uint8_t* p = base + f.off;
-        if (f.type == 'N') { o.set(f.name, get_fields(*f.sub, p)); continue; }
+        if (f.type == 'N') {
+            if (f.n == 1) { o.set(f.name, get_fields(*f.sub, p)); continue; }
+            Value arr = Value::array();
+            for (unsigned i = 0; i < f.n; i++) arr.a.push_back(get_fields(*f.sub, p + i * f.sub->size));
+            o.set(f.name, arr);
+            continue;
+        }
         if (f.type == 'S') { o.set(f.name, Value::string(std::string(reinterpret_cast<const char*>(p), strnlen(reinterpret_cast<const char*>(p), f.n)))); continue; }
         if (f.type == 'X') { o.set(f.name, Value::string(to_hex(p, f.n))); continue; }
         const size_t es = elem_size(f.type);

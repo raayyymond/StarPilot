@@ -80,7 +80,7 @@ enum pl_msg {
     PL_MSG_BW_START = 0x0012,
     PL_MSG_BW_DATA = 0x0013,
     PL_MSG_BW_REPORT = 0x0014,
-    PL_MSG_EGO_STATE = 0x0020, /* RESERVED, not implemented */
+    PL_MSG_EGO_STATE = 0x0020, /* comma -> pod: speed and road driven (PL_FEAT_OUTLINE) */
     PL_MSG_BLOB_BEGIN = 0x0030,
     PL_MSG_BLOB_CHUNK = 0x0031,
     PL_MSG_BLOB_END = 0x0032,
@@ -88,10 +88,13 @@ enum pl_msg {
     PL_MSG_CONFIG_SET = 0x0100,
     PL_MSG_CONFIG_STATE = 0x0101,
     PL_MSG_COMMAND = 0x0120,
+    PL_MSG_OUTLINE_CONTEXT = 0x0121, /* comma -> pod: what the outline learner works under (PL_FEAT_OUTLINE) */
     PL_MSG_FRAME_META = 0x0200,
     PL_MSG_DET = 0x0210,
     PL_MSG_LANE = 0x0211,
     PL_MSG_TRACKS = 0x0212, /* RESERVED, not implemented */
+    PL_MSG_OUTLINE_STATUS = 0x0215, /* pod -> comma: the outline learner's state (PL_FEAT_OUTLINE) */
+    PL_MSG_OUTLINE = 0x0216,        /* pod -> comma: one camera's learned line (PL_FEAT_OUTLINE) */
     PL_MSG_IMU = 0x0220,
     PL_MSG_HEALTH = 0x0230,
     PL_MSG_EVENT = 0x0231,
@@ -162,6 +165,7 @@ enum pl_feature {
     PL_FEAT_INTR_RT = 1u << 10,
     PL_FEAT_STANDBY = 1u << 11,
     PL_FEAT_GREY = 1u << 12, /* answers GREY_REQ; bits 7 and 8 stay unused */
+    PL_FEAT_OUTLINE = 1u << 15, /* understands EGO_STATE, OUTLINE_CONTEXT, OUTLINE_STATUS, OUTLINE; bits 13, 14: view monitor */
 };
 
 struct pl_tlv_max_payload {
@@ -557,6 +561,91 @@ PL_STATIC_ASSERT(offsetof(struct pl_grey_pic, status) == 3 && offsetof(struct pl
                      offsetof(struct pl_grey_pic, width) == 24 && offsetof(struct pl_grey_pic, sent) == 28 &&
                      offsetof(struct pl_grey_pic, job_us) == 40,
                  "pl_grey_pic offsets");
+
+/* ---- the outline learner on the pod (PL_FEAT_OUTLINE) ---------------------------------------------------- */
+
+/* The field layout of the four messages is the lists below and nowhere else: the structs here and the test vector codec
+ * are made from them. F(type, name) is a field, A(type, name, count) an array. A changed layout gets a new
+ * PL_OUTLINE_VERSION, never a longer message: these payloads are refused unless their length is exact.
+ *
+ * Meanings:
+ *   cameras          BIT MASK of wire cameras (bit 0 = camera 0, bit 1 = camera 1), never 0. cam[i] is ALWAYS wire camera i; a block
+ *                    whose bit is not set is all zero (refused otherwise). pl_outline.camera is the same wire number; role is separate.
+ *   session, run     never 0 (refused): podd's session number, the learner's run number.
+ *   last_pic_age_s   65535 = never (a real age stops at 65535); wanted_unserved_s stops at 65535.
+ *   judgement_age_s  0xFFFFFFFF = never.
+ *   EGO_STATE        sent while standing too, with speed 0 and PL_EGO_FORWARD clear (the learner counts stops). A value the comma
+ *                    does not hold valid is not sent at all.
+ */
+#define PL_OUTLINE_VERSION 1u
+
+#define PL_EGO_STATE_FIELDS(F, A)                                                                                    \
+    F(uint16_t, struct_version) F(uint16_t, flags) F(uint32_t, speed_mm_s) F(uint64_t, t_ns) F(uint64_t, road_mm)    \
+    F(uint32_t, zero_count) F(uint32_t, reserved)
+
+#define PL_OUTLINE_CONTEXT_FIELDS(F, A) /* followed by cam[2] of PL_OUTLINE_CONTEXT_CAM_FIELDS */                     \
+    F(uint16_t, struct_version) F(uint16_t, flags) F(uint8_t, reason) F(uint8_t, side) F(uint8_t, cameras)           \
+    F(uint8_t, pad) F(uint64_t, t_ns) F(uint32_t, seat) F(uint32_t, car_checksum) F(uint32_t, redo)                  \
+    F(uint32_t, disturbance_count) F(uint32_t, mount_event_count) F(uint32_t, factory_checksum) F(uint32_t, basis)   \
+    F(uint32_t, reserved)
+
+#define PL_OUTLINE_CONTEXT_CAM_FIELDS(F, A)                                                                          \
+    A(float, rotation, 9) A(float, position_m, 3) A(float, error_deg, 3) A(float, lens, 8) /* fx fy cx cy k1-k4 */   \
+    F(uint16_t, width) F(uint16_t, height) F(uint8_t, role) F(uint8_t, mount_band) F(uint8_t, verdict)               \
+    F(uint8_t, verdict_reason) F(uint32_t, line_checksum)
+
+#define PL_OUTLINE_STATUS_FIELDS(F, A) /* followed by cam[2] of PL_OUTLINE_STATUS_CAM_FIELDS */                       \
+    F(uint16_t, struct_version) F(uint8_t, cameras) F(uint8_t, storage) F(uint32_t, session) F(uint32_t, run)        \
+    F(uint32_t, seat) F(uint64_t, t_alive_ns)
+
+#define PL_OUTLINE_STATUS_CAM_FIELDS(F, A)                                                                           \
+    F(uint8_t, state) F(uint8_t, progress) F(uint8_t, note) F(uint8_t, attempts) F(uint32_t, pictures)               \
+    F(uint16_t, wanted_unserved_s) F(uint16_t, last_pic_age_s) F(uint32_t, judgement_age_s) F(uint32_t, line_checksum)
+
+#define PL_OUTLINE_FIELDS(F, A) /* followed by count x u16 columns */                                                \
+    F(uint16_t, struct_version) F(uint8_t, camera) F(uint8_t, pad) F(uint32_t, run) F(uint32_t, checksum)            \
+    F(uint8_t, role) F(uint8_t, side) F(uint16_t, method_version) F(uint32_t, seat) F(uint32_t, car_checksum)        \
+    F(uint32_t, redo) F(uint32_t, factory_checksum) F(uint32_t, basis) F(uint16_t, width) F(uint16_t, height)        \
+    A(float, rotation, 9) F(uint32_t, pictures) F(float, metres) F(uint32_t, stretches) F(float, half90)             \
+    F(float, half_max) F(float, support) F(float, share) F(uint16_t, count) F(uint16_t, pad2)
+
+#define PL_WIRE_F(t, n) t n;
+#define PL_WIRE_A(t, n, c) t n[c];
+
+enum pl_ego_flags { PL_EGO_FORWARD = 1u << 0 /* gear forward and driving forward; every other bit is 0 */ };
+enum pl_context_flags { PL_CONTEXT_LEARN = 1u << 0 /* 0 = pause; every other bit is 0 */ };
+/* verdict: 2 = a passing reason (not calibrated, disturbed, stated error, still checking); 3 = geometry, evidence, turned */
+enum pl_outline_verdict { PL_VERDICT_NONE = 0, PL_VERDICT_ACCEPTED = 1, PL_VERDICT_REFUSED_NOW = 2, PL_VERDICT_REFUSED = 3 };
+enum pl_outline_storage { PL_STORE_OK = 0, PL_STORE_ABSENT = 1, PL_STORE_WRITE_LIMIT = 2, PL_STORE_ERROR = 3 };
+
+#define PL_EGO_SPEED_MAX 100000u  /* mm/s */
+#define PL_OUTLINE_CAM_MASK 3u
+#define PL_OUTLINE_PIC_NEVER 0xFFFFu
+#define PL_OUTLINE_JUDGEMENT_NEVER 0xFFFFFFFFu
+#define PL_OUTLINE_WIDTH_MAX 1920u
+#define PL_OUTLINE_HEIGHT_MAX 1280u
+#define PL_OUTLINE_COLS_MAX (PL_OUTLINE_HEIGHT_MAX / 4u)
+#define PL_OUTLINE_CHECKED_FROM 12u /* checksum = CRC-32 of the payload from this byte to its end */
+
+struct pl_ego_state { PL_EGO_STATE_FIELDS(PL_WIRE_F, PL_WIRE_A) } PL_PACKED;
+PL_STATIC_ASSERT(sizeof(struct pl_ego_state) == 32, "pl_ego_state size");
+
+struct pl_outline_context_cam { PL_OUTLINE_CONTEXT_CAM_FIELDS(PL_WIRE_F, PL_WIRE_A) } PL_PACKED;
+struct pl_outline_context { PL_OUTLINE_CONTEXT_FIELDS(PL_WIRE_F, PL_WIRE_A) struct pl_outline_context_cam cam[2]; } PL_PACKED;
+PL_STATIC_ASSERT(sizeof(struct pl_outline_context_cam) == 104 && sizeof(struct pl_outline_context) == 256 &&
+                     offsetof(struct pl_outline_context, cam) == 48,
+                 "pl_outline_context size");
+
+struct pl_outline_status_cam { PL_OUTLINE_STATUS_CAM_FIELDS(PL_WIRE_F, PL_WIRE_A) } PL_PACKED;
+struct pl_outline_status { PL_OUTLINE_STATUS_FIELDS(PL_WIRE_F, PL_WIRE_A) struct pl_outline_status_cam cam[2]; } PL_PACKED;
+PL_STATIC_ASSERT(sizeof(struct pl_outline_status_cam) == 20 && sizeof(struct pl_outline_status) == 64 &&
+                     offsetof(struct pl_outline_status, cam) == 24,
+                 "pl_outline_status size");
+
+struct pl_outline { PL_OUTLINE_FIELDS(PL_WIRE_F, PL_WIRE_A) } PL_PACKED;
+PL_STATIC_ASSERT(sizeof(struct pl_outline) == 108 && offsetof(struct pl_outline, role) == PL_OUTLINE_CHECKED_FROM &&
+                     sizeof(struct pl_outline) + 2u * PL_OUTLINE_COLS_MAX == 748,
+                 "pl_outline size");
 
 struct pl_health {
     uint16_t struct_version; /* 1 */

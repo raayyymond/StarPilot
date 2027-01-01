@@ -55,6 +55,9 @@ TEST(rtq_classes) {
     CHECK_EQ(rt_class_of(PL_MSG_LANE), 2);
     CHECK_EQ(rt_class_of(PL_MSG_IMU), 3);
     CHECK_EQ(rt_class_of(PL_MSG_HEALTH), 4);
+    CHECK_EQ(rt_class_of(PL_MSG_OUTLINE_STATUS), 5);
+    CHECK_EQ(rt_class_of(PL_MSG_OUTLINE), 5);
+    CHECK_EQ(static_cast<int>(kNumRtClasses), 6);
 }
 
 TEST(rtq_priority_order_and_fifo_within_class) {
@@ -80,6 +83,19 @@ TEST(rtq_priority_order_and_fifo_within_class) {
     CHECK_EQ(pop_type(q), 0xFFFF);
     CHECK_EQ(q.size(), 0u);
     CHECK_EQ(q.bytes(), 0u);
+}
+
+TEST(rtq_full_drops_the_outline_first_and_never_health_for_it) {
+    RtQueue q;
+    uint8_t p[8] = {};
+    for (int i = 0; i < 64; i++) CHECK(q.push(i < 2 ? PL_MSG_OUTLINE : PL_MSG_HEALTH, p, 8, 0));
+    CHECK(q.push(PL_MSG_HEALTH, p, 8, 0));             // HEALTH displaces a queued outline, not a HEALTH
+    CHECK(q.push(PL_MSG_SYNC_RSP, p, 8, 0));
+    CHECK_EQ(q.stats().dropped[kClsOutline], 2u);
+    CHECK_EQ(q.stats().dropped[kClsHealth], 0u);
+    CHECK(!q.push(PL_MSG_OUTLINE_STATUS, p, 8, 0));    // nothing lower queued: the new outline message is the one dropped
+    CHECK_EQ(q.stats().dropped[kClsOutline], 3u);
+    CHECK_EQ(q.stats().dropped[kClsHealth], 0u);
 }
 
 TEST(rtq_full_drops_oldest_of_lowest_class_and_seq_gap_marks_it) {
