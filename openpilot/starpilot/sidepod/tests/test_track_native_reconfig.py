@@ -59,8 +59,8 @@ def test_header_constants_and_field_offsets_match_the_binding(tmp_path):
                  '  std::printf("ERR_FULL %d\\nERR_ARG %d\\nREFINE %d\\nRESEAT %d\\nMAXC %d\\n", PT_ERR_FULL, PT_ERR_ARG, PT_CAL_REFINE, PT_CAL_RESEAT, PT_MAX_CAMERAS);\n'
                  '  std::printf("trusted %zu\\ncalib_seq %zu\\nreseat_retired %zu\\n", offsetof(pt_camera_calib, trusted_range_m),\n'
                  '              offsetof(pt_health_out, calib_seq), offsetof(pt_health_out, reseat_retired));\n'
-                 '  std::printf("group %zu\\ncalib_size %zu\\nview_max_age %zu\\ncfg_size %zu\\n", offsetof(pt_camera_calib, group), sizeof(pt_camera_calib),\n'
-                 '              offsetof(pt_config, view_max_age_s), sizeof(pt_config));\n'
+                 '  std::printf("group %zu\\ncalib_size %zu\\nview_max_age %zu\\nbox_guard %zu\\ncfg_size %zu\\n", offsetof(pt_camera_calib, group), sizeof(pt_camera_calib),\n'
+                 '              offsetof(pt_config, view_max_age_s), offsetof(pt_config, box_guard_n), sizeof(pt_config));\n'
                  '  std::printf("has_rect_consistency %d\\nwithheld %zu\\ngate_d %zu\\ngate_thr %zu\\ntrack_size %zu\\n", int(has_rc<pt_config>::value),\n'
                  '              offsetof(pt_track_out, rect_withheld), offsetof(pt_track_out, gate_d), offsetof(pt_track_out, gate_thr), sizeof(pt_track_out));\n  return 0;\n}\n')
   exe = tmp_path / 'abi2'
@@ -72,10 +72,11 @@ def test_header_constants_and_field_offsets_match_the_binding(tmp_path):
   assert int(out['calib_seq']) == N.HealthOutC.calib_seq.offset and int(out['reseat_retired']) == N.HealthOutC.reseat_retired.offset
   # ABI 3: `group` sits in the former padding (the size check cannot see it)
   assert int(out['group']) == N.CamCalib.group.offset and int(out['calib_size']) == C.sizeof(N.CamCalib)
-  # ABI 4 (T-S3b): `rect_consistency` is gone from pt_config (view_max_age_s is its last field, in the header and in the binding), and the three
+  # ABI 4 (T-S3b): `rect_consistency` is gone from pt_config (ABI 7 appended box_guard_n after view_max_age_s), and the three
   # fields of the publish-time gate are at the offsets the binding has
   assert int(out['has_rect_consistency']) == 0 and not hasattr(N.Config, 'rect_consistency')
-  assert [f[0] for f in N.Config._fields_][-1] == 'view_max_age_s'
+  assert [f[0] for f in N.Config._fields_][-2:] == ['view_max_age_s', 'box_guard_n']
+  assert int(out['box_guard']) == N.Config.box_guard_n.offset
   assert int(out['view_max_age']) == N.Config.view_max_age_s.offset and int(out['cfg_size']) == C.sizeof(N.Config)
   assert (int(out['withheld']), int(out['gate_d']), int(out['gate_thr'])) == (N.TrackOutC.rect_withheld.offset, N.TrackOutC.gate_d.offset, N.TrackOutC.gate_thr.offset)
   assert int(out['track_size']) == C.sizeof(N.TrackOutC)
