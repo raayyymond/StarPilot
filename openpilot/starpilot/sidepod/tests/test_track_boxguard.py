@@ -253,3 +253,18 @@ def test_the_daemons_reasons_come_before_the_guards(which, monkeypatch):
   assert published() == {('unknown', 'uncalibrated')}                                          # a range short of the zone
   monkeypatch.setattr(d, 'side_reason', lambda s, now: 'stale')
   assert published() == {('unknown', 'stale')}
+
+
+@pytest.mark.parametrize('which', ['python', 'native'])
+def test_a_restart_of_the_tracker_remembers_what_the_guard_held(which):
+  """the new core has seen no picture: a zone the dropped one held by its boxes alone is remembered like a vanished road user."""
+  from openpilot.starpilot.sidepod.tests import test_podtrackd_frame_comp as FC
+  d, end = FC.stream(True, True, which=which)
+  assert all(z.state == 'unknown' and z.guarded for z in d.output.zones.values()) and not d.carried_ns
+  for s in ('left', 'right'):
+    assert d._sight_gate(s, 'free', None, None, end, d.valid_ns)[1:] == ('free', None)              # the control: nothing remembered yet
+  d._drop_core(clear_input=False)
+  assert d.carried_ns == {'left': d.valid_ns, 'right': d.valid_ns}
+  for s in ('left', 'right'):
+    assert d._sight_gate(s, 'free', None, None, end, d.valid_ns)[1:] == ('unknown', 'noView')       # not `free` so soon after
+

@@ -610,7 +610,7 @@ class PodTrackDaemon:
       gone = getattr(zo, "vanished_t", None)
       if gone is not None:
         self.carried_ns[s] = max(self.carried_ns.get(s, 0), int(gone * 1e9))
-      if zo.state == "occupied" or zo.unknown_reason == "hidden":
+      if zo.state == "occupied" or zo.unknown_reason == "hidden" or getattr(zo, "guarded", False):      # guarded: its pictures showed one
         self.carried_ns[s] = max(self.carried_ns.get(s, 0), self.sighted_ns.get(s, self.valid_ns))
     self.sighted_ns = {}
     self.gen += 1
