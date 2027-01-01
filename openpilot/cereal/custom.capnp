@@ -1885,6 +1885,8 @@ struct PodLinkState @0x84af66a5a77e60f1 {
       link @10 :Quantiles;               # tRx - tTx on the pod clock converted (the link stage)
       sofJitterStdNs @11 :Float32;       # successive t_sof differences about the nominal period; 0 for imu
       sofJitterMaxNs @12 :Float32;
+      # video: a unit queued behind a small grey picture (same endpoint) can arrive up to about 5 ms later, which moves p99, maximum and
+      # jitter of these figures (greyDelivered counts the pictures). Such units are not excluded: they did arrive later.
       rxJitterStdNs @13 :Float32;        # successive t_rx differences about the nominal period
       rxJitterMaxNs @14 :Float32;
       totalValid @15 :Bool;              # false: no sample (or no converted stamps) in the window; `total` is then not data
