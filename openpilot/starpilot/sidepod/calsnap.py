@@ -50,6 +50,7 @@ class PodRec:
   position: tuple            # x, y, z (m, vehicle frame)
   cams: dict                 # wire camera -> (rotation, 9 numbers row-major, trusted range m, mount band)
   rx_ns: int                 # arrival of the message (boot clock)
+  lane_ok: bool = True       # False: the pod's lane lines are not used (`laneMount`: outside its lane model's mounting range)
 
 
 def parse_pod(p, now_ns, enum_name):
@@ -72,7 +73,10 @@ def parse_pod(p, now_ns, enum_name):
       if float(np.abs(M.T @ M - np.eye(3)).max()) > 1e-3 or abs(float(np.linalg.det(M)) - 1.0) > 1e-3:
         return None
       cams[phys] = (tuple(R), rng, band)
-    return PodRec(serial, status, side, bool(p.sideConfirmed), int(p.mountEvents), pos, cams, int(now_ns))
+    # `notJudged` (not calibrated, or a message older than the field) changes nothing; anything else that is not `inRange`, a value of a newer
+    # writer too, reads as outside
+    lane_ok = enum_name(p.laneMount) in ("notJudged", "inRange")
+    return PodRec(serial, status, side, bool(p.sideConfirmed), int(p.mountEvents), pos, cams, int(now_ns), lane_ok)
   except Exception:
     return None
 
@@ -91,7 +95,8 @@ class CamSpec:
   forward: bool              # forward-role camera (its optical axis points ahead)
   xy: tuple
   reach_m: float
-  key: tuple                 # everything that makes two specs different
+  key: tuple                 # everything that makes two specs of a camera different (not `lane_ok`: that never touches a camera)
+  lane_ok: bool = True       # False: podtrackd gives the tracker no lane information from this camera
 
   def same(self, other):
     return self.key == other.key
@@ -205,7 +210,8 @@ def build(prev, cals, pcal, zone_cfg, msg_ns):
       xy = (float(pos[0]), float(pos[1]))
       lens = _lens_key(model)
       key = (name, seat, lens, trusted, usable, calib.T_cam_to_vehicle.tobytes(), calib.K.tobytes())
-      spec = CamSpec(name, side, cam, calib, model, seat, lens, trusted, usable, fwd, xy, _reach(rect, fwd, xy), key)
+      spec = CamSpec(name, side, cam, calib, model, seat, lens, trusted, usable, fwd, xy, _reach(rect, fwd, xy), key,
+                     rec is None or rec.lane_ok)
       cams[name] = spec
       specs.append(spec)
       if not usable:
@@ -215,7 +221,8 @@ def build(prev, cals, pcal, zone_cfg, msg_ns):
       why = "uncalibrated"
     side_state[side] = why
   zone = dataclasses.replace(zone_cfg)
-  key = (tuple(s.key for s in cams.values()), tuple(sorted(side_state.items(), key=lambda kv: kv[0])), tuple(sorted(cov_fail)), dataclasses.astuple(zone))
+  key = (tuple(s.key for s in cams.values()), tuple(sorted(side_state.items(), key=lambda kv: kv[0])), tuple(sorted(cov_fail)), dataclasses.astuple(zone),
+         tuple(s.lane_ok for s in cams.values()))
   if prev is not None and prev.key == key:
     return prev
   return CalSnap((prev.seq if prev else 0) + 1, cams, side_state, frozenset(cov_fail), int(msg_ns), key, zone)

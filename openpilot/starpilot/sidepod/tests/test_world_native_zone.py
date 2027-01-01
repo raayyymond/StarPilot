@@ -761,7 +761,8 @@ def test_order_of_the_answer():
   z.see_all(1.2)
   assert z.step(1.2, edge=edge).cause == "noLane"
   z.see_all(1.3)
-  assert z.step(1.3).state == "free"
+  assert z.step(1.3).state == "unknown"                 # noLane on: an edge that is not known is not "no edge"
+  assert z.step(1.3, edge=dataclasses.replace(edge, dist=6.0)).state == "free"
   assert z.step(9.0).cause == "noEvidence"
 
 

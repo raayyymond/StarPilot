@@ -83,6 +83,7 @@
    "openpilot/starpilot/sidepod/tests/test_podtrackd_green.py",
    "openpilot/starpilot/sidepod/tests/test_podtrackd_handover.py",
    "openpilot/starpilot/sidepod/tests/test_podtrackd_hook.py",
+   "openpilot/starpilot/sidepod/tests/test_podtrackd_lane_range.py",
    "openpilot/starpilot/sidepod/tests/test_podtrackd_perframe_valid.py",
    "openpilot/starpilot/sidepod/tests/test_podtrackd_podcalibd.py",
    "openpilot/starpilot/sidepod/tests/test_podtrackd_publish_path.py",
@@ -171,7 +172,7 @@
    "openpilot/starpilot/ui/tests/test_pod_identity_base_tree.py",
    "openpilot/starpilot/ui/tests/test_sidepod_settings.py"
   ],
-  "min_tests": 4981
+  "min_tests": 5016
  },
  "gate": {
   "files": [],
@@ -198,7 +199,7 @@
    "openpilot/starpilot/sidepod/tests/isolation/test_world_guard.py",
    "openpilot/starpilot/sidepod/tests/isolation/test_worldpool.py"
   ],
-  "min_tests": 468
+  "min_tests": 469
  },
  "link": {
   "files": [
@@ -230,10 +231,11 @@
    "openpilot/starpilot/sidepod/tests/isolation/test_release_content.py",
    "openpilot/starpilot/sidepod/tests/isolation/test_release_switch.py",
    "tools/release/tests/test_build_manifest.py",
+   "tools/release/tests/test_lane_model_gate.py",
    "tools/release/tests/test_release_files.py",
    "tools/release/tests/test_stage_mapd_provider.py"
   ],
-  "min_tests": 228
+  "min_tests": 240
  },
  "rf": {
   "files": [

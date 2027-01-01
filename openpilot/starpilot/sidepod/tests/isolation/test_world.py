@@ -544,7 +544,7 @@ def persistent_rows(res: Result, file: str = "rlog"):
     for p in m.get("procs", []):
       key = (p["pid"], p["startTime"])
       first.setdefault(key, p)
-      row = (p["name"], normalise(" ".join(p.get("cmdline", [])), res)[:120])
+      row = (p["name"], normalise(" ".join(p.get("cmdline", [])), res))       # whole: POD_ROW must see all of it, wherever the tree lies
       alive = chr(p["state"]) != "Z"
       if alive:
         last_live[key] = row
@@ -559,20 +559,25 @@ def persistent_rows(res: Result, file: str = "rlog"):
 POD_ROW = re.compile(r"pod|supervisor|cpp_canary|sleep")
 
 
+def short(rows) -> dict:
+  """rows of `persistent_rows` for a failure text: command lines cut, nothing else"""
+  return {(name, cmd[:120]): n for (name, cmd), n in dict(rows).items()}
+
+
 def test_w_diff_the_stock_procLog_rows_are_the_same_with_and_without_a_pod(w_pods, w_nopod):
   """Review 2, mutants X14 (every row dropped) and X15 (stock daemon rows dropped): the set AND the count of stock rows are equal."""
   a, b = persistent_rows(w_pods), persistent_rows(w_nopod)
-  assert sum(b.values()) >= 6, f"too few stock rows to prove anything: {dict(b)}"
+  assert sum(b.values()) >= 6, f"too few stock rows to prove anything: {short(b)}"
   assert any(name == "logmessaged" or "logmessaged" in cmd for name, cmd in b) and any("proclogd" in cmd for name, cmd in b)
-  assert a == b, f"only with pods: {dict(a - b)}; only without: {dict(b - a)}"
+  assert a == b, f"only with pods: {short(a - b)}; only without: {short(b - a)}"
 
 
 def test_w_diff_a_run_without_the_row_filter_differs_only_by_pod_rows(w_pods, w_nofilter):
   a, c = persistent_rows(w_pods), persistent_rows(w_nofilter)
   extra = c - a
   assert extra, "the filter-less run shows no extra row: the pod stack does not appear in procLog at all, so the filter is not exercised"
-  assert not (a - c), f"rows of the normal run that the filter-less run lacks: {dict(a - c)}"
-  assert all(POD_ROW.search(name + " " + cmd) for name, cmd in extra), f"the filter takes out more than pod rows: {dict(extra)}"
+  assert not (a - c), f"rows of the normal run that the filter-less run lacks: {short(a - c)}"
+  assert all(POD_ROW.search(name + " " + cmd) for name, cmd in extra), f"the filter takes out more than pod rows: {short(extra)}"
   assert any("podlinkd" in name for name, _ in extra) and any("cpp_canary" in name for name, _ in extra)
 
 

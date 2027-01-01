@@ -9,7 +9,8 @@ Order of the answer:
   5. switch no_lane ON and today's edge slot says
      dist + edge_sigma_k sigma < edge_no_lane, steady
      for edge_no_lane_steady_s                         occupied / noLane     (OFF by default; never from the line map)
-  6. clear_share of the cells seen empty              free               (rules.py: stricter numbers and what else must not be there)
+  6. clear_share of the cells seen empty              free               (rules.py: stricter numbers and what else must not be there;
+                                                                          switch no_lane ON: only with a valid edge, unknown is not "no edge")
   7. otherwise                                        unknown / noEvidence
 A vehicle still detected only by a box partly on our body (its centre on the body) renews its hold and cannot be released as "seen empty".
 (Not one that long_hold keeps although its track is outside the zone.)
@@ -401,6 +402,7 @@ class SideZone:
       return ans("occupied", "noLane")
     if self.capped:                  # the cap: not `occupied` any more, and not `free` either while the entry is there
       return ans("unknown", "noEvidence", "bodyCap")
-    if empty and not why:
+    # with noLane on, an edge that is not known could be the one that would block: no `free` without a valid edge
+    if empty and not why and not (c.no_lane and not (edge is not None and edge.valid)):
       return ans("free", "")
     return ans("unknown", "noEvidence", why if empty else "")
