@@ -242,6 +242,12 @@ def held_learner(tmp: Path) -> bool:
   return mark.exists() and os.path.exists(f"/proc/{mark.read_text()}")
 
 
+def learner_starts(tmp: Path) -> list[str]:
+  """Every start of the idle stand-in and the signal that ended it, in order (helpers/hold_learner.py)."""
+  notes = tmp / "shim" / "learner_starts"
+  return notes.read_text().splitlines() if notes.exists() else []
+
+
 def prebuild(pods: bool) -> dict:
   """Every host binary the worlds of this session need, built once, in this tree, before any world starts (the same builds `World.run` does when it is not given
   `prebuilt`): worlds that run side by side would otherwise run scons in the same tree at the same time. -> the paths, as strings (they travel to a worker as JSON)."""
@@ -565,6 +571,7 @@ class World:
     where = grey_folder()
     self.grey["folder_after"] = where.exists()
     self.grey["left"] = sorted(p.name for p in where.iterdir()) if where.exists() else []
+    self.grey["starts"] = learner_starts(self.tmp)
 
   def _wait_pod_log_grant(self, timeout: float = POD_LOG_GRANT_TIMEOUT_S):
     """SETUP check: podlogd may write (it touches `<pod root>/.grant` when it grants). A world without it would pass most tests with an almost empty pod log."""

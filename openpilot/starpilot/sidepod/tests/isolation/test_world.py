@@ -766,6 +766,9 @@ def test_w_grey_pictures_were_really_delivered(w_grey):
   assert facts.get("pictures") and facts["marked"] and not facts["bad"], facts
   assert w_grey.grey["learners"] == [], "the stand-in must be the only writer of request files"
   assert w_grey.grey["held"], "the supervisor did not start its learner slot, or something else than the idle stand-in runs in it"
+  starts = [line for line in w_grey.grey["starts"] if line.startswith("start ")]
+  ends = re.findall(rb"podoutlined (?:exited with|is dead with) -?\d+", w_grey.pod_log_text)
+  assert len(starts) == 1, f"the learner slot starts once (between two starts nothing holds it): {w_grey.grey['starts']}, exit codes: {ends}"
   assert {k.rsplit(".", 1)[0] for k in facts["pictures"]} == set(SERIALS), facts
   assert w_grey.grey["asked"] > 0 and sum(p["delivered"] for p in w_grey.grey["pods"]) > 0, w_grey.grey["pods"]
 
