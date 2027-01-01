@@ -38,6 +38,7 @@ msg = messaging.new_message("podTracks")
 pt = msg.podTracks
 pt.left.state = "free" if mode == "on_free" else "occupied"
 pt.right.state = "free"
+pt.left.sight = pt.right.sight = "alive"        # without it no `free` releases the automatic change
 pt.left.calibrationMeasured = mode not in ("off_unmeasured", "on_unmeasured", "on_no_pod")
 if mode == "on_no_pod":
   pt.left.state, pt.left.reason = "unknown", "disconnected"

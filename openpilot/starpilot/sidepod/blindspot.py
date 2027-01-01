@@ -4,8 +4,10 @@
 Rules: the pod can only ADD a block.  `None` (preference off) means "no input" and leaves `DesireHelper` bit-identical to the
 unmodified function.  Each side is False (no block), True (`occupied`, or `unknown` for the reason `hidden`: a car is there, no lane change starts) or NO_VIEW (the side
 cannot be checked: no AUTOMATIC change; one the driver starts by steering goes ahead as without pods).  A measured side is NO_VIEW
-unless a fresh message says `free` with a current verdict, so lost frames, a silent or dead daemon and `unknown` never release the
-automatic change (track-hold/REPORT.md, TH-5).  A side whose pod is there but whose calibration is not flagged `calibrationMeasured`
+unless a fresh message says `free` with a current verdict AND `sight` is `alive` (the side's cameras are shown to see, sight.py), so
+lost frames, a silent or dead daemon, `unknown` and a `free` that is only `assumed` never release the automatic change
+(track-hold/REPORT.md, TH-5).  `occupied` does not ask for `sight`.  Until the pods send view statements no `free` is `alive`, so no
+automatic change starts on a side with a pod.  A side whose pod is there but whose calibration is not flagged `calibrationMeasured`
 (not calibrated yet, nominal / example) is NO_VIEW whatever its zone says; a side without a pod never blocks (`pod_present`).  A side that
 has had a pod since the hook started stays watched, also when an uncalibrated pod is unplugged.  When the message itself is stale, missing or
 malformed, the watched sides read NO_VIEW; before any usable message (also after a modeld restart with the pod daemon dead) both sides are
@@ -36,6 +38,7 @@ PREFERENCE_PERIOD_NS = 1_000_000_000
 OCCUPIED = "occupied"
 HIDDEN = "hidden"        # podTracks reason (track/zone.py); not imported: this module runs in modeld
 FREE = "free"
+ALIVE = "alive"          # podTracks sight (sight.py); not imported, for the same reason
 NO_VIEW = "unknown"      # DesireHelper holds back the AUTOMATIC change on it (worded "unavailable"); a change the driver steers goes ahead
 
 
@@ -74,6 +77,14 @@ def verdict_proven_fresh(zone, boot_now_ns):
   return v > 0 and boot_now_ns is not None and verdict_fresh(zone, boot_now_ns)
 
 
+def sees(zone):
+  """True only when the zone states `sight` alive: absent (an old message reads `none`), `assumed`, `none` or unreadable does not."""
+  try:
+    return str(zone.sight) == ALIVE
+  except Exception:
+    return False
+
+
 def side_block(zone, boot_now_ns, rules=HookRules(), before=False):
   """False / True (`occupied`) / NO_VIEW for one zone of a fresh message.  before: a pod was known on this side (see pod_present)."""
   no_view = True if rules.unknown_blocks_steered else NO_VIEW
@@ -84,7 +95,7 @@ def side_block(zone, boot_now_ns, rules=HookRules(), before=False):
     return True        # a car is predicted in the zone, not detected for at most UNSEEN_IN_S: stops a steered change too, like `occupied`
   if state == OCCUPIED and verdict_fresh(zone, boot_now_ns):
     return True
-  if state == FREE and verdict_proven_fresh(zone, boot_now_ns):
+  if state == FREE and verdict_proven_fresh(zone, boot_now_ns) and sees(zone):
     return False
   return no_view
 
