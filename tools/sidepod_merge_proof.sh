@@ -2,7 +2,8 @@
 # tools/sidepod_merge_proof.sh -- the merge proof of the comma side: ONE command, a fixed set of steps, one result file, one last line.
 #   tools/sidepod_merge_proof.sh            (from any directory; it works on the checkout the script is in)
 # Output: $PROOF_DIR/proof_<head>.txt (default PROOF_DIR = <checkout>/../sidepod_proofs); the LAST line is `PROOF PASS <head>` or `PROOF FAIL <head> <steps>`;
-# the exit status is 0 only for PASS.  A failed step is NEVER rerun.  Test knob (never used for a merge): PROOF_STEPS="a,b" runs only those steps and ends
+# a run on busy CPUs (PROOF_ALLOW_LOADED=1, see below) that did not fail ends with `PROOF LOADED <head>`, never PASS;
+# the exit status of such a run is 6, and 0 only for PASS (or PARTIAL).  A failed step is NEVER rerun.  Test knob (never used for a merge): PROOF_STEPS="a,b" runs only those steps and ends
 # with `PROOF PARTIAL <head> <steps>` (or FAIL), never PASS.
 # Every step runs inside tools/sidepod_test_ns.sh (own user+PID+mount namespace, private /tmp and /dev/shm): NO lock is taken, other agents' runs do not see
 # this one.  What a namespace does not isolate is CPU: the timing-sensitive steps (review_fixes, link files) run FIRST and ALONE, after a load check whose
@@ -49,13 +50,13 @@ DISK_START="$(diskcheck)" || {
   echo "PROOF REFUSED: $DISK_START" >&2
   refuse_file "$DISK_START" "PROOF REFUSED $HEAD_SHA disk"; exit 4; }
 # ---- quiet CPUs: the timing-sensitive steps need the CPUs THIS proof may use (the caller's pinning) to be free; load on other CPUs is no reason to
-# refuse. Wait (at most 180 s, one sample of SAMPLE_S after the other) until those CPUs are at most BUSY_LIMIT per cent busy; still busier: the proof
-# does not start. PROOF_ALLOW_LOADED=1 runs it anyway; the result file says so.
+# refuse. Wait (at most 180 s, one sample of SAMPLE_S after the other) until those CPUs together are at most BUSY_LIMIT per cent busy and none of them
+# alone more than CORE_LIMIT; still busier: the proof does not start. PROOF_ALLOW_LOADED=1 runs it anyway; the last line is then LOADED.
 loadnow() { cut -d' ' -f1 /proc/loadavg; }
 statnow() { cat /proc/stat; }
-SAMPLE_S=5; BUSY_LIMIT=25
+SAMPLE_S=5; BUSY_LIMIT=25; CORE_LIMIT=50
 CPUS="$(python3 -I -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0)))))')"
-busynow() {   # per cent of the time of CPUS that was not idle (nor waiting for the disk) over SAMPLE_S seconds; 100 when it cannot be read
+busynow() {   # two figures, per cent of the time not idle (nor waiting for the disk) over SAMPLE_S s: of CPUS together, of the busiest one; 100 100 when not read
   local a b; a="$(statnow)"; sleep "$SAMPLE_S"; b="$(statnow)"
   python3 -I -c '
 import sys
@@ -63,27 +64,30 @@ cpus = {"cpu" + c for c in sys.argv[1].split(",")}
 def read(text):
   rows = {f[0]: [int(x) for x in f[1:9]] for f in (line.split() for line in text.splitlines()) if f and f[0] in cpus}
   assert set(rows) == cpus
-  return sum(map(sum, rows.values())), sum(r[3] + r[4] for r in rows.values())
+  return {c: (sum(r), r[3] + r[4]) for c, r in rows.items()}
 try:
-  (t0, i0), (t1, i1) = read(sys.argv[2]), read(sys.argv[3])
-  assert t1 > t0
-  print(f"{100 * (1 - (i1 - i0) / (t1 - t0)):.1f}")
+  a, b = read(sys.argv[2]), read(sys.argv[3])
+  each = [(b[c][0] - a[c][0], b[c][1] - a[c][1]) for c in a]
+  assert all(t > 0 for t, _ in each)
+  share = lambda t, i: 100 * (1 - i / t)
+  print(f"{share(sum(t for t, _ in each), sum(i for _, i in each)):.1f} {max(share(t, i) for t, i in each):.1f}")
 except Exception:
-  print("100.0")
+  print("100.0 100.0")
 ' "$CPUS" "$a" "$b"
 }
-is_quiet() { awk "BEGIN{exit !($1 <= $BUSY_LIMIT)}"; }
+is_quiet() { awk "BEGIN{exit !($1 <= $BUSY_LIMIT && $2 <= $CORE_LIMIT)}"; }   # together, busiest
 LOAD_START=$(loadnow); BUSY="$(busynow)"
-for i in $(seq 1 36); do is_quiet "$BUSY" && break; BUSY="$(busynow)"; done
-FIGURE="CPUs $CPUS busy $BUSY % over ${SAMPLE_S} s, limit $BUSY_LIMIT %"
+for i in $(seq 1 36); do is_quiet $BUSY && break; BUSY="$(busynow)"; done
+FIGURE="CPUs $CPUS busy ${BUSY% *} % over ${SAMPLE_S} s, limit $BUSY_LIMIT %; busiest of them ${BUSY#* } %, limit $CORE_LIMIT %"
+LOADED=""
 QUIET="yes ($FIGURE)"
-if ! is_quiet "$BUSY"; then
+if ! is_quiet $BUSY; then
   if [ "${PROOF_ALLOW_LOADED:-}" != 1 ]; then
     MSG="the proof's own $FIGURE, after 180 s: stop what runs there, pin the proof elsewhere (taskset), or set PROOF_ALLOW_LOADED=1"
     echo "PROOF REFUSED: $MSG" >&2
     refuse_file "$MSG" "PROOF REFUSED $HEAD_SHA load"; exit 5
   fi
-  QUIET="NO ($FIGURE; run because PROOF_ALLOW_LOADED=1)"
+  QUIET="NO ($FIGURE; run because PROOF_ALLOW_LOADED=1)"; LOADED=1
 fi
 mkdir -p "$PROOF_DIR"; : > "$OUT"       # from here on the result file is this run's
 say() { echo "$*" >> "$OUT"; }
@@ -261,6 +265,7 @@ say "total wall $(( $(date +%s) - T0 )) s; logs in $WORK"
 # a PASS needs EVERY step of the fixed set to have run and succeeded (a step missing from the files is a failure, whatever the cause)
 if [ -z "$PROOF_STEPS" ]; then for n in $ORDER; do [ -f "$WORK/$n.rc" ] || case " $FAILED " in *" $n "*) ;; *) FAILED="$FAILED $n";; esac; done; fi
 if [ -n "$FAILED" ]; then say "PROOF FAIL $HEAD_SHA$FAILED"; RES=1
+elif [ -n "$LOADED" ]; then say "PROOF LOADED $HEAD_SHA"; RES=6     # busy CPUs: nothing a pre-push check may take for a PASS
 elif [ -n "$PROOF_STEPS" ]; then say "PROOF PARTIAL $HEAD_SHA $PROOF_STEPS"; RES=0
 else say "PROOF PASS $HEAD_SHA"; RES=0; fi
 tail -n 27 "$OUT"

@@ -43,7 +43,7 @@ if xml:
   xml = Path(xml.group(1))
   files = [a for a in line.split() if a.endswith(".py")]
   (ctl / f"{xml.stem}.files").write_text("\n".join(files))
-  if "test_world.py" in line:
+  if "--basetemp=" in line:
     files = ["test_world.py"]
     base = Path(re.search(r"--basetemp=([^\s']+)", line).group(1))
     for name, count in __import__("json").loads((ctl / "records.json").read_text()).items():
@@ -225,12 +225,44 @@ def test_load_on_other_cpus_does_not_stop_the_proof(proof_repo, monkeypatch):
     code, out = proof_repo.run("world1")
   finally:
     os.sched_setaffinity(0, before)
-  assert code == 0 and f"quiet before timing steps: yes (CPUs {mine[0]} busy 3.0 % over 0 s, limit 25 %)" in out, out
+  assert code == 0 and f"quiet before timing steps: yes (CPUs {mine[0]} busy 3.0 % over 0 s, limit 25 %; busiest of them 3.0 %, limit 50 %)" in out, out
 
 
-def test_the_override_runs_on_busy_cpus_and_says_so(proof_repo, monkeypatch):
-  monkeypatch.setenv("PROOF_ALLOW_LOADED", "1")
-  proof_repo.busy({c: 90 for c in os.sched_getaffinity(0)})
+def test_one_busy_cpu_of_its_own_stops_the_proof_though_the_mean_is_low(proof_repo, monkeypatch):
+  monkeypatch.delenv("PROOF_ALLOW_LOADED", raising=False)
+  mine = sorted(os.sched_getaffinity(0))
+  assert len(mine) >= 4, "this test needs four CPUs"
+  four = mine[:4]
+  proof_repo.busy({four[0]: 100, **{c: 0 for c in four[1:]}})              # mean of the four: 25 %, not over the limit of the mean
+  before = os.sched_getaffinity(0)
+  os.sched_setaffinity(0, set(four))
+  try:
+    code, out = proof_repo.run("world1")
+  finally:
+    os.sched_setaffinity(0, before)
+  assert code == 5 and out.rstrip().endswith(f"PROOF REFUSED {proof_repo.head} load"), out
+  assert "busy 25.0 % over 0 s, limit 25 %; busiest of them 100.0 %, limit 50 %" in out, out
+
+
+def all_steps_pass(proof_repo):
+  """The stand-ins made good enough for a run of EVERY step: a baseline entry for each counted set and the counts of the two other programs."""
+  one = {"min_tests": 1, "files": []}
+  sets = {n: one for n in ("rf", "link", "release", "isolation", "world1", "world2")}
+  sets["full"] = {"min_tests": len(WORLD_FILES) + len(OTHER_FILES), "files": []}
+  write(proof_repo.repo / "tools/sidepod_proof_baseline.json", json.dumps({**sets, "clink": one, "gate": one}))
+  write(proof_repo.ctl / "fake.py", FAKE + 'print("LINK_CPP tests 1")\nprint("1 of 1 behave as expected")\n')
+  subprocess.run([*GIT, "commit", "-q", "-am", "every set"], cwd=proof_repo.repo, check=True)
+  proof_repo.head = subprocess.run(["git", "rev-parse", "--short=10", "HEAD"], cwd=proof_repo.repo, check=True, capture_output=True, text=True).stdout.strip()
+  proof_repo.out = proof_repo.proofs / f"proof_{proof_repo.head}.txt"
+  subprocess.run([*GIT, "update-ref", "refs/remotes/origin/dev", "HEAD"], cwd=proof_repo.repo, check=True)   # the dry build's FORK_BASE
   (proof_repo.ctl / "records.json").write_text(json.dumps({"pods": 3, "branch": 2, "nofilter": 1, "grey": 1}))
-  code, out = proof_repo.run("world1")
-  assert code == 0 and "quiet before timing steps: NO (CPUs " in out and "PROOF_ALLOW_LOADED=1" in out, out
+
+
+@pytest.mark.parametrize("share,word,status", [(0, "PASS", 0), (90, "LOADED", 6)])
+def test_a_run_of_every_step_on_busy_cpus_does_not_end_in_pass(proof_repo, monkeypatch, share, word, status):
+  monkeypatch.setenv("PROOF_ALLOW_LOADED", "1")                            # set in both: on quiet CPUs it changes nothing
+  all_steps_pass(proof_repo)
+  proof_repo.busy({c: share for c in os.sched_getaffinity(0)})
+  code, out = proof_repo.run("")
+  assert out.rstrip().splitlines()[-1] == f"PROOF {word} {proof_repo.head}" and code == status, out
+  assert ("run because PROOF_ALLOW_LOADED=1" in out) == bool(share), out
