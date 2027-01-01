@@ -194,8 +194,10 @@ def grey_folder() -> Path:
 
 
 def other_writers() -> list[str]:
-  """Command lines of processes that run the real outline learner (podoutlined). The stand-in learner is the only writer of request files
-  in a world: two would share a temporary name and remove each other's requests."""
+  """The processes that run the real outline learner (podoutlined). The stand-in learner is the only writer of request files in a world: two would
+  share a temporary name and remove each other's requests. The supervisor FORKS its Python children, so the real one shows the supervisor's command
+  line and never its own name: it is the one direct child of a supervisor that made itself nicer than its parent (podoutlined.main: os.nice(19)).
+  Positive control with the real process: test_supervisor.py, test_the_real_learner_starts_with_its_switch_and_the_world_check_sees_it."""
   found = []
   for p in Path("/proc").iterdir():
     if not p.name.isdigit():
@@ -204,9 +206,40 @@ def other_writers() -> list[str]:
       line = (p / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
     except OSError:
       continue
-    if "podoutlined" in line:
+    if "podoutlined" in line or "sidepod.supervisor" in line and forked_learner(int(p.name)):
       found.append(line.strip())
   return found
+
+
+def forked_learner(pid: int) -> bool:
+  """True for a direct child of a supervisor that runs at a higher nice value than that supervisor (a child of one of its children is none:
+  the shadow tracker's process is nicer than its parent too)."""
+  def stat(p):
+    return Path(f"/proc/{p}/stat").read_text().rpartition(")")[2].split()
+
+  def supervisor(p):
+    return b"sidepod.supervisor" in Path(f"/proc/{p}/cmdline").read_bytes()
+
+  try:
+    parent = int(stat(pid)[1])
+    above = int(stat(parent)[1])
+    return supervisor(parent) and not (above > 0 and supervisor(above)) and int(stat(pid)[16]) > int(stat(parent)[16])
+  except (OSError, ValueError, IndexError):
+    return False                                      # gone
+
+
+def hold_learner(tmp: Path) -> dict[str, str]:
+  """-> the environment in which the supervisor's learner slot runs an idle stand-in (helpers/hold_learner.py) instead of the real learner."""
+  shim = tmp / "shim"
+  shim.mkdir(exist_ok=True)
+  (shim / "sitecustomize.py").write_text((HELPERS / "hold_learner.py").read_text())
+  return {"PYTHONPATH": f"{shim}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"}
+
+
+def held_learner(tmp: Path) -> bool:
+  """True while the idle stand-in sits in the supervisor's learner slot."""
+  mark = tmp / "shim" / "learner_held"
+  return mark.exists() and os.path.exists(f"/proc/{mark.read_text()}")
 
 
 def prebuild(pods: bool) -> dict:
@@ -293,6 +326,8 @@ class World:
       shim.mkdir(exist_ok=True)
       (shim / "sitecustomize.py").write_text((HELPERS / "no_proc_filter.py").read_text())
       os.environ["PYTHONPATH"] = f"{shim}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"
+    if self.grey_on:
+      os.environ.update(hold_learner(self.tmp))         # the real learner has the same switch: exactly one of the two may write request files
     for d in ("params", "realdata", "sysfs", "apport"):
       (self.tmp / d).mkdir(parents=True, exist_ok=True)
     # pinned explicitly, inside this world's own home: the test session's guard (podlog_session.py) sets POD_LOG_ROOT to a temp folder for the whole run, and
@@ -509,7 +544,7 @@ class World:
   def grey_snapshot(self, timeout: float = 5.0):
     """While everything still runs: what podLinkState says about grey pictures, whether the folder exists, what the made-up pods were
     asked, and what the stand-in learner saw."""
-    self.grey = {"folder": grey_folder().exists(), "asked": 0, "pods": [], "facts": {}, "learners": other_writers()}
+    self.grey = {"folder": grey_folder().exists(), "asked": 0, "pods": [], "facts": {}, "learners": other_writers(), "held": held_learner(self.tmp)}
     if not self.pods:
       return
     from openpilot.cereal import messaging

@@ -765,6 +765,7 @@ def test_w_grey_pictures_were_really_delivered(w_grey):
   facts = w_grey.grey["facts"]
   assert facts.get("pictures") and facts["marked"] and not facts["bad"], facts
   assert w_grey.grey["learners"] == [], "the stand-in must be the only writer of request files"
+  assert w_grey.grey["held"], "the supervisor did not start its learner slot, or something else than the idle stand-in runs in it"
   assert {k.rsplit(".", 1)[0] for k in facts["pictures"]} == set(SERIALS), facts
   assert w_grey.grey["asked"] > 0 and sum(p["delivered"] for p in w_grey.grey["pods"]) > 0, w_grey.grey["pods"]
 

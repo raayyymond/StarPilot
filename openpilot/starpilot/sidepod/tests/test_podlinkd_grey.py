@@ -16,6 +16,7 @@ import pytest
 
 from openpilot.cereal import custom, messaging
 from openpilot.cereal.services import SERVICE_LIST
+from openpilot.starpilot.sidepod import outline_source
 from openpilot.starpilot.sidepod.tests.cxx import cxx_command
 from openpilot.starpilot.sidepod.tests.isolation import world
 from openpilot.starpilot.sidepod.tests.isolation.helpers import grey_reader
@@ -765,3 +766,28 @@ def test_the_picture_side_unit_tests(tmp_path):
                     str(LINK_DIR.parent / "podlinkd" / "tests" / "test_grey.cpp")], check=True)
   r = subprocess.run([str(out)], capture_output=True, text=True, timeout=120)
   assert r.returncode == 0, r.stdout[-4000:]
+
+
+def test_the_learners_own_source_gets_and_reads_the_link_daemons_pictures(grey, monkeypatch):
+  """The two sides of the hand-over folder were written separately: the link daemon (podlinkd/grey.h) against the learner's own picture source
+  (outline_source.PodGreyPictures), not against a reader of the harness."""
+  b, pod, learner = grey()
+  monkeypatch.setenv("OPENPILOT_PREFIX", b.prefix)
+  counts = []
+  source = outline_source.PodGreyPictures(count=counts.append)
+  assert source.directory == str(learner.dir)
+  keys, got, loaded = {("PA", 0), ("PA", 1)}, dict.fromkeys((("PA", 0), ("PA", 1)), 0), 0
+  t_end = time.monotonic() + 20
+  while time.monotonic() < t_end and min(got.values()) < 3:
+    source.want(keys, boot_ns())
+    for key in keys:
+      shot = source.take(key, boot_ns())
+      if shot is not None:
+        got[key] += 1
+        assert shot.cam == key[1] and 0 <= boot_ns() - shot.t_ns < 2_000_000_000
+        picture = source.load(shot, *shot.size)
+        loaded += picture is not None and picture.shape == (shot.size[1], shot.size[0])
+    time.sleep(0.05)
+  assert min(got.values()) >= 3 and loaded == sum(got.values()) and counts == [], (got, loaded, counts)
+  source.clear()
+  assert not list(learner.dir.glob("*.req*"))

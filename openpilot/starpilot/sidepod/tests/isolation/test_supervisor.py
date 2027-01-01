@@ -141,6 +141,42 @@ def test_supervisor_carries_the_marker_from_exec_and_follows_the_preference(sand
     mgr.wait()
 
 
+@pytest.mark.parametrize("switch,held", [(True, False), (True, True), (False, False)])
+def test_the_real_learner_starts_with_its_switch_and_the_world_check_sees_it(sandbox, monkeypatch, switch, held):
+  """The positive control of the grey world's "only one writer" (world.other_writers): with the switch on the supervisor starts the REAL learner and the
+  check names it; with the world's shim the slot holds the idle stand-in and the check is empty; with the switch off the slot stays empty."""
+  from openpilot.starpilot.sidepod.tests.isolation import world
+  tmp, params = sandbox
+
+  def learners():
+    mine = pod_pids()
+    return [pid for pid in mine if world.forked_learner(pid)]
+
+  params.put("SidePodPreferences", PREFS, block=True)
+  params.put_bool("SidePodOutlineLearner", switch, block=True)
+  params.put_bool("IsOffroad", False, block=True)
+  if held:
+    for k, v in world.hold_learner(tmp).items():
+      monkeypatch.setenv(k, v)
+  mgr = start_manager(tmp)
+  try:
+    sup = wait_for(supervisor_pids, 15, "supervisor")[0]
+    if switch and not held:
+      wait_for(learners, 40, "the real learner in the supervisor's slot")
+      assert len(learners()) == 1 and world.other_writers() and not world.held_learner(tmp)
+      return
+    if held:
+      wait_for(lambda: world.held_learner(tmp), 40, "the idle stand-in in the supervisor's slot")
+    want = 5 if held else 4                                   # podlinkd, podlogd, podtrackd, podcalibd (and the slot)
+    children = lambda: [p for p in pod_pids() if Path(f"/proc/{p}/stat").read_text().rpartition(")")[2].split()[1] == str(sup)]  # noqa: E731
+    wait_for(lambda: len(children()) >= want, 40, f"{want} children of the supervisor")
+    time.sleep(3)
+    assert learners() == [] and world.held_learner(tmp) == held and len(children()) == want
+  finally:
+    mgr.kill()
+    mgr.wait()
+
+
 def test_a_killed_supervisor_is_restarted_after_the_delay(sandbox):
   tmp, params = sandbox
   params.put("SidePodPreferences", PREFS, block=True)
