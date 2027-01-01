@@ -10,7 +10,7 @@
 # TERM / INT stop the running step (its whole process group) and end the result file with `PROOF FAIL <head> interrupted`.
 # Disk: podlogd records nothing below its free-space floor, so the proof does not start, and no step that writes much or runs worlds starts, with less than
 # that floor + 10 GiB free (exit 4 at the start).
-# Load: it does not start either on a machine that stays loaded (exit 5; PROOF_ALLOW_LOADED=1 overrides).
+# Load: it does not start either when its OWN CPUs stay busy (exit 5; PROOF_ALLOW_LOADED=1 overrides).
 # A refused start (dirty tree: exit 3; disk: exit 4; load: exit 5) writes PROOF REFUSED into the result file, so an older PASS of the commit does not stay.
 set -u
 SELF="$(readlink -f "$0")"
@@ -48,18 +48,42 @@ PY
 DISK_START="$(diskcheck)" || {
   echo "PROOF REFUSED: $DISK_START" >&2
   refuse_file "$DISK_START" "PROOF REFUSED $HEAD_SHA disk"; exit 4; }
-# ---- a quiet machine: wait (at most 180 s); on a loaded one the timing-sensitive steps would fail for no fault of the commit, so the proof does not start.
-# PROOF_ALLOW_LOADED=1 runs it anyway; the result file says so.
+# ---- quiet CPUs: the timing-sensitive steps need the CPUs THIS proof may use (the caller's pinning) to be free; load on other CPUs is no reason to
+# refuse. Wait (at most 180 s, one sample of SAMPLE_S after the other) until those CPUs are at most BUSY_LIMIT per cent busy; still busier: the proof
+# does not start. PROOF_ALLOW_LOADED=1 runs it anyway; the result file says so.
 loadnow() { cut -d' ' -f1 /proc/loadavg; }
-LOAD_START=$(loadnow); QUIET=yes
-for i in $(seq 1 36); do awk "BEGIN{exit !($(loadnow) < 3.0)}" && break; sleep 5; done
-if ! awk "BEGIN{exit !($(loadnow) < 3.0)}"; then
+statnow() { cat /proc/stat; }
+SAMPLE_S=5; BUSY_LIMIT=25
+CPUS="$(python3 -I -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0)))))')"
+busynow() {   # per cent of the time of CPUS that was not idle (nor waiting for the disk) over SAMPLE_S seconds; 100 when it cannot be read
+  local a b; a="$(statnow)"; sleep "$SAMPLE_S"; b="$(statnow)"
+  python3 -I -c '
+import sys
+cpus = {"cpu" + c for c in sys.argv[1].split(",")}
+def read(text):
+  rows = {f[0]: [int(x) for x in f[1:9]] for f in (line.split() for line in text.splitlines()) if f and f[0] in cpus}
+  assert set(rows) == cpus
+  return sum(map(sum, rows.values())), sum(r[3] + r[4] for r in rows.values())
+try:
+  (t0, i0), (t1, i1) = read(sys.argv[2]), read(sys.argv[3])
+  assert t1 > t0
+  print(f"{100 * (1 - (i1 - i0) / (t1 - t0)):.1f}")
+except Exception:
+  print("100.0")
+' "$CPUS" "$a" "$b"
+}
+is_quiet() { awk "BEGIN{exit !($1 <= $BUSY_LIMIT)}"; }
+LOAD_START=$(loadnow); BUSY="$(busynow)"
+for i in $(seq 1 36); do is_quiet "$BUSY" && break; BUSY="$(busynow)"; done
+FIGURE="CPUs $CPUS busy $BUSY % over ${SAMPLE_S} s, limit $BUSY_LIMIT %"
+QUIET="yes ($FIGURE)"
+if ! is_quiet "$BUSY"; then
   if [ "${PROOF_ALLOW_LOADED:-}" != 1 ]; then
-    MSG="load $(loadnow) (1 min average) is not under 3.0 after 180 s: stop the other jobs and start again, or set PROOF_ALLOW_LOADED=1"
+    MSG="the proof's own $FIGURE, after 180 s: stop what runs there, pin the proof elsewhere (taskset), or set PROOF_ALLOW_LOADED=1"
     echo "PROOF REFUSED: $MSG" >&2
     refuse_file "$MSG" "PROOF REFUSED $HEAD_SHA load"; exit 5
   fi
-  QUIET="NO (loaded by other jobs; run because PROOF_ALLOW_LOADED=1)"
+  QUIET="NO ($FIGURE; run because PROOF_ALLOW_LOADED=1)"
 fi
 mkdir -p "$PROOF_DIR"; : > "$OUT"       # from here on the result file is this run's
 say() { echo "$*" >> "$OUT"; }

@@ -1,7 +1,7 @@
 """The merge proof script itself (tools/sidepod_merge_proof.sh), run for real in a throw-away repository whose steps are stubs: each test takes seconds.
 
-The copy of the script differs from the committed one in three places only (`proof_repo` asserts them): no wait for a quiet machine, the machine's load is
-read from a file of the test, and the world locks are files of the test."""
+The copy of the script differs from the committed one in four places only (`proof_repo` asserts them): no wait for quiet CPUs and no sampling time, the CPU
+counters come from a program of the test, and the world locks are files of the test."""
 import json
 import os
 import pickle
@@ -66,14 +66,22 @@ def write(path: Path, text: str, mode: int = 0o644):
   path.chmod(mode)
 
 
+STATCMD = """n=$(($(cat {tmp}/ticks) + 1)); echo $n > {tmp}/ticks
+echo "cpu  0 0 0 0 0 0 0 0 0 0"
+i=0; for s in $(cat {tmp}/busy); do echo "cpu$i $((n * s)) 0 0 $((n * (100 - s))) 0 0 0 0 0 0"; i=$((i + 1)); done
+"""
+
+
 class ProofRepo:
   def __init__(self, tmp: Path):
     self.repo, self.ctl, self.proofs = tmp / "repo", tmp / "control", tmp / "proofs"
-    self.load = tmp / "load"
-    self.load.write_text("0.00\n")
+    (tmp / "statcmd").write_text(STATCMD.format(tmp=tmp))
+    self.busy_file, self.ticks = tmp / "busy", tmp / "ticks"
+    self.ticks.write_text("0\n")
+    self.busy({})
     src = Path(BASEDIR)
     text = (src / "tools/sidepod_merge_proof.sh").read_text()
-    for old, new in (("seq 1 36", "seq 1 0"), ("/tmp/sidepod_", f"{tmp}/lock_"), ("cut -d' ' -f1 /proc/loadavg", f"cat {tmp}/load")):
+    for old, new in (("seq 1 36", "seq 1 0"), ("/tmp/sidepod_", f"{tmp}/lock_"), ("cat /proc/stat", f"bash {tmp}/statcmd"), ("SAMPLE_S=5;", "SAMPLE_S=0;")):
       assert old in text, f"the script no longer holds {old!r}: adapt this test"
       text = text.replace(old, new)
     write(self.repo / "tools/sidepod_merge_proof.sh", text, 0o755)
@@ -108,6 +116,11 @@ class ProofRepo:
     p = self.start(steps)
     printed, _ = p.communicate(timeout=60)
     return p.returncode, self.out.read_text() if self.out.exists() else printed
+
+  def busy(self, shares: dict, other: int = 0):
+    """Per cent busy of each CPU of the made-up /proc/stat: `shares` by CPU number, every other CPU `other`."""
+    n = max(max(os.sched_getaffinity(0)) + 1, os.cpu_count())
+    self.busy_file.write_text(" ".join(str(shares.get(c, other)) for c in range(n)) + "\n")
 
   def files(self, part: str) -> list[str]:
     return (self.ctl / f"{part}.files").read_text().split()
@@ -191,18 +204,33 @@ def test_term_or_int_during_a_step_kills_its_processes_and_the_result_says_inter
   assert not (proof_repo.proofs / f"work_{proof_repo.head}" / "disktmp").exists()
 
 
-def test_a_loaded_machine_stops_the_proof_before_any_step(proof_repo, monkeypatch):
+def test_busy_cpus_of_its_own_stop_the_proof_before_any_step(proof_repo, monkeypatch):
   monkeypatch.delenv("PROOF_ALLOW_LOADED", raising=False)
-  proof_repo.load.write_text("9.50\n")
+  proof_repo.busy({c: 90 for c in os.sched_getaffinity(0)})
   code, out = proof_repo.run("world1")
   assert code == 5 and out.rstrip().endswith(f"PROOF REFUSED {proof_repo.head} load"), out
-  assert "load 9.50" in out and "PROOF_ALLOW_LOADED=1" in out and "world1  " not in out, out
+  assert "busy 90.0 %" in out and "PROOF_ALLOW_LOADED=1" in out and "world1  " not in out, out
   assert not list(proof_repo.proofs.glob("work_*"))
 
 
-def test_the_override_runs_on_a_loaded_machine_and_says_so(proof_repo, monkeypatch):
+def test_load_on_other_cpus_does_not_stop_the_proof(proof_repo, monkeypatch):
+  monkeypatch.delenv("PROOF_ALLOW_LOADED", raising=False)
+  mine = sorted(os.sched_getaffinity(0))
+  assert len(mine) >= 2, "this test needs two CPUs"
+  proof_repo.busy({mine[0]: 3}, other=100)                                 # every CPU but one fully busy, and the proof pinned to that one
+  (proof_repo.ctl / "records.json").write_text(json.dumps({"pods": 3, "branch": 2, "nofilter": 1, "grey": 1}))
+  before = os.sched_getaffinity(0)
+  os.sched_setaffinity(0, {mine[0]})                                       # the script inherits it
+  try:
+    code, out = proof_repo.run("world1")
+  finally:
+    os.sched_setaffinity(0, before)
+  assert code == 0 and f"quiet before timing steps: yes (CPUs {mine[0]} busy 3.0 % over 0 s, limit 25 %)" in out, out
+
+
+def test_the_override_runs_on_busy_cpus_and_says_so(proof_repo, monkeypatch):
   monkeypatch.setenv("PROOF_ALLOW_LOADED", "1")
-  proof_repo.load.write_text("9.50\n")
+  proof_repo.busy({c: 90 for c in os.sched_getaffinity(0)})
   (proof_repo.ctl / "records.json").write_text(json.dumps({"pods": 3, "branch": 2, "nofilter": 1, "grey": 1}))
   code, out = proof_repo.run("world1")
-  assert code == 0 and "quiet before timing steps: NO" in out and "PROOF_ALLOW_LOADED=1" in out, out
+  assert code == 0 and "quiet before timing steps: NO (CPUs " in out and "PROOF_ALLOW_LOADED=1" in out, out
