@@ -32,6 +32,7 @@
    "openpilot/starpilot/sidepod/tests/test_inspect_usb.py",
    "openpilot/starpilot/sidepod/tests/test_manager_stall.py",
    "openpilot/starpilot/sidepod/tests/test_native_api.py",
+   "openpilot/starpilot/sidepod/tests/test_outline_never_frees.py",
    "openpilot/starpilot/sidepod/tests/test_owncar_filter.py",
    "openpilot/starpilot/sidepod/tests/test_ownmask.py",
    "openpilot/starpilot/sidepod/tests/test_podcal_assumptions.py",
@@ -178,7 +179,7 @@
    "openpilot/starpilot/ui/tests/test_pod_identity_base_tree.py",
    "openpilot/starpilot/ui/tests/test_sidepod_settings.py"
   ],
-  "min_tests": 5584
+  "min_tests": 5597
  },
  "gate": {
   "files": [],
