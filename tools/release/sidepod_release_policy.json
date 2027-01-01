@@ -21,6 +21,10 @@
     "pod_isolation_gen::kEnv": "SIDEPOD_PROC"
   },
   "env": {
+    "OPENPILOT_PREFIX": {
+      "class": "ships",
+      "why": "outline_source.grey_dir: the stock message-bus prefix, unset on the car; suffix of the grey-picture hand-over folder so test worlds do not share it"
+    },
     "SIDEPOD_PROC": {
       "class": "ships",
       "why": "isolation marker: the supervisor's exec sets it, podlinkd refuses to start without it (supervisor.py:4, podlinkd/main.cc:78)"

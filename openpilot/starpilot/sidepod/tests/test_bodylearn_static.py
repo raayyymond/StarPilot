@@ -36,7 +36,9 @@ def imported(path):
 
 
 # the only product files that may name the learner package, and the only modules of it they may use.  A new user is a new line here
-MAY_USE = {"openpilot/starpilot/sidepod/podcalibd.py": ("record",)}
+MAY_USE = {"openpilot/starpilot/sidepod/podcalibd.py": ("record",),
+           "openpilot/starpilot/sidepod/outline_publish.py": ("record",),            # podcalibd's seam: validate and read, nothing else
+           "openpilot/starpilot/sidepod/podoutlined.py": ("learner", "params", "record")}      # the learner process
 
 
 def beyond(text, modules):
@@ -88,7 +90,7 @@ def test_35b_what_the_exception_lets_through():
                f"from {pkg} import record\nfrom {pkg} import learner\n"):
     assert beyond(text, ("record",)), text
   assert beyond(f"from {pkg} import record\n", ())
-  assert all(p.startswith("openpilot/starpilot/sidepod/") and m == ("record",) for p, m in MAY_USE.items())
+  assert all(p.startswith("openpilot/starpilot/sidepod/") and (m == ("record",) or p.endswith("/podoutlined.py")) for p, m in MAY_USE.items())
 
 
 def test_36_the_package_imports_only_the_allowed():

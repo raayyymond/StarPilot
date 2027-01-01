@@ -9,6 +9,7 @@ Written like `podcal/store.py` (strict keys, canonical JSON, CRC-32) and stricte
 the whole file.  The file describes one real car: it is never logged, uploaded or committed.
 """
 from dataclasses import dataclass
+import errno
 import json
 import math
 import os
@@ -19,7 +20,7 @@ import zlib
 
 import numpy as np
 
-from openpilot.starpilot.sidepod.bodylearn.learner import Prior, outward_bump, region
+from openpilot.starpilot.sidepod.bodylearn.learner import Prior, horizon_bulge, outward_bump, region
 from openpilot.starpilot.sidepod.bodylearn.params import PARAMS, SCALE
 
 VERSION = 1
@@ -32,6 +33,8 @@ _U32 = 2 ** 32 - 1
 # mount bands as `podcal.msg` numbers them: full 0, reduced 1, invalid 2.  A reduced band is usable: the pod is far off its nominal angles,
 # which says nothing against the calibrated angles
 USABLE_BANDS = (0, 1)
+# the stated-error ceilings (roll, pitch, yaw), degrees, as the caller of `ceiling_margin_ok` takes them
+CEILINGS = (PARAMS.gate_roll_std_deg, PARAMS.gate_pitch_std_deg, PARAMS.gate_yaw_std_deg)
 _POD_KEYS = {"serial", "factoryCrc", "basis", "side", "car", "redo", "seat", "cams"}
 _CAM_KEYS = {"role", "width", "height", "rotation", "columns", "evidence"}
 # evidence: name -> (integers only, lowest, highest)
@@ -145,15 +148,22 @@ def write(path, entries):
 
 
 def read(path):
-  """-> (entries, reason).  A regular file only; the size is checked before anything is parsed."""
+  """-> (entries, reason).  A regular file of our own that nobody else may write, never a link; the size is checked before anything is
+  parsed."""
   try:
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)          # NONBLOCK: a pipe must not hang the caller
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)          # NONBLOCK: a pipe must not hang the caller
   except FileNotFoundError:
     return [], "missing"
+  except OSError as e:
+    if e.errno == errno.ELOOP:
+      return [], "unsafe file"
+    raise
   try:
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode):
       return [], "not a regular file"
+    if st.st_uid != os.geteuid() or st.st_mode & 0o022:
+      return [], "unsafe file"
     if st.st_size > MAX_BYTES:
       return [], "empty or too large"
     with os.fdopen(fd, "rb", closefd=False) as f:
@@ -301,7 +311,7 @@ def check_keys(entry, role, context, params=PARAMS):
 
 def check_geometry(entry, role, context, params=PARAMS):
   """The GEOMETRY part of `validate` (slow, tens of ms): the stored line against the body plane and the horizon of the camera model in force
-  (share, bump, outside).  -> "" or the refusal reason.  It depends on the entry's columns, `context.side` and `context.model` (lens,
+  (share, bump, outside, horizon).  -> "" or the refusal reason.  It depends on the entry's columns, `context.side` and `context.model` (lens,
   position, rotation, size): run it again when one of them changes.  It does NOT look at the flags, keys or gates: "" alone never permits
   use.  Never raises for a parsed entry."""
   c = context
@@ -324,6 +334,8 @@ def check_geometry(entry, role, context, params=PARAMS):
     down = prior.el[prior.rows, columns] < 0           # every row that shows road, the top ones too: roll and pitch bring road up there
     if not (prior.a[prior.rows, columns][down] <= params.max_outside_deg).all():
       return "outside"
+    if not horizon_bulge(columns, prior, params) <= params.horizon_bulge_deg:
+      return "horizon"
   except Exception:                                    # a camera model the geometry cannot work with
     return "model"
   return ""
@@ -336,6 +348,12 @@ def validate(entry, role, context, params=PARAMS):
   both: such a caller calls `validate` when the geometry has to be run again and keeps the id.
 
   An accepted outline is NOT limited: it may lie up to `max_outside_deg` outside the body plane.  Only `cut_mask` limits what may be cut.
-  Never hand the columns or their polygon to a box / vehicle filter."""
+  Never hand the columns or their polygon to a box / vehicle filter.
+
+  WHAT AN ID MEANS, as published in `podCalibration`: this line was learned from pictures for this pod, seat and camera and passes the checks
+  here for the angles and errors in the same message; there, the learner is also alive in this boot and a picture has loaded since it started
+  and within the last 10 minutes of asking (this function checks neither of the two).  USE IT ONLY to cut lane / road-edge points through
+  `LineCut`, after calling this with the consumer's own camera model and comparing the id.  IT DOES NOT MEAN that our whole body is inside the
+  line, NOR that a detection outside the line is not our own car."""
   reason = check_keys(entry, role, context, params) or check_geometry(entry, role, context, params)
   return (0, reason) if reason else (_outline_id(entry, role), "")

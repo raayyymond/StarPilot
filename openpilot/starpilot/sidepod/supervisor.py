@@ -28,6 +28,17 @@ def sidepod_tracking(started, params, CP):
   return started and sidepod_enabled(started, params, CP)
 
 
+def sidepod_outline(started, params, CP):
+  """the outline learner process: only while the car is started AND its own switch (default off) is on"""
+  if not sidepod_tracking(started, params, CP):
+    return False
+  from openpilot.starpilot.sidepod.podcal.outline_status import KEY_SWITCH, switched_on
+  try:
+    return switched_on(params.get(KEY_SWITCH))
+  except Exception:                                  # a build that does not know the key: off
+    return False
+
+
 def table(root: str | None = None):
   """The pod process table (moved here from process_config.py)."""
   from openpilot.system.manager.process import NativeProcess, PythonProcess
@@ -38,7 +49,8 @@ def table(root: str | None = None):
     link += ["--transport", dev_env(LINK_TRANSPORT_ENV)]
   python = [PythonProcess("podlogd", "openpilot.starpilot.sidepod.podlog.podlogd", sidepod_enabled),
             PythonProcess("podtrackd", "openpilot.starpilot.sidepod.entry_podtrackd", sidepod_tracking, restart_on_exit=True),
-            PythonProcess("podcalibd", "openpilot.starpilot.sidepod.entry_podcalibd", sidepod_tracking, restart_on_exit=True)]
+            PythonProcess("podcalibd", "openpilot.starpilot.sidepod.entry_podcalibd", sidepod_tracking, restart_on_exit=True),
+            PythonProcess("podoutlined", "openpilot.starpilot.sidepod.entry_podoutlined", sidepod_outline, restart_on_exit=True)]
   for p in python:
     p.launcher = pod_launcher
   return [NativeProcess("podlinkd", "openpilot/starpilot/sidepod/podlinkd", link, sidepod_enabled), *python]

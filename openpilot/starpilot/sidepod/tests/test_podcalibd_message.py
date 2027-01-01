@@ -167,7 +167,7 @@ def test_the_daemon_writes_one_pod_key_and_reads_only_its_two_pod_keys():
   import re
   src = open(podcalibd.__file__).read()
   assert re.findall(r"params\.put\((\w+)", src) == ["KEY_STORE"]
-  assert sorted(set(re.findall(r"params\.get\((\w+)", src))) == ["KEY_RESET", "KEY_STORE"]
+  assert sorted(set(re.findall(r"params\.get\((\w+)", src))) == ["KEY_RESET", "KEY_STORE"]     # the outline switch: outline_publish.py
   keys = open(podcalibd.__file__.replace("starpilot/sidepod/podcalibd.py", "common/params_keys.h")).read()
   for k in (podcalibd.KEY_STORE, podcalibd.KEY_RESET):
     assert k.startswith("SidePod") and re.search(r'\{"%s", \{[^}]*DONT_LOG' % k, keys), k

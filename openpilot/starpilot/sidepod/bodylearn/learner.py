@@ -135,6 +135,9 @@ def path(T, prior, params=PARAMS, limit_deg=None):
   if not prior.car_right:
     E, nx, ny, a, el, rim = E[:, ::-1], nx[:, ::-1], -ny[:, ::-1], a[:, ::-1], el[:, ::-1], rim[:, ::-1]
   E = np.where(rim, 0, E)
+  down_v, down_u = np.gradient(el)                                 # the direction across the horizon, in the picture
+  along = np.abs(nx * down_u + ny * down_v) > params.horizon_parallel * np.hypot(down_u, down_v)
+  E = np.where((np.abs(el) < params.horizon_band_deg) & along, 0, E)
   up = el > params.up_deg
   pc = prior.plane
   slope = np.gradient(pc)[:, None]
@@ -199,6 +202,19 @@ def outward_bump(columns, prior, params=PARAMS):
   return best
 
 
+def horizon_bulge(columns, prior, params=PARAMS):
+  """-> degrees: how much farther outside the body plane the line lies in the road rows just below the horizon than anywhere in the rows
+  under them.  0 when no row is that near the horizon; infinite when there are such rows and nothing to compare them with."""
+  columns = np.asarray(columns, int)
+  a, el = prior.a[prior.rows, columns], prior.el[prior.rows, columns]
+  road = (el < 0) & ~prior.rim[prior.rows, columns]           # every row that shows road: the ones just below the horizon are the point
+  near = road & (el >= -params.horizon_rows_deg)
+  under = road & (el < -params.horizon_rows_deg) & (el >= -params.horizon_below_deg)
+  if not near.any():
+    return 0.0
+  return max(0.0, float(a[near].max() - a[under].max())) if under.any() else math.inf
+
+
 # -------------------------------------------------------------------------------------------------------------------- picture gate
 class Gate:
   """which pictures count: moving, far enough apart in road and time -> the number of the stretch, else None."""
@@ -206,6 +222,7 @@ class Gate:
   def __init__(self, params=PARAMS):
     self.params = params
     self.t = None
+    self.road = None
     self.d = 0.0                        # road driven, m
     self.last_d, self.last_t = -math.inf, -math.inf
     self.stretch, self.stretch_d = 0, 0.0
@@ -215,7 +232,9 @@ class Gate:
   def hurry(self):
     self.fast_until = self.d + self.params.fast_m
 
-  def accept(self, t, speed, learned):
+  def accept(self, t, speed, learned, road=None, stopped=False):
+    """`road`: an odometer reading at `t`, m, when the caller has one (then the road is its difference, not speed x time).  `stopped`: the
+    car stood since the picture before."""
     p = self.params
     if not (math.isfinite(t) and math.isfinite(speed) and speed >= 0):
       return None
@@ -223,9 +242,14 @@ class Gate:
       if t < self.t:                    # the clock went back: start timing again, count no road
         self.t, self.last_t = t, -math.inf
         return None
-      self.d += speed * min(t - self.t, p.max_step_s)
+      if road is None:
+        self.d += speed * min(t - self.t, p.max_step_s)
+    if road is not None:
+      if math.isfinite(road):
+        self.d += max(0.0, road - self.road) if self.road is not None else 0.0
+        self.road = road
     self.t = t
-    if speed < p.stop_speed:
+    if stopped or speed < p.stop_speed:
       self.stopped = True
     spacing = p.step_learned_m if learned and self.d > self.fast_until else p.step_m
     if speed <= p.speed_min or self.d - self.last_d < spacing or t - self.last_t < p.step_s:
@@ -258,11 +282,22 @@ class Learner:
     self.paused = False
     self.reset()
 
+  def restore(self, columns, evidence):
+    """a stored outline comes back after a restart: learned and in use, re-checked against every new block.  It is judged on the new
+    evidence only once that evidence is enough in quantity (pictures, road, stretches): until then a shortage is not a bad judgement."""
+    columns = np.asarray(columns)
+    if columns.shape != (self.prior.height,) or columns.dtype.kind not in "iu" or columns.min() < 0 or columns.max() >= self.prior.width:
+      raise ValueError("columns: one integer per row, inside the picture, expected")
+    self.reset("restored")
+    self.state, self.line, self.used, self.latest = "learned", columns.astype(int), evidence, evidence
+    self.ever_learned, self.judged, self.restored = True, True, True
+
   def reset(self, reason=""):
     """forget everything (a redo, a new seat)."""
     self.gate = Gate(self.params)
     self.reason = reason
     self.ever_learned = False
+    self.road, self.road_at = 0.0, 0.0       # road covered by delivered pictures, and `gate.d` at the newest of them
     self._clear()
 
   def _clear(self):
@@ -276,6 +311,7 @@ class Learner:
     self.latest, self.used = Evidence(), Evidence()
     self.fit, self.bump = math.nan, 0.0
     self.judged = False
+    self.restored = False
     self.blocks = 0
     self.stretches = set()
     self.metres = 0.0
@@ -285,36 +321,57 @@ class Learner:
     self.cur = np.zeros((3, self.prior.height, self.prior.width), np.float32)
     self.k = 0
     self.cur_stretches = set()
-    self.block_from = self.gate.d
+    self.block_from = self.road
 
   def pause(self, flag):
     if flag and not self.paused:
       self._drop_block()
     elif self.paused and not flag:
-      self.block_from = self.gate.d
+      self.block_from = self.road
     self.paused = bool(flag)
 
   def knock(self):
     self.gate.hurry()
 
-  def picture(self, t, speed, grey):
-    """-> None, "block", "dark", "learned", "learning" or "rejected"."""
-    shape = (self.prior.height, self.prior.width)
-    if not (isinstance(grey, np.ndarray) and grey.dtype == np.uint8 and grey.shape == shape):
-      raise ValueError(f"picture: uint8 {shape} expected")
+  @property
+  def spacing(self):
+    """road wanted between two pictures now, m"""
+    p = self.params
+    return p.step_learned_m if self.state == "learned" and self.gate.d > self.gate.fast_until else p.step_m
+
+  def picture(self, t, speed, grey, road=None, stopped=False):
+    """-> None, "block", "dark", "learned", "learning" or "rejected".  `grey` may be a function that returns the picture: it is called
+    only when the gate takes this picture (None from it: the picture is skipped).  `road`, `stopped`: see `Gate.accept`."""
+    lazy = callable(grey)
+    if not lazy:
+      self._check_grey(grey)
     if self.paused or self.state == "gaveUp":
       return None
-    stretch = self.gate.accept(t, speed, self.state == "learned")
+    stretch = self.gate.accept(t, speed, self.state == "learned", road, stopped)
     event = None
+    if stretch is not None and lazy:
+      grey = grey()
+      if grey is None:
+        stretch = None
+      else:
+        self._check_grey(grey)
+    if stretch is not None:                        # road without pictures never counts: one covers at most this much
+      self.road += min(self.gate.d - self.road_at, max(self.params.step_learned_m, speed * self.params.max_step_s))
+      self.road_at = self.gate.d
     if stretch is not None:
       self.k += 1
       self.cur += (picture_evidence(grey, self.prior, self.params) - self.cur) / self.k
       self.cur_stretches.add(stretch)
       if self.k >= self.params.block:
         event = self._block()
-    if not self.ever_learned and self.gate.d >= self.params.give_up_m:
+    if not self.ever_learned and self.block_from >= self.params.give_up_m:       # road of judged blocks only: a dark one is taken back
       self.state = "gaveUp"
     return event
+
+  def _check_grey(self, grey):
+    shape = (self.prior.height, self.prior.width)
+    if not (isinstance(grey, np.ndarray) and grey.dtype == np.uint8 and grey.shape == shape):
+      raise ValueError(f"picture: uint8 {shape} expected")
 
   # ---- judging
   def _gap(self, a, b):
@@ -346,13 +403,14 @@ class Learner:
 
   def _block(self):
     p = self.params
-    T, n, stretches, metres = self.cur.copy(), self.k, self.cur_stretches, self.gate.d - self.block_from
+    T, n, stretches, metres = self.cur.copy(), self.k, self.cur_stretches, self.road - self.block_from
     self._drop_block()
     b, support = path(T, self.prior, p)
     road = self.prior.road_rows(b)
     seen = float(support[road].mean()) if road.any() else 0.0
     if seen < p.dark_support:
-      return "dark"                                                # nothing to see: neither for nor against
+      self.road = self.block_from = self.road - metres             # nothing to see: neither for nor against, and its road counts for
+      return "dark"                                                # nothing, not towards giving up either
     before = self.state
     if self.state == "rejected":
       self.state = "learning"
@@ -377,6 +435,10 @@ class Learner:
   def _judge(self):
     p = self.params
     n = sum(self.n)
+    if self.restored:
+      if n < p.need_pictures or self.metres < p.need_metres or len(self.stretches) < p.need_stretches:
+        return                                                      # a restored line stands until the new evidence can be judged
+      self.restored = False
     T = (self.n[0] * self.halves[0] + self.n[1] * self.halves[1]) / n
     b, support = path(T, self.prior, p)
     road = self.prior.road_rows(b)
@@ -397,7 +459,7 @@ class Learner:
     self.latest = Evidence(n, float(self.metres), len(self.stretches), gap[0], gap[1], seen, share)
     good = (n >= p.need_pictures and self.metres >= p.need_metres and len(self.stretches) >= p.need_stretches and
             gap[0] <= p.half_p90_px and gap[1] <= p.half_max_px and seen >= p.support and share <= p.max_share and fits and
-            self.bump <= p.max_bump_deg)
+            self.bump <= p.max_bump_deg and horizon_bulge(b, self.prior, p) <= p.horizon_bulge_deg)
     self.good = self.good + 1 if good else 0
     self.bad = 0 if good else self.bad + 1
     self.judged, self.candidate = True, b
@@ -409,6 +471,27 @@ class Learner:
     elif self.good >= p.hold:
       self.state, self.line, self.used = "learned", b, self.latest
       self.ever_learned = True
+
+  # ---- the evidence of a learner that has no line yet, kept over a restart
+  def dump(self):
+    """-> dict of arrays, without the unfinished block"""
+    g = self.gate
+    return {"halves": self.halves.astype(np.float16), "n": np.array(self.n), "stretches": np.array(sorted(self.stretches), np.int64),
+            "scalars": np.array([self.metres, self.blocks, self.good, self.bad, self.block_from, g.d, g.stretch, g.fast_until], np.float64)}
+
+  def load(self, data):
+    """take what `dump` gave, into a fresh learner of the same prior.  ValueError for anything else."""
+    halves, n, stretches, x = data["halves"], data["n"], data["stretches"], data["scalars"]
+    if halves.shape != self.halves.shape or halves.dtype != np.float16 or n.shape != (2,) or x.shape != (8,) or stretches.ndim != 1 \
+       or not np.isfinite(x).all() or not np.isfinite(halves).all() or (x < 0).any() or (n < 0).any() or n.sum() > self.params.max_pictures:
+      raise ValueError("not evidence of this learner")
+    self.reset("continued")
+    self.halves, self.n = halves.astype(np.float32), [int(v) for v in n]
+    self.stretches = {int(v) for v in stretches}
+    self.metres, self.blocks, self.good, self.bad, self.road = float(x[0]), int(x[1]), int(x[2]), int(x[3]), float(x[4])
+    g = self.gate
+    g.d, g.stretch, g.fast_until = float(x[5]), int(x[6]), float(x[7])
+    self.road_at, self.block_from = g.d, self.road
 
   # ---- what comes out
   @property

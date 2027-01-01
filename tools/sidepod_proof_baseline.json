@@ -8,7 +8,9 @@
    "openpilot/starpilot/sidepod/tests/test_bench_ego.py",
    "openpilot/starpilot/sidepod/tests/test_bench_inspector.py",
    "openpilot/starpilot/sidepod/tests/test_blindspot_failsafe.py",
+   "openpilot/starpilot/sidepod/tests/test_bodylearn_corners.py",
    "openpilot/starpilot/sidepod/tests/test_bodylearn_cut.py",
+   "openpilot/starpilot/sidepod/tests/test_bodylearn_daemon.py",
    "openpilot/starpilot/sidepod/tests/test_bodylearn_learner.py",
    "openpilot/starpilot/sidepod/tests/test_bodylearn_record.py",
    "openpilot/starpilot/sidepod/tests/test_bodylearn_static.py",
@@ -172,7 +174,7 @@
    "openpilot/starpilot/ui/tests/test_pod_identity_base_tree.py",
    "openpilot/starpilot/ui/tests/test_sidepod_settings.py"
   ],
-  "min_tests": 5016
+  "min_tests": 5385
  },
  "gate": {
   "files": [],
@@ -199,7 +201,7 @@
    "openpilot/starpilot/sidepod/tests/isolation/test_world_guard.py",
    "openpilot/starpilot/sidepod/tests/isolation/test_worldpool.py"
   ],
-  "min_tests": 478
+  "min_tests": 481
  },
  "link": {
   "files": [
@@ -235,7 +237,7 @@
    "tools/release/tests/test_release_files.py",
    "tools/release/tests/test_stage_mapd_provider.py"
   ],
-  "min_tests": 240
+  "min_tests": 241
  },
  "rf": {
   "files": [
