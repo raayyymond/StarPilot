@@ -17,6 +17,7 @@ from openpilot.common import pod_isolation
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params
 from openpilot.starpilot.sidepod import isolation_guard
+from openpilot.starpilot.sidepod.tests.isolation import hostbin
 from openpilot.starpilot.sidepod.tests.isolation.stockroot import make_stock_root
 
 HELPERS = Path(__file__).parent / "helpers"
@@ -81,6 +82,27 @@ def test_pod_pids_ignores_and_spares_a_foreign_pod_process(sandbox):
     mine.wait()
 
 
+def comm(pid: int) -> str:
+  try:
+    return Path(f"/proc/{pid}/comm").read_text().strip()
+  except OSError:
+    return ""
+
+
+def with_podlinkd() -> bool:
+  """more than one pod process, and the native one among them"""
+  pids = pod_pids()
+  return len(pids) > 1 and any(comm(p) == "podlinkd" for p in pids)
+
+
+def log_tail(tmp_path, lines=20) -> str:
+  """the end of the supervisor's output: why a child ended is said there"""
+  try:
+    return "\n".join((tmp_path / "podlog" / "log" / "stdout.log").read_text(errors="replace").splitlines()[-lines:])
+  except OSError as e:
+    return f"<no supervisor log: {e}>"
+
+
 def wait_for(fn, timeout, what):
   t0 = time.monotonic()
   while time.monotonic() - t0 < timeout:
@@ -123,6 +145,7 @@ def start_manager(tmp_path, restart_after="0.5"):
 def test_supervisor_carries_the_marker_from_exec_and_follows_the_preference(sandbox):
   tmp, params = sandbox
   assert pod_pids() == {} or True
+  hostbin.podlinkd_binary()                       # not in git and not built by ./dev: without it one child ends at once
   mgr = start_manager(tmp)
   try:
     time.sleep(1)
@@ -133,7 +156,7 @@ def test_supervisor_carries_the_marker_from_exec_and_follows_the_preference(sand
     assert b"SIDEPOD_PROC=1" in environ, "the marker must be in the environment of the exec"
     assert os.getsid(sup) == sup, "own session: the manager's process group is not the pod's"
     assert os.readlink(f"/proc/{sup}/fd/1").endswith("/log/stdout.log"), "supervisor output goes to the pod log, not to the manager's terminal / launch log"
-    wait_for(lambda: len(pod_pids()) > 1, 20, "supervisor children (every descendant carries the marker)")
+    wait_for(with_podlinkd, 20, "supervisor children with podlinkd (every descendant carries the marker)")
     params.put("SidePodPreferences", {**PREFS, "enabled": False}, block=True)
     wait_for(lambda: pod_pids() == {}, 20, "the preference went off: every pod process is gone")
   finally:
@@ -158,6 +181,7 @@ def test_the_real_learner_starts_with_its_switch_and_the_world_check_sees_it(san
   if held:
     for k, v in world.hold_learner(tmp).items():
       monkeypatch.setenv(k, v)
+  hostbin.podlinkd_binary()                       # counted below: a built program, not in git and not built by ./dev
   mgr = start_manager(tmp)
   try:
     sup = wait_for(supervisor_pids, 15, "supervisor")[0]
@@ -167,9 +191,13 @@ def test_the_real_learner_starts_with_its_switch_and_the_world_check_sees_it(san
       return
     if held:
       wait_for(lambda: world.held_learner(tmp), 40, "the idle stand-in in the supervisor's slot")
-    want = 5 if held else 4                                   # podlinkd, podlogd, podtrackd, podcalibd (and the slot)
+    want = 5 if held else 4                                   # podlinkd (a built C++ program), podlogd, podtrackd, podcalibd (and the slot)
     children = lambda: [p for p in pod_pids() if Path(f"/proc/{p}/stat").read_text().rpartition(")")[2].split()[1] == str(sup)]  # noqa: E731
-    wait_for(lambda: len(children()) >= want, 40, f"{want} children of the supervisor")
+    try:
+      wait_for(lambda: len(children()) >= want and any(comm(p) == "podlinkd" for p in children()), 40,
+               f"{want} children of the supervisor, one of them podlinkd")
+    except AssertionError as e:
+      raise AssertionError(f"{e}\nchildren: {[comm(p) for p in children()]}\nend of the supervisor's log:\n{log_tail(tmp)}") from None
     time.sleep(3)
     assert learners() == [] and world.held_learner(tmp) == held and len(children()) == want
   finally:
@@ -208,9 +236,10 @@ def pidfd_open(pid: int) -> int | None:
 def test_a_killed_manager_leaves_no_pod_process_within_two_seconds(sandbox):
   tmp, params = sandbox
   params.put("SidePodPreferences", PREFS, block=True)
+  hostbin.podlinkd_binary()                       # the native child has to be among those that end
   mgr = start_manager(tmp)
   wait_for(supervisor_pids, 15, "supervisor")
-  wait_for(lambda: len(pod_pids()) > 1, 20, "children")
+  wait_for(with_podlinkd, 20, "children with podlinkd")
   # The time the last pod process ENDED, told by the kernel for that very process (pidfd): a search of /proc takes seconds on a loaded machine
   # and its duration is not the processes'.
   watch = select.poll()
