@@ -201,7 +201,7 @@
    "openpilot/starpilot/sidepod/tests/isolation/test_world_guard.py",
    "openpilot/starpilot/sidepod/tests/isolation/test_worldpool.py"
   ],
-  "min_tests": 481
+  "min_tests": 484
  },
  "link": {
   "files": [
@@ -226,7 +226,7 @@
    "openpilot/starpilot/sidepod/tests/test_podlinkd_truth.py",
    "openpilot/starpilot/sidepod/tests/test_podlinkd_usbevents.py"
   ],
-  "min_tests": 222
+  "min_tests": 223
  },
  "release": {
   "files": [
