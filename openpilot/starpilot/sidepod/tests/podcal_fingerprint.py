@@ -33,6 +33,9 @@ def _plain(x):
       assert d.pop(name, value) == value
     if "laneMount" in d:
       assert d.pop("laneMount") == ("inRange" if d["status"] == "calibrated" else "notJudged")
+    for name in ("cameraAnglesMeasured", "cameraAnglesRefused"):
+      if name in d:
+        assert d.pop(name) is False                      # no measured camera angles anywhere in these drives
     return d
   if isinstance(x, dict):
     return {str(k): _plain(v) for k, v in x.items()}

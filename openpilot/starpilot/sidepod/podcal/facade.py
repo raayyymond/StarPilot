@@ -97,7 +97,11 @@ GATE_REASONS = {"speed", "curvature", "vertical", "blinker", "heading", "spacing
 
 class PodCalibrator:
   def __init__(self, serial, slot=0, car=None, lens=None, preference="auto", factory_source="design",
-               factory_crc=0, body_from_imu=None, lever_enabled=True, lenses=None, flip=0, basis=0, optics_sigma_deg=None):
+               factory_crc=0, body_from_imu=None, lever_enabled=True, lenses=None, flip=0, basis=0, optics_sigma_deg=None,
+               body_from_cameras=None, angles_refused=False):
+    # measured camera angles by BODY SLOT (None: the drawing's), and whether the pod's file states some that are not used
+    self.body_from_cameras = None if body_from_cameras is None else tuple(np.asarray(r, float) for r in body_from_cameras)
+    self.angles_refused = bool(angles_refused)
     self.lenses = None if lenses is None else tuple(lenses)     # by wire camera
     self.flip, self.basis = int(flip) & 1, int(basis)
     self.optics_sigma_deg = None if optics_sigma_deg is None else float(optics_sigma_deg)
@@ -905,7 +909,7 @@ class PodCalibrator:
     acc.sub_frames = ld.SUB_FRAMES * (1 if have_comma else 2)          # no comma lane lines: doubled sub-blocks (design 6.4 / 3.3)
     est = self._estimate()
     pos = self._position()[0]
-    r_bc = frames.body_from_camera(slot)
+    r_bc = self._r_bc(slot)
     r_vb = est.r_vb if est.r_vb is not None else self.r_vw @ rot.project(self.r_vw.T @ frames.vehicle_from_body_nominal(side))
     r_vc = r_vb @ r_bc                                   # only the side check's near-line offset uses an attitude; B never does
     if why is not None:
@@ -927,12 +931,16 @@ class PodCalibrator:
     if role == frames.ROLE_FORWARD:
       self._side_check_frame(t, side, lines, r_vc, pos, cl, lens)
 
+  def _r_bc(self, slot):
+    """body from camera of body slot 0 / 1: the pod's measured angle, else the drawing's.  The one place the calibrator takes it from."""
+    return frames.body_from_camera(slot) if self.body_from_cameras is None else self.body_from_cameras[slot]
+
   def _block_direction_deg(self, d_cam, slot, est):
     """angle in deg between a lane block's direction (camera frame; its sign is unknown) and the car's x axis, with the CURRENT rotation;
     None while the rotation is not A1's"""
     if est.source != "a1" or est.r_vb is None:
       return None
-    mv = (est.r_vb @ frames.body_from_camera(slot)) @ d_cam
+    mv = (est.r_vb @ self._r_bc(slot)) @ d_cam
     return math.degrees(math.acos(max(-1.0, min(1.0, abs(float(mv[0]))))))
 
   def _coarse_frame(self, t, side, role, slot, lines, chi, have_comma, est):
@@ -968,7 +976,7 @@ class PodCalibrator:
       return
     m_b = r0.T @ q_w.T @ r0
     for role, cam in self.acc.items():
-      r_bc = frames.body_from_camera(frames.physical_of_role(side, role))
+      r_bc = self._r_bc(frames.physical_of_role(side, role))
       cam.rotate_reference(r_bc.T @ m_b @ r_bc)
 
   def _on_lane_block(self, t, side, ev, est):
@@ -981,8 +989,8 @@ class PodCalibrator:
       self.fusion.add_single()
       return
     _, d_f, d_r, chi = ev
-    d_fb = frames.body_from_camera(frames.physical_of_role(side, frames.ROLE_FORWARD)) @ d_f
-    d_rb = frames.body_from_camera(frames.physical_of_role(side, frames.ROLE_REAR)) @ d_r
+    d_fb = self._r_bc(frames.physical_of_role(side, frames.ROLE_FORWARD)) @ d_f
+    d_rb = self._r_bc(frames.physical_of_role(side, frames.ROLE_REAR)) @ d_r
     up = est.r_vb.T @ np.array([0.0, 0.0, 1.0]) if est.r_vb is not None else frames.vehicle_from_body_nominal(side).T @ np.array([0.0, 0.0, 1.0])
     m, d_az, d_el = ld.pair_direction(d_fb, d_rb, up)
     self.pair_deltas.append((d_az, d_el))
@@ -1165,7 +1173,7 @@ class PodCalibrator:
     roll_sigma = math.degrees(float(est.bare_sigma[0])) if measured else 0.0
     for role in (frames.ROLE_FORWARD, frames.ROLE_REAR):
       slot = frames.physical_of_role(side, role) if side else role
-      r_bc = frames.body_from_camera(slot)
+      r_bc = self._r_bc(slot)
       band, dx, dy, ddy, rng = MOUNT_FULL, 0, 0, 0, 0.0
       if est.r_vb is not None and side is not None:
         r_vc = est.r_vb @ r_bc
@@ -1316,7 +1324,7 @@ class PodCalibrator:
       seen = open_ and self.w3_s < W3_STALE_S      # W3: no evidence for too long.  The ceiling is not touched: the range returns at once
       rng = min(ceiling, comp) if seen else 0.0
       self.range_noresid[role] = min(ceiling, comp_nr) if seen else 0.0
-      r_vc = (self.r_pub @ frames.body_from_camera(slot)) if self.r_pub is not None else np.eye(3)
+      r_vc = (self.r_pub @ self._r_bc(slot)) if self.r_pub is not None else np.eye(3)
       acc = self.acc[role]
       out_cams.append(Camera(role, slot ^ self.flip, tuple(float(x) for x in r_vc.ravel()), tuple(float(sigma_pub[i]) for i in range(3)), float(rng),
                              band, dx, dy, ddy, acc.used, acc.rejected))
@@ -1328,7 +1336,8 @@ class PodCalibrator:
                pos_src, int(self.factory_crc), self.factory_source or "", out_cams, reqs, waiting, self.fusion.mount_events,
                int(round(self.status_since * 1e9)), refinement, float(self.tilt_log_max), float(self.handling_max_deg), int(self.stats.get("disturbances", 0)),
                float("nan") if self.m1_reading_deg is None else float(self.m1_reading_deg), len(self.turn_log), float(self.rest_turn_max),
-               self._lane_mount(est, side, status))
+               self._lane_mount(est, side, status), self.body_from_cameras is not None,
+               self.angles_refused)
 
   def _a2_medoid(self):
     """the yaw (rad, in V) of the closed A2 block with the smallest summed distance to the others: an outlier first block cannot be the centre"""

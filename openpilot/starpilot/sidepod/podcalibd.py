@@ -245,6 +245,8 @@ def validate_pod(p):
       return "progressStatus"
     if not isinstance(p.laneMount, pm.LaneMount) or (p.laneMount != pm.LaneMount.notJudged) != (p.status == pm.Status.calibrated):
       return "laneMount"
+    if not (type(p.cameraAnglesMeasured) is bool and type(p.cameraAnglesRefused) is bool) or (p.cameraAnglesMeasured and p.cameraAnglesRefused):
+      return "cameraAngles"
     if len(p.rpy) != 3 or len(p.rpyStd) != 3 or len(p.position) != 3 or len(p.positionStd) != 3:
       return "shape"
     if not _finite(*p.rpy, *p.rpyStd, *p.position, *p.positionStd) or abs(p.rpy[0]) > math.pi + 1e-6 or abs(p.rpy[1]) > math.pi / 2 + 1e-6 \
@@ -317,6 +319,7 @@ def fill_message(b, cal):
     o.tiltMaxDeg, o.handlingMaxDeg, o.disturbances = float(p.tiltMaxDeg), float(p.handlingMaxDeg), int(p.disturbances)
     o.m1ReadingDeg, o.turnsApplied, o.restTurnMax = float(p.m1ReadingDeg), int(p.turnsApplied), float(p.restTurnMax)
     o.laneMount = p.laneMount.name
+    o.cameraAnglesMeasured, o.cameraAnglesRefused = bool(p.cameraAnglesMeasured), bool(p.cameraAnglesRefused)
 
 
 def _read_outline(c):
@@ -349,7 +352,8 @@ def read_message(r):
                        side[str(o.side)], pm.SideSource[str(o.sideSource)], bool(o.sideConfirmed), tuple(o.rpy), tuple(o.rpyStd), tuple(o.position),
                        tuple(o.positionStd), pm.Source[str(o.positionSource)], int(o.factoryCrc), str(o.factorySource), cams, reqs,
                        [pm.Req[str(x)] for x in o.waitingFor], int(o.mountEvents), int(o.sinceNs), int(o.refinement), float(o.tiltMaxDeg),
-                       float(o.handlingMaxDeg), int(o.disturbances), float(o.m1ReadingDeg), int(o.turnsApplied), float(o.restTurnMax), _read_lane_mount(o)))
+                       float(o.handlingMaxDeg), int(o.disturbances), float(o.m1ReadingDeg), int(o.turnsApplied), float(o.restTurnMax), _read_lane_mount(o),
+                       bool(o.cameraAnglesMeasured), bool(o.cameraAnglesRefused)))
   return pm.PodCalibration(int(r.version), str(r.resetGeneration), bool(r.commaCalibrated), pods)
 
 
@@ -398,6 +402,7 @@ class PodCalibDaemon:
     self.sizes = {}                      # serial -> {wire camera: (width, height)} last announced
     self.assumed = {}                    # serial -> record_mod.Assumptions its calibrator was built with
     self.refused = {}                    # serial -> why its record is refused ("" = it is not)
+    self.angles_refused = {}             # serial -> why the measured camera angles of its record are refused
     self.stats = {}
     self.mono_offset_ns = 0
     self.pods = {}                         # serial -> _Pod
@@ -595,6 +600,20 @@ class PodCalibDaemon:
     except Exception:
       assumed, refused = record_mod.Assumptions(flip=flip), "content"
     return assumed, why or refused
+
+  def _note_angles(self, serial, slot, why):
+    """one count and one log line per change, like `_note_refused`: measured camera angles that are refused while the record is used"""
+    if self.angles_refused.get(serial, "") == why:
+      return
+    self.angles_refused[serial] = why
+    if not why:
+      return
+    self.count("cameraAnglesRefused:" + why)
+    if self.log is not None:
+      try:
+        self.log(f"podcalibd: measured camera angles of the pod in slot {slot} refused ({why}): using the drawing's angles, with a larger stated error")
+      except Exception:
+        self.count("logError")
 
   def _note_refused(self, serial, slot, why):
     """one count and one log line per change; nothing from the file, no serial"""
@@ -1061,6 +1080,7 @@ class PodCalibDaemon:
         self._note_link(serial, lp)
         assumed, why = self._wanted(serial)
         self._note_refused(serial, slot, why)
+        self._note_angles(serial, slot, "" if why else assumed.angles_refused)     # a refused record has said its reason already
         factory = self._stand_in(lp, received, assumed)
         if p is not None and assumed != self.assumed.get(serial):
           self._rebuild_for_assumptions(p, factory, now_ns)
