@@ -238,43 +238,47 @@ def test_a_killed_manager_leaves_no_pod_process_within_two_seconds(sandbox):
   params.put("SidePodPreferences", PREFS, block=True)
   hostbin.podlinkd_binary()                       # the native child has to be among those that end
   mgr = start_manager(tmp)
-  wait_for(supervisor_pids, 15, "supervisor")
-  wait_for(with_podlinkd, 20, "children with podlinkd")
-  # The time the last pod process ENDED, told by the kernel for that very process (pidfd): a search of /proc takes seconds on a loaded machine
-  # and its duration is not the processes'.
-  watch = select.poll()
-  pidfds: dict[int, int] = {}              # fd -> pid
+  try:
+    wait_for(supervisor_pids, 15, "supervisor")
+    wait_for(with_podlinkd, 20, "children with podlinkd")
+    # The time the last pod process ENDED, told by the kernel for that very process (pidfd): a search of /proc takes seconds on a loaded machine
+    # and its duration is not the processes'.
+    watch = select.poll()
+    pidfds: dict[int, int] = {}              # fd -> pid
 
-  def follow(pids):
-    for pid in pids:
-      if pid not in pidfds.values():
-        fd = pidfd_open(pid)
-        if fd is None:
-          continue
-        pidfds[fd] = pid
-        watch.register(fd, select.POLLIN)
+    def follow(pids):
+      for pid in pids:
+        if pid not in pidfds.values():
+          fd = pidfd_open(pid)
+          if fd is None:
+            continue
+          pidfds[fd] = pid
+          watch.register(fd, select.POLLIN)
 
-  follow(pod_pids())
-  assert pidfds
-  mgr.kill()                                   # SIGKILL: no cleanup of its own
-  t0 = time.monotonic()
-  mgr.wait()
-  alive, ended, timeline = len(pidfds), t0, []
-  while alive and time.monotonic() - t0 < 10:
-    for fd, _ in watch.poll(100):
-      ended = time.monotonic()
-      watch.unregister(fd)
-      alive -= 1
-      timeline.append((round(ended - t0, 2), pidfds[fd]))
-    if not alive:                              # one started meanwhile is followed too
-      before = len(pidfds)
-      follow(pod_pids())
-      alive += len(pidfds) - before
-  for fd in pidfds:
-    os.close(fd)
-  print("TIMELINE", timeline)
-  assert not alive and not pod_pids(), timeline
-  assert ended - t0 <= 2.0, f"took {ended - t0:.1f}s (design: within 2 s)"
+    follow(pod_pids())
+    assert pidfds
+    mgr.kill()                                   # SIGKILL: no cleanup of its own
+    t0 = time.monotonic()
+    mgr.wait()
+    alive, ended, timeline = len(pidfds), t0, []
+    while alive and time.monotonic() - t0 < 10:
+      for fd, _ in watch.poll(100):
+        ended = time.monotonic()
+        watch.unregister(fd)
+        alive -= 1
+        timeline.append((round(ended - t0, 2), pidfds[fd]))
+      if not alive:                              # one started meanwhile is followed too
+        before = len(pidfds)
+        follow(pod_pids())
+        alive += len(pidfds) - before
+    for fd in pidfds:
+      os.close(fd)
+    print("TIMELINE", timeline)
+    assert not alive and not pod_pids(), timeline
+    assert ended - t0 <= 2.0, f"took {ended - t0:.1f}s (design: within 2 s)"
+  finally:                                     # a failed wait above leaves the stand-in manager running
+    mgr.kill()
+    mgr.wait()
 
 
 @pytest.mark.parametrize("module", ["openpilot.starpilot.sidepod.supervisor", "openpilot.starpilot.sidepod.podlog.podlogd",

@@ -1,12 +1,17 @@
-"""A missing, old or refused own-car outline (outline id 0) never turns a zone `free`.
+"""A missing, old or refused own-car outline (outline id 0) and the zones: what is proven, and where it is not so.
 
 A learned outline only removes lane and road-edge points that lie on our own car (bodylearn.cut.LineCut).  With id 0 nothing is removed, so our
-own sill can reach a tracker as a lane line or a road edge 0.2 to 0.6 m beside us.  Required: no zone reads `free` because of such a line, or
-because of a cut that removes it, where the same scene without any line does not read `free`.
+own sill can reach a tracker as a lane line or a road edge beside us.  Wanted: no zone reads `free` because of such a line, or because of a cut
+that removes it, where the same scene without any line does not read `free`.
 
-  zone in use          track/zone.py: takes no lane or edge input.  Made-up passes through both cores, lines through a real LineCut
+  zone in use          track/zone.py takes no lane or edge input itself, but the cars it is given are changed by lane lines first:
+                       `LaneConfig.c1` (on by default; track/pod_tracker.py) turns the heading of a car beside us towards the nearest known lane
+                       line when the two differ by less than 10 degrees, and the zone is decided on the turned rectangle.
+                       PROVEN here: a line PARALLEL to our car, 0.05 m inside to 0.6 m outside our side, with cars in the MIDDLE of the zone.
+                       NOT SO: a sill read as a lane line slanted by 4 or 6 degrees makes the zone `free` with a car inside it (strict expected
+                       failure below, both cores).  Road edges changed no track.  Only the cycle path is run, not the per-frame path.
   newer zone           track/world/zone.py (development only): an edge removes places from the question unless `free_all_cells`, which is the
-                       default; with `no_lane` on, an edge that is not known is not "no edge".  Python and C++
+                       default; with `no_lane` on, an edge that is not known is not "no edge".  Python and C++.  One strict expected failure.
 
 Nothing in the product applies `LineCut` yet: these tests apply it themselves.  The slice that first does must keep them true for what it feeds
 the trackers.
@@ -92,8 +97,8 @@ def lines_after_cut(outline, off, kind, which):
   return lines, removed
 
 
-def drive(core, lines, monkeypatch):
-  """a car passes on each side of us; `lines` go into every picture.  -> per cycle (left state, right state), per cycle the two
+def drive(core, lines, monkeypatch, cars=None, cycles=N_CYCLES):
+  """a car passes on each side of us (or `cars`); `lines` go into every picture.  -> per cycle (left state, right state), per cycle the two
   lane_occupied, and the last output."""
   real = S.render
 
@@ -109,8 +114,8 @@ def drive(core, lines, monkeypatch):
   monkeypatch.setattr(S, "render", render)
   cfg = TrackerConfig()
   cfg.zone = ZONE
-  cars = [S.Car(0.0, 3.2, -3.0, 14.0), S.Car(0.0, -3.2, 3.0, -14.0)]
-  outs = S.Drive(make, CALIBS, cars=cars, config=cfg).run(N_CYCLES)
+  cars = cars or [S.Car(0.0, 3.2, -3.0, 14.0), S.Car(0.0, -3.2, 3.0, -14.0)]
+  outs = S.Drive(make, CALIBS, cars=cars, config=cfg).run(cycles)
   monkeypatch.setattr(S, "render", real)
   return ([(o.zones["left"].state, o.zones["right"].state) for o in outs],
           [(o.zones["left"].lane_occupied, o.zones["right"].lane_occupied) for o in outs], outs[-1])
@@ -122,7 +127,7 @@ def frees_where_not_free(got, base):
 
 # ---------------------------------------------------------------- the zone in use
 @pytest.mark.parametrize("core", ["python", "native"])
-def test_no_own_body_line_and_no_cut_of_it_frees_the_zone_in_use(core, outline, monkeypatch):
+def test_a_parallel_own_body_line_and_its_cut_do_not_free_the_zone_in_use(core, outline, monkeypatch):
   base, base_lane, _ = drive(core, {}, monkeypatch)                                 # no line at all = every line cut
   for side in (0, 1):
     assert {"free", "occupied"} <= {s[side] for s in base}                          # not vacuous: the scene has both
@@ -144,6 +149,59 @@ def test_no_own_body_line_and_no_cut_of_it_frees_the_zone_in_use(core, outline, 
         assert frees_where_not_free(states, base) == [], (off, kind, which)
         assert not [(i, s) for i, (g, b) in enumerate(zip(lane_occupied, base_lane, strict=True)) for s in (0, 1) if b[s] and not g[s]], \
           (off, kind, which)                                                        # the lane answer (published by nobody today) too
+
+
+# a sill that is read as a slanted lane line.  The cars drive with their near side 0.25 m inside the outer edge of the zone.
+SIDE_CARS = (S.Car(0.0, 4.6, 2.0, -12.0), S.Car(0.0, -4.6, -2.0, 12.0))
+SLANTED_CYCLES = 80
+
+
+def slanted_sill(degrees):
+  """-> camera -> one lane line 0.5 m outside our side at the rear axle, turned by `degrees` against our car."""
+  out = {}
+  for name in ROLE:
+    cal, side = CALIBS[name], 1.0 if ROLE[name][1] == "left" else -1.0
+    R, t, pts = cal.T_cam_to_vehicle[:, :3], cal.T_cam_to_vehicle[:, 3], []
+    for x in np.arange(-6.0, 8.0, 0.1):
+      q = R.T @ (np.array([x, side * (HW + 0.5 + x * math.tan(math.radians(degrees))), 0.0]) - t)
+      if q[2] > 0.3:
+        u, v = (cal.K @ (q / q[2]))[:2]
+        if 0 <= u < cal.width and 0 <= v < cal.height:
+          pts.append((u, v))
+    out[name] = [LaneLine(LINE, 0.9, np.array(pts))] if len(pts) > 5 else []
+  return out
+
+
+def truly_inside(cycle, side):
+  """the made-up car of `side` (0 left, 1 right) reaches at least 0.2 m into the zone."""
+  car = SIDE_CARS[side]
+  x, (y0, y1) = car.rel_x((cycle + 1) * S.DT), ZONE.bsz(1)[2]
+  along = min(x + car.length / 2, ZONE.ego_front) - max(x - car.length / 2, ZONE.bsz(1)[0])
+  across = min(abs(car.y) + car.width / 2, y1) - max(abs(car.y) - car.width / 2, y0)
+  return along >= 0.2 and across >= 0.2
+
+
+@pytest.mark.parametrize("core", ["python", "native"])
+def test_the_cars_of_the_slanted_case_are_seen_in_the_zone_without_any_line(core, monkeypatch):
+  states, _, _ = drive(core, {}, monkeypatch, cars=list(SIDE_CARS), cycles=SLANTED_CYCLES)
+  for side in (0, 1):
+    assert "occupied" in {s[side] for i, s in enumerate(states) if truly_inside(i, side)}
+  for degrees in (4.0, 6.0):                                                        # and the slanted line does reach the lane state
+    last = drive(core, slanted_sill(degrees), monkeypatch, cars=list(SIDE_CARS), cycles=SLANTED_CYCLES)[2]
+    taken = {b.key: np.asarray(b.y)[np.asarray(b.known)] for b in last.lanes}
+    assert all(len(taken[k]) > 1 and np.ptp(taken[k]) > 0.1 for k in ("L1", "R1")), (degrees, taken)
+
+
+# FOUND by the review of slice C0, not fixed here, and older than it: `LaneConfig.c1` turns the heading of a car beside us towards a lane line, and
+# a wrongly slanted one (our sill, or any other) moves its rectangle out of the zone.  Not known: whether a real sill is ever read that slanted.
+# The product fix concerns the tracker in use and is decided separately; it belongs before `LineCut` is applied.
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="the zone in use reads `free` with a car inside it: c1 turns it by a slanted sill line")
+@pytest.mark.parametrize("degrees", [4.0, 6.0])
+@pytest.mark.parametrize("core", ["python", "native"])
+def test_a_slanted_own_body_line_does_not_free_the_zone_in_use(core, degrees, monkeypatch):
+  base, _, _ = drive(core, {}, monkeypatch, cars=list(SIDE_CARS), cycles=SLANTED_CYCLES)
+  got, _, _ = drive(core, slanted_sill(degrees), monkeypatch, cars=list(SIDE_CARS), cycles=SLANTED_CYCLES)
+  assert [(i, side) for i, side in frees_where_not_free(got, base) if truly_inside(i, side)] == []
 
 
 # ---------------------------------------------------------------- the newer zone (development only)
@@ -220,14 +278,17 @@ def test_no_lane_is_off_by_default():
   assert lib.pw_config_default(names.index("no_lane")) == 0.0                         # the C++ has its own default list
 
 
-# FOUND by slice C0, not fixed here.  The condition: only in the development-only zone (track/world), only with `no_lane` switched on (off by
-# default), and our own sill taken for a road edge.  The zone then reads `free` for up to 1 s at a time (until `noLane` has been steady that long)
-# where the same scene without any line stays unknown.  No vehicle is hidden: every place of the zone was seen empty.  The fix belongs to the slice
-# that first applies `LineCut`, or to whoever switches `no_lane` on.
-@pytest.mark.xfail(strict=True, reason="FOUND by slice C0, not fixed: with no_lane on (off by default), our own sill taken for a road edge counts as "
-                                       "a known edge, and the zone reads `free` until noLane has been steady for edge_no_lane_steady_s")
+# FOUND by slice C0, not fixed here.  The condition: the newer zone (track/world, development only) with `no_lane` on, and our own sill taken for a
+# road edge.  The edge counts as known, so the zone reads `free` where the same scene without any line stays unknown, until `noLane` has been steady
+# for 1 s.  It comes back: every time the edge is lost for more than 0.15 s the 1 s starts again.  And it is not limited to 1 s: a very uncertain edge
+# (0.3 m away, standard deviation 0.9 m), or one from the line map (tests only; the product feeds the slot edge), never raises `noLane`.
+# Not reachable with the defaults in any build: it needs the development-only tracker variable AND `no_lane` on, which only a code change sets.
+# No vehicle is hidden in this scene: every place was seen empty, and with `no_lane` off it reads `free` anyway.  The fix belongs to the slice that
+# first applies `LineCut`, or to whoever switches `no_lane` on.
+# (That the scene without any line is never `free` is asserted by test_with_no_lane_on_a_cut_or_missing_edge_is_not_no_edge.)
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason="FOUND by slice C0, not fixed: with no_lane on (off by default), our own sill taken for a road edge counts as a known edge")
 @pytest.mark.parametrize("side", [1, -1])
 def test_with_no_lane_on_our_own_sill_does_not_free_what_no_line_leaves_unknown(side):
   cfg = WorldConfig(no_lane=True)
-  assert "free" not in zone_states(side, ZoneRules(), cfg, None, see_all)
   assert "free" not in zone_states(side, ZoneRules(), cfg, own_body_edge(0.3), see_all)
