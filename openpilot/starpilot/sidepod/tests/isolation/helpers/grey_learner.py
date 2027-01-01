@@ -62,6 +62,9 @@ def main():
           except (OSError, ValueError) as e:
             facts["bad"].append(str(e))
             continue
+          if p["camera"] != camera:
+            facts["bad"].append(f"camera {p['camera']} in the file of camera {camera}")
+            continue
           if p["frame_id"] != seen.get(key):
             seen[key] = p["frame_id"]
             facts["pictures"][key] = facts["pictures"].get(key, 0) + 1

@@ -109,21 +109,28 @@ TEST(grey_the_folder_gets_only_a_wanted_fresh_picture_of_this_session) {
     CHECK(!exists(pic));
     hand(t0, t0 + kSec);                                   // from the future
     CHECK(!exists(pic));
+    hand(t0, t0 + 50 * kMs);                               // captured after now, by more than its stated uncertainty
+    CHECK(!exists(pic));
     hand(t0, t0 - 100 * kMs);
     CHECK(exists(pic));
     CHECK_EQ(ex.count.delivered.load(), 1u);
-    CHECK_EQ(ex.count.refused.load(), 2u);
+    CHECK_EQ(ex.count.refused.load(), 3u);
     ex.drop();                                             // silent link
     desk.service(t0, true, slots, 1);
     CHECK(!exists(pic));
     hand(t0 + kSec, t0 + kSec - 50 * kMs);                 // wanted still
     CHECK(exists(pic));
-    put_request(dir, 2, t0 + kSec);
-    desk.service(t0 + 2 * kSec, true, slots, 1);
-    desk.service(t0 + 2 * kSec + 5 * kSec, true, slots, 1);
-    CHECK(exists(pic));                                    // kept 5 s after its last request
-    desk.service(t0 + 2 * kSec + 5 * kSec + kMs, true, slots, 1);
-    CHECK(!exists(pic));
+    const int64_t captured = t0 + kSec - 50 * kMs;
+    for (int64_t at = 2; at <= 5; at++) {                  // the learner keeps asking, nothing new comes
+        put_request(dir, 1 + at, t0 + at * kSec);
+        desk.service(t0 + at * kSec, true, slots, 1);
+    }
+    CHECK(exists(pic));                                    // the file is kept while its capture is at most 5 s old
+    desk.service(captured + 5 * kSec, true, slots, 1);
+    CHECK(exists(pic));
+    put_request(dir, 9, captured + 5 * kSec);
+    desk.service(captured + 5 * kSec + kMs, true, slots, 1);
+    CHECK(!exists(pic));                                   // older: removed although it is still asked for
     ::unlink((dir + "/PA.0.req").c_str());
     hand(t0 + 9 * kSec, t0 + 9 * kSec - 50 * kMs);         // no request any more
     CHECK(!exists(pic));
@@ -216,4 +223,17 @@ TEST(grey_after_a_status_nothing_is_asked) {
     CHECK(!ask());                                  // nor does the switch
     ex.session("PA");                               // a new pod session does
     CHECK(ask());
+}
+
+TEST(grey_a_capture_time_is_believed_only_between_request_and_arrival) {
+    const int64_t now = 100 * kSec, rx = now - 10 * kMs, sent = now - 100 * kMs, bound = 2 * kMs;
+    CHECK(capture_time_ok(rx - 30 * kMs, bound, rx, sent, now));
+    CHECK(capture_time_ok(rx, bound, rx, sent, now));
+    CHECK(capture_time_ok(rx + bound, bound, rx, sent, now));          // inside what the conversion may be wrong
+    CHECK(!capture_time_ok(rx + bound + 1, bound, rx, sent, now));     // "captured" after it arrived
+    CHECK(!capture_time_ok(rx + 80 * kMs, bound, rx, sent, now));
+    CHECK(!capture_time_ok(rx - 30 * kMs, bound, -1, sent, now));      // arrival unknown
+    CHECK(!capture_time_ok(now - kPictureMaxAgeNs - 1, bound, rx, now - 3 * kSec, now));
+    CHECK(!capture_time_ok(sent - kBeforeRequestNs - 1, bound, rx, sent, now));
+    CHECK(capture_time_ok(sent - kBeforeRequestNs, bound, rx, sent, now));
 }

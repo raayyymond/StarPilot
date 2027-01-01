@@ -1222,7 +1222,8 @@ void PodLink::grey_date(unsigned cam) {
         grey_.count.no_time++;
         return;
     }
-    if (boot_.now_ns() - boot > grey::kPictureMaxAgeNs || boot < w.sent_boot - grey::kBeforeRequestNs) {
+    // too old, taken before it was asked for, or "captured" after it arrived (the time map refuses most of those already)
+    if (!grey::capture_time_ok(boot, static_cast<int64_t>(tm.bound()), w.rx_boot, w.sent_boot, boot_.now_ns())) {
         grey_.count.refused++;
         return;
     }

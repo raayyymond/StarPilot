@@ -17,6 +17,7 @@ import pytest
 from openpilot.cereal import custom, messaging
 from openpilot.cereal.services import SERVICE_LIST
 from openpilot.starpilot.sidepod.tests.cxx import cxx_command
+from openpilot.starpilot.sidepod.tests.isolation import world
 from openpilot.starpilot.sidepod.tests.isolation.helpers import grey_reader
 from openpilot.starpilot.sidepod.tests.test_podlinkd_util import LINK_DIR, make_bench, podlinkd_bin, fakepod_bin, prefs_doc  # noqa: F401
 
@@ -563,6 +564,106 @@ def test_after_that_status_nothing_more_is_asked_whatever_health_says(grey, tmp_
     assert requests_seen(pod) == n and not learner.pic().exists()
   finally:
     w.stop()
+
+
+def test_a_picture_grows_no_older_than_five_seconds_while_the_learner_keeps_asking(grey):
+  b, pod, learner = grey()
+  w = Wanting(learner)
+  try:
+    b.wait_for(lambda: learner.pic().exists(), 10, "a picture")
+    pod.cmd("grey status 4")                                           # from here the pod gives nothing
+    time.sleep(0.5)
+    captured = learner.read()["t_ns"]
+    b.wait_for(lambda: not learner.pic().exists(), 8, "the stale picture removed")
+    age = (boot_ns() - captured) / 1e9
+    n = requests_seen(pod)
+    time.sleep(1.5)
+    assert requests_seen(pod) > n and not learner.pic().exists()      # the learner was still asking
+  finally:
+    w.stop()
+  assert 4.9 < age < 6.5, age
+
+
+def test_the_picture_of_a_pod_that_is_gone_for_good_is_removed(grey):
+  b, pod, learner = grey()
+  w = Wanting(learner)
+  try:
+    b.wait_for(lambda: learner.pic().exists(), 10, "a picture")
+    pod.stop()                                                        # unplugged, not coming back
+    b.wait_for(lambda: not learner.pic().exists(), 1.5, "the picture removed")
+  finally:
+    w.stop()
+
+
+def test_a_picture_that_overtakes_its_frame_meta_waits_for_it(grey):
+  b, pod, learner = grey()
+  pod.cmd("rt-late 60")                                                # FRAME_META about one frame behind the picture
+  time.sleep(1.0)
+  w = Wanting(learner)
+  try:
+    b.wait_for(lambda: counts(b)[1] >= 5, 20, "pictures delivered")
+  finally:
+    w.stop()
+  assert counts(b)[3] == 0, counts(b)
+
+
+def test_a_picture_whose_frame_meta_is_far_behind_is_dropped_not_kept_waiting(grey):
+  b, pod, learner = grey()
+  pod.cmd("rt-late 300")                                               # more than two frames: the frame is not known
+  time.sleep(1.5)
+  w = Wanting(learner)
+  try:
+    b.wait_for(lambda: counts(b)[3] >= 4, 20, "pictures without a time")
+    assert counts(b)[1] == 0 and not learner.pic().exists(), counts(b)
+  finally:
+    w.stop()
+
+
+def test_a_picture_whose_frame_meta_never_comes_is_never_written(grey):
+  b, pod, learner = grey()
+  pod.cmd(f"drop {0x200} 1000000")                                     # FRAME_META
+  time.sleep(0.5)
+  w = Wanting(learner)
+  try:
+    b.wait_for(lambda: counts(b)[3] >= 3, 20, "pictures without a time")
+    assert counts(b)[1] == 0 and not learner.pic().exists(), counts(b)
+    pod.cmd(f"drop {0x200} 0")
+    b.wait_for(lambda: learner.pic().exists(), 10, "pictures again")
+  finally:
+    w.stop()
+
+
+def test_a_picture_that_names_another_frame_time_is_never_written(grey, tmp_path):
+  b, pod, learner = grey(fakepod=odd_fakepod(tmp_path, "h.frame_id = frame_id; h.t_sof_ns = t_sof;", "h.frame_id = frame_id; h.t_sof_ns = t_sof + 1;"))
+  w = Wanting(learner)
+  try:
+    b.wait_for(lambda: counts(b)[3] >= 2, 10, "pictures without a time")
+  finally:
+    w.stop()
+  assert counts(b)[1] == 0 and not learner.pic().exists(), counts(b)
+
+
+def test_health_alone_saying_switched_off_stops_the_asking(grey, tmp_path):
+  off = odd_fakepod(tmp_path, "grey_status.load() == PL_GREY_SWITCHED_OFF ? PL_GREY_HEALTH_OFF : PL_GREY_HEALTH_READY", "PL_GREY_HEALTH_OFF")
+  b, pod, learner = grey(fakepod=off)
+  b.wait_for(lambda: b.pod_state("PA").greyState == 2, 10, "the pod's health byte")
+  n = requests_seen(pod)                                               # at most what went out before the first HEALTH
+  w = Wanting(learner)
+  try:
+    time.sleep(3.5)
+    assert requests_seen(pod) == n and not learner.pic().exists()
+  finally:
+    w.stop()
+
+
+def test_the_world_sees_a_second_writer_of_requests():
+  helper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "podoutlined"])
+  try:
+    time.sleep(0.3)
+    assert any("podoutlined" in line for line in world.other_writers())
+  finally:
+    helper.kill()
+    helper.wait()
 
 
 def test_the_picture_file_reads_as_the_layout_says_with_a_reader_of_its_own(grey):

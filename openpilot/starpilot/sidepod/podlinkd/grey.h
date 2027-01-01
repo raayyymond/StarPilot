@@ -39,7 +39,9 @@ constexpr uint16_t kValidMs = 1000;                  // of a GREY_REQ
 constexpr int64_t kAnswerMaxNs = 2 * kSec;           // an answer later than this is not the answer any more
 constexpr int64_t kPictureMaxAgeNs = 2 * kSec;       // a picture captured longer ago is not written (the reader's limit, too)
 constexpr int64_t kBeforeRequestNs = 500 * kMs;      // the pod takes a frame after the request: one captured long before is not its answer
-constexpr int64_t kKeepNs = 5 * kSec;                // a picture file is removed this long after its camera's last request
+// A picture file is removed this long after its CAPTURE, whatever is still asked: a stale picture does not stay in the folder.
+// (A file is only written for a fresh request, so this also removes it no later than this after the last request.)
+constexpr int64_t kFileMaxAgeNs = 5 * kSec;
 constexpr int64_t kReadEveryNs = 100 * kMs;          // the request files
 
 struct Request {
@@ -125,6 +127,12 @@ inline bool make_picture(const pl_grey_pic& h, const uint8_t* data, size_t len, 
     p->range = h.range;
     p->px.assign(data, data + len);
     return true;
+}
+
+// May a converted capture time be believed? All comma boot time, ns; `bound`: by how much the conversion may be wrong; rx_boot: when
+// the picture arrived (negative: unknown). Not too old, not from before it was asked for, and never later than its own arrival.
+inline bool capture_time_ok(int64_t capture, int64_t bound, int64_t rx_boot, int64_t sent_boot, int64_t now_boot) {
+    return rx_boot >= 0 && now_boot - capture <= kPictureMaxAgeNs && capture >= sent_boot - kBeforeRequestNs && capture - bound <= rx_boot;
 }
 
 struct Counters {
@@ -375,7 +383,7 @@ class Desk {
         std::string serial;
         uint64_t epoch = 0;
         bool have[2] = {false, false};
-        int64_t wanted_ns[2] = {0, 0}, next_read = 0;
+        int64_t captured_ns[2] = {0, 0}, next_read = 0;
         Picture buf[2];
     };
     void remove_all(Slot& s) const {
@@ -402,7 +410,6 @@ class Desk {
                 Request r;
                 const bool ok = folder_.read_request(s.serial, c, now, &r);
                 ex.set_want(c, ok ? &r : nullptr);
-                if (ok) s.wanted_ns[c] = now;
             }
         }
         for (unsigned c = 0; c < 2; c++) {
@@ -412,16 +419,17 @@ class Desk {
                 // still wanted (the request file is read again), not too old, and nothing happened to the link meanwhile
                 const bool wanted = folder_.read_request(s.serial, c, now, &r);
                 const int64_t age = now - static_cast<int64_t>(p.t_ns);
-                if (wanted && age <= kPictureMaxAgeNs && age > -kRequestFutureNs && ex.view().epoch == s.epoch && folder_.write(s.serial, c, p)) {
+                const int64_t bound = static_cast<int64_t>(p.uncertainty) * 100000;   // never captured later than now
+                if (wanted && age <= kPictureMaxAgeNs && age >= -bound && ex.view().epoch == s.epoch && folder_.write(s.serial, c, p)) {
                     s.have[c] = true;
-                    s.wanted_ns[c] = now;
+                    s.captured_ns[c] = static_cast<int64_t>(p.t_ns);
                     ex.count.delivered++;
                 } else {
                     ex.count.refused++;
                     ex.count.unwritten++;
                 }
             }
-            if (s.have[c] && now - s.wanted_ns[c] > kKeepNs) { folder_.remove(s.serial, c); s.have[c] = false; }
+            if (s.have[c] && now - s.captured_ns[c] > kFileMaxAgeNs) { folder_.remove(s.serial, c); s.have[c] = false; }
         }
     }
     const Folder folder_;

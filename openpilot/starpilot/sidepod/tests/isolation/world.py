@@ -193,6 +193,22 @@ def grey_folder() -> Path:
   return Path("/dev/shm/sidepod_grey_" + os.environ["OPENPILOT_PREFIX"])
 
 
+def other_writers() -> list[str]:
+  """Command lines of processes that run the real outline learner (podoutlined). The stand-in learner is the only writer of request files
+  in a world: two would share a temporary name and remove each other's requests."""
+  found = []
+  for p in Path("/proc").iterdir():
+    if not p.name.isdigit():
+      continue
+    try:
+      line = (p / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+    except OSError:
+      continue
+    if "podoutlined" in line:
+      found.append(line.strip())
+  return found
+
+
 def prebuild(pods: bool) -> dict:
   """Every host binary the worlds of this session need, built once, in this tree, before any world starts (the same builds `World.run` does when it is not given
   `prebuilt`): worlds that run side by side would otherwise run scons in the same tree at the same time. -> the paths, as strings (they travel to a worker as JSON)."""
@@ -493,7 +509,7 @@ class World:
   def grey_snapshot(self, timeout: float = 5.0):
     """While everything still runs: what podLinkState says about grey pictures, whether the folder exists, what the made-up pods were
     asked, and what the stand-in learner saw."""
-    self.grey = {"folder": grey_folder().exists(), "asked": 0, "pods": [], "facts": {}}
+    self.grey = {"folder": grey_folder().exists(), "asked": 0, "pods": [], "facts": {}, "learners": other_writers()}
     if not self.pods:
       return
     from openpilot.cereal import messaging
