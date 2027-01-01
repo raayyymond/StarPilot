@@ -1,10 +1,12 @@
 """Measured camera angles (`podRecord.camerasInBody`): what is accepted, what is refused and how, and that the calibrator takes the camera
 angles from one place.  All angles here are invented round numbers."""
 import copy
+import ast
 import functools
 import inspect
 import json
 import math
+from pathlib import Path
 from dataclasses import replace
 
 import numpy as np
@@ -24,6 +26,14 @@ D = math.pi / 180.0
 DESIGN, MEASURED, REFUSED = (False, False), (True, False), (False, True)     # (cameraAnglesMeasured, cameraAnglesRefused)
 OFF = ((1.25, -0.75, 0.5), (-0.5, 1.5, -1.25))     # lean, pitch, heading of wire camera 0 / 1 against the drawing, deg
 SIDES = ["left", "right"]
+
+
+@pytest.fixture(autouse=True)
+def switched_on(request, monkeypatch):
+  """Not a product setting: the product runs with record.USE_MEASURED_CAMERA_ANGLES off.  Every test here runs with it on, except those named
+  `test_switched_off_...` / `test_the_switch_is_off_...`."""
+  if not request.node.name.startswith(("test_switched_off_", "test_the_switch_is_off_")):
+    monkeypatch.setattr(record, "USE_MEASURED_CAMERA_ANGLES", True)
 
 
 def measured(flip=odd.FLIP, off=OFF):
@@ -240,7 +250,7 @@ def test_every_camera_angle_the_calibrator_uses_comes_from_one_function():
 
 # ======================================================================================== whole drives
 @functools.cache
-def driven(side, kind, folder):
+def driven(side, kind, folder, used=True):
   doc = {"none": without(document(side)), "drawing": document(side, off=((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))), "measured": document(side)}[kind]
   steps, d = R.drive(folder, side, doc, read_record=podcalibd.file_record_reader(folder))
   return steps[-1][1]["P0"]
@@ -299,3 +309,82 @@ def test_a_file_that_cannot_be_parsed_does_not_raise(tmp_path):
   text = json.dumps(doc).replace('"floorMarks"', "[" * 40 + "]" * 40)
   (tmp_path / "P0.json").write_text(text)
   assert calibration.load("P0.json", "P0", str(tmp_path)) is None
+
+
+# ======================================================================================== the switch (off in the product)
+def test_the_switch_is_off_and_no_product_code_sets_it():
+  assert record.USE_MEASURED_CAMERA_ANGLES is False
+  root = Path(__file__).resolve().parents[4]                  # the tree: openpilot/starpilot/sidepod/tests/<this file>
+  assert (root / "tools" / "release").is_dir()
+  files = [p for top in ("openpilot", "tools", "scripts") for p in (root / top).rglob("*.py") if "tests" not in p.parts]
+  naming, setting = [], []
+  for p in files:
+    try:
+      text = p.read_text(errors="replace")
+    except OSError:
+      continue
+    if "USE_MEASURED_CAMERA_ANGLES" not in text:
+      continue
+    naming.append(p.name)
+    for node in ast.walk(ast.parse(text)):
+      targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, (ast.AnnAssign, ast.AugAssign)) else []
+      setting += [(p.name, ast.unparse(node)) for t in targets if "USE_MEASURED_CAMERA_ANGLES" in ast.unparse(t)]
+      if isinstance(node, ast.Call) and any(isinstance(a, ast.Constant) and a.value == "USE_MEASURED_CAMERA_ANGLES" for a in node.args):
+        setting.append((p.name, ast.unparse(node)))
+  assert naming == ["record.py"] and setting == [("record.py", "USE_MEASURED_CAMERA_ANGLES = False")]
+
+
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize("flip", [0, 1])
+def test_switched_off_a_good_block_changes_nothing_the_calibrator_is_told(side, flip):
+  with_block, plain_doc = document(side, flip), without(document(side, flip))
+  got, why = assumed(with_block, flip)
+  plain = assumed(plain_doc, flip)[0]
+  assert why == "" and got == plain and got.angles_not_used and not plain.angles_not_used and got.basis() == plain.basis()
+  args, want = got.calibrator_args(), plain.calibrator_args()
+  assert set(args) == set(want) == {"body_from_imu", "lenses", "flip", "basis", "optics_sigma_deg"}
+  assert args["optics_sigma_deg"] == want["optics_sigma_deg"]
+  cal = facade.PodCalibrator("P0", **args)
+  for slot in (0, 1):
+    assert np.array_equal(cal._r_bc(slot), body_from_camera(slot))
+  assert calibration.parse(with_block).pod_record.camera_angles is not None          # parsed and kept all the same
+
+
+@pytest.mark.parametrize("sigmas", [True, False])
+def test_switched_off_a_refused_record_with_a_good_block_is_as_without_it(sigmas):
+  doc = document(sigmas=sigmas)
+  for flip, sizes in ((1 - odd.FLIP, {}), (odd.FLIP, {0: (640, 480)})):
+    got = record.from_calibration(calibration.parse(doc), flip, sizes)
+    assert got == record.from_calibration(calibration.parse(without(doc)), flip, sizes) and got[0].optics_sigma_deg is None
+
+
+def test_switched_off_a_bad_block_is_still_refused_with_the_larger_error():
+  doc = document()
+  lens_digest_one_digit(doc)
+  for flip, said in ((odd.FLIP, "lensDigest"), (1 - odd.FLIP, "record")):
+    got = assumed(doc, flip)[0]
+    assert got.angles_refused == said and not got.angles_not_used and got.optics_sigma_deg >= record.DESIGN_ANGLE_SIGMA_DEG
+    assert facade.PodCalibrator("P0", **got.calibrator_args()).angles_refused
+
+
+@pytest.mark.parametrize("side", SIDES)
+def test_switched_off_the_daemon_says_it_once_and_publishes_as_without_the_block(tmp_path, side):
+  link = {"applied": 1 if side == "left" else 2, "cameras": R.FLIPPED if side == "left" else R.PLAIN}
+  def run(doc):
+    R.put(tmp_path, doc)
+    w = R.World(tmp_path, side).link(8, **link)
+    m = w.d.build(w.t)
+    m.logMonoTime = 0                                      # the envelope's wall clock stamp
+    return w, m.to_bytes()
+  w, got = run(document(side))
+  plain, want = run(without(document(side)))
+  assert got == want and w.d.stats.pop("cameraAnglesPresentNotUsed") == 1 and w.d.stats == plain.d.stats
+  lines = [x for x in w.lines if "cameraAngles" in x]
+  assert lines == ["podcalibd: cameraAnglesPresentNotUsed: the file of the pod in slot 0 has measured camera angles; using the drawing's angles"]
+  assert not [x for x in plain.lines if "cameraAngles" in x]
+
+
+@pytest.mark.parametrize("side", SIDES)
+def test_switched_off_a_whole_drive_is_published_as_without_the_block(side, folder):
+  none, got = (driven(side, kind, folder, used=False) for kind in ("none", "measured"))
+  assert got.status == pm.Status.calibrated and angles(got) == DESIGN and repr(got) == repr(none)     # repr: a NaN field is not == itself

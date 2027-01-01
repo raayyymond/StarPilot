@@ -402,7 +402,7 @@ class PodCalibDaemon:
     self.sizes = {}                      # serial -> {wire camera: (width, height)} last announced
     self.assumed = {}                    # serial -> record_mod.Assumptions its calibrator was built with
     self.refused = {}                    # serial -> why its record is refused ("" = it is not)
-    self.angles_refused = {}             # serial -> why the measured camera angles of its record are refused
+    self.angles_noted = {}               # serial -> what was last said about the measured camera angles of its record ("": nothing to say)
     self.stats = {}
     self.mono_offset_ns = 0
     self.pods = {}                         # serial -> _Pod
@@ -601,17 +601,23 @@ class PodCalibDaemon:
       assumed, refused = record_mod.Assumptions(flip=flip), "content"
     return assumed, why or refused
 
-  def _note_angles(self, serial, slot, why):
-    """one count and one log line per change, like `_note_refused`: measured camera angles that are refused while the record is used"""
-    if self.angles_refused.get(serial, "") == why:
+  def _note_angles(self, serial, slot, assumed):
+    """one count and one log line per change, like `_note_refused`: measured camera angles that are refused, or good ones that are not used
+    because the switch in podcal/record.py is off.  assumed: None when the whole record is refused (that has been said)"""
+    why = "" if assumed is None else assumed.angles_refused
+    said = why or ("cameraAnglesPresentNotUsed" if assumed is not None and assumed.angles_not_used else "")
+    if self.angles_noted.get(serial, "") == said:
       return
-    self.angles_refused[serial] = why
-    if not why:
+    self.angles_noted[serial] = said
+    if not said:
       return
-    self.count("cameraAnglesRefused:" + why)
+    self.count("cameraAnglesRefused:" + why if why else said)
     if self.log is not None:
       try:
-        self.log(f"podcalibd: measured camera angles of the pod in slot {slot} refused ({why}): using the drawing's angles, with a larger stated error")
+        if why:
+          self.log(f"podcalibd: measured camera angles of the pod in slot {slot} refused ({why}): using the drawing's angles, with a larger stated error")
+        else:
+          self.log(f"podcalibd: cameraAnglesPresentNotUsed: the file of the pod in slot {slot} has measured camera angles; using the drawing's angles")
       except Exception:
         self.count("logError")
 
@@ -1080,7 +1086,7 @@ class PodCalibDaemon:
         self._note_link(serial, lp)
         assumed, why = self._wanted(serial)
         self._note_refused(serial, slot, why)
-        self._note_angles(serial, slot, "" if why else assumed.angles_refused)     # a refused record has said its reason already
+        self._note_angles(serial, slot, None if why else assumed)     # a refused record has said its reason already
         factory = self._stand_in(lp, received, assumed)
         if p is not None and assumed != self.assumed.get(serial):
           self._rebuild_for_assumptions(p, factory, now_ns)
