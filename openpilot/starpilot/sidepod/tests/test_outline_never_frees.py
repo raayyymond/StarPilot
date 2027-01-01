@@ -4,12 +4,11 @@ A learned outline only removes lane and road-edge points that lie on our own car
 own sill can reach a tracker as a lane line or a road edge beside us.  Wanted: no zone reads `free` because of such a line, or because of a cut
 that removes it, where the same scene without any line does not read `free`.
 
-  zone in use          track/zone.py takes no lane or edge input itself, but the cars it is given are changed by lane lines first:
-                       `LaneConfig.c1` (on by default; track/pod_tracker.py) turns the heading of a car beside us towards the nearest known lane
-                       line when the two differ by less than 10 degrees, and the zone is decided on the turned rectangle.
-                       PROVEN here: a line PARALLEL to our car, 0.05 m inside to 0.6 m outside our side, with cars in the MIDDLE of the zone.
-                       NOT SO: a sill read as a lane line slanted by 4 or 6 degrees makes the zone `free` with a car inside it (strict expected
-                       failure below, both cores).  Road edges changed no track.  Only the cycle path is run, not the per-frame path.
+  zone in use          track/zone.py takes no lane or edge input itself.  Lane lines reach the cars it is given only through `LaneConfig.c1`
+                       (track/pod_tracker.py: the heading of a car beside us turned towards the nearest lane line), which is OFF by default and
+                       pinned off here, in Python and in the compiled core.  With it on, a sill read as a slanted lane line freed a zone with a car
+                       inside it (test_lane_line_never_frees.py has that scene).  Road edges changed no track.  Only the cycle path is run, not
+                       the per-frame path.
   newer zone           track/world/zone.py (development only): an edge removes places from the question unless `free_all_cells`, which is the
                        default; with `no_lane` on, an edge that is not known is not "no edge".  Python and C++.  One strict expected failure.
 
@@ -18,6 +17,7 @@ the trackers.
 
 Everything is made here from round numbers; nothing comes from a car or a recording.
 """
+import ctypes
 from dataclasses import replace
 import math
 
@@ -192,10 +192,7 @@ def test_the_cars_of_the_slanted_case_are_seen_in_the_zone_without_any_line(core
     assert all(len(taken[k]) > 1 and np.ptp(taken[k]) > 0.1 for k in ("L1", "R1")), (degrees, taken)
 
 
-# FOUND by the review of slice C0, not fixed here, and older than it: `LaneConfig.c1` turns the heading of a car beside us towards a lane line, and
-# a wrongly slanted one (our sill, or any other) moves its rectangle out of the zone.  Not known: whether a real sill is ever read that slanted.
-# The product fix concerns the tracker in use and is decided separately; it belongs before `LineCut` is applied.
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="the zone in use reads `free` with a car inside it: c1 turns it by a slanted sill line")
+# The review of slice C0 found these cases: they hold because `LaneConfig.c1` is off.  Not known: whether a real sill is ever read that slanted.
 @pytest.mark.parametrize("degrees", [4.0, 6.0])
 @pytest.mark.parametrize("core", ["python", "native"])
 def test_a_slanted_own_body_line_does_not_free_the_zone_in_use(core, degrees, monkeypatch):
@@ -257,6 +254,15 @@ def test_free_all_cells_is_on_by_default():
   lib = NW.load()                                                                    # the C++ has its own default list
   names = [lib.pw_rules_name(i).decode() for i in range(lib.pw_rules_count())]
   assert lib.pw_rules_default(names.index("free_all_cells")) == 1.0
+
+
+def test_the_lane_line_heading_coupling_is_off_by_default():
+  """the third default a release depends on: with `LaneConfig.c1` on, a lane line can turn a car out of the zone in use.  `locked_switches`
+  cannot express a field of LaneConfig, so this test is what keeps it off."""
+  assert TrackerConfig().lane.c1 is False
+  c = N.Config()
+  N.lib().pt_config_default(ctypes.byref(c))                                         # the C++ has its own default list
+  assert c.lane.c1 == 0
 
 
 @pytest.mark.parametrize("side", [1, -1])

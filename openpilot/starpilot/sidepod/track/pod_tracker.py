@@ -5,13 +5,13 @@
 
 One call = one tracker cycle (research: one "frame" of all cameras, `end_frame` once).  Inside, in the order of the
 research loop (npu/bevtrack/lane_sys_run.py `run_one`, `--pod real --comma --c1`; sys_test2 / joint_run for the tracker
-part):
+part).  One difference: coupling 1 (c1) is off by default here (LaneConfig.c1):
 
   per camera image, in time order:  online road plane of that camera (IMU prior + cars as scene observations, baseline_eval
       Seq.plane_update) -> single-detection measurements (measurement.measure) -> RectTracker.predict / update
   once per cycle:  RectTracker.end_frame (existence decay, deletion)
   lane + edge state: predict with the ego motion of the cycle, comma lane report, pod lane lines (image -> ground through the
-      online plane -> candidates -> association), pod-visibility miss ageing, coupling 1 (lane direction -> rectangle heading)
+      online plane -> candidates -> association), pod-visibility miss ageing, coupling 1 (lane direction -> rectangle heading, off by default)
   outputs: tracks, lane / edge boundaries at fixed stations, per-side zone state with probability and an explicit unknown.
 
 Not carried over from the research (see README of the work package): lane -> road-plane coupling 2 and cars -> lane

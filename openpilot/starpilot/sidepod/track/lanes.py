@@ -12,7 +12,7 @@ A  `MapR` / `LaneMapState`: boundaries in the ego frame, each = lateral position
 B  `project_lines`, `DetFrame`, `lane_meas`, `edge_meas`: decoded line pieces (sensor pixels) -> ground points in the
    ego frame -> boundary candidates -> association to the states.
 C  `comma_consume`: an openpilot modelV2-style lane report -> ego-frame points.
-D  `lane_heading_update` (coupling 1: lane direction -> rectangle heading), `lane_zone` (coupling 4).
+D  `lane_heading_update` (coupling 1: lane direction -> rectangle heading; off by default, LaneConfig.c1), `lane_zone` (coupling 4).
 """
 # ruff: noqa: C408  (dict(...) calls kept as in the research code)
 import math
@@ -47,7 +47,8 @@ ZONE_STATIONS = np.array([-8.0, -4.0, 0.0, 4.0])       # the stations: the strip
 @dataclass
 class LaneConfig:
   """lane_sys.REAL + the state settings of the run of record (lane_sys_run.py `--pod real --comma --c1`, defaults
-  confirm 3, q_miss 0.01, spacing 1.0, carry 'info'; RESEARCH_LOG E44 / E47), BAND_TOP / EGO_ROWS of lane_sys.py."""
+  confirm 3, q_miss 0.01, spacing 1.0, carry 'info'; RESEARCH_LOG E44 / E47), BAND_TOP / EGO_ROWS of lane_sys.py.  One difference from that run:
+  `c1` is off here (the run of record had it on; the pinned-run tests switch it on)."""
   r_max: float = 20.0          # ground range limit of lane pixels from the camera, m
   sig0: float = 0.12           # node sigma = hypot(sig0, sig_r * ground range)
   sig_r: float = 0.03
@@ -66,7 +67,7 @@ class LaneConfig:
   edge_max_gap: float = 8.0
   edge_max_extrap: float = 2.0
   edges: bool = True
-  c1: bool = True              # coupling 1: lane state -> rectangle heading
+  c1: bool = False             # coupling 1: lane state -> rectangle heading.  Off: a line not parallel to the road turned a car out of the zone
   c1_sig_deg: float = 4.0
   c1_gate_deg: float = 10.0
   c1_max_r: float = 25.0

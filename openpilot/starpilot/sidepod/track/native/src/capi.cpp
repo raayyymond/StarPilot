@@ -49,7 +49,7 @@ PT_API void pt_config_default(pt_config* c) {
   pt_lane_config& l = c->lane;
   l.r_max = 20.0; l.sig0 = 0.12; l.sig_r = 0.03; l.gate = 0.8; l.edge_gate = 1.0; l.edge_min = 1.0; l.edge_max = 15.0;
   l.min_score = 0.0; l.band_top = 272.0; l.spacing = 1.0; l.carry_info = 1; l.confirm = 3; l.q_miss = 0.01;
-  l.lane_max_gap = 8.0; l.lane_max_extrap = 2.0; l.edge_max_gap = 8.0; l.edge_max_extrap = 2.0; l.edges = 1; l.c1 = 1;
+  l.lane_max_gap = 8.0; l.lane_max_extrap = 2.0; l.edge_max_gap = 8.0; l.edge_max_extrap = 2.0; l.edges = 1; l.c1 = 0;
   l.c1_sig_deg = 4.0; l.c1_gate_deg = 10.0; l.c1_max_r = 25.0; l.comma_pmin = 0.5; l.comma_xmin = 3.0; l.comma_cam_x = 0.5;
   l.comma_p1 = 0.005;
 

@@ -43,7 +43,7 @@ REFUSAL_REASONS = ('camera', 'ego', 'time', 'future', 'age', 'not_newer', 'close
 @dataclass
 class TrackerConfig:
   """Defaults = the configuration of record (RESEARCH_LOG: tracker `lv` of milestone 4, joint estimator of E39 / E44,
-  lane run `i_b640_comma` of E45: int8 detections + `--pod real --comma --c1`, zone rule E34 / D6).  Where each default
+  lane run `i_b640_comma` of E45: int8 detections + `--pod real --comma --c1`, zone rule E34 / D6; the one difference: `LaneConfig.c1` is off here).  Where each default
   comes from is stated in the dataclass docstrings of the pieces; nothing is retuned."""
   params: Params = field(default_factory=Params)              # track/tracker.py Params as run (defaults)
   rect: RectTrackerConfig = field(default_factory=RectTrackerConfig)   # rtracker2 CFG of `lv`

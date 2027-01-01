@@ -246,6 +246,12 @@ MUTATIONS = [
   M("C0d", "no_lane on by default: our own sill taken for a road edge could read free",
     [("starpilot/sidepod/track/world/config.py", "no_lane: bool = False ", "no_lane: bool = True  ")],
     [OUTLINE_TEST + "::test_no_lane_is_off_by_default"], design="learner on the pod, C0"),
+  M("C0e", "the lane line turns the car beside us again (Python default): a slanted line can free the zone in use",
+    [("starpilot/sidepod/track/lanes.py", "c1: bool = False ", "c1: bool = True  ")],
+    [OUTLINE_TEST + "::test_the_lane_line_heading_coupling_is_off_by_default"], design="learner on the pod, C0"),
+  M("C0f", "the same in the compiled core's own default list",
+    [("starpilot/sidepod/track/native/src/capi.cpp", "l.c1 = 0;", "l.c1 = 1;")],
+    [OUTLINE_TEST + "::test_the_lane_line_heading_coupling_is_off_by_default"], design="learner on the pod, C0"),
 ]
 
 
@@ -375,18 +381,31 @@ def apply(m: M):
   return saved
 
 
+def build_tracker_library(m: M):
+  """A mutated C++ source of the tracker library means nothing until the library is built from it: the tests load what lies there.  Also run
+  after the restore, so that no later case loads a mutated build."""
+  if any(rel.startswith("starpilot/sidepod/track/native/") for rel, _, _ in m.edits):
+    from openpilot.starpilot.sidepod.tests.isolation.hostbin import scons_env
+    r = subprocess.run([sys.executable, "-m", "SCons", "-j6", "openpilot/starpilot/sidepod/track/native/libpodtrack.so"], cwd=BASEDIR,
+                       capture_output=True, text=True, env=scons_env())
+    assert r.returncode == 0, f"scons failed:\n{r.stdout[-3000:]}\n{r.stderr[-3000:]}"
+
+
 def run_case(m: M, timeout: int) -> dict:
   """One mutation, in this process's tree: apply, run the mapped tests, restore. -> the verdict as a dict."""
   t0 = time.monotonic()
   saved = {}
   try:
     saved = apply(m)
+    build_tracker_library(m)
     code, out = run_tests(m.tests, timeout)
   except Exception as e:  # noqa: BLE001
     code, out = -1, f"gate error: {type(e).__name__}: {e}"
   finally:
     for rel, data in saved.items():
       (OP / rel).write_bytes(data)
+    if saved:
+      build_tracker_library(m)
   return judge(m, code, out, time.monotonic() - t0)
 
 

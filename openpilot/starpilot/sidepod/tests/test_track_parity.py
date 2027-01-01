@@ -51,6 +51,7 @@ def research_config():
   c = TrackerConfig()
   c.zone.unseen_in_s = -1.0       # no limit on what an unseen track may add to the zone (the existence decay alone)
   c.rect.standing = False         # no "standing" state (test_track_standing.py)
+  c.lane.c1 = True                # the runs of record turned headings toward lane lines; off in the product (test_lane_line_never_frees.py)
   return c
 
 
