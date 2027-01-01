@@ -190,7 +190,10 @@ def test_the_scene_above_is_the_one_the_setting_protects():
     assert zone_states(1, off_rule, WorldConfig(), own_body_edge(off), see_only_ahead_and_behind)[-1] == "free"
 
 
-def test_the_setting_is_the_default_everywhere():
+def test_free_all_cells_is_on_by_default():
+  """one of the two defaults a release depends on (the other: `no_lane` off).  The release check `locked_switches` takes module-level constants and
+  parameter defaults only, not a field of ZoneRules, so this test is what keeps it on."""
+  assert NW.NativeWorldPipe().rules.free_all_cells                                   # the pipe the product builds when no rules are given
   assert ZoneRules().free_all_cells and ZoneRules.recommended().free_all_cells
   assert WorldTracker(ZONE, sides=("left", "right")).zones["left"].rules.free_all_cells
   lib = NW.load()                                                                    # the C++ has its own default list
@@ -211,6 +214,7 @@ def test_no_lane_is_off_by_default():
   not a field of WorldConfig, so this test is what keeps it off."""
   assert WorldConfig().no_lane is False
   assert WorldTracker(ZONE, sides=("left",)).cfg.no_lane is False
+  assert NW.NativeWorldPipe().cfg.no_lane is False
   lib = NW.load()
   names = [lib.pw_config_name(i).decode() for i in range(lib.pw_config_count())]
   assert lib.pw_config_default(names.index("no_lane")) == 0.0                         # the C++ has its own default list

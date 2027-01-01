@@ -240,6 +240,12 @@ MUTATIONS = [
   M("C0b", "with no_lane on, a missing edge (line cut away) is read as no edge",
     [("starpilot/sidepod/track/world/zone.py", "if empty and not why and not (c.no_lane and not (edge is not None and edge.valid)):", "if empty and not why:")],
     [OUTLINE_TEST + "::test_with_no_lane_on_a_cut_or_missing_edge_is_not_no_edge"], design="learner on the pod, C0"),
+  M("C0c", "free_all_cells off by default: the pin a release depends on",
+    [("starpilot/sidepod/track/world/rules.py", "free_all_cells: bool = True", "free_all_cells: bool = False")],
+    [OUTLINE_TEST + "::test_free_all_cells_is_on_by_default"], design="learner on the pod, C0"),
+  M("C0d", "no_lane on by default: our own sill taken for a road edge could read free",
+    [("starpilot/sidepod/track/world/config.py", "no_lane: bool = False ", "no_lane: bool = True  ")],
+    [OUTLINE_TEST + "::test_no_lane_is_off_by_default"], design="learner on the pod, C0"),
 ]
 
 
