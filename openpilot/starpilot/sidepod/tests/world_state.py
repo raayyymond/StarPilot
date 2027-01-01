@@ -30,14 +30,14 @@ STATES = ("unknown", "free", "occupied")        # PW_UNKNOWN ...
 CAUSES = ("", "vehicle", "hold", "noLane", "noEvidence", "warmup")     # 6 = external: the reason string is the cause
 EXTERNAL = 6
 REASONS = [None, "link", "calibration", "podMoved", "off"]             # external reason strings <-> the caller's codes
-BLOCKS = ("", "tentative", "maybe", "weakBox", "withheld", "large", "expired", "dwell", "stale", "bodyCap")     # PW_BLOCK_*
+BLOCKS = ("", "tentative", "maybe", "weakBox", "withheld", "large", "expired", "dwell", "stale", "bodyCap", "mismatch")     # PW_BLOCK_*
 AGAINST = ("weak", "withheld")                  # AGAINST_*
 PRESETS = {"as_ported": ZoneRules.as_ported(), "default": ZoneRules()}      # every rule off / the strict set: the C++ has both
 RULES = PRESETS["as_ported"]                    # the set in force for `restore` and `NativeWorld`; `use_rules` changes it per test
 EDGE_KEYS = ("valid", "dist", "sigma", "x_from", "x_to", "age", "line_id", "slot")
 STATS = ("restart", "refused_time", "refused_future", "refused_ahead", "refused_late", "reattached", "start_inside_ego", "duplicate_start",
          "non_finite_dropped", "capacity", "bad_input")
-TRACK_SCALARS = ("id", "cls", "t0", "t_seen", "t_clear", "t_body")
+TRACK_SCALARS = ("id", "cls", "t0", "t_seen", "t_clear", "t_body", "mis_since", "mis_seen")
 TRACK_FLAGS = ("stand", "conf", "in_view", "occluded")
 TRACK_INT = {"id", "cls", "hits", "n_shape", "cam"}
 ANGLES = {"h", "az_last", "heading", "psi", "paz", "az"}
@@ -53,12 +53,12 @@ FIELDS = {
   "WorldTracker": {"state": {"tracks", "next_id", "t", "pose", "speed", "still_since", "_ahead", "_back", "zones", "edge_filters", "edges",
                              "_map_edge", "reason", "answers", "held", "stats"},
                    "config": {"cfg", "zone_cfg", "meas_cfg", "sides", "rules"}, "output": {"published"}},
-  "Track": {"state": {"id", "cls", "t0", "t_seen", "t_clear", "t_body", "cls_w", "stand", "conf", "in_view", "occluded", "p_stand", "az_last", "xS",
+  "Track": {"state": {"id", "cls", "t0", "t_seen", "t_clear", "t_body", "mis_since", "mis_seen", "cls_w", "stand", "conf", "in_view", "occluded", "p_stand", "az_last", "xS",
                       "PS", "xM", "PM", "cam", "last_cam_t", "l", "rate", "n_opp", "score_mean", "hits", "hist", "h", "L", "vL", "W", "vW",
                       "n_shape", "ov", "twin", "distinct"}, "config": set(), "output": set()},
   "SideZone": {"state": {"window", "latch", "body", "released_t", "t0", "nl_since", "nl_last", "against", "kind", "empty_since", "expired",
                         "ok_since", "went",
-                        "body_s", "capped", "t_prev", "clear_t"}, "config": {"side", "cfg", "zone", "cells", "rules"}, "output": set()},
+                        "body_s", "capped", "t_prev", "clear_t", "mis"}, "config": {"side", "cfg", "zone", "cells", "rules"}, "output": set()},
   "EdgeFilter": {"state": {"since", "last"}, "config": {"side", "half_width", "cfg"}, "output": set()},
   "NearEdge": {"state": {"valid", "dist", "sigma", "x_from", "x_to", "age", "line_id", "source"}, "config": set(), "output": set()},
   "ZoneAnswer": {"state": {"state", "cause", "narrow", "share", "ids", "probability", "block"}, "config": set(), "output": set()},
@@ -149,7 +149,7 @@ def track_state(k):
   if any(w == 0 for w in k.cls_w.values()):
     raise ValueError("a class vote of weight 0 cannot be told from no vote")
   return dict(
-    id=int(k.id), cls=int(k.cls), t0=float(k.t0), t_seen=float(k.t_seen), t_clear=float(k.t_clear), t_body=float(k.t_body),
+    id=int(k.id), cls=int(k.cls), t0=float(k.t0), t_seen=float(k.t_seen), t_clear=float(k.t_clear), t_body=float(k.t_body), mis_since=float(k.mis_since), mis_seen=float(k.mis_seen),
     cls_w=[float(k.cls_w.get(c, 0.0)) for c in range(5)], stand=bool(k.stand), conf=bool(k.conf), in_view=bool(k.in_view),
     occluded=bool(k.occluded), p_stand=float(k.p_stand), az_last=float(k.az_last), xS=k.xS.tolist(), PS=k.PS.tolist(), xM=k.xM.tolist(),
     PM=k.PM.tolist(), cam=cam_code(k.cam), last_cam_t=[float(k.last_cam_t.get(cam_name(c), -math.inf)) for c in range(4)], l=float(k.l),
@@ -161,7 +161,7 @@ def track_state(k):
 
 def _side_state(trk, side):
   out = dict(window=[], latch={}, body={}, released_t=None, t0=None, nl_since=None, nl_last=None, against=[], ok_since=None, kind={},
-             empty_since={}, expired_since=None, expired=None, went={}, body_s={}, capped={}, t_prev=None, clear_t=None, filter_since=None, filter_last=None,
+             empty_since={}, expired_since=None, expired=None, went={}, body_s={}, capped={}, t_prev=None, clear_t=None, mis={}, filter_since=None, filter_last=None,
              edge=edge_of(NearEdge()), map=None, reason=0, answer=None)
   if side not in trk.zones:
     return out
@@ -174,7 +174,7 @@ def _side_state(trk, side):
              empty_since={int(i): float(v) for i, v in sorted((i, v) for i, v in z.empty_since.items() if i != "expired")},
              expired_since=_f(z.empty_since.get("expired")), expired=_f(z.expired),
              went={int(i): int(v) for i, v in sorted(z.went.items())}, body_s={int(i): float(v) for i, v in sorted(z.body_s.items())},
-             capped={int(i): int(v) for i, v in sorted(z.capped.items())}, t_prev=_f(z.t_prev), clear_t=_f(z.clear_t), filter_since=_f(f.since),
+             capped={int(i): int(v) for i, v in sorted(z.capped.items())}, t_prev=_f(z.t_prev), clear_t=_f(z.clear_t), mis={int(i): float(v) for i, v in sorted(z.mis.items())}, filter_since=_f(f.since),
              filter_last=None if f.last is None else [float(v) for v in f.last], edge=edge_of(trk.edges[side]),
              reason=reason_code(trk.reason.get(side)), answer=answer_of(trk.answers[side]) if side in trk.answers else None)
   m = trk._map_edge.get(side)
@@ -205,7 +205,7 @@ def restore(s, zone_cfg, cfg=None, sides=("left",), meas_cfg=None, rules=None):
   trk._ahead, trk._back, trk.next_id = s["ahead"], s["back"], s["next_id"]
   for d in s["tracks"]:
     k = T.Track(d["id"], d["t0"])
-    for n in ("cls", "t_seen", "t_clear", "t_body", "stand", "conf", "in_view", "occluded", "p_stand", "az_last", "l", "rate", "n_opp", "score_mean",
+    for n in ("cls", "t_seen", "t_clear", "t_body", "mis_since", "mis_seen", "stand", "conf", "in_view", "occluded", "p_stand", "az_last", "l", "rate", "n_opp", "score_mean",
               "hits", "h", "L", "vL", "W", "vW", "n_shape"):
       setattr(k, n, d[n])
     for n in ("xS", "PS", "xM", "PM", "hist"):
@@ -228,6 +228,7 @@ def restore(s, zone_cfg, cfg=None, sides=("left",), meas_cfg=None, rules=None):
     z.ok_since, z.expired, z.kind, z.empty_since = d["ok_since"], d["expired"], dict(d["kind"]), dict(d["empty_since"])
     z.went = dict(d["went"])
     z.body_s, z.capped, z.t_prev, z.clear_t = dict(d["body_s"]), dict(d["capped"]), d["t_prev"], d["clear_t"]
+    z.mis = dict(d["mis"])
     if d["expired_since"] is not None:
       z.empty_since["expired"] = d["expired_since"]
     f.since, f.last = d["filter_since"], None if d["filter_last"] is None else tuple(d["filter_last"])
@@ -289,6 +290,7 @@ def flat(s):
     o.map(d["body_s"])
     o.map(d["capped"])
     o += [_opt(d["t_prev"]), _opt(d["clear_t"])]
+    o.map(d["mis"])
     o.append(_opt(d["filter_since"]))
     o += [math.nan, 0, 0, 0, 0] if d["filter_last"] is None else d["filter_last"]
     o.edge(d["edge"])
@@ -360,7 +362,7 @@ def unflat(v):
     d = dict(window=[dict(t=r.f(), cam=r.n(), seen=r.n()) for _ in range(r.n())], latch=r.map(float), body=r.map(float), released_t=r.opt(),
              t0=r.opt(), nl_since=r.opt(), nl_last=r.opt())
     d["against"] = [dict(t=r.f(), cam=r.n(), kind=r.n(), n=r.n()) for _ in range(r.n())]
-    d.update(ok_since=r.opt(), kind=r.map(int), empty_since=r.map(float), expired_since=r.opt(), expired=r.opt(), went=r.map(int), body_s=r.map(float), capped=r.map(int), t_prev=r.opt(), clear_t=r.opt(),
+    d.update(ok_since=r.opt(), kind=r.map(int), empty_since=r.map(float), expired_since=r.opt(), expired=r.opt(), went=r.map(int), body_s=r.map(float), capped=r.map(int), t_prev=r.opt(), clear_t=r.opt(), mis=r.map(float),
              filter_since=r.opt())
     last = r.fs(5)
     d["filter_last"] = None if math.isnan(last[0]) else last
@@ -406,7 +408,7 @@ def named(trk):
   put("speed", trk.speed)
   for k in trk.tracks:
     p = f"tracks{{{k.id}}}"
-    for n in ("id", "cls", "t0", "t_seen", "t_clear", "t_body", "stand", "conf", "in_view", "occluded", "p_stand", "az_last", "l", "rate", "n_opp",
+    for n in ("id", "cls", "t0", "t_seen", "t_clear", "t_body", "mis_since", "mis_seen", "stand", "conf", "in_view", "occluded", "p_stand", "az_last", "l", "rate", "n_opp",
               "score_mean", "hits", "h", "L", "vL", "W", "vW", "n_shape"):
       put(f"{p}.{n}", getattr(k, n))
     put(p + ".cam", cam_code(k.cam))
@@ -428,7 +430,7 @@ def named(trk):
       put(f"{p}.window[{i}].t", t)
       put(f"{p}.window[{i}].cam", cam_code(cam))
       put(f"{p}.window[{i}].seen", sum(2 ** j for j in np.flatnonzero(m).tolist()))
-    for n, d in (("latch", z.latch), ("body", z.body)):
+    for n, d in (("latch", z.latch), ("body", z.body), ("mis", z.mis)):
       for i, v in d.items():
         put(f"{p}.{n}{{{i}}}", v)
     for n in ("released_t", "t0", "nl_since", "nl_last", "ok_since", "expired"):

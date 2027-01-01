@@ -144,6 +144,7 @@ void update_track(World& w, const Pic& p, Track& k, const Box& b, const Work& wk
   k.score_mean += c.score_gain * (b.score - k.score_mean);
   shape(w, k, b, wk.O, wk.psi);
   if (!w.failed) w.confirm(k);
+  if (!w.failed) w.mismatch(p, k, b, wk.O);
 }
 
 // _miss: a track that neither got a box nor is seen on our body

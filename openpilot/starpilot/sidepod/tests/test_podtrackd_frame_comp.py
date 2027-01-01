@@ -42,8 +42,17 @@ def test_per_frame_message_carries_both_times_and_the_comp():
   assert d.rx_last_ns and m.measTimeNs > 0 and m.validTimeNs >= m.measTimeNs
   assert m.validTimeNs - d.rx_last_ns == T_PROC_NS or m.validTimeNs == d.valid_ref_ns          # newest accepted arrival + T_PROC (never back)
   assert 0 <= m.validTimeNs - m.measTimeNs <= int(0.16 * 1e9) + 1
-  known = [z for z in (m.left, m.right) if str(z.state) != "unknown"]
-  assert known and all(z.verdictTimeNs == m.validTimeNs for z in known)
+  # the box of every camera of this stream lies inside both zones and no track is confirmed: neither side may read `free` (the core's raw-box
+  # guard), and an unknown zone carries no verdict time.  The verdict time of a known zone: the next test
+  assert all((str(z.state), str(z.reason), z.verdictTimeNs) == ("unknown", "noEvidence", 0) for z in (m.left, m.right))
+
+
+def test_per_frame_known_zone_carries_the_time_of_the_message():
+  d = U.new_daemon(per_frame=True, core_factory=core_of("auto"), compensate=True)
+  U.prime_bias(d)
+  end = U.feed_stream(d, T0, T0 + int(2.5e9), step_ns=MS, latency_ns=60 * MS, dets=lambda c, mid: [])
+  m = d.build(end).podTracks
+  assert all(str(z.state) == "free" and z.verdictTimeNs == m.validTimeNs for z in (m.left, m.right))
 
 
 def test_per_frame_rx_to_ready_counts_snapshots_with_new_frames_only():

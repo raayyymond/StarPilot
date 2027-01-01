@@ -6,7 +6,7 @@ namespace ptw {
 template <class A> void visit(A& a, bool& has, double& v) { a.opt(has, v); }
 template <class A, class V> void visit(A& a, IdMap<V>& m) { a.map(m); }
 template <class A> void visit(A& a, Track& k) {
-  a(k.id); a(k.cls); a(k.t0); a(k.t_seen); a(k.t_clear); a(k.t_body);
+  a(k.id); a(k.cls); a(k.t0); a(k.t_seen); a(k.t_clear); a(k.t_body); a(k.mis_since); a(k.mis_seen);
   for (double& x : k.cls_w) a(x);
   a(k.stand); a(k.conf); a(k.in_view); a(k.occluded); a(k.p_stand); a(k.az_last);
   for (double& x : k.xS) a(x);
@@ -26,7 +26,7 @@ template <class A> void visit(A& a, SideZone& z) {
   a.against(z.against); a.opt(z.has_ok, z.ok_since); visit(a, z.kind); visit(a, z.empty_since);
   a.opt(z.has_exp_since, z.exp_since); a.opt(z.has_expired, z.expired);
   visit(a, z.went);
-  visit(a, z.body_s); visit(a, z.capped); a.opt(z.has_prev, z.t_prev); a.opt(z.has_clear, z.clear_t);
+  visit(a, z.body_s); visit(a, z.capped); a.opt(z.has_prev, z.t_prev); a.opt(z.has_clear, z.clear_t); visit(a, z.mis);
 }
 template <class A> void visit(A& a, EdgeFilter& f) {
   a.opt(f.has_since, f.since); a.opt(f.has_last, f.last.t); a(f.last.dist); a(f.last.sigma); a(f.last.x0); a(f.last.x1);

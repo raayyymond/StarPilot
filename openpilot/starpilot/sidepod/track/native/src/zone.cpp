@@ -228,4 +228,30 @@ double p_overlap(const OutRec& o, double x0, double x1, double y0, double y1, do
   return hit / 48.0;
 }
 
+// ---------------------------------------------------------------- the raw-box guard (zone.py boxes_block)
+void prune_box_votes(std::vector<BoxVote>& votes, double t) {
+  size_t k = 0;
+  for (const BoxVote& v : votes)
+    if (v.t > t - 2 * 0.5) votes[k++] = v;
+  votes.resize(k);
+}
+
+void add_box_vote(std::vector<BoxVote>& votes, double t, int cls, double score, double x, double y) {
+  if (score >= 0.45 && (cls == 0 || cls == 1 || cls == 2 || cls == 4)) votes.push_back(BoxVote{t, x, y});
+}
+
+bool boxes_block(const std::vector<BoxVote>& votes, double t, const pt_zone_config& zc, int side, int n) {
+  if (n <= 0) return false;
+  const double y0 = zc.ego_half_width + zc.lat_min, y1 = zc.ego_half_width + zc.lat_max;
+  const double x0 = zc.ego_rear - zc.bsz_behind, x1 = zc.ego_front;
+  const double lo = side > 0 ? y0 : -y1, hi = side > 0 ? y1 : -y0;
+  const double hl = 2.1, hw = 0.9, d = 0.3;
+  int k = 0;
+  for (const BoxVote& v : votes)
+    if (v.t <= t + 1e-6 && t - v.t <= 0.5 + 1e-6 && std::min(v.x + hl, x1) - std::max(v.x - hl, x0) >= d &&
+        std::min(v.y + hw, hi) - std::max(v.y - hw, lo) >= d)
+      k++;
+  return k >= n;
+}
+
 }  // namespace pt

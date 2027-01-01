@@ -182,6 +182,7 @@ void SideZone::restart(double t) {
   for (auto& e : latch.v) e.second = t;
   body.v.clear();
   has_prev = has_clear = false;       // body_cap: what it has counted stays
+  mis.v.clear();
   t_prev = clear_t = 0;
   has_released = has_t0 = has_nl = false;
   released_t = t0 = nl_since = nl_last = 0;
@@ -299,6 +300,11 @@ int SideZone::why_not_free(double t, const std::vector<ZoneTrack>& tracks, const
         bigger.W = k.W + 2 * rules->large_across;
         if (zone_overlap_p(bigger, zone, sgn) >= rules->large_p) return PW_BLOCK_LARGE;
       }
+  if (!std::isnan(rules->mismatch_m)) {
+    for (size_t k = mis.v.size(); k-- > 0;)
+      if (!(t - mis.v[k].second <= rules->mismatch_last_s + 1e-6)) mis.v.erase(mis.v.begin() + static_cast<long>(k));
+    if (!mis.v.empty()) return PW_BLOCK_MISMATCH;
+  }
   return PW_BLOCK_NONE;
 }
 

@@ -191,6 +191,30 @@ def p_occupied(outs, zone, scale, Z=Z_TABLE):
 VANISHED_MAX = 8      # vanished road users remembered per side (the native core: the same)
 
 
+# The raw-box guard: what the pictures themselves showed in the zone keeps it from reading `free`, whatever the tracks say (a track that
+# drifted away from its car, or never got confirmed).  The new tracker's rule `weakBox` (world/rules.py) in a strong form.  A box counts when a
+# car-sized outline along our car, centred on its ground point, reaches BOX_GUARD_DEPTH_M into the zone in both directions.
+BOX_GUARD_CLASSES = (0, 1, 2, 4)
+BOX_GUARD_SCORE = 0.45
+BOX_GUARD_WINDOW_S = 0.5
+BOX_GUARD_DEPTH_M = 0.3
+BOX_GUARD_HALF = (2.1, 0.9)     # half length, half width of the outline, m
+
+
+def boxes_block(votes, t, cfg_zone, side, n):
+  """True when at least `n` (> 0) of `votes` [(time, x, y)] of the last BOX_GUARD_WINDOW_S reach into the zone of `side` at time `t`."""
+  if n <= 0:
+    return False
+  x0, x1, (y0, y1) = cfg_zone.bsz(side)
+  hl, hw = BOX_GUARD_HALF
+  d = BOX_GUARD_DEPTH_M
+  k = 0
+  for tv, x, y in votes:
+    if tv <= t + 1e-6 and t - tv <= BOX_GUARD_WINDOW_S + 1e-6 and min(x + hl, x1) - max(x - hl, x0) >= d and min(y + hw, y1) - max(y - hw, y0) >= d:
+      k += 1
+  return k >= n
+
+
 class SideZone:
   """one side's rule: P >= p_on, held hold_s, `unknown` while the start-up window runs or an external reason says so.
 

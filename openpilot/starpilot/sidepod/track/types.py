@@ -62,6 +62,9 @@ class TrackerConfig:
   frame_dt: float | None = 0.1
   # a camera whose newest image is older than this is not counted as "in view" (research: every camera delivers each frame)
   view_max_age_s: float = 0.35
+  # guard of the zone: this many vehicle boxes that reach into a side's zone within zone.BOX_GUARD_WINDOW_S keep it from reading `free`,
+  # whatever the tracks say (zone.boxes_block).  0: off.
+  box_guard_n: int = 3
 
 
 # ======================================================================== calibration
@@ -203,6 +206,7 @@ class SideZoneOut:
   lane_mode: str             # 'lane' (adjacent-lane strip from the lane state) | 'rect' (fixed rectangle fallback)
   lane_occupied: bool        # coupling 4: "adjacent lane not available"
   vanished_t: float | None = None   # track/zone.py SideZone.vanished_t: the last sighting of a road user that vanished in the zone
+  guarded: bool = False             # a guard held back what was `free`: whoever has its own reason to withhold `free` gives that one instead
 
 
 @dataclass

@@ -558,6 +558,36 @@ bool World::box_in_zone(const BoxMeas& m, int side) const {
   return quad_in_rect(q, k, x0, x1, y0, y1);
 }
 
+// _mismatch: a sighting whose place is not the track's.  A run of them marks the sides whose zone either place comes near; one that agrees ends it.
+void World::mismatch(const Pic& p, Track& k, const Box& b, const double O[2]) {
+  if (std::isnan(rules.mismatch_m) || !k.conf || b.own != CLEAR) return;
+  if (p.t - k.mis_seen > rules.mismatch_gap_s + 1e-6) k.mis_since = INF;
+  k.mis_seen = py_max(k.mis_seen, p.t);
+  const double seen[2] = {O[0] + b.R * std::cos(b.az), O[1] + b.R * std::sin(b.az)};
+  const double* at = k.stand ? k.xS : k.xM;             // Track.pos
+  if (std::hypot(seen[0] - at[0], seen[1] - at[1]) <= py_max(rules.mismatch_m, rules.mismatch_rel * b.R)) {
+    k.mis_since = INF;
+    for (int s = 0; s < 2; s++)
+      if (sides >> s & 1) zones[s].mis.erase(k.id);
+    return;
+  }
+  k.mis_since = py_min(k.mis_since, p.t);
+  if (p.t - k.mis_since < rules.mismatch_s - 1e-6) return;
+  double place[2][2];
+  to_car(seen, p.pose, place[0][0], place[0][1]);
+  to_car(at, p.pose, place[1][0], place[1][1]);
+  const double m = rules.mismatch_margin;
+  for (int s = 0; s < 2; s++) {
+    if (!(sides >> s & 1)) continue;
+    double x0, x1, y0, y1;
+    pt::zone_bsz(zone, s ? -1 : 1, x0, x1, y0, y1);
+    for (const auto& c : place) {                       // an outline of 4.2 x 1.8 m along our car
+      const double q[4][2] = {{c[0] + 2.1, c[1] + 0.9}, {c[0] + 2.1, c[1] - 0.9}, {c[0] - 2.1, c[1] - 0.9}, {c[0] - 2.1, c[1] + 0.9}};
+      if (quad_in_rect(q, 4, x0 - m, x1 + m, y0 - m, y1 + m)) zones[s].mis.set(k.id, p.t);
+    }
+  }
+}
+
 // the edge of `side` after a picture that brought `e` for it: the line map's NearEdge, today's slot, or nothing (then the old one ages)
 Edge World::edge_of(int side, const EdgeIn& e) {
   if (e.kind == PW_EDGE_NEAR) {
