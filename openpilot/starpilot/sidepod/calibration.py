@@ -441,7 +441,11 @@ def _body_slot(model, sign):
 
 
 def lens_digest(lenses):
-  """`lenses`: the `lens` objects of wire camera 0 and 1 as the calibration file holds them -> the `lensDigest` of a `camerasInBody`"""
+  """`lenses`: the `lens` objects of wire camera 0 and 1 as the calibration file holds them -> the `lensDigest` of a `camerasInBody`
+
+  KNOWN WEAKNESS: the digest is over the JSON text of the values, so the same fit written differently (500 for 500.0, or an optional key left
+  out) does not match, and the picture size is not covered.  Slice CA-3 replaces it, before the first real file exists, by a digest over the
+  parsed numbers plus the picture size."""
   return hashlib.sha256(json.dumps(list(lenses), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 

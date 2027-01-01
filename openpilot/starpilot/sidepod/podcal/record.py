@@ -31,6 +31,12 @@ DESIGN_ANGLE_SIGMA_DEG = 1.0     # the least stated camera-angle error of a pod 
 # this holds: the tracker's handling of a car that it holds farther away than it is seen (slice CA-12) is merged and verified again; the camera
 # height is corrected in the same step (measured angles with the old height can put a car farther away than it is); and recorded drives have
 # been replayed with the angles on, every change of a zone state listed and explained, and the acceptance checks of the design passed.
+# Before that, behavioural tests must exist (a test that counts the places using the angles is enough only while this is off):
+#   - a simulated pod whose cameras really are turned, with its block, ends within 0.1 deg of the same pod as drawn, on both sides;
+#   - a large known turn, tested directly, changes what it should at each place a whole simulated drive does not show: the lane frame of the side
+#     check, the check of the blocks' direction, the turning of the lane reference, and the lane pairs, front and rear;
+#   - `basis()` changes with the angles of EACH camera.
+# And the file must state the block's own errors (slice CA-2).  Turning it on also changes tools/release/sidepod_release_policy.json.
 USE_MEASURED_CAMERA_ANGLES = False
 
 

@@ -230,5 +230,12 @@
     "openpilot/starpilot/sidepod/stock_api.py",
     "openpilot/starpilot/sidepod/tests/isolation/device_release/test_device_release.py"
   ],
+ "locked_switches": [
+  {"file": "openpilot/starpilot/sidepod/podcal/record.py", "name": "USE_MEASURED_CAMERA_ANGLES", "value": false, "why": "measured camera angles from a pod's file: conditions at the constant"},
+  {"file": "openpilot/starpilot/sidepod/podcal/facade.py", "name": "LANE_BLOCKS_USE_COMMA", "value": false, "why": "lane blocks using the comma's lane lines: never run on a real drive"},
+  {"file": "openpilot/starpilot/sidepod/podcal/facade.py", "name": "LANE_CONTRADICTION_INVALIDATES", "value": false, "why": "the lane check invalidating a pod: not judged on real footage"},
+  {"file": "openpilot/starpilot/sidepod/podtrackd.py", "name": "PER_FRAME_DEFAULT", "value": false, "why": "the per-frame tracker path: needs the native core"},
+  {"file": "openpilot/common/params_keys.h", "name": "SidePodImuOnlyZones", "value": "0", "why": "zones from the motion sensors alone: a user's choice, off until set"}
+ ],
   "fork_base_ref": "origin/dev"
 }
