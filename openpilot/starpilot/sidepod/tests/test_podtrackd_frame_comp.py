@@ -44,7 +44,7 @@ def test_per_frame_message_carries_both_times_and_the_comp():
   assert 0 <= m.validTimeNs - m.measTimeNs <= int(0.16 * 1e9) + 1
   # the box of every camera of this stream lies inside both zones and no track is confirmed: neither side may read `free` (the core's raw-box
   # guard), and an unknown zone carries no verdict time.  The verdict time of a known zone: the next test
-  assert all((str(z.state), str(z.reason), z.verdictTimeNs) == ("unknown", "noEvidence", 0) for z in (m.left, m.right))
+  assert all((str(z.state), str(z.reason), z.verdictTimeNs) == ("unknown", "unconfirmed", 0) for z in (m.left, m.right))
 
 
 def test_per_frame_known_zone_carries_the_time_of_the_message():

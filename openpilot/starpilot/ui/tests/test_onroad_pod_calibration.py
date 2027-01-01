@@ -487,3 +487,13 @@ def test_parked_the_existing_source_is_still_asked_and_the_snapshot_kept(monkeyp
   assert widget.update_pod_sides(NS(adapter=NS(ui_state=ui)), snapshot, onroad=False, now_ns=1) is snapshot and len(asked) == 1
   monkeypatch.setattr(widget.pod_gateway, "sides", lambda *a: 1 / 0)
   assert widget.update_pod_sides(session, snapshot, onroad=False, now_ns=1) is snapshot
+
+
+def test_an_unconfirmed_zone_keeps_the_green_icon_and_is_unavailable_by_the_arrow(rl, tiles):
+  from openpilot.starpilot.sidepod.tests import test_calibration_display as T
+  sides = T.run([T.link_pod("left", 0), T.link_pod("right", 1)], [T.cal_pod("left", 0), T.cal_pod("right", 1)],
+                T.tracks_message(left="unknown", left_reason="unconfirmed"))
+  assert (sides[0].colour, sides[0].zone) == ("green", "unavailable")
+  [one] = slot(rl, tiles, sides, "left")
+  assert one.zone == "unavailable" and one.calls
+

@@ -38,7 +38,7 @@ def test_first_match_wins(kw, expected):
   assert intent(**kw) == expected
 
 
-@pytest.mark.parametrize("row,state", itertools.product(range(1, 22), ["free", "occupied", "unknown"]))
+@pytest.mark.parametrize("row,state", itertools.product(range(1, 24), ["free", "occupied", "unknown"]))
 def test_every_row_and_state(row, state):
   got = intent(row=row, state=state)
   if state == "free" and row in (14, 15, 16, 17, 19):

@@ -314,12 +314,14 @@ CAL_CASES = [{"status": "calibrated", "progress": 100}, {"status": "calibrating"
              {"status": "calibrated", "progress": 100, "reasons": ["heightSuspect"]},
              {"status": "calibrated", "progress": 100, "cameras": [{"role": 0, "physical": 0, "trustedRangeM": 0.0}]}]
 TRACKS_CASES = [dict(), dict(left="unknown", left_reason="warmup"), dict(left="occupied"), dict(stale_mask=1), dict(measured=False),
-               dict(range_covers=False), dict(left="occupied", range_covers=False), False]
+               dict(range_covers=False), dict(left="occupied", range_covers=False), dict(left="unknown", left_reason="unconfirmed"),
+               dict(left="unknown", left_reason="unconfirmed", range_covers=False), dict(left="unknown", left_reason="unconfirmed", measured=False), False]
 AGE_CASES = [(0, 0, 0), (0, 2 * S, 0), (0, 0, 2 * S), (4 * S, 0, 0), (0, 5 * S, 5 * S)]
 
 
 def test_hard_rule_sweep():
-  """Whenever the icon is green without a number, that side's zone is fresh and not unknown; checked over every combination."""
+  """Whenever the icon is green without a number, that side's zone is fresh and not unknown (but for `unconfirmed`, which is never shown or
+  used as free); checked over every combination."""
   count = 0
   for link_extra, cal_extra, tr, (la, ca, ta) in itertools.product(LINK_CASES, CAL_CASES, TRACKS_CASES, AGE_CASES):
     tracks = tracks_message(**tr) if tr is not False else False
@@ -330,8 +332,13 @@ def test_hard_rule_sweep():
     for status in pair[:1]:
       count += 1
       if status.colour == GREEN and status.percent is None:
-        assert zone_fresh and zone_state in ("free", "occupied") and la <= D.LINK_MAX_AGE_NS and ca <= D.FRESH_MAX_AGE_NS
-        assert status.zone_valid and status.row == 19
+        held = zone_state == "unknown" and str(tracks.left.reason) == "unconfirmed"
+        assert zone_fresh and (zone_state in ("free", "occupied") or held) and la <= D.LINK_MAX_AGE_NS and ca <= D.FRESH_MAX_AGE_NS
+        if held:
+          assert not status.zone_valid and status.row == 23 and status.zone == D.zone_display.UNAVAILABLE and tracks.left.calibrationMeasured
+          assert D.blindspot.side_block(tracks.left, BOOT) == D.blindspot.NO_VIEW        # the automatic change is held
+        else:
+          assert status.zone_valid and status.row == 19
         assert tracks.left.rangeCoversZone, "green only while the trusted range covers the zone (owner 2026-12-15)"
       if status.colour in (RED, GRAY):
         assert status.percent is None
@@ -420,3 +427,56 @@ def test_green_needs_the_range_to_cover_the_zone_and_yellow_says_so_on_the_large
   assert one(left_case(tracks=tracks_message(left="unknown", left_reason="warmup", range_covers=False))).row == 13
   assert one(left_case(status="calibrating", progress=40, tracks=tracks_message(range_covers=False))).row == 18
   assert one(left_case(tracks=tracks_message(range_covers=False)), "right").row == 20 and one(left_case(), "right").row == 19
+
+
+# ---- `unconfirmed`: the raw-box guard holds one `free` back.  The named exception to "green needs a zone that is not unknown" ----------
+
+def unconfirmed_tracks(**kw):
+  return tracks_message(left="unknown", left_reason="unconfirmed", **kw)
+
+
+def test_an_unconfirmed_zone_stays_green_and_is_not_the_zone_unknown_row():
+  left = one(left_case(tracks=unconfirmed_tracks()))
+  assert (left.colour, left.row, left.percent, left.text) == (GREEN, 23, None, None)
+
+
+@pytest.mark.parametrize("kw,row", [
+  ({"link_extra": {"sync": {"state": "holdover"}}}, 14),
+  ({"link_extra": {"faultBits": D.OVERTEMP}}, 15),
+  ({"cal_extra": {"reasons": ["heightSuspect"]}}, 16),
+  ({"link_extra": {"faultBits": D.WATCHDOG}}, 17),
+])
+def test_a_degraded_or_fault_row_wins_over_the_green_of_an_unconfirmed_zone(kw, row):
+  left = one(left_case(tracks=unconfirmed_tracks(), **kw))
+  assert (left.colour, left.row) == (YELLOW, row)
+
+
+def test_a_short_range_wins_over_the_green_of_an_unconfirmed_zone():
+  left = one(left_case(tracks=unconfirmed_tracks(range_covers=False)))
+  assert (left.colour, left.row, left.text) == (YELLOW, 20, "range building")
+
+
+def test_an_unconfirmed_zone_is_never_free_on_the_tile_or_for_the_lane_change():
+  """the same zone with a current verdict and `sight` alive: as `free` it blanks and releases, as `unconfirmed` it does neither."""
+  def seen(msg):
+    msg.left.sight = "alive"
+    return msg
+
+  free = seen(tracks_message())
+  assert one(left_case(tracks=free)).zone == D.zone_display.FREE and D.blindspot.side_block(free.left, BOOT) is False     # the control
+  held = seen(unconfirmed_tracks())
+  left = one(left_case(tracks=held))
+  assert not left.zone_valid and left.zone == D.zone_display.UNAVAILABLE
+  assert D.blindspot.side_block(held.left, BOOT) == D.blindspot.NO_VIEW
+  memory, t = D.zone_display.ZoneMemory(), [NOW]
+
+  def step(zone, signal=False, dt=100_000_000):
+    t[0] += dt
+    return memory.step({"left": zone, "right": D.zone_display.NONE}, (signal, False), 20.0, t[0])["left"]
+
+  assert step(D.zone_display.NONE) == D.zone_display.NONE
+  assert step(left.zone) == D.zone_display.UNAVAILABLE
+  assert [step(D.zone_display.FREE) for _ in range(10)] == [D.zone_display.UNAVAILABLE] * 10         # held 1 s
+  assert step(D.zone_display.FREE) == D.zone_display.NONE
+  assert step(left.zone, signal=True) == D.zone_display.ADVISORY                                      # the turn-signal advisory
+

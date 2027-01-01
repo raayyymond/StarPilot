@@ -1631,7 +1631,7 @@ class PodTrackDaemon:
           state, reason = "unknown", WITHHELD_REASON
         sighted, state, reason = self._sight_gate(s, state, reason, zo, now_ns, int(p.validTimeNs))      # after the verdict: only `free` changes
         if guarded and state == "free":
-          state, reason = "unknown", "noEvidence"
+          state, reason = "unknown", "unconfirmed"
         zone_out[s] = (state, reason, zo)
         (p.left if s == "left" else p.right).sight = sighted
       for s in SIDES:
