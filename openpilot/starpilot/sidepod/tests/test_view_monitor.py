@@ -270,6 +270,16 @@ def test_each_side_keeps_its_own_vanished_road_user():
   assert d._sight_gate("right", "free", None, NS(vanished_t=None), 100 * S, 100 * S)[1] == "free"
 
 
+def test_the_start_up_warning_says_what_the_hook_does():
+  """an `assumed` free holds the automatic change, and only with blockLaneChange on: with it off the pods give no input at all."""
+  from openpilot.starpilot.sidepod import blindspot
+  assert "with blockLaneChange on" in podtrackd.SIGHT_WARNING and "releases no automatic lane change" in podtrackd.SIGHT_WARNING
+  zone = NS(state="free", reason="none", calibrationMeasured=True, verdictTimeNs=100 * S, sight="assumed")
+  sm = type("SM", (dict,), {"logMonoTime": {"podTracks": 100 * S}})(podTracks=NS(left=zone, right=zone))
+  on, off = (blindspot.PodBlindspot(None, read=lambda _p, v=v: v, boot_clock=lambda: 100 * S).sample(sm, 100 * S) for v in (True, False))
+  assert on == (blindspot.NO_VIEW,) * 2 and off is None
+
+
 def test_a_release_is_strict_and_a_development_tree_is_lenient(tmp_path):
   assert not sight.strict_mode(tmp_path, {}) and sight.strict_mode(tmp_path, {"PODTRACKD_SIGHT": "strict"})
   assert sight.strict_mode(tmp_path, {"PODTRACKD_SIGHT": "anything else"})

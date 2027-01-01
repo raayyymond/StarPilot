@@ -87,6 +87,8 @@ CYCLE_S = 0.100            # PROVISIONAL: one tracker step per window of this le
 COMP_ENV = "PODTRACKD_COMP"                            # delay compensation of the output (2.8): on unless this is "0" (main() only; the constructor default is off)
 OWNCAR_ENV = "PODTRACKD_OWNCAR"                          # boxes on our own car are ignored (ownmask.py) unless this is "0" (development trees only)
 NO_VIEW_REASON = "noView"                                # `_sight_gate`
+SIGHT_WARNING = ("podtrackd: sight not checked (development tree): `free` is published as `assumed`; with blockLaneChange on, an assumed `free` "
+                 "releases no automatic lane change")      # blindspot.side_block
 WITHHELD_REASON = "occluded"                              # the nearest schema reason ("its place cannot be seen") for `_withheld_block`
 T_PROC_NS = int(round(comp_module.T_PROC_S * 1e9))     # processing allowance added to the receive stamp to form the reference time
 PHOTON_BUDGET_MS = 100.0                               # owner: photon to the USB packet at the comma
@@ -1983,7 +1985,7 @@ def main():  # pragma: no cover - needs sockets
   daemon.own_car_mask = dev_env(OWNCAR_ENV, "1") != "0"
   if not daemon.sight.strict:
     from openpilot.starpilot.sidepod.podlog.log import podlog
-    podlog.warning("podtrackd: sight not checked (development tree): `free` is published as `assumed` and starts no automatic lane change")
+    podlog.warning(SIGHT_WARNING)
   daemon.set_tracker_mode(dev_env("PODTRACKD_TRACKER", "old"))
   daemon.body_outlines = load_body_outlines(daemon.directory)
   daemon.load_persisted_car(params)
