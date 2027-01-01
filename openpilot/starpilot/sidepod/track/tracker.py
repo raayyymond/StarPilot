@@ -74,6 +74,11 @@ class Params:
   OUT_VEL_SCALE = 1.25   # published velocity sigma = this x the filter's
 
 
+# The floor above reads ONE picture's noise: a box whose ground point is near the horizon has hundreds of metres of it, which the filter rightly ignores.
+# The floor takes no more than this, so that one such box cannot push the published variance over the sanity limit (zone.POS_VAR_MAX).
+OUT_FLOOR_MAX_M = 100.0
+
+
 def box_iou(a, b):
   x1, y1 = max(a[0], b[0]), max(a[1], b[1])
   x2, y2 = min(a[2], b[2]), min(a[3], b[3])
@@ -466,7 +471,7 @@ class Tracker:
       ev, V = np.linalg.eigh(tr.R_last)
       for i in range(2):
         u = V[:, i]
-        need = f * f * ev[i] - u @ P4[:2, :2] @ u
+        need = min(f * f * ev[i], OUT_FLOOR_MAX_M ** 2) - u @ P4[:2, :2] @ u
         if need > 0:
           P4[:2, :2] += need * np.outer(u, u)
     return P4
