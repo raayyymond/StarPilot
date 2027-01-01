@@ -13,6 +13,8 @@
   EXPERIMENTAL              a use of the 0x7000+ message types outside their definition
   PRODUCT:<detail>          message-library products inconsistent (.a shipped, .so missing or not aarch64)
   REL:<detail>              release record / firmware slot / receipt / blob-size problems
+  SWITCH:<name>             a switch of policy locked_switches is not at its required value (or cannot be read), or a new True / False constant is
+                            not in that list
 """
 import argparse
 import ast
@@ -404,6 +406,91 @@ def lane_model_problems(root, policy, pv):
   return []
 
 
+# ---------------------------------------------------------------- locked switches
+def _module_level(body):
+  """the statements of a module that run on import outside any function or class"""
+  for n in body:
+    yield n
+    if isinstance(n, (ast.If, ast.Try, ast.With, ast.For, ast.While)):
+      for part in (n.body, getattr(n, "orelse", []), getattr(n, "finalbody", []), *[h.body for h in getattr(n, "handlers", [])]):
+        yield from _module_level(part)
+
+
+def _targets(n):
+  found = n.targets if isinstance(n, ast.Assign) else [n.target] if isinstance(n, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr, ast.For)) else []
+  return [e for t in found for e in (t.elts if isinstance(t, (ast.Tuple, ast.List)) else [t])]
+
+
+def _param_default_problem(text, name, value):
+  """`name` in common/params_keys.h: {"name", {flags, type, "default"}}"""
+  text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+  text = re.sub(r"(?m)^\s*//.*$", "", text)
+  found = re.findall(r'\{\s*"' + re.escape(name) + r'"\s*,\s*\{([^{}]*)\}', text)
+  if len(found) != 1:
+    return f"is declared {len(found)} times"
+  parts = [x.strip() for x in found[0].split(",")]
+  got = parts[2] if len(parts) > 2 else "none"
+  return None if got == f'"{value}"' else f'has the default {got}, required "{value}"'
+
+
+def switch_problems(root, policy):
+  """Policy `locked_switches`: {file, name, value, why}.  A .py entry is a module-level constant, read with ast (nothing is imported): exactly one
+  assignment, a plain literal, the listed value, and no other product code of the sidepod writes it.  A .h entry is a parameter default.  Any other
+  module-level `NAME = True / False` in that product code is a problem too, so that a new switch cannot be forgotten.  A tree that holds none of the
+  listed files has no switch to be on (the miniature source trees of the release tests); one listed file is enough to require all of them."""
+  root, entries = Path(root), policy["locked_switches"]
+  if not any((root / e["file"]).is_file() for e in entries):
+    return []
+  trees, out = {}, []
+  for rel in sidepod_files(root, policy, include_tests=False):
+    if rel.endswith(".py") and (root / rel).is_file():
+      try:
+        trees[rel] = ast.parse((root / rel).read_text(), filename=rel)
+      except (SyntaxError, ValueError):
+        out.append(f"SWITCH:? {rel} cannot be parsed")
+  listed = {(e["file"], e["name"]) for e in entries}
+  names = {e["name"] for e in entries if e["file"].endswith(".py")}
+  for e in entries:
+    rel, name, value = e["file"], e["name"], e["value"]
+    if not (root / rel).is_file():
+      out.append(f"SWITCH:{name} {rel} is missing")
+      continue
+    if rel.endswith(".h"):
+      why = _param_default_problem((root / rel).read_text(errors="replace"), name, value)
+      if why:
+        out.append(f"SWITCH:{name} in {rel} {why}")
+      continue
+    if rel not in trees:
+      out.append(f"SWITCH:{name} {rel} cannot be read")
+      continue
+    every = [n for n in ast.walk(trees[rel]) for t in _targets(n) if isinstance(t, ast.Name) and t.id == name]
+    top = [n for n in _module_level(trees[rel].body) if n in every]
+    if len(every) != 1 or len(top) != 1:
+      out.append(f"SWITCH:{name} in {rel} is assigned {len(every)} times ({len(top)} at module level), required once at module level")
+      continue
+    got = getattr(top[0], "value", None)
+    if not isinstance(got, ast.Constant):
+      out.append(f"SWITCH:{name} in {rel} is not a plain literal")
+    elif type(got.value) is not type(value) or got.value != value:
+      out.append(f"SWITCH:{name} in {rel} is {got.value!r}, required {value!r}")
+  for rel, tree in trees.items():
+    for n in ast.walk(tree):
+      for t in _targets(n):
+        if isinstance(t, ast.Attribute) and t.attr in names:
+          out.append(f"SWITCH:{t.attr} is also assigned in {rel}:{n.lineno}")
+      if isinstance(n, ast.Call) and _callee(n.func) == "setattr" and len(n.args) > 1 and isinstance(n.args[1], ast.Constant) and n.args[1].value in names:
+        out.append(f"SWITCH:{n.args[1].value} is also assigned in {rel}:{n.lineno}")
+    for n in _module_level(tree.body):
+      value = getattr(n, "value", None)
+      values = value.elts if isinstance(value, (ast.Tuple, ast.List)) else [value]
+      targets = _targets(n)
+      for i, t in enumerate(targets):
+        v = values[i] if len(values) == len(targets) else value
+        if isinstance(t, ast.Name) and isinstance(v, ast.Constant) and isinstance(v.value, bool) and (rel, t.id) not in listed:
+          out.append(f"SWITCH:{t.id} in {rel}:{n.lineno} is a True / False constant that is not in the policy's locked_switches")
+  return out
+
+
 def release_problems(root, policy, device, publish):
   root = Path(root)
   rel_mod = load_module(root / policy["scan_root"] / "release.py", "sidepod_release_switch")
@@ -490,6 +577,7 @@ def check_tree(root, policy=None, device=False, publish=False, with_receipt=Fals
   problems += forbidden_path_problems(files, policy)
   problems += binary_problems(root, policy)
   problems += experimental_problems(root, policy)
+  problems += switch_problems(root, policy)
   problems += product_problems(root, policy, device)
   if device:
     problems += arch_problems(root, policy)

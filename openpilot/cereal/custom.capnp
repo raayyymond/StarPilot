@@ -2392,6 +2392,10 @@ struct PodCalibration @0x94fc195041b90f22 {
     turnsApplied @26 :UInt16;            # [4.3] turns applied by S2 or the direction step (never events)
     restTurnMax @27 :Float32;            # [4.3] largest S2 reading this drive divided by its threshold (no turn: under 0.7)
     laneMount @28 :LaneMount;            # is the pod mounted inside its lane model's range (podcal/lane_range.py)
+    # where each camera's angle inside the pod body comes from.  Both false: the drawing (also every message older than the fields).  Two
+    # bits and no enum: they fit in the struct's padding, so a pod without measured angles publishes the same bytes as before them
+    cameraAnglesMeasured @29 :Bool;      # the measured angles of the pod's calibration file are in use
+    cameraAnglesRefused @30 :Bool;       # the file holds measured angles that are not used: the drawing's, with the larger stated error
   }
 
   enum LaneMount {

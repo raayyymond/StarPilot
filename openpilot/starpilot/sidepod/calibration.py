@@ -52,6 +52,22 @@ It is used only when all of this holds: the two first keys and no unknown one; c
 and it agrees with bodyFromImu and the design camera angles within 10 degrees.  A block that fails is refused ALONE: the cameras of the
 file load as before, `pod_record` is None and `pod_record_error` names the rule.
 
+Measured camera angles (optional key `camerasInBody` of `podRecord`): how each camera really sits inside the pod, where the drawing is only near.
+
+  "camerasInBody": {"version": 1,
+                    "method": "floorMarks",              # floorMarks | factory | roadFit
+                    "bodyFromCamera": [[9], [9]],        # wire camera 0, 1: camera optical -> pod body, row-major
+                    "relativeSigmaDeg": [l, p, h],       # lean, pitch, heading: camera against camera, each 0.05..3
+                    "sensorSigmaDeg": [l, p, h],         # cameras against the motion sensor, each 0.05..3
+                    "lensDigest": "<lens_digest of the two `lens` objects of this file>",
+                    "measuredUtc": "..."}
+
+It is used only when: exactly these keys; version 1; both rotations proper (1e-3); each within 3 deg of the drawing of the body slot its camera's
+yaw names, in lean, pitch and heading (a swapped or transposed matrix is far outside); the two within 3 deg of each other in each of the three;
+the sigmas in range; the lens digest that of THIS file's lenses (an angle is only right together with the lens it was fitted with).  A block
+that fails is refused ALONE: the rest of `podRecord` stays in use, the drawing's angles apply, and `camera_angles_error` names the rule.
+Nothing of it is ever half used.  The two sigma lists are checked and kept; the stated error does not use them yet.
+
 Pod IMU: each camera entry may carry "imuToCamera", a 3x3 row-major rotation (9 numbers) taking a vector in the pod IMU frame to
 the camera optical frame; absent = identity (so the version stays 1).  podtrackd turns the accelerometer into a unit gravity
 ('down') direction in the camera frame with it.  Measured values belong in the calibration file; the example has none.
@@ -115,6 +131,10 @@ CAL_FIELD_MIN_DEG, CAL_FIELD_MAX_DEG = 55.0, 89.0
 # stated optics uncertainties of a pod record: the lower bounds keep a zero from acting as an override of what the calibration knows
 LENS_SIGMA_DEG, CAMERA_ANGLE_SIGMA_DEG = (0.05, 5.0), (0.1, 5.0)
 IMU_TO_CAMERA_TOLERANCE_DEG = 10.0      # `imuToCamera` against bodyFromImu and the design camera angles
+CAMERAS_IN_BODY_VERSION = 1
+CAMERAS_IN_BODY_METHODS = ("floorMarks", "factory", "roadFit")
+CAMERA_IN_BODY_TOLERANCE_DEG = 3.0      # per axis: a measured camera against the drawing, and the two cameras against each other
+CAMERA_IN_BODY_SIGMA_DEG = (0.05, 3.0)
 _SERIAL = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
@@ -343,6 +363,10 @@ class PodRecordFields:
   lens_sigma_deg: float = None   # both None, or both stated by the file
   camera_angle_sigma_deg: float = None
   stands_in_for_factory: bool = False
+  camera_angles: tuple = None    # `camerasInBody`, by WIRE camera: 2 x 9 numbers (body from camera); None: the file states none that can be used
+  relative_sigma_deg: tuple = None   # with camera_angles: lean, pitch, heading
+  sensor_sigma_deg: tuple = None
+  camera_angles_error: str = ""  # why a `camerasInBody` block was refused
 
 
 @dataclass(frozen=True)
@@ -353,6 +377,7 @@ class PodCalibration:
   digest: str = ""   # sha256 of the canonical document: a changed file (or a different file) is a different calibration
   pod_record: PodRecordFields = None
   pod_record_error: str = ""     # why a `podRecord` block was refused; "" when there is none or it is in use
+  states_camera_angles: bool = False     # the file holds a `camerasInBody`, used or not
 
   @property
   def measured(self):
@@ -415,10 +440,72 @@ def _body_slot(model, sign):
   return None
 
 
-def _pod_record(block, cameras, with_imu):
+def lens_digest(lenses):
+  """`lenses`: the `lens` objects of wire camera 0 and 1 as the calibration file holds them -> the `lensDigest` of a `camerasInBody`
+
+  KNOWN WEAKNESS: the digest is over the JSON text of the values, so the same fit written differently (500 for 500.0, or an optional key left
+  out) does not match, and the picture size is not covered.  Slice CA-3 replaces it, before the first real file exists, by a digest over the
+  parsed numbers plus the picture size."""
+  return hashlib.sha256(json.dumps(list(lenses), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _axis_angles_deg(r):
+  """a rotation near the identity -> its rotation vector in deg: about the body's x (lean), y (pitch), z (heading)"""
+  v = np.array([r[2, 1] - r[1, 2], r[0, 2] - r[2, 0], r[1, 0] - r[0, 1]]) / 2.0
+  sin = float(np.linalg.norm(v))
+  angle = math.atan2(sin, (float(np.trace(r)) - 1.0) / 2.0)
+  if sin < 1e-12:
+    return np.full(3, math.degrees(angle))       # no turn, or half a turn (then far outside any limit)
+  return np.degrees(v * (angle / sin))
+
+
+def _cameras_in_body(block, slots, lenses):
+  """-> (rotations by wire camera, relative sigmas, sensor sigmas); raises CalibrationError with a short rule name"""
+  if type(block) is not dict or set(block) != {"version", "method", "bodyFromCamera", "relativeSigmaDeg", "sensorSigmaDeg", "lensDigest", "measuredUtc"}:
+    raise CalibrationError("keys")
+  if type(block["version"]) is not int or block["version"] != CAMERAS_IN_BODY_VERSION:
+    raise CalibrationError("version")
+  if block["method"] not in CAMERAS_IN_BODY_METHODS or type(block["measuredUtc"]) is not str or len(block["measuredUtc"]) > 64:
+    raise CalibrationError("method")
+  if block["lensDigest"] != lens_digest([lenses[0], lenses[1]]):
+    raise CalibrationError("lensDigest")
+  sigmas = []
+  for key in ("relativeSigmaDeg", "sensorSigmaDeg"):
+    values = block[key]
+    if type(values) is not list or len(values) != 3:
+      raise CalibrationError(key)
+    try:
+      sigmas.append(tuple(_num(v, *CAMERA_IN_BODY_SIGMA_DEG) for v in values))
+    except CalibrationError as e:
+      raise CalibrationError(key) from e
+  matrices = block["bodyFromCamera"]
+  if type(matrices) is not list or len(matrices) != 2:
+    raise CalibrationError("bodyFromCamera")
+  out, off = [], []
+  for cam, values in enumerate(matrices):
+    try:
+      if type(values) is not list or len(values) != 9:
+        raise CalibrationError("shape")
+      r = np.array([_num(v, -1.0001, 1.0001) for v in values]).reshape(3, 3)
+    except CalibrationError as e:
+      raise CalibrationError("bodyFromCamera") from e
+    if not (np.allclose(r @ r.T, np.eye(3), atol=1e-3) and abs(np.linalg.det(r) - 1.0) < 1e-3):
+      raise CalibrationError("rotation")
+    u, _, vt = np.linalg.svd(r)
+    r = u @ vt                                  # exactly a rotation: what is published is checked for that again
+    off.append(_axis_angles_deg(r @ body_from_camera(slots[cam]).T))
+    if not np.all(np.abs(off[-1]) <= CAMERA_IN_BODY_TOLERANCE_DEG):
+      raise CalibrationError("design")
+    out.append(tuple(float(x) for x in r.ravel()))
+  if not np.all(np.abs(off[0] - off[1]) <= CAMERA_IN_BODY_TOLERANCE_DEG):
+    raise CalibrationError("pair")
+  return tuple(out), sigmas[0], sigmas[1]
+
+
+def _pod_record(block, cameras, with_imu, lenses):
   """-> PodRecordFields; raises CalibrationError with a short rule name (it is counted and logged: no values in it)"""
   sigma_keys = {"lensSigmaDeg", "cameraAngleSigmaDeg"}
-  optional = sigma_keys | {"standsInForFactory"}
+  optional = sigma_keys | {"standsInForFactory", "camerasInBody"}
   if type(block) is not dict or not {"bodyFromImu", "calFieldDeg"} <= set(block) <= {"bodyFromImu", "calFieldDeg"} | optional \
      or len(sigma_keys & set(block)) == 1:
     raise CalibrationError("keys")
@@ -462,7 +549,15 @@ def _pod_record(block, cameras, with_imu):
   stands_in = block.get("standsInForFactory", False)
   if type(stands_in) is not bool:
     raise CalibrationError("standsInForFactory")
-  return PodRecordFields(tuple(float(x) for x in body.ravel()), field_deg, slots[0], *sigmas, stands_in)
+  angles, why = (None, None, None), ""
+  if "camerasInBody" in block:
+    try:
+      angles = _cameras_in_body(block["camerasInBody"], slots, lenses)
+    except CalibrationError as e:
+      why = str(e)
+    except Exception:              # whatever a hostile block can provoke: refused alone
+      why = "content"
+  return PodRecordFields(tuple(float(x) for x in body.ravel()), field_deg, slots[0], *sigmas, stands_in, *angles, why)
 
 
 def parse(document):
@@ -510,12 +605,14 @@ def parse(document):
   record, why = None, ""
   if "podRecord" in document:
     try:
-      record = _pod_record(document["podRecord"], out, {c["cam"] for c in cams if c.get("imuToCamera") is not None})
+      record = _pod_record(document["podRecord"], out, {c["cam"] for c in cams if c.get("imuToCamera") is not None},
+                           {c["cam"]: c["lens"] for c in cams})
     except CalibrationError as e:
       why = str(e)
     except Exception:              # whatever a hostile block can provoke: refused, the cameras of the file stay
       why = "content"
-  return PodCalibration(document["serial"], out, document["provenance"], digest, record, why)
+  block = document.get("podRecord")
+  return PodCalibration(document["serial"], out, document["provenance"], digest, record, why, type(block) is dict and "camerasInBody" in block)
 
 
 def _depth_ok(raw):

@@ -143,6 +143,8 @@ class Pod:
   turnsApplied: int = 0              # [4.3] turns applied by S2 or the direction step (never events)
   restTurnMax: float = 0.0           # [4.3] largest S2 reading this drive divided by its threshold (no turn: under 0.7)
   laneMount: LaneMount = LaneMount.notJudged     # judged whenever calibrated, else notJudged (`lane_range.py`)
+  cameraAnglesMeasured: bool = False             # the measured camera angles of the pod's file are in use
+  cameraAnglesRefused: bool = False              # the file holds measured camera angles that are not used; never both
 
 
 @dataclass
