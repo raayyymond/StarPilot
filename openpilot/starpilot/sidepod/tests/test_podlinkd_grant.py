@@ -24,6 +24,20 @@ def _env_without_marker():
   return env
 
 
+def not_from_other_workers(names):
+  """The /dev/shm entries that another test worker's bench cannot have made: its own are msgq_plb<pid>x<n> and sidepod_grey_plb<pid>x<n>."""
+  other = re.compile(r"(msgq_|sidepod_grey_)plb(\d+)x\d+")
+  return [n for n in names if not (m := other.fullmatch(n)) or int(m.group(2)) == os.getpid()]
+
+
+def test_only_other_workers_entries_are_ignored():
+  me = os.getpid()
+  others = [f"msgq_plb{me + 1}x3", f"sidepod_grey_plb{me + 1}x3"]
+  mine = [f"msgq_plb{me}x1", f"sidepod_grey_plb{me}x1", f"sidepod_grey_plmk{me}", "sidepod_grey", "msgq_plmk1"]
+  assert not_from_other_workers(others) == []
+  assert not_from_other_workers(mine) == mine
+
+
 # ---------------------------------------------------------------- the marker
 def test_marker_absent_exits_2_and_opens_nothing(podlinkd_bin, tmp_path):
   logroot = tmp_path / "logs"
@@ -40,10 +54,11 @@ def test_marker_absent_exits_2_and_opens_nothing(podlinkd_bin, tmp_path):
       assert time.monotonic() - t0 < 2.0
   assert sorted(os.listdir(tmp_path)) == ["logs"], os.listdir(tmp_path)            # no record dir, no params, no socket, no file
   assert os.listdir(logroot) == []
-  # no msgq files of this daemon (it runs with the prefix plmk<pid>). Other test workers on the machine create their own msgq_plb<pid>x<n> entries in
+  # no msgq files of this daemon (it runs with the prefix plmk<pid>). Other test workers on the machine create their own msgq_plb<pid>x<n> and
+  # sidepod_grey_plb<pid>x<n> entries in
   # /dev/shm at any time: those are not ours and are ignored; anything else new, and any entry of this worker's own bench prefix, fails the test.
   new = set(os.listdir("/dev/shm")) - before
-  assert not [n for n in new if not re.fullmatch(r"msgq_plb\d+x\d+", n) or n.startswith(f"msgq_plb{os.getpid()}x")], new
+  assert not not_from_other_workers(new), new
   assert not os.path.exists(f"/dev/shm/msgq_plmk{os.getpid()}")
   assert not [n for n in os.listdir("/tmp") if n.startswith(f"plmk{os.getpid()}") or f"plmk{os.getpid()}" in n]    # no unix socket
 
