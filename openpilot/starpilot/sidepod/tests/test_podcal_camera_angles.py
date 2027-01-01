@@ -84,7 +84,7 @@ def test_the_basis_changes_with_any_measured_angle():
 
 def test_the_basis_covers_both_cameras():
   def turned(cam):
-    return tuple(tuple((rot.from_euler(0.0, 0.01 if s == cam else 0.0, 0.0) * rot(body_from_camera(s))).ravel()) for s in (0, 1))
+    return tuple(tuple((rot.from_euler(0.0, 0.01 if s == cam else 0.0, 0.0) @ body_from_camera(s)).ravel()) for s in (0, 1))
   drawn, first, second = (record.Assumptions(body_from_cameras=turned(cam)).basis() for cam in (None, 0, 1))
   assert len({drawn, first, second}) == 3
 
