@@ -9,7 +9,7 @@
     "camera": 1,
     "pad": 0,
     "run": 22,
-    "checksum": 2351190285,
+    "checksum": 882848098,
     "role": 0,
     "side": 1,
     "method_version": 3,
@@ -19,8 +19,8 @@
     "factory_checksum": 16,
     "basis": 17,
     "width": 64,
-    "height": 16,
-    "rotation": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+    "height": 64,
+    "rotation": [0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, -1.0, 0.0],
     "pictures": 900,
     "metres": 1250.5,
     "stretches": 7,
@@ -28,8 +28,8 @@
     "half_max": 0.75,
     "support": 0.875,
     "share": 0.25,
-    "count": 4,
+    "count": 16,
     "pad2": 0,
-    "data_hex": "000005000a000f00"
+    "data_hex": "000005000a000f00000005000a000f00000005000a000f00000005000a000f00"
   }
 }

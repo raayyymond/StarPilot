@@ -67,6 +67,8 @@ inline const char* msg_name(uint16_t t) {
         case PL_MSG_IMU: return "IMU"; case PL_MSG_HEALTH: return "HEALTH"; case PL_MSG_EVENT: return "EVENT";
         case PL_MSG_VIDEO_AU: return "VIDEO_AU"; case PL_MSG_KEYFRAME_REQ: return "KEYFRAME_REQ";
         case PL_MSG_GREY_REQ: return "GREY_REQ"; case PL_MSG_GREY_PIC: return "GREY_PIC";
+        case PL_MSG_OUTLINE_CONTEXT: return "OUTLINE_CONTEXT"; case PL_MSG_OUTLINE_STATUS: return "OUTLINE_STATUS";
+        case PL_MSG_OUTLINE: return "OUTLINE";
         default: return "?";
     }
 }
@@ -442,6 +444,14 @@ inline bool wire_floats_finite(const void* p, size_t n) {
         if (!isfinite(rdf32(static_cast<const uint8_t*>(p) + 4 * i))) return false;
     return true;
 }
+inline bool wire_floats_within(const void* p, size_t n, double lo, double hi) {   // finite too: NaN fails both comparisons
+    for (size_t i = 0; i < n; i++) {
+        const double v = static_cast<double>(rdf32(static_cast<const uint8_t*>(p) + 4 * i));
+        if (!(v >= lo && v <= hi)) return false;
+    }
+    return true;
+}
+inline bool outline_size_ok(unsigned v, unsigned max) { return v >= PL_OUTLINE_SIZE_MIN && v <= max && v % PL_OUTLINE_SIZE_STEP == 0; }
 inline bool all_zero(const void* p, size_t n) {
     for (size_t i = 0; i < n; i++)
         if (static_cast<const uint8_t*>(p)[i]) return false;
@@ -466,9 +476,17 @@ template <class T> inline bool outline_blocks_ok(uint8_t cameras, const T (&cam)
         if (!(cameras & (1u << i)) && !all_zero(&cam[i], sizeof(T))) return false;
     return true;
 }
+// the reason that goes with a verdict: none (not judged, accepted), a passing one, or one about the line itself
+inline bool outline_why_fits(uint8_t verdict, uint8_t why) {
+    if (verdict == PL_VERDICT_REFUSED_NOW) return (why != PL_WHY_NONE && why <= PL_WHY_PASSING_LAST) || why == PL_WHY_OTHER;
+    if (verdict == PL_VERDICT_REFUSED) return why >= PL_WHY_LINE_FIRST && why <= PL_WHY_LINE_LAST;
+    return why == PL_WHY_NONE;
+}
 inline bool outline_context_ok(const pl_outline_context& c) {
     if (c.struct_version != PL_OUTLINE_VERSION || (c.flags & ~PL_CONTEXT_LEARN) || c.pad != 0 || c.reserved != 0) return false;
     if (c.side < 1 || c.side > 2) return false;
+    if (((c.flags & PL_CONTEXT_LEARN) != 0) != (c.reason == PL_WHY_NONE)) return false;
+    if ((c.flags & PL_CONTEXT_LEARN) && c.seat == 0) return false;   // 0 means no seat: nothing to learn under
     pl_outline_context_cam blocks[2];
     memcpy(blocks, c.cam, sizeof blocks);
     if (!outline_blocks_ok(c.cameras, blocks)) return false;
@@ -478,8 +496,15 @@ inline bool outline_context_ok(const pl_outline_context& c) {
         static_assert(offsetof(pl_outline_context_cam, width) == 4 * (9 + 3 + 3 + 8), "the floats of a camera come first");
         if (!wire_floats_finite(b, 9 + 3 + 3 + 8)) return false;
         const pl_outline_context_cam& k = c.cam[i];
-        if (k.width < 1 || k.width > PL_OUTLINE_WIDTH_MAX || k.height < 1 || k.height > PL_OUTLINE_HEIGHT_MAX) return false;
+        if (!outline_size_ok(k.width, PL_OUTLINE_WIDTH_MAX) || !outline_size_ok(k.height, PL_OUTLINE_HEIGHT_MAX)) return false;
         if (k.role > 1 || k.verdict > PL_VERDICT_REFUSED) return false;
+        if (!wire_floats_within(b + offsetof(pl_outline_context_cam, rotation), 9, -PL_OUTLINE_ROTATION_MAX, PL_OUTLINE_ROTATION_MAX)) return false;
+        if (!wire_floats_within(b + offsetof(pl_outline_context_cam, error_deg), 3, 0.0, 3.5e38)) return false;
+        if (k.mount_band > PL_OUTLINE_MOUNT_BAND_MAX) return false;
+        const uint8_t* fx_fy = b + offsetof(pl_outline_context_cam, lens);
+        if (!(rdf32(fx_fy) > 0.0f) || !(rdf32(fx_fy + 4) > 0.0f)) return false;
+        if ((k.verdict == PL_VERDICT_NONE) != (k.line_checksum == 0)) return false;
+        if (!outline_why_fits(k.verdict, k.verdict_reason)) return false;
     }
     return true;
 }
@@ -493,6 +518,12 @@ inline size_t build_outline_context(uint8_t* out, size_t cap, const pl_outline_c
 inline bool outline_status_ok(const pl_outline_status& s) {
     pl_outline_status_cam blocks[2];
     memcpy(blocks, s.cam, sizeof blocks);
+    for (const pl_outline_status_cam& k : blocks)
+    {
+        if (k.state > PL_OUTLINE_STATE_MAX || k.progress > PL_OUTLINE_PROGRESS_MAX) return false;
+        const bool learned = k.state == PL_OUTLINE_STATE_LEARNED;
+        if (learned != (k.progress == PL_OUTLINE_PROGRESS_MAX) || learned != (k.line_checksum != 0)) return false;
+    }
     return s.struct_version == PL_OUTLINE_VERSION && outline_blocks_ok(s.cameras, blocks) && s.storage <= PL_STORE_ERROR &&
            s.session != 0 && s.run != 0;
 }
@@ -514,12 +545,18 @@ inline bool parse_outline(const uint8_t* p, size_t n, OutlineView* v) {
     const pl_outline& h = v->h;
     if (h.struct_version != PL_OUTLINE_VERSION || h.camera > 1 || h.run == 0 || h.pad != 0 || h.pad2 != 0 || h.role > 1 || h.side < 1 || h.side > 2)
         return false;
-    if (h.width > PL_OUTLINE_WIDTH_MAX || h.height > PL_OUTLINE_HEIGHT_MAX) return false;
-    if (h.count < 1 || h.count != h.height / 4 || n != sizeof(pl_outline) + 2 * static_cast<size_t>(h.count)) return false;
+    if (!outline_size_ok(h.width, PL_OUTLINE_WIDTH_MAX) || !outline_size_ok(h.height, PL_OUTLINE_HEIGHT_MAX) || h.method_version == 0) return false;
+    if (h.count != h.height / 4 || n != sizeof(pl_outline) + 2 * static_cast<size_t>(h.count)) return false;
+    if (h.seat == 0 || h.checksum == 0) return false;
     if (h.checksum != crc32(p + PL_OUTLINE_CHECKED_FROM, n - PL_OUTLINE_CHECKED_FROM)) return false;
-    static_assert(offsetof(pl_outline, metres) == offsetof(pl_outline, pictures) + 4, "evidence layout");
-    if (!wire_floats_finite(p + offsetof(pl_outline, rotation), 9) || !wire_floats_finite(p + offsetof(pl_outline, metres), 1) ||
-        !wire_floats_finite(p + offsetof(pl_outline, half90), 4))
+    static_assert(offsetof(pl_outline, half_max) == offsetof(pl_outline, half90) + 4 && offsetof(pl_outline, support) == offsetof(pl_outline, half90) + 8 &&
+                  offsetof(pl_outline, share) == offsetof(pl_outline, half90) + 12, "evidence layout");
+    if (h.pictures > PL_OUTLINE_EVIDENCE_COUNT_MAX || h.stretches > PL_OUTLINE_EVIDENCE_COUNT_MAX) return false;
+    const double value_max = static_cast<double>(PL_OUTLINE_EVIDENCE_VALUE_MAX);
+    if (!wire_floats_within(p + offsetof(pl_outline, rotation), 9, -PL_OUTLINE_ROTATION_MAX, PL_OUTLINE_ROTATION_MAX) ||
+        !wire_floats_within(p + offsetof(pl_outline, metres), 1, 0.0, value_max) ||
+        !wire_floats_within(p + offsetof(pl_outline, half90), 2, 0.0, value_max) ||          // half90, half_max
+        !wire_floats_within(p + offsetof(pl_outline, support), 2, 0.0, 1.0))                 // support, share
         return false;
     v->cols = p + sizeof(pl_outline);
     for (unsigned i = 0; i < h.count; i++)

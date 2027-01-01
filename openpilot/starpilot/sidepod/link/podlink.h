@@ -574,8 +574,17 @@ PL_STATIC_ASSERT(offsetof(struct pl_grey_pic, status) == 3 && offsetof(struct pl
  *   session, run     never 0 (refused): podd's session number, the learner's run number.
  *   last_pic_age_s   65535 = never (a real age stops at 65535); wanted_unserved_s stops at 65535.
  *   judgement_age_s  0xFFFFFFFF = never.
- *   EGO_STATE        sent while standing too, with speed 0 and PL_EGO_FORWARD clear (the learner counts stops). A value the comma
- *                    does not hold valid is not sent at all.
+ *   EGO_STATE        4 per second while the car is started; sent while standing too, with speed 0 and PL_EGO_FORWARD clear (the
+ *                    learner counts stops). A value the comma does not hold valid is not sent at all.
+ *
+ * Fields that must agree (the message is refused otherwise):
+ *   STATUS, per camera    state learned, progress 100 and line_checksum not 0 come only together.
+ *   CONTEXT, per camera   verdict 0 and line_checksum 0 come only together (every other verdict names a line). verdict_reason is 0 for
+ *                         verdict 0 and 1, 1..31 or 255 for verdict 2, 32..63 for verdict 3.
+ *   CONTEXT               PL_CONTEXT_LEARN is set exactly when reason is 0. It is for the whole pod: a reason of one camera does not
+ *                         clear it while the other camera is fine. A camera without calibration or lens: its bit is not set; with no
+ *                         camera left no context is sent (a mask of 0 is refused).
+ *   OUTLINE               seat and checksum are not 0 (a learner whose CRC comes out 0 raises pictures by one).
  */
 #define PL_OUTLINE_VERSION 1u
 
@@ -625,6 +634,39 @@ enum pl_outline_storage { PL_STORE_OK = 0, PL_STORE_ABSENT = 1, PL_STORE_WRITE_L
 #define PL_OUTLINE_WIDTH_MAX 1920u
 #define PL_OUTLINE_HEIGHT_MAX 1280u
 #define PL_OUTLINE_COLS_MAX (PL_OUTLINE_HEIGHT_MAX / 4u)
+/* Limits that stop nonsense at the door; podcalibd stays the judge of meaning (it refuses its whole record file, all pods, for one
+ * number out of range, so one bad pod must not get that far). A rotation's being a true rotation is podcalibd's check, per pod. */
+#define PL_OUTLINE_SIZE_MIN 64u             /* picture width and height: at least this, and a multiple of PL_OUTLINE_SIZE_STEP */
+#define PL_OUTLINE_SIZE_STEP 4u
+#define PL_OUTLINE_ROTATION_MAX 1.0001      /* each of the nine numbers within +- this (compared as double, as podcalibd does) */
+#define PL_OUTLINE_EVIDENCE_COUNT_MAX 1000000u /* pictures, stretches */
+#define PL_OUTLINE_EVIDENCE_VALUE_MAX 1e9f  /* metres, half90, half_max: 0 to this; 1e9 = no value. support, share: 0 to 1 */
+#define PL_OUTLINE_STATE_MAX 4u             /* STATUS state: off, learning, learned, rejected, gaveUp (custom.capnp OutlineState) */
+#define PL_OUTLINE_PROGRESS_MAX 100u
+#define PL_OUTLINE_MOUNT_BAND_MAX 2u        /* full, reduced, invalid */
+
+/* The numbers of STATUS note, and the one list of CONTEXT reason (why the pod pauses) and verdict_reason. The link sets NO limit on
+ * them: a reader shows a number it does not know as "other", never as good. */
+enum pl_outline_note { /* STATUS note: the first that applies in this order */
+    PL_NOTE_NONE = 0, PL_NOTE_SOURCE_SILENT = 1, PL_NOTE_UNCONFIRMED = 2, PL_NOTE_FRONT_FIT = 3, PL_NOTE_HORIZON = 4, PL_NOTE_BAD_GEOMETRY = 5,
+    PL_NOTE_REFUSED_GIVEN_UP = 6, PL_NOTE_RELEARNING = 7, PL_NOTE_EVIDENCE_LOCKED = 8, PL_NOTE_NO_SPEED = 9, PL_NOTE_PAUSED = 10,
+    PL_NOTE_LOAD_PAUSE = 11
+};
+enum pl_outline_why {
+    PL_WHY_NONE = 0,
+    /* a passing reason (verdict 2; 1..31) */
+    PL_WHY_NOT_CALIBRATED = 1, PL_WHY_SIDE_NOT_CONFIRMED = 2, PL_WHY_MOUNT_INVALID = 3, PL_WHY_SOURCES_DISAGREE = 4, PL_WHY_HEIGHT_SUSPECT = 5,
+    PL_WHY_ANGLE_ERROR = 6, PL_WHY_SEAT_UNREADABLE = 7, PL_WHY_NO_SEAT = 8, PL_WHY_REDO = 9, PL_WHY_DISTURBED = 10, PL_WHY_CHECKING = 11,
+    PL_WHY_CHECK_ERROR = 12, PL_WHY_UNSETTLED = 13, PL_WHY_NO_LENS = 14, PL_WHY_NO_CAR = 15, PL_WHY_KEY_MISMATCH = 16,
+    PL_WHY_METHOD_VERSION = 17, PL_WHY_BAD_RECORD = 18,
+    /* the line itself (verdict 3; 32..63) */
+    PL_WHY_SHARE = 32, PL_WHY_BUMP = 33, PL_WHY_OUTSIDE = 34, PL_WHY_HORIZON = 35, PL_WHY_EVIDENCE = 36, PL_WHY_TURNED = 37,
+    PL_WHY_OTHER = 255 /* goes with verdict 2 */
+};
+#define PL_WHY_PASSING_LAST 31u
+#define PL_WHY_LINE_FIRST 32u
+#define PL_WHY_LINE_LAST 63u
+#define PL_OUTLINE_STATE_LEARNED 2u /* "I hold a line": only together with progress 100 and a line checksum that is not 0 */
 #define PL_OUTLINE_CHECKED_FROM 12u /* checksum = CRC-32 of the payload from this byte to its end */
 
 struct pl_ego_state { PL_EGO_STATE_FIELDS(PL_WIRE_F, PL_WIRE_A) } PL_PACKED;

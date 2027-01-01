@@ -193,10 +193,10 @@ struct Pod {
             st.t_alive_ns = static_cast<uint64_t>(clk->now_ns());
             rt_push(s, PL_MSG_OUTLINE_STATUS, b, build_outline_status(b, sizeof b, st));
         }
-        if (*last_line == INT64_MIN || now - *last_line >= 10000000000ll) {
+        if (*last_line == INT64_MIN || now - *last_line >= 10000000000ll) {   // a line names a seat
             *last_line = now;
             pl_outline h = {};
-            h.side = 1; h.width = 480; h.height = 320; h.seat = outline_seat.load(); h.run = 1;
+            h.method_version = 1; h.side = 1; h.width = 480; h.height = 320; h.seat = outline_seat.load() ? outline_seat.load() : 1; h.run = 1;
             const std::vector<uint16_t> cols(80, 7);
             rt_push(s, PL_MSG_OUTLINE, b, build_outline(b, sizeof b, h, cols.data()));
             if (unasked) say("outline-unasked-sent");
@@ -415,6 +415,7 @@ struct Pod {
                             s.have_host = true; s.host_session = hi.session_id;
                             s.cfg = config_default(); s.state = PL_STATE_STANDBY; s.have_seq = false; s.applied_seq = 0;
                             s.heat_fault = false;
+                            outline_ctx_ns = INT64_MIN;
                         }
                     }
                     if (answer) send_hello(s);
@@ -787,6 +788,7 @@ struct Pod {
         if (!accepted) return false;
         say("CONNECTED");
         ss = &s;
+        outline_ctx_ns = INT64_MIN;   // a context belongs to the session it was sent in
         {
             std::lock_guard<std::mutex> lk(s.mu);
             s.fault_bits = kept_faults;
