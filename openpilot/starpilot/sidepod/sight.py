@@ -20,7 +20,9 @@ PARTS = 3                            # ahead of, beside and behind the pod
 LIFE_NS = 2_000_000_000              # a statement lives this long, in picture time
 FUTURE_NS = 100_000_000              # a picture time further ahead than this is not believed
 VANISH_SEEN_NS = 3_000_000_000       # after a road user vanished in the zone: `free` needs this much good view after its last sighting
-VANISH_UNSEEN_NS = 10_000_000_000    # without statements (lenient): this long after the last sighting
+# The hold after a vanished road user without statements (lenient), from its last sighting.  THE one place: both tracker cores only report the
+# sighting (`vanished_t`), this module applies the length.  4 s: ruling of 2026-12-31; a release is strict and never reads `free` without `alive`.
+VANISH_UNSEEN_NS = 4_000_000_000
 
 
 @dataclass(frozen=True)

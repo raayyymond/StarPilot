@@ -16,6 +16,8 @@ from openpilot.starpilot.sidepod.track.types import SideZoneOut
 SIDES, CORES = ["left", "right"], ["python", "native"]
 S = 1_000_000_000
 COVER_S = 2.0
+HOLD_S = sight.VANISH_UNSEEN_NS * 1e-9       # the one constant: every time below that depends on it is derived
+FREE_AGAIN_S = COVER_S + HOLD_S              # without statements: the car was last seen when the lens was covered
 GOOD, BLIND, SUSPECT = "good", "blind", "suspect"
 
 
@@ -32,7 +34,7 @@ def beside(side, x=0.0):
 
 
 @functools.cache
-def scene(side, core="python", secs=13.0, pod=None, strict=False, per_frame=False, leaves=False, uncover_s=None, fault_s=None):
+def scene(side, core="python", secs=FREE_AGAIN_S + 1.0, pod=None, strict=False, per_frame=False, leaves=False, uncover_s=None, fault_s=None):
   """-> ((t, state, reason, sight) per tick, daemon).  `pod`: None = no statements, else the name of a schedule of `PODS` for both cameras."""
   if core == "native":
     pytest.importorskip("openpilot.starpilot.sidepod.track.native")
@@ -98,11 +100,11 @@ def test_covered_beside_a_car_and_the_pod_says_so_is_never_free_again(side, core
 @pytest.mark.parametrize("side", SIDES)
 @pytest.mark.parametrize("core", CORES)
 @pytest.mark.parametrize("per_frame", [False, True])
-def test_without_statements_free_waits_ten_seconds_after_the_last_sighting(side, core, per_frame):
-  """development trees today.  After 10 s the side reads `free` with the car still there: the documented gap, marked `assumed`."""
+def test_without_statements_free_waits_the_hold_after_the_last_sighting(side, core, per_frame):
+  """development trees today.  After the hold the side reads `free` with the car still there: the documented gap, marked `assumed`."""
   seen, _ = scene(side, core, per_frame=per_frame)
-  assert states(seen, 4.6, 11.8) == {("unknown", "noView")}
-  assert 11.8 <= first_free(seen) <= 12.3
+  assert states(seen, 4.6, FREE_AGAIN_S - 0.2) == {("unknown", "noView")}
+  assert FREE_AGAIN_S - 0.2 <= first_free(seen) <= FREE_AGAIN_S + 0.3
   assert {x for t, _, _, x in seen if t > 1.0} == {"assumed"}
 
 
@@ -133,7 +135,7 @@ def test_a_car_that_drives_away_leaves_no_memory(core):
 
 @pytest.mark.parametrize("core", CORES)
 def test_strict_without_statements_is_never_free(core):
-  seen, _ = scene("left", core, secs=13.0, strict=True)
+  seen, _ = scene("left", core, strict=True)
   assert first_free(seen, 0.0) is None and {x for _, _, _, x in seen} == {"none"}
   assert ("occupied", "none") in states(seen, 1.0, 3.9) and states(seen, 4.6) == {("unknown", "noView")}
 
@@ -151,9 +153,9 @@ def test_no_view_resets_nothing():
 @pytest.mark.parametrize("per_frame", [False, True])
 def test_a_core_dropped_beside_a_car_does_not_forget_it(side, core, per_frame):
   """the core goes 1 s after the last sighting, while the zone still reads occupied: the wait is that of a vanished road user."""
-  seen, d = scene(side, core, secs=8.0, per_frame=per_frame, fault_s=3.0)
+  seen, d = scene(side, core, per_frame=per_frame, fault_s=3.0)
   assert d.counters.core_errors == 1 and ("unknown", "fault") in states(seen, 3.0, 3.2)
-  assert first_free(seen) is None and d.vanished_ns[side] == pytest.approx(U.T0 + 2.0 * S, abs=0.2 * S)
+  assert FREE_AGAIN_S - 0.2 <= first_free(seen) <= FREE_AGAIN_S + 0.3
 
 
 @pytest.mark.parametrize("state,reason,kept", [("occupied", None, True), ("unknown", "hidden", True), ("unknown", "warmup", False),
@@ -260,7 +262,9 @@ def test_the_memory_of_the_daemon_outlives_the_core():
   zo = NS(vanished_t=99.0)
   assert d._sight_gate("left", "free", None, zo, 100 * S, 100 * S)[1] == "unknown"
   assert d._sight_gate("left", "free", None, NS(vanished_t=None), 101 * S, 101 * S)[1] == "unknown"      # a new core knows nothing of it
-  assert d._sight_gate("left", "free", None, None, 110 * S, 110 * S)[1] == "free"
+  later = 99 * S + sight.VANISH_UNSEEN_NS
+  assert d._sight_gate("left", "free", None, None, later - 1, later - 1)[1] == "unknown"
+  assert d._sight_gate("left", "free", None, None, later, later)[1] == "free"
 
 
 def test_each_side_keeps_its_own_vanished_road_user():
@@ -278,6 +282,14 @@ def test_the_start_up_warning_says_what_the_hook_does():
   sm = type("SM", (dict,), {"logMonoTime": {"podTracks": 100 * S}})(podTracks=NS(left=zone, right=zone))
   on, off = (blindspot.PodBlindspot(None, read=lambda _p, v=v: v, boot_clock=lambda: 100 * S).sample(sm, 100 * S) for v in (True, False))
   assert on == (blindspot.NO_VIEW,) * 2 and off is None
+
+
+@pytest.mark.parametrize("core", CORES)
+@pytest.mark.parametrize("hold_s", [7, 10])
+def test_the_length_of_the_hold_is_one_edit(monkeypatch, core, hold_s):
+  monkeypatch.setattr(sight, "VANISH_UNSEEN_NS", hold_s * S)
+  seen, _ = scene.__wrapped__("left", core, secs=COVER_S + hold_s + 1.0)
+  assert COVER_S + hold_s - 0.2 <= first_free(seen) <= COVER_S + hold_s + 0.3
 
 
 def test_a_release_is_strict_and_a_development_tree_is_lenient(tmp_path):
