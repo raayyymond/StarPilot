@@ -141,3 +141,15 @@ def test_a_world_without_the_pod_log_permission_is_a_gate_error_and_another_setu
     monkeypatch.setattr(mutations, "run_tests", lambda args, timeout, text=text: (1, f"E   AssertionError: world 'pods' failed: {text}\n"))
     v = mutations.run_case(case, 10)
     assert (v["result"], v["caught"]) == (result, result == "CAUGHT"), text
+
+
+def test_the_grey_cases_of_the_gate_still_fit_the_sources():
+  """The switchable build replaces text in product sources: each text must stand there exactly once, in the order of the list, and every
+  case must have its switch."""
+  texts: dict[str, str] = {}
+  for rel, old, new in (mutations.GREY_PREAMBLE, *mutations.GREY_SITES):
+    text = texts.setdefault(rel, (mutations.OP / rel).read_text())
+    assert text.count(old) == 1, (rel, old)
+    texts[rel] = text.replace(old, new)
+  switched = "".join(new for _, _, new in mutations.GREY_SITES)
+  assert not [i for i, _, _ in mutations.GREY_CASES if f'"{i}"' not in switched]

@@ -719,10 +719,23 @@ def test_no_message_service_carries_a_picture(grey):
   assert seen > 50
 
 
+def test_the_product_daemon_has_no_gate_switch(podlinkd_bin):
+  """The mutation gate builds a podlinkd whose planted breaks are switched on by an environment variable. Nothing of that is in the
+  product: not in the program built from this tree, and not in any committed source or build file outside the tests."""
+  assert b"SIDEPOD_GATE_BREAK" not in Path(podlinkd_bin).read_bytes()
+  sidepod = LINK_DIR.parent
+  sources = [f for f in sidepod.rglob("*") if f.is_file() and "tests" not in f.relative_to(sidepod).parts
+             and (f.suffix in (".h", ".hpp", ".cc", ".cpp", ".py") or f.name == "SConscript")]
+  assert len(sources) > 20
+  assert not [str(f) for f in sources if b"gate_break" in f.read_bytes() or b"SIDEPOD_GATE_BREAK" in f.read_bytes()]
+
+
 def test_the_picture_side_unit_tests(tmp_path):
   """podlinkd/tests/test_grey.cpp (also in the link program's C++ run): here too, so that a planted break in grey.h fails a pytest test."""
-  out = tmp_path / "test_grey"
-  subprocess.run([*cxx_command(), "-std=c++17", "-O1", "-pthread", "-o", str(out), str(LINK_DIR / "tests" / "main.cpp"),
-                  str(LINK_DIR.parent / "podlinkd" / "tests" / "test_grey.cpp")], check=True)
+  out = os.environ.get("GREY_UNIT_BIN")                          # the mutation gate builds it once for all its cases
+  if not out:
+    out = tmp_path / "test_grey"
+    subprocess.run([*cxx_command(), "-std=c++17", "-O1", "-pthread", "-o", str(out), str(LINK_DIR / "tests" / "main.cpp"),
+                    str(LINK_DIR.parent / "podlinkd" / "tests" / "test_grey.cpp")], check=True)
   r = subprocess.run([str(out)], capture_output=True, text=True, timeout=120)
   assert r.returncode == 0, r.stdout[-4000:]
