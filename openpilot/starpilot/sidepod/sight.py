@@ -97,16 +97,23 @@ class Sight:
 
   def withholds_free(self, side, cams, now_ns, ref_ns, vanished_ns, outside_range=False) -> tuple[str, bool]:
     """-> (sight state, `free` must read unknown/noView).  ref_ns: the time the verdict refers to; vanished_ns: the last sighting of a road user
-    that vanished in the zone, or None.  outside_range: the side's pod is mounted outside its lane model's proven range (`laneMount`): it is not
-    believed to see more than `assumed`, so no automatic lane change starts on it (blindspot.side_block); the warning is not affected."""
-    state = self.side(side, cams, now_ns)
-    if outside_range and state == ALIVE:
-      state = ASSUMED
+    that vanished in the zone, or None.  outside_range: the side's pod is mounted outside its lane model's proven range (`laneMount`).  It is not
+    believed to be more than `assumed`, so no automatic lane change starts on it (blindspot.side_block); a strict tree has no `assumed`, there
+    it reads `none` (no `free`).  `occupied` is not affected.
+
+    After a vanished road user: a camera that makes statements owes VANISH_SEEN_NS of good view since; a side that is only `assumed` also owes
+    VANISH_UNSEEN_NS from the sighting."""
+    seen = self.side(side, cams, now_ns)
+    state = seen
+    if outside_range and seen == ALIVE:
+      state = NONE if self.strict else ASSUMED
     if state == NONE:
       return state, True
     if vanished_ns is None:
       return state, False
-    if state == ASSUMED:
-      return state, ref_ns - vanished_ns < VANISH_UNSEEN_NS
-    since = max([vanished_ns] + [self.good_since.get((side, c), ref_ns) for c in cams])
-    return state, ref_ns - since < VANISH_SEEN_NS
+    waits = state == ASSUMED and ref_ns - vanished_ns < VANISH_UNSEEN_NS
+    able = [c for c in cams if (side, c) in self.able]
+    if able:
+      since = max([vanished_ns] + [self.good_since.get((side, c), ref_ns) for c in able])
+      waits = waits or ref_ns - since < VANISH_SEEN_NS
+    return state, waits

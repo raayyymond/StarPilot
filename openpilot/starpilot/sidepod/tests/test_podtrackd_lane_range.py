@@ -246,6 +246,41 @@ def test_a_pod_outside_the_range_is_at_most_assumed_and_holds_the_automatic_chan
     assert blindspot.side_block(NS(state="occupied", reason="none", calibrationMeasured=True, verdictTimeNs=U.T0, sight=sighted), U.T0) is True
 
 
+@pytest.mark.parametrize("outside", SIDES)
+def test_in_a_strict_tree_a_pod_outside_the_range_reads_no_view(outside):
+  """statements say it sees: a release still gives no `free` and no `assumed`.  `occupied` is not touched."""
+  d = U.new_daemon()
+  d.sight = sight.Sight(True)
+  d.on_pod_calibration(cal_msg({s: OUT if s == outside else IN for s in SIDES}), U.T0)
+  for side in SIDES:
+    for cam in (0, 1):
+      assert d.sight.add(sight.Statement(side, cam, U.T0))
+  zo = NS(vanished_t=None)
+  for side in SIDES:
+    want = ("none", "unknown", "noView") if side == outside else ("alive", "free", None)
+    assert d._sight_gate(side, "free", None, zo, U.T0, U.T0) == want
+    assert d._sight_gate(side, "occupied", None, zo, U.T0, U.T0)[1:] == ("occupied", None)
+
+
+@pytest.mark.parametrize("able", [(0, 1), (1,)], ids=["both cameras make statements", "one camera does"])
+@pytest.mark.parametrize("outside", [False, True])
+def test_a_vanished_road_user_needs_good_view_also_when_the_side_is_only_assumed(able, outside):
+  """vanished at 11 s, the lens blind until 20 s: `free` at 23 s, not at once at 20 s."""
+  sec = 1_000_000_000
+  z = sight.Sight(False)
+  for cam in able:
+    z.declare("left", cam)
+
+  def run(t, blind):
+    for cam in able:
+      z.add(sight.Statement("left", cam, t, parts=(sight.BLIND if blind else sight.OK,) * 3))
+    return z.withholds_free("left", [0, 1], t, t, 11 * sec, outside)
+
+  assert all(run(s * sec, True) == ("none", True) for s in range(11, 20))
+  assert all(run(s * sec, False)[1] for s in range(20, 23))
+  assert run(23 * sec, False)[1] is False
+
+
 @pytest.mark.parametrize("value, capped", [(NOT, False), (IN, False), (OUT, True), ("a newer value", True)])
 def test_the_published_sight_follows_the_lane_mount(value, capped):
   d = U.new_daemon()
