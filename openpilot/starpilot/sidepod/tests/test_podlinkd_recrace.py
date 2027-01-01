@@ -7,11 +7,15 @@ it, over the bound, queue full, or the file can not be opened. Before the camera
 (`preStart = true`, counted in recording.notStarted, not a loss); after it, a loss (counted in recording.dropped / before-keyframe)."""
 import fcntl
 import os
+import subprocess
 import time
+from pathlib import Path
 
+import capnproto
 import pytest
 
-from openpilot.starpilot.sidepod.tests.test_podlinkd_util import make_bench, podlinkd_bin, fakepod_bin, prefs_doc, seg_dir, check_files_decodable  # noqa: F401
+from openpilot.starpilot.sidepod.tests.cxx import cxx_command
+from openpilot.starpilot.sidepod.tests.test_podlinkd_util import LINK_DIR, make_bench, podlinkd_bin, fakepod_bin, prefs_doc, seg_dir, check_files_decodable  # noqa: F401
 
 ROUTE = "2026-12-20--10-00-00"
 RX_INVALID = 2**64 - 1
@@ -358,3 +362,28 @@ def test_never_recorded_pod_sends_no_key_frame(make_bench, monkeypatch):
   b.daemon.stop()
   time.sleep(0.3)
   _assert_nothing_written_and_inspected(b, monkeypatch)
+
+
+# ---- the queue at the end of a session and at stop (recorder_race.cpp: the recorder alone, its writer held on purpose) -----------------
+@pytest.fixture(scope="module")
+def recorder_race(tmp_path_factory):
+  root = LINK_DIR.parents[3]
+  out = tmp_path_factory.mktemp("recorder_race") / "recorder_race"
+  includes = [LINK_DIR.parent / "podlinkd", root, root / "openpilot", root / "msgq_repo", root / "openpilot/cereal/gen/cpp", capnproto.INCLUDE_DIR]
+  subprocess.run([*cxx_command(), "-std=c++1z", "-O1", "-pthread", *[f"-I{i}" for i in includes], "-o", str(out),
+                  str(LINK_DIR.parent / "tests" / "recorder_race.cpp")], check=True)
+  return str(out)
+
+
+@pytest.mark.parametrize("mode", ["gone", "slow"])
+def test_the_recorder_empties_its_queue_before_it_closes(recorder_race, tmp_path, mode):
+  """gone: what was queued before the pod went away is in the file. slow: at stop the queue is written for a bounded time, the rest is reported."""
+  r = subprocess.run([recorder_race, mode, str(tmp_path)], capture_output=True, text=True, timeout=60)
+  assert r.returncode == 0, r.stdout
+
+
+def test_the_product_daemon_has_no_writer_stall_point(podlinkd_bin):
+  sidepod = LINK_DIR.parent
+  sources = [f for f in sidepod.rglob("*") if f.is_file() and "tests" not in f.relative_to(sidepod).parts and (f.suffix in (".h", ".py") or f.name == "SConscript")]
+  assert not [str(f) for f in sources if b"PODLINKD_TEST_WRITER_STALL" in f.read_bytes()]          # nothing defines it for a product build
+  assert b"PODLINKD_TEST_WRITER_STALL" not in Path(podlinkd_bin).read_bytes()

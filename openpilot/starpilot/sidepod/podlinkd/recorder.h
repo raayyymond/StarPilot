@@ -36,7 +36,8 @@ class Recorder {
     Submit submit(int slot, const AuInfo& info, const uint8_t* data, size_t len);
     // Cameras of `slot` that need a keyframe now (bit per camera); clears the request.
     uint8_t take_keyframe_mask(int slot) { return kf_[slot].exchange(0); }
-    // The pod went away: close its files so the directories can be released.
+    // The pod went away (called by its link thread): the units queued before this call are written, then its files are closed so the
+    // directories can be released.
     void pod_gone(int slot);
     // Ask for a keyframe of camera `cam` (rate limited unless `now`); the link thread sends the KEYFRAME_REQ.
     void request_key(int slot, int cam, bool now = false);
@@ -65,6 +66,7 @@ class Recorder {
     void mark_cam(int fd, int cam);
     void close_cam(CamFile& c);
     void close_all();
+    void close_gone(int slot);             // writer thread: see pod_gone
     // Pre-roll (writer thread): while a camera has no file (no segment yet, route not known yet, directory locked, disk back-off) its units
     // are held from a keyframe with parameter sets (prehold.h says which: about the last second); the file opens at that keyframe and the held
     // units are written first, so a recording starts on a decodable keyframe and loses no unit that arrived once the target existed.
@@ -105,7 +107,7 @@ class Recorder {
     std::string target_dir_;
     std::atomic<bool> target_valid_{false};
     std::atomic<uint8_t> kf_[kMaxPods];
-    std::atomic<bool> gone_[kMaxPods];
+    std::atomic<uint64_t> gone_[kMaxPods];   // 0: no; else bit 32 + the ring's entry count at pod_gone (files close once that many are done)
     std::atomic<uint64_t> before_key_[kMaxPods];
     std::atomic<uint64_t> write_errors_{0};
     // Space grant of podlogd (design, space budget): video is written only while <log root>/.grant is younger than kGrantMaxAgeNs.
