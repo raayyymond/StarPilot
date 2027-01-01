@@ -289,8 +289,14 @@ def test_TA3_frame_loss_of_the_measured_latency_distributions():
   assert res[("binned + video", 100)][1] == 0 and res[("4K + video", 150)][1] == 0
 
 
+@pytest.fixture
+def measurement_rule_only(monkeypatch):
+  """the 250 ms arrival rule off (test_podtrackd_silent.py has it): these tests are about the gap in MEASUREMENT time (TIMING A.5)."""
+  monkeypatch.setattr(podtrackd, "SILENT_NS", 10 ** 18)
+
+
 # ================================================================ T-A4: 7 s silence of both pods, then data
-def test_TA4_silence_steps_every_window_and_goes_stale_in_measurement_time():
+def test_TA4_silence_steps_every_window_and_goes_stale_in_measurement_time(measurement_rule_only):
   FakeCore.instances.clear()
   d = new_daemon()
   rec = Passes(d)
@@ -432,7 +438,7 @@ def run_gaps(shift_ms, extra_latency_ms=0, event_ticks=False):
   return out, expect, delivered
 
 
-def test_TA7_stale_exactly_in_the_cycles_more_than_300ms_after_the_last_frame():
+def test_TA7_stale_exactly_in_the_cycles_more_than_300ms_after_the_last_frame(measurement_rule_only):
   out, expect, delivered = run_gaps(0)
   assert [s for _, s in out] == expect
   first = min(min(v) for v in delivered.values())
@@ -595,7 +601,7 @@ def zone_car_ids(core):
 
 
 @pytest.mark.parametrize("which", CORES)
-def test_TE4_link_outages(which):
+def test_TE4_link_outages(which, measurement_rule_only):
   ref, ref_rec, _, _, out_start = run_outage(which, None)
   t_out = (out_start - S0) * 1e-9
   for gap in (300, 2000, 10_000):

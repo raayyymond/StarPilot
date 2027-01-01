@@ -7,7 +7,7 @@ import math
 
 import pytest
 
-from openpilot.starpilot.sidepod import calibration_display as D
+from openpilot.starpilot.sidepod import calibration_display as D, sight
 from openpilot.starpilot.sidepod.tests import handover_rig as H
 from openpilot.starpilot.sidepod.tests import test_calibration_display as CD
 from openpilot.starpilot.sidepod.tests import test_podtrackd_util as U
@@ -47,7 +47,10 @@ def collapse(seq):
 
 
 @pytest.mark.parametrize("core,pf", COMBOS)
-def test_yellow_until_the_range_covers_the_zone_then_green_in_one_transition_whatever_the_cars_do(core, pf):
+def test_yellow_until_the_range_covers_the_zone_then_green_in_one_transition_whatever_the_cars_do(core, pf, monkeypatch):
+  # this is about the range: the scene's cars blink out of existence in the zone, which the view monitor would rightly hold against `free`
+  # (test_view_monitor.py)
+  monkeypatch.setattr(sight, "VANISH_UNSEEN_NS", 0)
   short, reach = probe()
   d = H.make_daemon(core, pf)
   s = H.Session(d, [])

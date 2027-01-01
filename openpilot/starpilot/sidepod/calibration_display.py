@@ -60,6 +60,8 @@ INVALID_LINES: tuple[tuple[str, str], ...] = (
 INVALID_OTHER = "cal invalid"
 ZONE_SOURCE_LINES = {"persisted": "stored car zone", "genericPadded": "generic car zone"}      # row 19 debug line: the zone is not from this drive's car
 UNSEEN_TEXT = "zone not seen"   # row 21: calibrated, everything works, the zone was not seen empty
+NO_VIEW_TEXT = "zone view not confirmed"     # row 22: `noView`: a camera is not shown to see, or a road user vanished there a moment ago
+SIGHT_TEXT = "sight not checked"             # debug line while `sight` is `assumed` (development trees); no colour changes
 RANGE_BUILDING_TEXT ="range building"    # row 20: calibrated and the zone has a verdict, but the trusted range does not yet cover the zone (it grows while driving)
 REDUCED_REASONS = ("heightSuspect", "sourcesDisagree")
 CALIBRATING = ("uncalibrated", "calibrating", "recalibrating")
@@ -261,7 +263,9 @@ def _status(pod: _Pod, calibration: Any | None, tracks: Any | None) -> PodSideSt
       return make(YELLOW, 13, "zone unmeasured")
     unseen = (zone is not None and _name(getattr(zone, "state", "unknown")) == "unknown" and _name(getattr(zone, "reason", "")) == "noEvidence"
               and bool(getattr(zone, "calibrationMeasured", True)))     # the pod works, the zone was not seen empty: not yellow (= calibrating)
-    if not zone_valid and not unseen:
+    blind = (zone is not None and _name(getattr(zone, "state", "unknown")) == "unknown" and _name(getattr(zone, "reason", "")) == "noView"
+             and bool(getattr(zone, "calibrationMeasured", True)))
+    if not zone_valid and not unseen and not blind:
       return make(YELLOW, 13, "zone unknown")
   if sync == "holdover":
     return make(YELLOW, 14, "sync holdover")
@@ -275,12 +279,15 @@ def _status(pod: _Pod, calibration: Any | None, tracks: Any | None) -> PodSideSt
   # --- green ---
   if status in CALIBRATING:
     return make(YELLOW, 18, None)
+  sight_line = SIGHT_TEXT if _name(getattr(zone, "sight", "none")) == "assumed" else None
   if status == "calibrated" and unseen:
     return make(GRAY, 21, UNSEEN_TEXT)        # never green while the zone has no verdict (owner), never yellow for it
+  if status == "calibrated" and blind:
+    return make(GRAY, 22, NO_VIEW_TEXT)       # as row 21: no verdict, so never green
   if status == "calibrated" and zone_valid and not bool(getattr(zone, "rangeCoversZone", True)):
     return make(YELLOW, 20, RANGE_BUILDING_TEXT)       # owner 2026-12-15: green = this side can check lane-change clearance now; the trusted range still grows
   if status == "calibrated" and zone_valid:
-    return make(GREEN, 19, ZONE_SOURCE_LINES.get(_name(getattr(getattr(tracks, "health", None), "zoneSource", "live"))))      # the colour stays green: only the debug line
+    return make(GREEN, 19, ZONE_SOURCE_LINES.get(_name(getattr(getattr(tracks, "health", None), "zoneSource", "live"))) or sight_line)   # only the debug line
   return make(YELLOW, 13, "zone unknown")      # an unknown status string or a state not covered above: never green alone
 
 
