@@ -175,11 +175,11 @@
    "openpilot/starpilot/ui/tests/test_pod_identity_base_tree.py",
    "openpilot/starpilot/ui/tests/test_sidepod_settings.py"
   ],
-  "min_tests": 5111
+  "min_tests": 5129
  },
  "gate": {
   "files": [],
-  "min_tests": 69
+  "min_tests": 70
  },
  "isolation": {
   "files": [
@@ -202,7 +202,7 @@
    "openpilot/starpilot/sidepod/tests/isolation/test_world_guard.py",
    "openpilot/starpilot/sidepod/tests/isolation/test_worldpool.py"
   ],
-  "min_tests": 470
+  "min_tests": 483
  },
  "link": {
   "files": [
@@ -238,7 +238,7 @@
    "tools/release/tests/test_release_files.py",
    "tools/release/tests/test_stage_mapd_provider.py"
   ],
-  "min_tests": 249
+  "min_tests": 262
  },
  "rf": {
   "files": [
