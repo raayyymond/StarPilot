@@ -402,7 +402,8 @@ class PodTrackDaemon:
     self.zone_since = dict.fromkeys(SIDES, (None, None, 0))
     self.proc_ms = deque(maxlen=100)
     self.sight = sight.Sight(sight.strict_mode())      # what is known about the cameras' view: `free` needs it (sight.py)
-    self.vanished_ns = {}             # side -> last sighting of a road user that vanished in the zone (kept here too: it outlives the core)
+    self.vanished_ns = {}             # side -> the vanished road user in force: last sighting (the core's, or one carried from a dropped core)
+    self.carried_ns = {}              # side -> that of dropped cores (the running core holds its own, and cancels it itself)
     self.spent_ns = {}                # side -> the newest such sighting whose wait is over: it withholds nothing again
     self.sighted_ns = {}              # side -> newest result with an occupant of the zone detected, while the zone reads occupied or hidden
     self.det_arrival = {}             # (side, cam) -> (arrival, mid-exposure) of the newest accepted detection message
@@ -601,8 +602,13 @@ class PodTrackDaemon:
     clear_input: also drop frames and cycles that were accepted under the old configuration."""
     for s in SIDES:       # a road user in (or coming into) the zone: the new core knows nothing of it, so the daemon remembers it as vanished
       zo = self.output.zones.get(s) if self.output is not None else None
-      if zo is not None and (zo.state == "occupied" or zo.unknown_reason == "hidden"):
-        self.vanished_ns[s] = max(self.vanished_ns.get(s, 0), self.sighted_ns.get(s, self.valid_ns))
+      if zo is None:
+        continue
+      gone = getattr(zo, "vanished_t", None)
+      if gone is not None:
+        self.carried_ns[s] = max(self.carried_ns.get(s, 0), int(gone * 1e9))
+      if zo.state == "occupied" or zo.unknown_reason == "hidden":
+        self.carried_ns[s] = max(self.carried_ns.get(s, 0), self.sighted_ns.get(s, self.valid_ns))
     self.sighted_ns = {}
     self.gen += 1
     self.core, self.output, self.applied = None, None, {}
@@ -1756,16 +1762,19 @@ class PodTrackDaemon:
   def _sight_gate(self, side, state, reason, zo, now_ns, ref_ns):
     """-> (sight, state, reason).  `free` without a view (or too soon after a road user vanished in the zone) reads unknown/noView; so does a
     `noEvidence` when a camera is not shown to see.  `occupied` and every other reason pass untouched."""
-    vanished = getattr(zo, "vanished_t", None)
-    if vanished is not None and int(vanished * 1e9) > self.spent_ns.get(side, -1):
-      self.vanished_ns[side] = max(int(vanished * 1e9), self.vanished_ns.get(side, 0))
+    core = getattr(zo, "vanished_t", None)
+    known = (None if core is None else int(core * 1e9), self.carried_ns.get(side))
+    gone = max((t for t in known if t is not None and t > self.spent_ns.get(side, -1)), default=None)
     _, cal = self._pod_of(side)
     cams = sorted(cal.cameras) if cal is not None else []
-    gone = self.vanished_ns.get(side)
     outside = any(sp.side == side and not sp.lane_ok for sp in self.snap.cams.values())       # `laneMount`: anything but inRange / notJudged
     sighted, withheld = self.sight.withholds_free(side, cams, now_ns, ref_ns, gone, outside)
     if gone is not None and not withheld:       # waited out: one odd picture later must not start the wait again
-      self.spent_ns[side] = self.vanished_ns.pop(side)
+      self.spent_ns[side], gone = gone, None
+    if gone is None:
+      self.vanished_ns.pop(side, None)
+    else:
+      self.vanished_ns[side] = gone
     if (state == "free" and withheld) or (state == "unknown" and reason == "noEvidence" and sighted == sight.NONE):
       return sighted, "unknown", NO_VIEW_REASON
     return sighted, state, reason

@@ -34,7 +34,8 @@ def beside(side, x=0.0):
 
 
 @functools.cache
-def scene(side, core="python", secs=FREE_AGAIN_S + 1.0, pod=None, strict=False, per_frame=False, leaves=False, uncover_s=None, fault_s=None):
+def scene(side, core="python", secs=FREE_AGAIN_S + 1.0, pod=None, strict=False, per_frame=False, leaves=False, uncover_s=None, fault_s=None,
+          again_s=None):
   """-> ((t, state, reason, sight) per tick, daemon).  `pod`: None = no statements, else the name of a schedule of `PODS` for both cameras."""
   if core == "native":
     pytest.importorskip("openpilot.starpilot.sidepod.track.native")
@@ -45,9 +46,10 @@ def scene(side, core="python", secs=FREE_AGAIN_S + 1.0, pod=None, strict=False, 
 
   def frame(c, mid):
     t = (mid - U.T0) * 1e-9
-    if c[1] != 1 or t >= COVER_S:                                    # the covered lens: the detector finds nothing any more
+    if c[1] != 1 or (t >= COVER_S and not (again_s and t >= again_s)):   # the covered lens: the detector finds nothing any more
       return []
-    kx, ky = beside(side, -3.0 * max(0.0, t - 1.0) if leaves else 0.0)
+    left_s = again_s + 0.5 if again_s else 1.0 if leaves else None   # when the car drives off
+    kx, ky = beside(side, 0.0 if left_s is None else -3.0 * max(0.0, t - left_s))
     return [("car", 0.9, kx, ky, [1.0] * 5)]
 
   def tick(t):
@@ -133,6 +135,16 @@ def test_a_car_that_drives_away_leaves_no_memory(core):
   assert ("occupied", "none") in states(seen, 0.6, 2.0) and first_free(seen, 2.0) < 5.0 and "left" not in d.vanished_ns
 
 
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize("core", CORES)
+def test_the_same_road_user_seen_again_cancels_the_wait(monkeypatch, side, core):
+  """unseen for 2.6 s (so it counts as vanished), seen again, drives away: no wait left over.  The hold is made long to show it."""
+  monkeypatch.setattr(sight, "VANISH_UNSEEN_NS", 30 * S)
+  seen, d = scene.__wrapped__(side, core, secs=11.0, again_s=4.6)
+  assert ("unknown", "noView") in states(seen, 4.3, 4.6) and ("occupied", "none") in states(seen, 4.7, 5.5)
+  assert first_free(seen, 4.6) < 10.0 and side not in d.vanished_ns
+
+
 @pytest.mark.parametrize("core", CORES)
 def test_strict_without_statements_is_never_free(core):
   seen, _ = scene("left", core, strict=True)
@@ -164,7 +176,7 @@ def test_what_a_dropped_core_leaves_behind(state, reason, kept):
   d = U.new_daemon()
   d.output, d.valid_ns = NS(zones={"left": NS(state=state, unknown_reason=reason)}), 50 * S
   d._drop_core(clear_input=False)
-  assert d.vanished_ns == ({"left": 50 * S} if kept else {})
+  assert d.carried_ns == ({"left": 50 * S} if kept else {})
 
 
 def test_the_wait_ends_once_it_is_waited_out():
@@ -261,6 +273,8 @@ def test_the_memory_of_the_daemon_outlives_the_core():
   d.sight = sight.Sight(False)
   zo = NS(vanished_t=99.0)
   assert d._sight_gate("left", "free", None, zo, 100 * S, 100 * S)[1] == "unknown"
+  d.output = NS(zones={"left": NS(state="free", unknown_reason=None, vanished_t=99.0)})
+  d._drop_core(clear_input=False)
   assert d._sight_gate("left", "free", None, NS(vanished_t=None), 101 * S, 101 * S)[1] == "unknown"      # a new core knows nothing of it
   later = 99 * S + sight.VANISH_UNSEEN_NS
   assert d._sight_gate("left", "free", None, None, later - 1, later - 1)[1] == "unknown"

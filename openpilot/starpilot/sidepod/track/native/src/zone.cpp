@@ -81,6 +81,11 @@ int zone_rule(const pt_zone_config& zc, int side, const OutRec* outs, int nouts,
     for (const auto& r : zs.seen)
       if (r.id == o.id && !(t_seen > r.t_seen)) rec = r;
     seen.push_back(rec);
+    for (auto g = zs.gone.begin(); g != zs.gone.end(); ++g)
+      if (g->id == o.id && t_seen > g->t_seen) {
+        zs.gone.erase(g);          // the same road user, detected again: nothing has vanished
+        break;
+      }
     const bool still_in = rec.was_in && po >= zc.p_on;
     auto lost = std::find_if(zs.lost.begin(), zs.lost.end(), [&o](const SideZoneState::Lost& l) { return l.id == o.id; });
     if (still_in && age > zc.unseen_out_s + 1e-6) {
@@ -111,11 +116,17 @@ int zone_rule(const pt_zone_config& zc, int side, const OutRec* outs, int nouts,
   zs.seen.swap(seen);
   for (auto l = zs.lost.begin(); l != zs.lost.end();) {
     const bool present = std::any_of(zs.seen.begin(), zs.seen.end(), [&l](const SideZoneState::Seen& r) { return r.id == l->id; });
-    if (!present || t - l->t_seen > zc.unseen_in_s + 1e-6) zs.vanished_t = std::max(zs.vanished_t, l->t_seen);
+    if (!present || t - l->t_seen > zc.unseen_in_s + 1e-6) {
+      auto g = std::find_if(zs.gone.begin(), zs.gone.end(), [&l](const SideZoneState::Lost& x) { return x.id == l->id; });
+      if (g == zs.gone.end()) zs.gone.push_back(*l);
+      else g->t_seen = l->t_seen;
+    }
     if (present) ++l;
     else l = zs.lost.erase(l);
   }
-  Z.vanished_t = zs.vanished_t;
+  const auto older = [](const SideZoneState::Lost& a, const SideZoneState::Lost& b) { return a.t_seen < b.t_seen; };
+  while (zs.gone.size() > 8) zs.gone.erase(std::min_element(zs.gone.begin(), zs.gone.end(), older));     // zone.py VANISHED_MAX
+  Z.vanished_t = zs.gone.empty() ? -1.0 : std::max_element(zs.gone.begin(), zs.gone.end(), older)->t_seen;
   const double p = 1.0 - q;
   const bool raw_on = held || p >= zc.p_on;
   if (raw_on) {
