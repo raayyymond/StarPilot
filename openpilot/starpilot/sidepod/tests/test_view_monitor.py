@@ -32,14 +32,14 @@ def beside(side, x=0.0):
 
 
 @functools.cache
-def scene(side, core="python", secs=13.0, pod=None, strict=False, per_frame=False, leaves=False, uncover_s=None):
+def scene(side, core="python", secs=13.0, pod=None, strict=False, per_frame=False, leaves=False, uncover_s=None, fault_s=None):
   """-> ((t, state, reason, sight) per tick, daemon).  `pod`: None = no statements, else the name of a schedule of `PODS` for both cameras."""
   if core == "native":
     pytest.importorskip("openpilot.starpilot.sidepod.track.native")
   d, clk = side_daemon(side, body_outlines=corners(side), per_frame=per_frame,
                        core_factory=lambda cfg, cal, w=None: podtrackd.make_core(cfg, cal, core))
   d.sight = sight.Sight(strict)
-  seen, said = [], {}
+  seen, said, faults = [], {}, []
 
   def frame(c, mid):
     t = (mid - U.T0) * 1e-9
@@ -57,6 +57,9 @@ def scene(side, core="python", secs=13.0, pod=None, strict=False, per_frame=Fals
         verdict = PODS[pod](now, cam, uncover_s)
         parts = (sight.BLIND,) * 3 if verdict == BLIND else (sight.OK,) * 3
         assert d.sight.add(sight.Statement(side, cam, t - 60 * U.MS, parts=parts, suspect=verdict == SUSPECT))
+    if fault_s is not None and now >= fault_s and not faults:
+      faults.append(now)
+      d._fault()                                                     # the tracker core is dropped while the side reads occupied
     z = getattr(d.build(t).podTracks, side)
     seen.append((now, str(z.state), str(z.reason), str(z.sight)))
 
@@ -141,6 +144,40 @@ def test_no_view_resets_nothing():
   b, db = scene("left", pod="wrong", secs=6.0)
   assert [t for t, s, _, _ in a if s == "occupied"] == [t for t, s, _, _ in b if s == "occupied"]
   assert not any(r == "warmup" for t, _, r, _ in a if t > 1.0) and da.ready_since["left"] == db.ready_since["left"]
+
+
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize("core", CORES)
+@pytest.mark.parametrize("per_frame", [False, True])
+def test_a_core_dropped_beside_a_car_does_not_forget_it(side, core, per_frame):
+  """the core goes 1 s after the last sighting, while the zone still reads occupied: the wait is that of a vanished road user."""
+  seen, d = scene(side, core, secs=8.0, per_frame=per_frame, fault_s=3.0)
+  assert d.counters.core_errors == 1 and ("unknown", "fault") in states(seen, 3.0, 3.2)
+  assert first_free(seen) is None and d.vanished_ns[side] == pytest.approx(U.T0 + 2.0 * S, abs=0.2 * S)
+
+
+@pytest.mark.parametrize("state,reason,kept", [("occupied", None, True), ("unknown", "hidden", True), ("unknown", "warmup", False),
+                                               ("free", None, False)])
+def test_what_a_dropped_core_leaves_behind(state, reason, kept):
+  d = U.new_daemon()
+  d.output, d.valid_ns = NS(zones={"left": NS(state=state, unknown_reason=reason)}), 50 * S
+  d._drop_core(clear_input=False)
+  assert d.vanished_ns == ({"left": 50 * S} if kept else {})
+
+
+def test_the_wait_ends_once_it_is_waited_out():
+  """after that a suspect picture is no reason to start it again, nor is a core that still reports the old sighting."""
+  d = U.new_daemon()
+  d.sight = sight.Sight(False)
+  for cam in (0, 1):
+    for k in range(12):
+      said(d.sight, cam=cam, t=100 * S + k * S // 2)
+  now = 100 * S + 11 * S // 2
+  assert d._sight_gate("left", "free", None, NS(vanished_t=100.0), now, now)[1] == "free" and not d.vanished_ns
+  for cam in (0, 1):
+    said(d.sight, cam=cam, t=now + 1, suspect=True)
+  assert d._sight_gate("left", "free", None, NS(vanished_t=100.0), now + 1, now + 1)[1] == "free"
+  assert d._sight_gate("left", "free", None, NS(vanished_t=105.6), now + 1, now + 1)[1] == "unknown"      # a newer one still counts
 
 
 # ======================================================================================== sight.py

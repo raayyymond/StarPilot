@@ -401,6 +401,8 @@ class PodTrackDaemon:
     self.proc_ms = deque(maxlen=100)
     self.sight = sight.Sight(sight.strict_mode())      # what is known about the cameras' view: `free` needs it (sight.py)
     self.vanished_ns = {}             # side -> last sighting of a road user that vanished in the zone (kept here too: it outlives the core)
+    self.spent_ns = {}                # side -> the newest such sighting whose wait is over: it withholds nothing again
+    self.sighted_ns = {}              # side -> newest result with an occupant of the zone detected, while the zone reads occupied or hidden
     self.det_arrival = {}             # (side, cam) -> (arrival, mid-exposure) of the newest accepted detection message
     self.det_periods = {}             # (side, cam) -> the last periods between their mid-exposures, ns
     self.last_seen = {}
@@ -595,6 +597,11 @@ class PodTrackDaemon:
     """forget the core and everything that depended on it (a fault only: a calibration never does this); the next cycle builds a new one with
     every camera added again and the sides warm up again.
     clear_input: also drop frames and cycles that were accepted under the old configuration."""
+    for s in SIDES:       # a road user in (or coming into) the zone: the new core knows nothing of it, so the daemon remembers it as vanished
+      zo = self.output.zones.get(s) if self.output is not None else None
+      if zo is not None and (zo.state == "occupied" or zo.unknown_reason == "hidden"):
+        self.vanished_ns[s] = max(self.vanished_ns.get(s, 0), self.sighted_ns.get(s, self.valid_ns))
+    self.sighted_ns = {}
     self.gen += 1
     self.core, self.output, self.applied = None, None, {}
     if self.world is not None:
@@ -1247,6 +1254,7 @@ class PodTrackDaemon:
       self.counters.used += len(used)
       self.output = out
       self.valid_ns = max(self.valid_ns, cyc.t_end_ns)
+      self._note_sighting(out)
       self._after_output(out, cyc)
       for pf in used:
         self.last_ok_ns[pf.side] = pf.mid_ns
@@ -1423,6 +1431,15 @@ class PodTrackDaemon:
       except Exception:
         self.counters.malformed += 1
 
+  def _note_sighting(self, out):
+    """per side, the time of the newest result in which an occupant of the zone was detected: what `_drop_core` remembers it by."""
+    for s in SIDES:
+      zo = out.zones.get(s)
+      if zo is None or not (zo.state == "occupied" or zo.unknown_reason == "hidden"):
+        self.sighted_ns.pop(s, None)
+      elif any(t.id in zo.occupying_ids and t.seen_by for t in out.tracks):
+        self.sighted_ns[s] = self.valid_ns
+
   def _after_core(self, core):
     """the core's clock moved: the published time and the counters that depend on it."""
     t = getattr(core, "t_prev", None)
@@ -1470,6 +1487,7 @@ class PodTrackDaemon:
         self._fault()
         return
       self.output = out
+      self._note_sighting(out)
       if self.changed_pending:
         self.changed_pending = False
         self.publish_now = True
@@ -1737,11 +1755,14 @@ class PodTrackDaemon:
     """-> (sight, state, reason).  `free` without a view (or too soon after a road user vanished in the zone) reads unknown/noView; so does a
     `noEvidence` when a camera is not shown to see.  `occupied` and every other reason pass untouched."""
     vanished = getattr(zo, "vanished_t", None)
-    if vanished is not None:
+    if vanished is not None and int(vanished * 1e9) > self.spent_ns.get(side, -1):
       self.vanished_ns[side] = max(int(vanished * 1e9), self.vanished_ns.get(side, 0))
     _, cal = self._pod_of(side)
     cams = sorted(cal.cameras) if cal is not None else []
-    sighted, withheld = self.sight.withholds_free(side, cams, now_ns, ref_ns, self.vanished_ns.get(side))
+    gone = self.vanished_ns.get(side)
+    sighted, withheld = self.sight.withholds_free(side, cams, now_ns, ref_ns, gone)
+    if gone is not None and not withheld:       # waited out: one odd picture later must not start the wait again
+      self.spent_ns[side] = self.vanished_ns.pop(side)
     if (state == "free" and withheld) or (state == "unknown" and reason == "noEvidence" and sighted == sight.NONE):
       return sighted, "unknown", NO_VIEW_REASON
     return sighted, state, reason
