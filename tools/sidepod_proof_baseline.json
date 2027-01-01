@@ -171,7 +171,7 @@
    "openpilot/starpilot/ui/tests/test_pod_identity_base_tree.py",
    "openpilot/starpilot/ui/tests/test_sidepod_settings.py"
   ],
-  "min_tests": 5009
+  "min_tests": 5010
  },
  "gate": {
   "files": [],
@@ -230,10 +230,11 @@
    "openpilot/starpilot/sidepod/tests/isolation/test_release_switch.py",
    "tools/release/tests/test_build_manifest.py",
    "tools/release/tests/test_lane_model_gate.py",
+   "tools/release/tests/test_locked_switches.py",
    "tools/release/tests/test_release_files.py",
    "tools/release/tests/test_stage_mapd_provider.py"
   ],
-  "min_tests": 240
+  "min_tests": 276
  },
  "rf": {
   "files": [
