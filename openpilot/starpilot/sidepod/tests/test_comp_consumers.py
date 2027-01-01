@@ -27,6 +27,7 @@ def message(left=("occupied", 0), right=("free", BOOT - 100 * MS), measured=True
   for z, (state, verdict) in ((p.left, left), (p.right, right)):
     z.state = state
     z.verdictTimeNs = verdict
+    z.sight = "alive"
     z.calibrationMeasured = measured
   if comp is not None:
     p.measTimeNs = BOOT - 90 * MS

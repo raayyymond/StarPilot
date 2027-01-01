@@ -6,6 +6,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
+from openpilot.cereal import messaging
 from openpilot.common import pod_isolation
 from openpilot.common.params import Params
 from openpilot.starpilot.sidepod import blindspot, preferences
@@ -38,8 +39,10 @@ def sent(monkeypatch, tmp_path):
   return got
 
 
-def zone(state="free", reason="none", measured=True, verdict=BOOT):
+def zone(state="free", reason="none", measured=True, verdict=BOOT, sight="alive"):
   z = NS(state=state, reason=reason, calibrationMeasured=measured)
+  if sight != "missing":
+    z.sight = sight
   if verdict != "missing":
     z.verdictTimeNs = verdict
   return z
@@ -183,9 +186,45 @@ def test_a_seen_car_without_a_judgeable_time_still_blocks(verdict):
   assert hook().sample(SM(zone("occupied", verdict=verdict)), NOW) == (True, False)
 
 
+# ---- 5: a `free` releases only when the side's cameras are shown to see
+def test_a_free_with_a_view_releases():
+  assert hook().sample(SM(zone(), zone()), NOW) == (False, False)
+
+
+@pytest.mark.parametrize("sight", ["assumed", "none", "missing", "", None, "a newer value"])
+def test_a_free_without_a_proven_view_holds_the_automatic_change_only(sight):
+  assert hook().sample(SM(zone(sight=sight), zone()), NOW) == (NV, False)     # NO_VIEW: a change the driver steers goes ahead
+
+
+def test_a_sight_that_cannot_be_read_holds():
+  class Unreadable:
+    state, reason, calibrationMeasured, verdictTimeNs = "free", "none", True, BOOT
+
+    @property
+    def sight(self):
+      raise RuntimeError("unknown enum value")
+  assert hook().sample(SM(Unreadable(), zone()), NOW) == (NV, False)
+
+
+@pytest.mark.parametrize("sight,want", [(None, NV), ("none", NV), ("assumed", NV), ("alive", False)],
+                         ids=["a message older than the field", "none", "assumed", "alive"])
+def test_the_real_message(sight, want):
+  m = messaging.new_message("podTracks").podTracks
+  for z in (m.left, m.right):
+    z.state, z.calibrationMeasured, z.verdictTimeNs = "free", True, BOOT
+    if sight is not None:
+      z.sight = sight
+  assert blindspot.pod_zone_blocks(m.as_reader(), NOW, NOW, BOOT) == (want, want)
+
+
+def test_occupied_does_not_ask_for_sight():
+  assert hook().sample(SM(zone("occupied", sight="none"), zone("unknown", "hidden", sight="none")), NOW) == (True, True)
+
+
 # ---- off (the default) is "no input", whatever the pods say
 def test_block_lane_change_off_gives_no_input_in_every_scene(tmp_path):
   (tmp_path / "pref").write_bytes(document(block=False))
   pod = blindspot.PodBlindspot(Saved(tmp_path / "pref"))
-  for i, sm in enumerate((SM(), SM(zone("occupied")), SM(zone(verdict="missing")), SM(zone(**NOPOD)), SM(zone(), age_ms=900))):
+  scenes = (SM(), SM(zone("occupied")), SM(zone(verdict="missing")), SM(zone(**NOPOD)), SM(zone(), age_ms=900))
+  for i, sm in enumerate(scenes + tuple(SM(zone(sight=s), zone(sight=s)) for s in ("alive", "assumed", "none", "missing"))):
     assert pod.sample(sm, NOW + i * 2_000_000_000) is None

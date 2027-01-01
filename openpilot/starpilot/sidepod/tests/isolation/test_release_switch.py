@@ -134,3 +134,44 @@ def test_pod_log_root_override_works_in_development(tmp_path, monkeypatch):
   monkeypatch.setattr(release, "DEFAULT_ROOT", tmp_path)
   monkeypatch.setenv("POD_LOG_ROOT", "/elsewhere")
   assert paths.pod_log_root() == "/elsewhere"
+
+
+# ---- `free` needs a view in a release, whatever the environment asks for
+SIGHT_CASES = ("no statements", "good statements", "good statements, right pod outside the lane range", "good statements, one camera of the right pod cannot")
+
+
+@pytest.mark.parametrize("per_frame", [False, True])
+@pytest.mark.parametrize("case", SIGHT_CASES)
+def test_a_release_never_publishes_assumed(as_release, monkeypatch, case, per_frame):
+  """the daemon is built the normal way (nothing here sets its sight), the zone is empty, and every message is read back from its bytes."""
+  from openpilot.cereal import messaging
+  from openpilot.starpilot.sidepod import podtrackd, sight
+  from openpilot.starpilot.sidepod.tests import test_podtrackd_util as U
+  from openpilot.starpilot.sidepod.tests.test_podtrackd_lane_range import cal_msg
+  monkeypatch.setenv("PODTRACKD_SIGHT", "lenient")
+  d = podtrackd.PodTrackDaemon(U.prefs(), U.loader, per_frame=per_frame)
+  statements = case != "no statements"
+  lanes = {"left": "inRange", "right": "outside" if "outside" in case else "inRange"}
+  cameras = tuple((s, c) for s in ("left", "right") for c in (0, 1))
+  able = [c for c in cameras if not ("cannot" in case and c == ("right", 1))] if statements else []
+  last, said, seen = [0], [0], []
+
+  def tick(t):
+    if t - last[0] >= 250 * U.MS:
+      last[0] = t
+      d.on_pod_calibration(cal_msg(lanes), t)
+    if t - said[0] >= 500 * U.MS:
+      said[0] = t
+      for side, cam in able:
+        assert d.sight.add(sight.Statement(side, cam, t - 60 * U.MS))
+    if t % (50 * U.MS) == 0:
+      m = messaging.log_from_bytes(d.build(t).to_bytes()).podTracks
+      seen.extend((side, str(getattr(m, side).state), str(getattr(m, side).sight)) for side in ("left", "right"))
+
+  U.feed_stream(d, U.T0, U.T0 + 3_000 * U.MS, cameras=cameras, on_tick=tick)
+  assert d.counters.core_errors == d.counters.worker_errors == 0 and len(seen) > 100
+  assert not [x for x in seen if x[2] == "assumed" or (x[1] == "free" and x[2] != "alive")]
+  # the cases are not empty: a side that is shown to see does read `free`, every other side never does
+  sees = {"left": statements, "right": statements and "outside" not in case and "cannot" not in case}
+  for side in ("left", "right"):
+    assert any(x[:2] == (side, "free") for x in seen) is sees[side], side

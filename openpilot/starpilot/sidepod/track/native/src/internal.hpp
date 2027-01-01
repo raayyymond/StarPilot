@@ -560,6 +560,12 @@ struct SideZoneState {
     bool was_in;     // overlapped the zone at that detection
   };
   std::vector<Seen> seen;
+  struct Lost {
+    int id;
+    double t_seen;
+  };
+  std::vector<Lost> lost;      // last seen in the zone, not detected now and still predicted in it (zone.py `lost`)
+  std::vector<Lost> gone;      // zone.py `gone`: vanished road users, cancelled when the same track is detected again
 };
 // zone.SideZone.update up to the state: fills ids, p_occupied, raw_on, on_hold of `Z`; t: core time, th: the hold timer's time.  -> the unseen-track rule
 // expired for a car that may still be there but cannot be seen (`hidden`, only meaningful when the side is not on).

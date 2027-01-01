@@ -230,6 +230,9 @@ MUTATIONS = [
     [("system/proclogd.py", "procs = [r for r in _procs() if not pod_isolation.pid_is_pod(r['pid'])]",
       "procs = [r for r in _procs() if not pod_isolation.pid_is_pod(r['pid']) and not (r['name'].startswith('openpilot.syste') and 'logmessaged' in str(_get_proc_extra(r['pid'], r['name'])['cmdline']) and next(globals().setdefault('_xw2', __import__('itertools').count())) == 3)]")],
     [WD + "::test_w_diff_the_stock_procLog_rows_are_the_same_with_and_without_a_pod"], world=True, design="debug-proclog"),
+  M("X36", "the tracker daemon starts lenient whatever the tree is: a release could publish `assumed`",
+    [("starpilot/sidepod/podtrackd.py", "self.sight = sight.Sight(sight.strict_mode())", "self.sight = sight.Sight(False)")],
+    [S + "test_release_switch.py::test_a_release_never_publishes_assumed"], design="sight: a release is strict"),
 ]
 
 

@@ -10,6 +10,7 @@ LATENCY_BUDGET_S = 0.100   # D: a window closes this long after its end (TIMING 
 LATENCY_BUDGET_ENV = "PODTRACKD_LATENCY_BUDGET_MS"     # development override (4K boards with video: 150), read once at start
 LATENCY_BUDGET_MIN_MS, LATENCY_BUDGET_MAX_MS = 60.0, 250.0
 PUBLISH_PERIOD_NS = 50_000_000
+ZONE_MESSAGE_MAX_AGE_NS = 300_000_000   # a `podTracks` message older than this is believed by no one: lane-change hook and screen alike
 
 
 def latency_budget_ns(env=None):

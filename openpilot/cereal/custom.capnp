@@ -2260,6 +2260,13 @@ struct PodTracks @0xc679046b2570d6f8 {
     rangeCoversZone @7 :Bool;            # the trusted range of the side's cameras reaches the whole part of the zone each covers: the one condition `free` needs
                                          # on range grounds (while it is false the zone never reads `free`, though `occupied` is still published from a track inside
                                          # the range). false (also an old message) = this side cannot yet clear a lane change: the pod icon is green only while true.
+    sight @8 :Sight;                     # whether the side's cameras are known to see. `free` may start an automatic lane change only with `alive`.
+
+    enum Sight {
+      none @0;                           # first value: not known (also an old message), or a camera is not shown to see
+      alive @1;                          # every camera of the side is shown to deliver a living picture
+      assumed @2;                        # development trees only: the pods cannot say yet, nothing was checked
+    }
 
     enum State {
       unknown @0;                        # first value: an unset or old message reads as unknown
@@ -2279,6 +2286,7 @@ struct PodTracks @0xc679046b2570d6f8 {
       hidden @8;                         # a car last seen outside is predicted in the zone, not detected (<= 2 s); blocks like occupied
       occluded @9;   # the hold of a car seen in the zone expired and its place cannot be seen
       noEvidence @10;                    # everything works, the zone was not seen empty: the lane-change hook starts no automatic change
+      noView @11;                        # not `free`: a camera is not shown to see, or a road user vanished in the zone a moment ago
     }
   }
 

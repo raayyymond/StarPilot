@@ -188,19 +188,29 @@ def p_occupied(outs, zone, scale, Z=Z_TABLE):
   return 1.0 - q, ids
 
 
+VANISHED_MAX = 8      # vanished road users remembered per side (the native core: the same)
+
+
 class SideZone:
   """one side's rule: P >= p_on, held hold_s, `unknown` while the start-up window runs or an external reason says so.
 
   A published record may state `t_seen` (the time of the track's last detection; absent: seen now) and `hidden` (its place is in no view of the
   cameras that delivered, or behind another track).  A track that is not detected any more (lost frames included) counts as follows:
   last seen overlapping the zone (existence x P >= p_on) and still overlapping it (P >= p_on): `occupied` without existence decay up to
-  unseen_in_s; any other: its ordinary contribution up to unseen_out_s, then none.  No speed enters: a standing car counts like any other."""
+  unseen_in_s; any other: its ordinary contribution up to unseen_out_s, then none.  No speed enters: a standing car counts like any other.
+
+  `vanished_t`: the newest last detection of a road user that VANISHED in the zone: last seen overlapping it, not detected any more and still
+  predicted in it when its hold ended (or when its track was deleted).  One predicted to have left does not count.  It outlives the track, and
+  it is cancelled when that road user (the same track) is detected again.  The rule itself decides nothing with it: podtrackd withholds `free`
+  after it (sight.py)."""
 
   def __init__(self, side, cfg=None):
     self.side = side
     self.cfg = cfg or ZoneConfig()
     self.last_on_t = None
     self.seen = {}           # track id -> (t_seen, was overlapping the zone at that detection)
+    self.lost = {}           # track id -> t_seen of one last seen in the zone, not detected now and still predicted in it
+    self.gone = {}           # track id -> t_seen of a road user that vanished (at most VANISHED_MAX, the newest ones)
 
   def update(self, t, t_start, outs, unknown_reason=None, t_hold=None):
     """-> dict(state, p, raw_on, ids, unknown_reason).  t: time of this cycle; t_start: time of the first cycle.  t_hold (delay compensation, 2.8): the
@@ -221,7 +231,13 @@ class SideZone:
       if rec is None or t_seen > rec[0]:
         rec = (t_seen, pe * po >= c.p_on)
       seen[o['id']] = rec
+      if t_seen > self.gone.get(o['id'], math.inf):
+        del self.gone[o['id']]               # the same road user, detected again: nothing has vanished
       still_in = rec[1] and po >= c.p_on
+      if still_in and age > c.unseen_out_s + 1e-6:
+        self.lost[o['id']] = rec[0]
+      else:
+        self.lost.pop(o['id'], None)       # seen again, or predicted to have left
       if still_in and age <= c.unseen_in_s + 1e-6:
         part = max(pe * po, c.p_on)
         held = True
@@ -238,6 +254,13 @@ class SideZone:
         now = now or rec[1] or age <= c.hold_tol_s
         newest = t_seen if newest is None else max(newest, t_seen)
     self.seen = seen
+    for i, t_lost in list(self.lost.items()):
+      if i not in seen or t - t_lost > c.unseen_in_s + 1e-6:
+        self.gone[i] = t_lost
+        if i not in seen:
+          del self.lost[i]
+    while len(self.gone) > VANISHED_MAX:
+      del self.gone[min(self.gone, key=self.gone.get)]
     p = 1.0 - q
     raw_on = held or p >= c.p_on
     if raw_on:
@@ -251,4 +274,4 @@ class SideZone:
     if reason is None and (hidden or occluded) and not on:
       reason = HIDDEN if hidden else OCCLUDED
     state = 'unknown' if reason is not None else ('occupied' if on else 'free')
-    return dict(state=state, p=p, raw_on=raw_on, on_hold=on, ids=ids, unknown_reason=reason)
+    return dict(state=state, p=p, raw_on=raw_on, on_hold=on, ids=ids, unknown_reason=reason, vanished_t=max(self.gone.values(), default=None))

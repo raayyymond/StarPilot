@@ -28,7 +28,7 @@ def car(**changes):
 class FakeSM:
   def __init__(self, left, right, age_ns, measured=True, now=NOW):
     stamp = blindspot.boot_ns()                  # a current verdict time, as podtrackd states it for a `free` / `occupied`
-    zone = lambda state: SimpleNamespace(state=state, calibrationMeasured=measured, verdictTimeNs=stamp)   # noqa: E731
+    zone = lambda state: SimpleNamespace(state=state, calibrationMeasured=measured, verdictTimeNs=stamp, sight="alive")   # noqa: E731
     self.data = {"podTracks": SimpleNamespace(left=zone(left), right=zone(right))}
     self.logMonoTime = {"podTracks": 0 if age_ns is None else now - age_ns}
 
@@ -368,7 +368,7 @@ def test_the_daemon_tells_an_uncalibrated_pod_from_no_pod():
 def test_the_option_that_blocks_a_steered_change_on_unknown_is_off():
   zone, rules = side_zone("unknown", True, "noEvidence"), blindspot.HookRules(unknown_blocks_steered=True)
   assert blindspot.side_block(zone, None) == blindspot.NO_VIEW and blindspot.side_block(zone, None, rules) is True
-  assert blindspot.side_block(SimpleNamespace(state="free", reason="none", calibrationMeasured=True, verdictTimeNs=1), 1, rules) is False
+  assert blindspot.side_block(SimpleNamespace(state="free", reason="none", calibrationMeasured=True, verdictTimeNs=1, sight="alive"), 1, rules) is False
 
 
 # each of the two gates of the automatic change on its own (desire_helper.py)

@@ -4,7 +4,7 @@ Changed paths and other similar changed data is expected." Stock message VALUES 
 field. This test MEASURES and PINS the hook: the values that differ are listed, and the SET of fields and message types must be the stock fork's:
 
   * stock fork (package absent), package present with the preference OFF (whatever the pod reports), preference on with a free zone (with its current
-    verdict time) or a side with no pod (`disconnected`, not calibrated): every stock output of the scene is content-identical to the stock fork's;
+    verdict time and `sight` alive) or a side with no pod (`disconnected`, not calibrated): every stock output of the scene is content-identical to the stock fork's;
   * preference ON with an occupied, measured zone, with a pod there whose calibration is not measured, or with nothing but stale messages since the
     start (NO_VIEW: nothing is known free, no automatic lane change):
     exactly the fields in ON_DIFFERS differ. A later change of that list fails here and must be written into podlog/UPLOADS.md in the same commit.
