@@ -25,8 +25,8 @@ def test_the_staged_lane_model_has_a_row():
   """the slot of this tree; without a firmware folder, what the release builder writes into it"""
   f = ROOT / SLOT
   pv = json.loads(f.read_text()) if f.is_file() else builder.placeholder_versions()
-  if (pv.get("lane_model") or {}).get("sha256") is None:
-    pytest.skip(f"{SLOT} is a placeholder without lane_model.sha256: the staged lane model cannot be checked")
+  if not gate.slot_filled(ROOT, POLICY, pv) and (pv.get("lane_model") or {}).get("sha256") is None:
+    pytest.skip(f"{SLOT} is a placeholder: there is no staged lane model to check")
   assert gate.lane_model_problems(ROOT, POLICY, pv) == []
 
 
@@ -45,8 +45,33 @@ def test_a_fingerprint_that_is_none_is_refused(sha):
 
 
 @pytest.mark.parametrize("pv", [{}, {"lane_model": None}, {"lane_model": {"sha256": None}}, builder.placeholder_versions()])
-def test_nothing_is_checked_while_the_file_does_not_carry_the_fingerprint(pv):
+def test_the_placeholder_has_nothing_to_check(pv):
   assert gate.lane_model_problems(ROOT, POLICY, pv) == []
+
+
+FILLED = {"pod_os": "1", "pod_app": {"version": "1", "build": "b", "sha256": "cd" * 32, "size": 3, "needs_os": "1"}}
+NO_FINGERPRINT = "REL:pod_versions.json of a filled slot has no lane_model.sha256"
+
+
+@pytest.mark.parametrize("extra", [{}, {"lane_model": None}, {"lane_model": {}}, {"lane_model": {"sha256": None}},
+                                   {"lane_model": {"sha265": "43963046" + "0" * 56}}, {"lanemodel": {"sha256": "43963046" + "0" * 56}}],
+                         ids=["no key", "null", "empty", "null sha", "misspelt sha256", "misspelt lane_model"])
+def test_a_filled_slot_without_the_fingerprint_is_refused(extra):
+  assert gate.lane_model_problems(ROOT, POLICY, dict(FILLED, **extra)) == [NO_FINGERPRINT]
+
+
+def test_a_bundle_file_makes_the_slot_filled(tmp_path):
+  pv = builder.placeholder_versions()
+  assert gate.lane_model_problems(tmp_path, POLICY, pv) == []
+  bundle = tmp_path / POLICY["firmware_dir"] / "podapp.pab"
+  bundle.parent.mkdir(parents=True)
+  bundle.write_bytes(b"x")
+  assert gate.lane_model_problems(tmp_path, POLICY, pv) == [NO_FINGERPRINT]
+
+
+def test_a_tree_without_the_table_is_refused_not_crashed(tmp_path):
+  problems = gate.lane_model_problems(tmp_path, POLICY, {"lane_model": {"sha256": "43963046" + "0" * 56}})
+  assert len(problems) == 1 and "lane_range.py missing" in problems[0]
 
 
 def test_the_gate_of_a_release_tree_asks(tmp_path):

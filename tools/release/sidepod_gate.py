@@ -378,19 +378,26 @@ def product_problems(root, policy, device):
   return out
 
 
+def slot_filled(root, policy, pv):
+  """does the firmware slot hold a pod bundle (pinned in `pod_versions.json`, or the bundle file is there)?  Only the placeholder does not."""
+  app = pv.get("pod_app") if isinstance(pv, dict) else None
+  return (isinstance(app, dict) and app.get("sha256") is not None) or (Path(root) / policy["firmware_dir"] / "podapp.pab").is_file()
+
+
 def lane_model_problems(root, policy, pv):
   """the lane model the pod bundle ships must have a mounting-range row (podcal/lane_range.py), else it runs under the strictest one of the
-  others without anyone having said that this is right.  `pod_versions.json` names it as lane_model.sha256 (of the model file).  Nothing is
-  checked while the file does not carry it: the pod build does not write it yet"""
+  others without anyone having said that this is right.  `pod_versions.json` names it as lane_model.sha256 (of the model file).  A filled slot
+  must carry it (a missing or misspelt key would otherwise pass unchecked); the placeholder slot has nothing to check"""
   model = pv.get("lane_model") if isinstance(pv, dict) else None
-  if model is None:
-    return []
   sha = model.get("sha256") if isinstance(model, dict) else None
   if sha is None:
-    return []
+    return ["REL:pod_versions.json of a filled slot has no lane_model.sha256"] if slot_filled(root, policy, pv) else []
   if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
     return ["REL:pod_versions.json lane_model.sha256 is not a sha256"]
-  table = load_module(Path(root) / policy["scan_root"] / "podcal/lane_range.py", "sidepod_lane_range")
+  path = Path(root) / policy["scan_root"] / "podcal/lane_range.py"
+  if not path.is_file():
+    return ["REL:podcal/lane_range.py missing: the lane model's mounting range cannot be checked"]
+  table = load_module(path, "sidepod_lane_range")
   if not table.has_row(table.model_id_of(sha)):
     return [f"REL:lane model {sha[:8]} of pod_versions.json has no mounting-range row in podcal/lane_range.py"]
   return []

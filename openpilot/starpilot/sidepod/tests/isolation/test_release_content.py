@@ -320,12 +320,15 @@ def test_the_firmware_slot_holds_a_marked_placeholder(world):
   assert pv["placeholder"] is True and "PLACEHOLDER" in pv["_slot"] and pv["pod_app"]["sha256"] is None
 
 
-def pinned_firmware(tmp_path, size=100, corrupt=False):
+def pinned_firmware(tmp_path, size=100, corrupt=False, lane_model="43963046" + "0" * 56):
   fw = tmp_path / "fw"
   bundle = b"b" * size
   write(fw, "podapp.pab", bundle)
   sha = release.sha256_file(fw / "podapp.pab")
-  write(fw, "pod_versions.json", json.dumps({"pod_os": "1", "pod_app": {"version": "0.1", "build": "7", "sha256": sha if not corrupt else "0" * 64, "size": size, "needs_os": "1"}}))
+  pv = {"pod_os": "1", "pod_app": {"version": "0.1", "build": "7", "sha256": sha if not corrupt else "0" * 64, "size": size, "needs_os": "1"}}
+  if lane_model is not None:
+    pv["lane_model"] = {"sha256": lane_model}
+  write(fw, "pod_versions.json", json.dumps(pv))
   return fw
 
 
@@ -336,6 +339,11 @@ def test_a_real_bundle_is_placed_pinned_and_verified(tmp_path):
   d = json.loads((out / release.RELEASE_FILE).read_text())
   assert d["pod_application"]["status"] == "pinned" and d["pod_application"]["version"] == "0.1" and d["pod_os"]["version"] == "1"
   assert f"{POLICY['firmware_dir']}/podapp.pab" in d["files"]
+
+
+def test_a_bundle_without_the_lane_model_fingerprint_stops_the_build(tmp_path):
+  src = make_source(tmp_path / "src")
+  assert rig.build(src, tmp_path / "out", "--firmware-dir", str(pinned_firmware(tmp_path, lane_model=None))) == 1
 
 
 def test_a_bundle_that_does_not_match_its_manifest_stops_the_build(tmp_path):
