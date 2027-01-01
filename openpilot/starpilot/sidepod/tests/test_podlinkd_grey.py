@@ -607,13 +607,39 @@ def test_a_picture_that_overtakes_its_frame_meta_waits_for_it(grey):
   assert counts(b)[3] == 0, counts(b)
 
 
-def test_a_picture_whose_frame_meta_is_far_behind_is_dropped_not_kept_waiting(grey):
-  b, pod, learner = grey()
-  pod.cmd("rt-late 300")                                               # more than two frames: the frame is not known
-  time.sleep(1.5)
+META_NOW = "frame_push(s, PL_MSG_FRAME_META, mb, build_frame_meta(mb, sizeof mb, m));"
+META_THREE_FRAMES_LATE = """{
+                        static std::deque<pl_frame_meta> kept[2];
+                        kept[cam].push_back(m);
+                        if (kept[cam].size() > 3) {
+                            frame_push(s, PL_MSG_FRAME_META, mb, build_frame_meta(mb, sizeof mb, kept[cam].front()));
+                            kept[cam].pop_front();
+                        }
+                    }"""
+
+
+def test_a_picture_whose_frame_meta_is_far_behind_is_dropped_not_kept_waiting(grey, tmp_path):
+  # three frames behind, counted and not timed: the first count that is not waited for
+  b, pod, learner = grey(fakepod=odd_fakepod(tmp_path, META_NOW, META_THREE_FRAMES_LATE))
+  time.sleep(1.0)
   w = Wanting(learner)
   try:
     b.wait_for(lambda: counts(b)[3] >= 4, 20, "pictures without a time")
+    assert counts(b)[1] == 0 and not learner.pic().exists(), counts(b)
+  finally:
+    w.stop()
+
+
+def test_a_picture_captured_after_it_arrived_is_never_written(grey, tmp_path):
+  """The pod stamps its frames 40 ms ahead. By the time the late FRAME_META dates the picture that moment has passed, so the time map and
+  "not later than now" both accept it: only the comparison with the picture's own arrival refuses it."""
+  b, pod, learner = grey(fakepod=odd_fakepod(tmp_path, "const int64_t t_sof = now - 12000000, t_isp = now;",
+                                             "const int64_t t_sof = now + 40000000, t_isp = now;"))
+  pod.cmd("rt-late 60")
+  time.sleep(1.0)
+  w = Wanting(learner)
+  try:
+    b.wait_for(lambda: counts(b)[2] >= 4, 20, "pictures refused")
     assert counts(b)[1] == 0 and not learner.pic().exists(), counts(b)
   finally:
     w.stop()

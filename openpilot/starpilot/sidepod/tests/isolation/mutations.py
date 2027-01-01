@@ -267,6 +267,8 @@ GREY_CASES = (
   ("G27", "HEALTH saying switched off ignored", ["test_health_alone_saying_switched_off_stops_the_asking"]),
   ("G28", "a stale picture stays while the learner asks", ["test_the_picture_side_unit_tests"]),
   ("G29", "a capture time after the arrival believed", ["test_the_picture_side_unit_tests"]),
+  ("G30", "the link compares the capture time with now, not with the arrival", ["test_a_picture_captured_after_it_arrived_is_never_written"]),
+  ("G31", "a FRAME_META waited for up to four frames", ["test_a_picture_whose_frame_meta_is_far_behind_is_dropped_not_kept_waiting"]),
 )
 # (file under openpilot/, the product's text, the same with the break behind its id)
 GREY_SITES = (
@@ -299,7 +301,8 @@ GREY_SITES = (
    'st.st_uid != ::geteuid() || (!gate_break("G22") && (st.st_mode & 07777) != 0700)'),
   (LINK, "    grey_.lost();\n", '    if (!gate_break("G23")) grey_.lost();\n'),
   (LINK, "if (known || !any || ahead <= 0 || ahead > 2) grey_date(cam);",
-   'if (gate_break("G25") || known || !any || ahead <= 0 || (ahead > 2 && !gate_break("G24"))) grey_date(cam);'),
+   'if (gate_break("G25") || known || !any || ahead <= 0 || (ahead > (gate_break("G31") ? 4 : 2) && !gate_break("G24"))) grey_date(cam);'),
+  (LINK, "static_cast<int64_t>(tm.bound()), w.rx_boot, w.sent_boot", 'static_cast<int64_t>(tm.bound()), gate_break("G30") ? boot_.now_ns() : w.rx_boot, w.sent_boot'),
   (LINK, "e.frame_id == w.pic.frame_id && e.sof_pod == w.t_sof", 'e.frame_id == w.pic.frame_id && (e.sof_pod == w.t_sof || gate_break("G26"))'),
   (LINK, "        (s.health_valid && s.health.reserved[0] == PL_GREY_HEALTH_OFF) || ",
    '        (!gate_break("G27") && s.health_valid && s.health.reserved[0] == PL_GREY_HEALTH_OFF) || '),
