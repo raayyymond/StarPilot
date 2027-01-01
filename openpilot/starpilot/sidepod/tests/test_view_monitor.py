@@ -19,6 +19,7 @@ COVER_S = 2.0
 HOLD_S = sight.VANISH_UNSEEN_NS * 1e-9       # the one constant: every time below that depends on it is derived
 FREE_AGAIN_S = COVER_S + HOLD_S              # without statements: the car was last seen when the lens was covered
 GOOD, BLIND, SUSPECT = "good", "blind", "suspect"
+DRIFT_MPS = 2.0
 
 
 def corners(side):
@@ -35,7 +36,7 @@ def beside(side, x=0.0):
 
 @functools.cache
 def scene(side, core="python", secs=FREE_AGAIN_S + 1.0, pod=None, strict=False, per_frame=False, leaves=False, uncover_s=None, fault_s=None,
-          again_s=None):
+          again_s=None, other=False, drift=0.0):
   """-> ((t, state, reason, sight) per tick, daemon).  `pod`: None = no statements, else the name of a schedule of `PODS` for both cameras."""
   if core == "native":
     pytest.importorskip("openpilot.starpilot.sidepod.track.native")
@@ -46,11 +47,20 @@ def scene(side, core="python", secs=FREE_AGAIN_S + 1.0, pod=None, strict=False, 
 
   def frame(c, mid):
     t = (mid - U.T0) * 1e-9
-    if c[1] != 1 or (t >= COVER_S and not (again_s and t >= again_s)):   # the covered lens: the detector finds nothing any more
+    if c[1] != 1:
       return []
+    found = []
+    if other:                                                        # a second car far behind, outside the zone, seen all along
+      kx, ky = beside(side, -15.0)
+      found.append(("car", 0.9, kx, ky, [1.0] * 5))
+    if t >= COVER_S and not (again_s and t >= again_s):              # the covered lens: the detector finds the car beside us no more
+      return found
     left_s = again_s + 0.5 if again_s else 1.0 if leaves else None   # when the car drives off
-    kx, ky = beside(side, 0.0 if left_s is None else -3.0 * max(0.0, t - left_s))
-    return [("car", 0.9, kx, ky, [1.0] * 5)]
+    x = 0.0 if left_s is None else -3.0 * max(0.0, t - left_s)
+    if drift:
+      x = -drift * max(0.0, t - 0.5)
+    kx, ky = beside(side, x)
+    return found + [("car", 0.9, kx, ky, [1.0] * 5)]
 
   def tick(t):
     clk[0] = t
@@ -143,6 +153,26 @@ def test_the_same_road_user_seen_again_cancels_the_wait(monkeypatch, side, core)
   seen, d = scene.__wrapped__(side, core, secs=11.0, again_s=4.6)
   assert ("unknown", "noView") in states(seen, 4.3, 4.6) and ("occupied", "none") in states(seen, 4.7, 5.5)
   assert first_free(seen, 4.6) < 10.0 and side not in d.vanished_ns
+
+
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize("core", CORES)
+def test_another_road_user_does_not_cancel_the_wait(monkeypatch, side, core):
+  """the hold is made long and the run goes past the end of the covered car's track: only its own return could end the wait."""
+  monkeypatch.setattr(sight, "VANISH_UNSEEN_NS", 30 * S)
+  seen, d = scene.__wrapped__(side, core, secs=9.0, other=True)
+  assert [t for t in d.output.tracks if t.x < -8.0] and not [t for t in d.output.tracks if t.x >= -8.0], "only the second car is still tracked"
+  assert states(seen, 4.6) == {("unknown", "noView")} and side in d.vanished_ns
+
+
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize("core", CORES)
+def test_a_track_that_drifts_out_unseen_does_not_cancel_the_wait(monkeypatch, side, core):
+  """the car was last seen beside us, moving back: its prediction leaves the zone later, but nobody has seen it leave.  The hold is made long."""
+  monkeypatch.setattr(sight, "VANISH_UNSEEN_NS", 30 * S)
+  seen, d = scene.__wrapped__(side, core, secs=5.0, drift=DRIFT_MPS)
+  assert any(t.x < -8.0 for t in d.output.tracks), "the prediction has left the zone (its front behind it), the track is still there"
+  assert states(seen, 4.6) == {("unknown", "noView")} and side in d.vanished_ns
 
 
 @pytest.mark.parametrize("core", CORES)

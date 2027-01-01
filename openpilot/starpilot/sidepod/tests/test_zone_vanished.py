@@ -57,3 +57,17 @@ def test_a_bounded_number_is_remembered_and_the_newest_stay():
     z.update(t + 2.5, 0.0, [track(0.0, 2.6, t, tid=tid)])
     t += 3.0
   assert sorted(z.gone) == list(range(12, 20))
+
+
+def test_only_a_new_detection_of_the_same_track_cancels():
+  z = SideZone(1, ZoneConfig())
+
+  def run(t, outs):
+    return z.update(t, 0.0, outs)["vanished_t"]
+
+  run(1.0, [track(0.0, 2.6, 1.0, tid=1)])
+  run(2.0, [track(0.0, 2.6, 1.0, tid=1)])
+  assert run(3.5, [track(0.0, 2.6, 1.0, tid=1)]) == 1.0
+  assert run(3.6, [track(-30.0, 2.6, 1.0, tid=1)]) == 1.0                                         # predicted out, not detected
+  assert run(3.7, [track(-30.0, 2.6, 1.0, tid=1), track(0.0, 2.6, 3.7, tid=2)]) == 1.0            # another car, detected
+  assert run(3.8, [track(-30.0, 2.6, 3.8, tid=1)]) is None                                       # the same one, detected (wherever it is)
