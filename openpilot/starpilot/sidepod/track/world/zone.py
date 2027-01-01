@@ -126,6 +126,7 @@ class SideZone:
     self.capped = {}                        # rule body_cap: track id -> 1, the cap was reached: the hold no longer makes the zone `occupied`
     self.t_prev = None                      # rule body_cap: time of the step before
     self.clear_t = None                     # rule body_cap: last picture with a box clear of our body that reaches into the zone
+    self.mis = {}                           # rule mismatch: track id -> its last sighting that was off and reached this side
     self.released_t = None
     self.t0 = None
     self.nl_since = self.nl_last = None     # noLane condition: true since / last true
@@ -165,6 +166,7 @@ class SideZone:
     self.expired = None if self.expired is None else t
     self.nl_since = self.nl_last = None
     self.t_prev = self.clear_t = None       # what body_cap has counted stays: it is an amount, not a clock reading
+    self.mis = {}
 
   def copy(self):
     c = copy.copy(self)
@@ -172,6 +174,7 @@ class SideZone:
     c.against, c.kind, c.empty_since = collections.deque(self.against), dict(self.kind), dict(self.empty_since)
     c.went = dict(self.went)
     c.body_s, c.capped = dict(self.body_s), dict(self.capped)
+    c.mis = dict(self.mis)
     return c
 
   def merged(self, old_id, new_id):
@@ -287,6 +290,10 @@ class SideZone:
         if k.cls == LARGE and k.age <= r.large_seen_s + 1e-6 and \
            overlap_p(replace(k, length=k.length + 2 * r.large_along, width=k.width + 2 * r.large_across), self.zone, self.side) >= r.large_p:
           return "large"
+    if r.mismatch_m is not None:
+      self.mis = {i: v for i, v in self.mis.items() if t - v <= r.mismatch_last_s + 1e-6}
+      if self.mis:
+        return "mismatch"
     return ""
 
   def body_cap(self, t, speed, evidence):

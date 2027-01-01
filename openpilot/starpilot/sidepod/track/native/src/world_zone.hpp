@@ -21,6 +21,7 @@ struct SideZone {
   struct View { double t; int cam; uint64_t seen; };
   std::deque<View> window;                                                      // bit i = cell i
   IdMap<double> latch, body;
+  IdMap<double> mis;                                                            // rule mismatch: id -> last sighting that was off
   bool has_released = false, has_t0 = false, has_nl = false; double released_t = 0, t0 = 0, nl_since = 0, nl_last = 0;
   // state of the safety rules (rules.py)
   struct Against { double t; int cam, kind, n; };
