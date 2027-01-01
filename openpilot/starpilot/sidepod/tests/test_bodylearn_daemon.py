@@ -23,6 +23,7 @@ from openpilot.starpilot.sidepod.podcal import seat as seat_mod
 from openpilot.starpilot.sidepod.tests import bodylearn_scene as S
 from openpilot.starpilot.sidepod.tests import podcalibd_util as u
 from openpilot.starpilot.sidepod.tests import test_bodylearn_record as rec
+from openpilot.starpilot.sidepod.tests.strict import skip_missing_tool
 
 SERIAL, ROUTE, SEC = "SYNTH1", "00000001--aaaaaaaaaa", 1_000_000_000
 BOOT = "made-up-boot"
@@ -473,8 +474,16 @@ def test_the_stretch_is_applied_once_and_only_to_camera_values(tmp_path):
     assert (got == want).all()
 
 
+def pyav():
+  try:
+    import av
+  except ImportError:
+    skip_missing_tool("PyAV (av) makes the recorded pictures of this test: the comma has no av")
+  return av
+
+
 def test_what_the_learner_finds_is_the_same_from_a_pod_picture_and_a_decoded_one(tmp_path, scene):
-  av = pytest.importorskip("av")
+  av = pyav()
   pod, video = outline_source.PodGreyPictures(str(tmp_path / "grey")), outline_source.RecordedPictures(str(tmp_path))
   learners = [Learner(Prior(scene.model, "left")) for _ in range(2)]
   travel = 0.0
@@ -1388,7 +1397,7 @@ def test_the_switch_is_on_only_for_a_plain_yes(value, on):
 
 
 def test_the_real_decoder_reads_one_recorded_key_picture(tmp_path):
-  av = pytest.importorskip("av")
+  av = pyav()
   grey = np.zeros((270 * 4, 1920), np.uint8)
   grey[:, 960:] = 200
   enc = av.CodecContext.create("libx265", "w")
@@ -1412,7 +1421,7 @@ def test_the_real_decoder_reads_one_recorded_key_picture(tmp_path):
 
 @pytest.mark.parametrize("marked", ["", ":range=limited", ":range=full"])
 def test_both_kinds_of_source_give_the_same_picture_of_the_same_scene(tmp_path, marked):
-  av = pytest.importorskip("av")
+  av = pyav()
   row, col = np.mgrid[0:1080, 0:1920]
   plane = (30 + col * 150 // 1920 + row * 30 // 1080 + 20 * ((col // 160 + row // 120) % 2)).astype(np.uint8)    # camera values
   enc = av.CodecContext.create("libx265", "w")
@@ -1435,7 +1444,7 @@ def test_both_kinds_of_source_give_the_same_picture_of_the_same_scene(tmp_path, 
 
 def test_levels_outside_the_marked_range_are_cut_not_wrapped(tmp_path, scene):
   """marked limited, levels 7..252: both kinds of source cut them to 0 / 255 and give the learner the same picture and the same outline"""
-  av = pytest.importorskip("av")
+  av = pyav()
   pod, video = outline_source.PodGreyPictures(str(tmp_path / "grey")), outline_source.RecordedPictures(str(tmp_path))
   learners = [Learner(Prior(scene.model, "left")) for _ in range(2)]
   travel = 0.0
