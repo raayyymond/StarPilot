@@ -146,7 +146,7 @@ class BoundaryOutC(C.Structure):
 class ZoneOutC(C.Structure):
   _fields_ = [('state', I), ('p_occupied', D), ('raw_on', I), ('on_hold', I), ('n_ids', I), ('ids', I * MAX_TRACKS), ('has_reason', I),
               ('unknown_reason', C.c_char * REASON_LEN), ('lane_mode_rect', I), ('lane_occupied', I), ('has_strip', I), ('strip', (D * 3) * 4),
-              ('vanished_t', D)]
+              ('vanished_t', D), ('guarded', I)]
 
 
 class HealthOutC(C.Structure):
@@ -214,7 +214,7 @@ class TimingStateC(C.Structure):
 TIMING_ABI = 1        # PT_TIMING_ABI of podtrack_timing.h: the per-frame entry points are ADDITIVE to ABI_VERSION (probed by symbol, sizes checked)
 REASONS = (None, 'camera', 'ego', 'time', 'future', 'age', 'not_newer', 'closed_bin', 'ring', 'replay_cost')
 ABI_VERSION = 7       # PT_ABI_VERSION of podtrack.h this binding was written against (2: pt_set_camera / pt_remove_camera, trusted_range_m;
-                      # 3: camera group, rect_consistency; 4: pt_track_out.rect_withheld / gate_d / gate_thr; pt_config.rect_consistency removed; 5: pt_set_zone; 6: pt_zone_out.vanished_t; 7: pt_config.box_guard_n)
+                      # 3: camera group, rect_consistency; 4: pt_track_out.rect_withheld / gate_d / gate_thr; pt_config.rect_consistency removed; 5: pt_set_zone; 6: pt_zone_out.vanished_t; 7: pt_config.box_guard_n, pt_zone_out.guarded)
 # pt_sizeof(which) order, all ten exported by the library.  A library that answers -1 (an older build) for any is rejected as stale;
 # tests/test_track_native_abi.py checks header-vs-binding for all ten at compile time.
 PT_ERR_ARG, PT_ERR_FULL = -1, -4
@@ -572,7 +572,7 @@ class NativePodTracker:
     return SideZoneOut(side=name, state=ZONE_STATES[z.state], p_occupied=z.p_occupied, raw_on=bool(z.raw_on),
                        occupying_ids=tuple(z.ids[k] for k in range(z.n_ids)), unknown_reason=reason,
                        lane_mode='rect' if z.lane_mode_rect else 'lane', lane_occupied=bool(z.lane_occupied),
-                       vanished_t=z.vanished_t if z.vanished_t > 0 else None)
+                       vanished_t=z.vanished_t if z.vanished_t > 0 else None, guarded=bool(z.guarded))
 
   def _tstate(self):
     st = TimingStateC()
@@ -746,7 +746,7 @@ class NativePodTracker:
         lz[sd] = dict(mode=mode, occ=bool(z.lane_occupied), strip=np.array(z.strip) if z.has_strip else None)
       zones[name] = SideZoneOut(side=name, state=ZONE_STATES[z.state], p_occupied=z.p_occupied, raw_on=bool(z.raw_on), occupying_ids=ids,
                                 unknown_reason=reason, lane_mode=mode, lane_occupied=bool(z.lane_occupied),
-                                vanished_t=z.vanished_t if z.vanished_t > 0 else None)
+                                vanished_t=z.vanished_t if z.vanished_t > 0 else None, guarded=bool(z.guarded))
     H = O.health
     stats = {H.stat_name[k].value.decode(): H.stat_value[k] for k in range(H.n_stats)}
     health = Health(t=t, cycle=H.cycle, n_tracks_alive=H.n_tracks_alive, n_tracks_published=H.n_tracks_published, n_frames=H.n_frames,

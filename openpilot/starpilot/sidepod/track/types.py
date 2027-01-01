@@ -206,6 +206,7 @@ class SideZoneOut:
   lane_mode: str             # 'lane' (adjacent-lane strip from the lane state) | 'rect' (fixed rectangle fallback)
   lane_occupied: bool        # coupling 4: "adjacent lane not available"
   vanished_t: float | None = None   # track/zone.py SideZone.vanished_t: the last sighting of a road user that vanished in the zone
+  guarded: bool = False             # a guard held back what was `free`: whoever has its own reason to withhold `free` gives that one instead
 
 
 @dataclass

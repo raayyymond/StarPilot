@@ -39,7 +39,7 @@ extern "C" {
                                  docs/POD_TRACKER_LATENCY_ONE_STATE.md S1', S3
                               5: pt_set_zone (the per-car zone arrives after the core exists, design 8.3);
                               6: pt_zone_out.vanished_t;
-                              7: pt_config.box_guard_n (the zone's raw-box guard, zone.boxes_block) */
+                              7: pt_config.box_guard_n and pt_zone_out.guarded (the zone's raw-box guard, zone.boxes_block) */
 
 /* ---- capacities (bounded containers; the Python reference has no hard caps, these are generous) ------------------- */
 #define PT_MAX_CAMERAS 8        /* calibrated cameras in one tracker */
@@ -266,6 +266,7 @@ typedef struct {
   int has_strip;               /* lane strip known (lane mode) */
   double strip[4][3];          /* (x, inner |y|, outer |y|) at the four zone stations */
   double vanished_t;           /* zone.SideZone.vanished_t: last sighting of a road user that vanished in the zone; <= 0: none */
+  int guarded;                 /* SideZoneOut.guarded: the raw-box guard held back a `free` */
 } pt_zone_out;
 
 typedef struct {

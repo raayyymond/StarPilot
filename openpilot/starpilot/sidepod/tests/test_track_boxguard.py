@@ -168,3 +168,88 @@ def test_the_cores_agree_on_traffic(guard, confirm):
   assert got[0] == got[1]
   if guard and not confirm:
     assert sum(s == 'unknown' and r == 'noEvidence' for row in got[0] for s, r, _ in row) > 20
+
+
+# ---------------------------------------------------------------- when it acts in ordinary made-up scenes (tracks confirm as usual)
+def scene(core, cfg, cars, monkey, keep=None, n=90):
+  """-> per cycle (state, reason) of the left side.  keep(cycle, frames) -> the frames to feed."""
+  real = S.render
+  k = [0]
+
+  def render(*a):
+    frames = real(*a)
+    for f in frames:
+      for d in f.detections:
+        d.score, d.cls = 0.9, 0
+    out = frames if keep is None else keep(k[0], frames)
+    k[0] += 1
+    return out
+
+  monkey.setattr(S, 'render', render)
+  d = S.Drive(lambda c, cs: make(core, c, cs), CALIBS, cars=cars, config=cfg)
+  got = [(o.zones['left'].state, o.zones['left'].unknown_reason) for o in d.run(n)]
+  monkey.setattr(S, 'render', real)
+  return got
+
+
+@pytest.mark.parametrize('core', CORES)
+@pytest.mark.parametrize('x0, v', [(-12.0, 3.0), (-12.0, 6.0), (14.0, -3.0), (14.0, -8.0)])
+def test_a_car_passing_with_a_confirmed_track_is_left_alone(core, x0, v, monkeypatch):
+  cars = [S.Car(0.0, 3.2, v, x0)]
+  on, off = (scene(core, config(guard=g), cars, monkeypatch) for g in (3, 0))
+  assert on == off and ('occupied', None) in on and on[-1] == ('free', None)
+
+
+@pytest.mark.parametrize('core', CORES)
+def test_a_car_whose_track_is_not_confirmed_yet_reads_unknown_then_occupied(core, monkeypatch):
+  """a car appears beside us and its track takes 8 pictures to confirm."""
+  def cfg(guard):
+    c = config(guard)
+    c.params.N_CONFIRM = c.params.N_CONFIRM_VEH = 8
+    return c
+  on, off = (scene(core, cfg(g), [S.Car(1.5, 3.2, 0.0, -3.0)], monkeypatch, n=40) for g in (3, 0))
+  changed = [i for i, (a, b) in enumerate(zip(on, off, strict=True)) if a != b]
+  assert changed and all(off[i][0] == 'free' and on[i] == ('unknown', 'noEvidence') for i in changed)
+  assert on[-1][0] == 'occupied' and changed == list(range(changed[0], changed[-1] + 1)) and on[changed[-1] + 1][0] == 'occupied'
+
+
+@pytest.mark.parametrize('core', CORES)
+def test_single_stray_boxes_do_nothing(core, monkeypatch):
+  """one box every third cycle: never three within half a second."""
+  def every_third(k, frames):
+    first = [f for f in frames if f.detections][:1] if k % 3 == 0 else []
+    for f in frames:
+      f.detections = f.detections[:1] if f in first else []
+    return frames
+  cars = [S.Car(0.0, 3.2, 0.0, BEHIND)]
+  got = scene(core, config(confirm=False), cars, monkeypatch, keep=every_third, n=30)
+  assert all(g == ('free', None) for g in got[WARM:])
+  assert all(g[0] == 'unknown' for g in scene(core, config(confirm=False), cars, monkeypatch, n=30)[WARM:])     # the same boxes every cycle
+
+
+@pytest.mark.parametrize('core', CORES)
+def test_a_box_that_stays_at_the_zone_edge_without_a_track_keeps_the_side_unknown(core, monkeypatch):
+  """the price of the rule, stated: boxes of something that never becomes a track, just outside the zone's outer edge (4.0 m), keep the side
+  unknown for as long as they last.  Nothing ends it but the boxes ending."""
+  got = scene(core, config(confirm=False), [S.Car(0.0, 4.4, 0.0, BEHIND)], monkeypatch, n=120)
+  assert all(g == ('unknown', 'noEvidence') for g in got[WARM:])
+
+
+# ---------------------------------------------------------------- the order against the daemon's own reasons
+@pytest.mark.parametrize('which', [pytest.param('python'), pytest.param('auto', marks=needs_native)])
+def test_the_daemons_reasons_come_before_the_guards(which, monkeypatch):
+  from openpilot.starpilot.sidepod.tests import test_podtrackd_frame_comp as FC
+  d, end = FC.stream(True, True, which=which)
+  assert all(z.state == 'unknown' and z.guarded for z in d.output.zones.values())
+
+  def published():
+    m = d.build(end).podTracks
+    return {(str(z.state), str(z.reason)) for z in (m.left, m.right)}
+
+  assert published() == {('unknown', 'noEvidence')}                                            # the daemon would have said `free`
+  monkeypatch.setattr(d, '_withheld_block', lambda s: True)
+  assert published() == {('unknown', 'occluded')}                                              # its own-car block
+  monkeypatch.setattr(d, '_trust_gate', lambda s, state, *a: 'uncalibrated' if state == 'free' else None)
+  assert published() == {('unknown', 'uncalibrated')}                                          # a range short of the zone
+  monkeypatch.setattr(d, 'side_reason', lambda s, now: 'stale')
+  assert published() == {('unknown', 'stale')}

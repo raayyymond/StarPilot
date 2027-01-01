@@ -545,7 +545,7 @@ class PodTracker:
   def _guarded(self, sd, t, z):
     """the raw-box guard on a verdict `z` of side `sd` at time `t`: it only ever turns `free` into `unknown`."""
     if z['state'] == 'free' and boxes_block(self.box_votes, t, self.cfg.zone, sd, self.cfg.box_guard_n):
-      return dict(z, state='unknown', unknown_reason='noEvidence')
+      return dict(z, state='unknown', unknown_reason='noEvidence', guarded=True)
     return z
 
   def _zone_eval(self, sd, tz, outs):
@@ -554,7 +554,7 @@ class PodTracker:
     z = self._guarded(sd, tz, self.zones[sd].update(tz, self.t_start, outs, self.unknown.get(name)))
     lz = self.lane_last[sd]
     zo = SideZoneOut(side=name, state=z['state'], p_occupied=z['p'], raw_on=z['raw_on'], occupying_ids=tuple(z['ids']),
-                     unknown_reason=z['unknown_reason'], lane_mode=lz['mode'], lane_occupied=bool(lz['occ']), vanished_t=z['vanished_t'])
+                     unknown_reason=z['unknown_reason'], lane_mode=lz['mode'], lane_occupied=bool(lz['occ']), vanished_t=z['vanished_t'], guarded=z.get('guarded', False))
     return zo
 
   def _remember(self, zo):
@@ -923,7 +923,7 @@ class PodTracker:
         zraw[sd] = z
         zones[name] = SideZoneOut(side=name, state=z['state'], p_occupied=z['p'], raw_on=z['raw_on'], occupying_ids=tuple(z['ids']),
                                   unknown_reason=z['unknown_reason'], lane_mode=lm_, lane_occupied=lo_,
-                                  vanished_t=z['vanished_t'])
+                                  vanished_t=z['vanished_t'], guarded=z.get('guarded', False))
         if not out_only:
           self.zone_last[name] = zones[name]
       else:

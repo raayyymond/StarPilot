@@ -679,7 +679,8 @@ void Core::build_output(double t, double t_start_local, const char* unk_left, co
     bool has_reason = reason != nullptr;
     if (!has_reason && t - t_start < zc.warmup_s) { reason = "warmup"; has_reason = true; }
     if (!has_reason && unseen && !Z.on_hold) { reason = unseen == 1 ? "hidden" : "occluded"; has_reason = true; }
-    if (!has_reason && !Z.on_hold && boxes_block(box_votes, t, zc, sd, C.box_guard_n)) { reason = "noEvidence"; has_reason = true; }
+    Z.guarded = !has_reason && !Z.on_hold && boxes_block(box_votes, t, zc, sd, C.box_guard_n);
+    if (Z.guarded) { reason = "noEvidence"; has_reason = true; }
     Z.state = has_reason ? 2 : (Z.on_hold ? 0 : 1);
     Z.has_reason = has_reason;
     if (has_reason) {

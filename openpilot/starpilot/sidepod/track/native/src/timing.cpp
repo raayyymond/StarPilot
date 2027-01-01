@@ -304,7 +304,8 @@ void Core::zone_eval(int zi, double tz, pt_zone_out& Z, bool& changed) {
   bool has_reason = reason != nullptr;
   if (!has_reason && tz - t_start < zc.warmup_s) { reason = "warmup"; has_reason = true; }
   if (!has_reason && unseen && !Z.on_hold) { reason = unseen == 1 ? "hidden" : "occluded"; has_reason = true; }
-  if (!has_reason && !Z.on_hold && boxes_block(box_votes, tz, zc, sd, cfg.box_guard_n)) { reason = "noEvidence"; has_reason = true; }
+  Z.guarded = !has_reason && !Z.on_hold && boxes_block(box_votes, tz, zc, sd, cfg.box_guard_n);
+  if (Z.guarded) { reason = "noEvidence"; has_reason = true; }
   Z.state = has_reason ? 2 : (Z.on_hold ? 0 : 1);
   Z.has_reason = has_reason;
   if (has_reason) {
