@@ -52,6 +52,7 @@ struct World {
   Box for_track(const Pic& p, const Track& k, const Box& b, double psi) const;
   bool row(const Track& k, double& heading) const;                              // _row
   void confirm(Track& k);
+  void mismatch(const Pic& p, Track& k, const Box& b, const double O[2]);        // rule mismatch (_mismatch)
   // --- world_life.cpp (package 5)
   // zones[].init keeps a POINTER to this->cfg: a World is never copied or moved after init (or the pointers are set again).
   // set_zone and restart build the edge filters anew (EdgeFilter::init), as the reference makes new ones.

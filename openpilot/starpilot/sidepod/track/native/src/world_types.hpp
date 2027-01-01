@@ -92,6 +92,7 @@ template <class V> struct IdMap {
 struct Track {                                         // tracker.py Track; the same names
   int64_t id = 0; int cls = 0;
   double t0 = 0, t_seen = 0, t_clear = 0, t_body = -INF;
+  double mis_since = INF, mis_seen = -INF;              // rule mismatch
   double cls_w[5] = {0, 0, 0, 0, 0};                   // 0 = never voted; the class with the largest weight, smallest number on a tie
   bool stand = true, conf = false, in_view = true, occluded = false;
   double p_stand = .5, az_last = 0;

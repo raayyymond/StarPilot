@@ -280,7 +280,8 @@ def random_scene(rng):
 
 
 def test_the_block_only_turns_free_into_unknown(monkeypatch):
-  """random made-up scenes, the rule on against the rule off: every published beat is equal, except free -> unknown / occluded."""
+  """random made-up scenes, the rule on against the rule off: every published beat is equal, except free -> unknown / occluded.  The tracker's raw-box
+  guard may already hold that `free` back (unknown / unconfirmed): the block may turn that one into occluded too; only beats from `free` are counted."""
   changed = occupied_while_counting = 0
   for seed in range(16):
     rng = np.random.default_rng(seed)
@@ -293,8 +294,8 @@ def test_the_block_only_turns_free_into_unknown(monkeypatch):
     for (z, rest, counting), (z0, rest0, _) in zip(on, off, strict=True):
       assert rest == rest0, seed
       if z != z0:
-        assert z0[0] == "free" and z[:5] == ("unknown", "occluded", 0.0, (), 0) and z[5:] == z0[5:], (seed, z0, z)
-        changed += 1
+        assert (z0[0] == "free" or z0[:2] == ("unknown", "unconfirmed")) and z[:5] == ("unknown", "occluded", 0.0, (), 0) and z[5:] == z0[5:], (seed, z0, z)
+        changed += z0[0] == "free"
       else:
         occupied_while_counting += counting and z[0] == "occupied"
   assert changed > 20 and occupied_while_counting > 20, (changed, occupied_while_counting)      # not vacuous: both cases happen

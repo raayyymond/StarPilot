@@ -23,9 +23,9 @@ namespace {
 [[maybe_unused]] void count_members(Track& v, Edge& e_, SideZone& z, EdgeFilter& f_, World& w, ZoneAnswer& za, Held& hd, Pic& p, Work& wk, Box& bx,
                                     BoxMeas& bm, EdgeIn& ei, pw_stats& st, SideZone::View& vw) {
   { [[maybe_unused]] auto& [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26,
-                            a27, a28, a29, a30, a31, a32, a33] = v; }
+                            a27, a28, a29, a30, a31, a32, a33, a34, a35] = v; }
   { [[maybe_unused]] auto& [N8] = e_; }
-  { [[maybe_unused]] auto& [N8, i, j, k, l, m, n, o, q, r_, s_, t_, u_, v_, w_, x_, y_, z_, za0, za1, za2, za3, za4, za5] = z; }
+  { [[maybe_unused]] auto& [N8, i, j, k, l, m, n, o, q, r_, s_, t_, u_, v_, w_, x_, y_, z_, za0, za1, za2, za3, za4, za5, za6] = z; }
   { [[maybe_unused]] auto& [N3, d, e, f] = f_; }
   { [[maybe_unused]] auto& [N3, d, e] = f_.last; }
   { [[maybe_unused]] auto& [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25,
@@ -208,7 +208,7 @@ void dump_world(Dump& d, const World& w) {
   for (const Track& k : w.tracks) {
     std::string p = "tracks{" + std::to_string(k.id) + "}";
 #define F(n) d.f(p + "." #n, static_cast<double>(k.n))
-    F(id); F(cls); F(t0); F(t_seen); F(t_clear); F(t_body); F(stand); F(conf); F(in_view); F(occluded); F(p_stand); F(az_last); F(cam); F(l); F(rate);
+    F(id); F(cls); F(t0); F(t_seen); F(t_clear); F(t_body); F(mis_since); F(mis_seen); F(stand); F(conf); F(in_view); F(occluded); F(p_stand); F(az_last); F(cam); F(l); F(rate);
     F(n_opp); F(score_mean); F(hits); F(h); F(L); F(vL); F(W); F(vW); F(n_shape);
 #undef F
     d.arr(p + ".cls_w", k.cls_w, 5); d.arr(p + ".xS", k.xS, 3); d.arr(p + ".PS", &k.PS[0][0], 9); d.arr(p + ".xM", k.xM, 5);
@@ -223,7 +223,7 @@ void dump_world(Dump& d, const World& w) {
       std::string q = p + ".window[" + std::to_string(i++) + "]";
       d.f(q + ".t", v.t); d.f(q + ".cam", v.cam); d.f(q + ".seen", static_cast<double>(v.seen));
     }
-    d.map(p + ".latch", z.latch); d.map(p + ".body", z.body);
+    d.map(p + ".latch", z.latch); d.map(p + ".body", z.body); d.map(p + ".mis", z.mis);
     if (z.has_released) d.f(p + ".released_t", z.released_t);
     if (z.has_t0) d.f(p + ".t0", z.t0);
     if (z.has_nl) { d.f(p + ".nl_since", z.nl_since); d.f(p + ".nl_last", z.nl_last); }
