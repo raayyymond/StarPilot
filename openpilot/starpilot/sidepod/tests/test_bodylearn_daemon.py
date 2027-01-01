@@ -1273,6 +1273,20 @@ def test_both_cameras_of_a_pod_learn(tmp_path, scene):
   assert set(w.status()[0][SERIAL]["cams"]) == {"front", "rear"} and {k[1] for k in w.d.cameras} == {"front", "rear"}
   assert sorted(c.key.cam for c in w.d.cameras.values()) == [0, 1]                       # the wire camera is part of the key
 
+def test_the_picture_of_another_pod_is_never_taken(tmp_path, scene):
+  write_seat(tmp_path)
+  w = World(tmp_path, scene)
+  for _ in range(40):
+    w.step(15.0, deliver=False)
+    w.now -= SEC
+    write_grey(w.grey, 0, w.now, w.plane(0, w.n, w.travel).tobytes(), serial="SYNTH2")
+    w.d.tick(w.now)
+    w.now += SEC
+  assert w.camera().learner.k == 0 and w.camera().learner.blocks == 0 and w.d.asking
+  source = w.d.pod_source
+  assert source.take((SERIAL, 0), w.now - SEC) is None and source.take(("SYNTH2", 0), w.now - SEC) is not None
+
+
 def test_a_swapped_camera_order_starts_again(tmp_path, scene):
   write_seat(tmp_path)
   w = World(tmp_path, scene)

@@ -461,6 +461,8 @@ MUTATIONS += [
   ('slice3: one answer clears every silence', DAEMON, '    self.silent.discard((key[0], role))\n', '    self.silent.clear()\n'),
   ('slice3: silence counted when not asked', DAEMON, '    for key in wanted:\n      self.asking[key]', '    for key in set(self.asking) | wanted:\n      self.asking[key]'),
   ('slice3: a note from a stale status is shown', PUBLISH, ' and state != "off" else ""', ' else ""'),
+  ('slice3: the picture of another pod is taken', SOURCE, 'fd = os.open(self._path(key, "pic"),',
+   'fd = os.open(next((os.path.join(self.directory, n) for n in sorted(os.listdir(self.directory)) if n.endswith(f".{key[1]}.pic")), ""),'),
   ('round3: gives up at 10 km', PARAMS, 'give_up_m: float = 20000.0', 'give_up_m: float = 10000.0'),
 ]
 
