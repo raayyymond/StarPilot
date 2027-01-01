@@ -1,7 +1,10 @@
 """Supervisor life cycle (design P3): marker at exec, preference on / off, supervisor killed -> restarted, manager killed -> no pod process left,
 entry points refuse to start without the marker, and the stock manager starts its own processes when NO pod is configured."""
 import json
+import ctypes
+import errno
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -153,23 +156,60 @@ def test_a_killed_supervisor_is_restarted_after_the_delay(sandbox):
     mgr.wait()
 
 
+def pidfd_open(pid: int) -> int | None:
+  """A descriptor of that process which becomes readable when it ends; None: it has ended already. (The system call itself: the test
+  Python has no os.pidfd_open. Number 434 on x86_64 and aarch64.)"""
+  libc = ctypes.CDLL(None, use_errno=True)
+  fd = libc.syscall(434, pid, 0)
+  if fd >= 0:
+    return fd
+  err = ctypes.get_errno()
+  if err == errno.ESRCH:
+    return None
+  raise OSError(err, f"pidfd_open({pid}): {os.strerror(err)}")
+
+
 def test_a_killed_manager_leaves_no_pod_process_within_two_seconds(sandbox):
   tmp, params = sandbox
   params.put("SidePodPreferences", PREFS, block=True)
   mgr = start_manager(tmp)
   wait_for(supervisor_pids, 15, "supervisor")
   wait_for(lambda: len(pod_pids()) > 1, 20, "children")
+  # The time the last pod process ENDED, told by the kernel for that very process (pidfd): a search of /proc takes seconds on a loaded machine
+  # and its duration is not the processes'.
+  watch = select.poll()
+  pidfds: dict[int, int] = {}              # fd -> pid
+
+  def follow(pids):
+    for pid in pids:
+      if pid not in pidfds.values():
+        fd = pidfd_open(pid)
+        if fd is None:
+          continue
+        pidfds[fd] = pid
+        watch.register(fd, select.POLLIN)
+
+  follow(pod_pids())
+  assert pidfds
   mgr.kill()                                   # SIGKILL: no cleanup of its own
-  mgr.wait()
   t0 = time.monotonic()
-  timeline = []
-  while time.monotonic() - t0 < 10 and pod_pids():
-    # a dying process (zombie, mid-exit) has an EMPTY cmdline: it is listed as such, not an IndexError of this timeline
-    timeline.append((round(time.monotonic() - t0, 1), sorted((c.split() or ["<exiting>"])[-1] for c in pod_pids().values())))
-    time.sleep(0.25)
+  mgr.wait()
+  alive, ended, timeline = len(pidfds), t0, []
+  while alive and time.monotonic() - t0 < 10:
+    for fd, _ in watch.poll(100):
+      ended = time.monotonic()
+      watch.unregister(fd)
+      alive -= 1
+      timeline.append((round(ended - t0, 2), pidfds[fd]))
+    if not alive:                              # one started meanwhile is followed too
+      before = len(pidfds)
+      follow(pod_pids())
+      alive += len(pidfds) - before
+  for fd in pidfds:
+    os.close(fd)
   print("TIMELINE", timeline)
-  assert not pod_pids(), timeline
-  assert time.monotonic() - t0 <= 2.0, f"took {time.monotonic() - t0:.1f}s (design: within 2 s)"
+  assert not alive and not pod_pids(), timeline
+  assert ended - t0 <= 2.0, f"took {ended - t0:.1f}s (design: within 2 s)"
 
 
 @pytest.mark.parametrize("module", ["openpilot.starpilot.sidepod.supervisor", "openpilot.starpilot.sidepod.podlog.podlogd",

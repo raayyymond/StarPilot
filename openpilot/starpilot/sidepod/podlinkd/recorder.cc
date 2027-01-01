@@ -29,6 +29,7 @@ constexpr int64_t kGrantMaxAgeNs = 10000000000ll;     // video only while the gr
 constexpr const char* kCamXattr = "user.sidepod.cam";
 constexpr int64_t kGrantCheckGapNs = 1000000000ll;    // the file is looked at once per second while the grant holds,
 constexpr int64_t kGrantWaitGapNs = 200000000ll;      // every 200 ms while it is missing (podlogd starts after podlinkd: the first grant comes late)
+constexpr int64_t kStopDrainNs = 3000000000ll;        // at stop: how long queued units are still written (the manager kills after 5 s)
 
 inline int64_t now_ns() { return static_cast<int64_t>(nanos_since_boot()); }
 
@@ -72,7 +73,7 @@ Recorder::Recorder(const Options& opt, Publisher& pub)
     for (int i = 0; i < kMaxPods; i++) {
         ring_[i].reset(new Ring());
         kf_[i] = 0;
-        gone_[i] = false;
+        gone_[i] = 0;
         before_key_[i] = 0;
         queue_peak_[i] = 0;
         hold_limit_[i * 2] = hold_limit_[i * 2 + 1] = opt.test_hold_bytes > 0 ? static_cast<uint32_t>(opt.test_hold_bytes) : kPendMin;
@@ -144,7 +145,7 @@ void Recorder::set_hold(int slot, uint32_t kbps_cam0, uint32_t kbps_cam1, uint32
 }
 
 void Recorder::pod_gone(int slot) {
-    gone_[slot] = true;
+    gone_[slot].store((1ull << 32) | ring_[slot]->ehead.load(std::memory_order_acquire), std::memory_order_release);
     uint64_t one = 1;
     if (efd_ >= 0 && write(efd_, &one, sizeof one) < 0) {}
 }
@@ -189,17 +190,19 @@ void Recorder::thread_main() {
         poll(p, ifd_ >= 0 ? 2 : 1, 100);
         uint64_t junk;
         if (efd_ >= 0 && read(efd_, &junk, sizeof junk) < 0) {}
+#ifdef PODLINKD_TEST_WRITER_STALL
+        PODLINKD_TEST_WRITER_STALL();   // tests/recorder_race.cpp only: hold the writer here. Not defined in any product build
+#endif
         check_grant();
         if (route_ver_.load() != route_seen_) on_route_change();
         if (ifd_ >= 0) drain_inotify();
-        for (int s = 0; s < kMaxPods; s++) {
-            if (gone_[s].exchange(false)) for (int c = 0; c < 2; c++) { close_cam(cams_[s * 2 + c]); drop_pending(s, s * 2 + c); }
-        }
+        for (int s = 0; s < kMaxPods; s++) close_gone(s);
         for (int i = 0; i < kMaxPods * 2; i++) try_open_pending(i / 2, i, false);   // a target that appeared now takes the held units without waiting for the next unit
         bool more = true;
         while (more && !stop_) {
             more = false;
             for (int s = 0; s < kMaxPods; s++) {
+                close_gone(s);                // between two units: never before one that was queued ahead of the call
                 Ring& r = *ring_[s];
                 const uint32_t et = r.etail.load(std::memory_order_relaxed);
                 if (et == r.ehead.load(std::memory_order_acquire)) continue;
@@ -211,15 +214,26 @@ void Recorder::thread_main() {
             }
         }
     }
-    // stop: the units still queued are processed (a recording ends on the last unit received), the held ones that no file took are reported
+    // stop: the units still queued are processed (a recording ends on the last unit received), the held ones that no file took are reported.
+    // For at most kStopDrainNs: a slow disk must not keep the daemon from ending; what is left then is reported as not written (a loss once the
+    // camera had started) and said in the log. One write() that never returns is not covered: this thread is in it.
+    const int64_t until = now_ns() + kStopDrainNs;
+    uint64_t left = 0;
     for (int s = 0; s < kMaxPods; s++) {
         Ring& r = *ring_[s];
         for (uint32_t et = r.etail.load(); et != r.ehead.load(std::memory_order_acquire); et++) {
             const Ring::Entry& e = r.ent[et % kRingEntries];
-            process(s, e.info, r.buf.get() + e.off, e.info.len);
+            if (now_ns() < until) {
+                process(s, e.info, r.buf.get() + e.off, e.info.len);
+            } else {
+                not_written(s, s * 2 + (e.info.cam & 1), e.info);
+                left++;
+            }
             r.etail.store(et + 1, std::memory_order_release);
         }
     }
+    if (left) LOGE("podlinkd: stopping: %llu queued video unit(s) not written: the queue was not empty after %lld s", static_cast<unsigned long long>(left),
+                   static_cast<long long>(kStopDrainNs / 1000000000ll));
     for (int i = 0; i < kMaxPods * 2; i++) { try_open_pending(i / 2, i, false); drop_pending(i / 2, i); }
     close_all();
 }
@@ -430,6 +444,17 @@ Recorder::Status Recorder::status(int slot) const {
         for (int c = 0; c < 2; c++) strncpy(s.files[c], st_file_[slot * 2 + c].c_str(), sizeof s.files[c] - 1);
     }
     return s;
+}
+
+// Every unit queued before pod_gone is dealt with first: closing earlier lost the last pictures of a session when the writer was behind.
+void Recorder::close_gone(int slot) {
+    uint64_t mark = gone_[slot].load(std::memory_order_acquire);
+    if (!mark || static_cast<int32_t>(ring_[slot]->etail.load(std::memory_order_relaxed) - static_cast<uint32_t>(mark)) < 0) return;
+    if (!gone_[slot].compare_exchange_strong(mark, 0)) return;   // called again meanwhile: looked at on the next turn
+    for (int c = 0; c < 2; c++) {
+        close_cam(cams_[slot * 2 + c]);
+        drop_pending(slot, slot * 2 + c);
+    }
 }
 
 void Recorder::close_all() {

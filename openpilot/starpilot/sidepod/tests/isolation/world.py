@@ -188,6 +188,27 @@ APPORT_REPORTS = {                                       # file name -> (exe, cm
 }
 
 
+def grey_folder() -> Path:
+  """The memory folder of the small grey pictures for this world's prefix."""
+  return Path("/dev/shm/sidepod_grey_" + os.environ["OPENPILOT_PREFIX"])
+
+
+def other_writers() -> list[str]:
+  """Command lines of processes that run the real outline learner (podoutlined). The stand-in learner is the only writer of request files
+  in a world: two would share a temporary name and remove each other's requests."""
+  found = []
+  for p in Path("/proc").iterdir():
+    if not p.name.isdigit():
+      continue
+    try:
+      line = (p / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+    except OSError:
+      continue
+    if "podoutlined" in line:
+      found.append(line.strip())
+  return found
+
+
 def prebuild(pods: bool) -> dict:
   """Every host binary the worlds of this session need, built once, in this tree, before any world starts (the same builds `World.run` does when it is not given
   `prebuilt`): worlds that run side by side would otherwise run scons in the same tree at the same time. -> the paths, as strings (they travel to a worker as JSON)."""
@@ -227,13 +248,16 @@ class World:
   words: stock log lines that contain pod words (C-BRANCH)."""
 
   def __init__(self, tmp: Path, *, pods: bool, branch: str = "release-stock", origin: str = "github.com/x/stock-fork", block_lane_change: bool = False,
-               missing: bool = False, words: bool = False, nofilter: bool = False, duration: float = 3 * SEG_S + 2, live_hook=None, prebuilt: dict | None = None):
+               missing: bool = False, words: bool = False, nofilter: bool = False, duration: float = 3 * SEG_S + 2, live_hook=None, prebuilt: dict | None = None,
+               grey: bool = False):
     self.live_hook = live_hook
     self.prebuilt = prebuilt                  # paths of the host binaries built beforehand by `prebuild` (worlds that run side by side must not build in one tree at once)
     duration += float(os.environ.get("SIDEPOD_WORLD_EXTRA_S", "0"))        # the proof that the result does not depend on the number of samples lengthens the steady phase
     self.tmp, self.pods, self.branch, self.origin = Path(tmp), pods, branch, origin
     self.block_lane_change, self.missing, self.words, self.duration = block_lane_change, missing, words, duration
     self.nofilter = nofilter
+    self.grey_on = grey                       # the outline learner's switch is on and a stand-in learner asks for pictures
+    self.grey: dict = {}                      # what became of grey pictures (grey_snapshot)
     self.procs: list[subprocess.Popen] = []
     self.terminal = b""
     self.sdk_records: dict[str, str] = {}
@@ -280,6 +304,7 @@ class World:
 
   def __exit__(self, *exc):
     self.stop_all()
+    shutil.rmtree(grey_folder(), ignore_errors=True)     # this world's own prefix folder
     os.environ.clear()
     os.environ.update(self.saved_env)
     self.prefix.__exit__(*exc)
@@ -343,6 +368,8 @@ class World:
       p.put("SidePodCalibrationReset", VALUE_MARK + "SidePodCalibrationReset", block=True)
       p.put("SidePodMountOverride", {"note": VALUE_MARK + "SidePodMountOverride"}, block=True)
       p.put_bool("SidePodImuOnlyZones", True, block=True)
+    if self.grey_on:
+      p.put_bool("SidePodOutlineLearner", True, block=True)
 
   def write_apport(self):
     for fn, (exe, cmd, maps, is_pod) in APPORT_REPORTS.items():
@@ -424,6 +451,8 @@ class World:
       self._start_fakepods()
       self._wait_pods_linked()
       self.helper("pod_helper.py", str(self.duration), env={"SIDEPOD_PROC": "1"})
+      if self.grey_on:     # asks until it is stopped with the others
+        self.helper("grey_learner.py", str(self.tmp / "grey_facts.json"), "600", *SERIALS, env={"SIDEPOD_PROC": "1"})
       # a C++ pod process that logs through common/swaglog.cc, the path podlinkd uses (mutant X5): built here, podlinkd is not touched
       self.popen([str(self.cpp_canary), str(self.duration)], env={"SIDEPOD_PROC": "1"}, out=self.tmp / "cpp_canary.out")
     self.mark("pods linked, canaries started" if self.pods else "stimulus started")
@@ -455,6 +484,7 @@ class World:
       self._check_fakepods_alive()
     if self.pods:
       self._check_pod_log_grant_fresh()
+    self.grey_snapshot()
     self.mark("live hook done, SIGTERM next")
     self.t_sigterm_ns = time.monotonic_ns()               # CLOCK_MONOTONIC like the logMonoTime of the procLog samples: what follows is the manager's teardown
     manager.send_signal(signal.SIGTERM)
@@ -469,11 +499,37 @@ class World:
     self.mark("sampler stopped")
     self.stop_all()
     self.mark("all processes stopped")
+    self.grey_left()
     self.terminal = (self.tmp / "terminal.out").read_bytes()
     self._bootlog()
     self._collect_sdk()
     self.mark("bootlog and sdk collected")
     return self
+
+  def grey_snapshot(self, timeout: float = 5.0):
+    """While everything still runs: what podLinkState says about grey pictures, whether the folder exists, what the made-up pods were
+    asked, and what the stand-in learner saw."""
+    self.grey = {"folder": grey_folder().exists(), "asked": 0, "pods": [], "facts": {}, "learners": other_writers()}
+    if not self.pods:
+      return
+    from openpilot.cereal import messaging
+    sm = messaging.SubMaster(["podLinkState"])
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout and not sm.seen["podLinkState"]:
+      sm.update(100)
+    if sm.seen["podLinkState"]:
+      self.grey["pods"] = [{"state": p.greyState, "requested": p.greyRequested, "delivered": p.greyDelivered, "refused": p.greyRefused,
+                            "noTime": p.greyNoTime} for p in sm["podLinkState"].pods]
+    self.grey["asked"] = sum(self._fakepod_out(i).count("grey-req ") for i in range(len(SERIALS)))
+    facts = self.tmp / "grey_facts.json"
+    if facts.exists():
+      self.grey["facts"] = json.loads(facts.read_text())
+
+  def grey_left(self):
+    """After every process is gone: what is still in this world's picture folder."""
+    where = grey_folder()
+    self.grey["folder_after"] = where.exists()
+    self.grey["left"] = sorted(p.name for p in where.iterdir()) if where.exists() else []
 
   def _wait_pod_log_grant(self, timeout: float = POD_LOG_GRANT_TIMEOUT_S):
     """SETUP check: podlogd may write (it touches `<pod root>/.grant` when it grants). A world without it would pass most tests with an almost empty pod log."""
@@ -503,6 +559,7 @@ class World:
       # fakepod stands for the pod HARDWARE, which is not a process of the comma: it carries the marker so the sandbox's own procLog (the host's /proc)
       # does not list it
       self.fakepods.append(self.popen(["stdbuf", "-oL", str(self.fakepod), "--socket", f"{self.tmp}/pod{i}", "--serial", serial, "--truth-file", str(self.tmp / f"truth{i}"),
+                                      "--features", "1e7f",        # offers grey pictures in every world: with the switch off nothing may be asked
                                       "--factory", "valid"],     # the pod serves its factory record in HELLO: it flows through podlinkd into podLinkState
                                       out=self.tmp / f"fakepod{i}.out", stdin=subprocess.PIPE, env={"SIDEPOD_PROC": "1"}))
 

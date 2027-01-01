@@ -14,7 +14,7 @@ import pytest
 
 from openpilot.starpilot.sidepod.tests.isolation import scan, worldpool
 from openpilot.starpilot.sidepod.tests.isolation.pidns import require_pid_namespaces
-from openpilot.starpilot.sidepod.tests.isolation.tokens import FACTORY_JIG, FACTORY_MAGIC, FORBIDDEN, SERIALS, STOCK_CANARY
+from openpilot.starpilot.sidepod.tests.isolation.tokens import FACTORY_JIG, FACTORY_MAGIC, FORBIDDEN, GREY_MARK, SERIALS, STOCK_CANARY
 from openpilot.starpilot.sidepod.tests.isolation.world import World
 from openpilot.tools.lib.logreader import LogReader
 
@@ -57,6 +57,7 @@ class Result:
   supervisor_pids: set = field(default_factory=set)  # pids of the pod supervisor in the world's own PID namespace (from the `ps` snapshot taken while it ran)
   ancestry: dict = field(default_factory=dict)       # helpers/procwatch.py: {"supervisors": [{pid, start}], "descendants": [{pid, start, ppid, comm, root}]} over the whole run
   plant: dict = field(default_factory=dict)          # helpers/podplant.py: role -> pid (i1 c1 g1 g2 i2 c2) of the planted processes
+  grey: dict = field(default_factory=dict)           # World.grey: the small grey pictures of this world
 
 
 ATHENA_NO_ARG = ("getVersion", "listDataDirectory", "listUploadQueue", "getPublicKey", "getSshAuthorizedKeys", "getGithubUsername", "getNotCar",
@@ -128,6 +129,7 @@ def summarize(w: World, res: Result):
   res.ancestry = json.loads(watch.read_text()) if watch.exists() else {}
   res.plant = {p.stem: int(p.read_text()) for p in (w.tmp / "plant").glob("*.pid")} if (w.tmp / "plant").exists() else {}
   res.terminal = w.terminal
+  res.grey = dict(w.grey)
   res.journal = (w.tmp / "journal.txt").read_text() if (w.tmp / "journal.txt").exists() else ""
   from openpilot.starpilot.connect.provider import cloudlog_root
   res.swaglog_text = "".join(p.read_text(errors="replace") for p in sorted(Path(cloudlog_root()).glob("swaglog.*")))
@@ -749,3 +751,44 @@ def test_w_scan_a_cpp_pod_process_logs_to_the_pod_log_and_never_to_the_stock_log
   tree; the stock channels (swaglog files, rlog, qlog, terminal) have none of them."""
   assert b"cpp canary" in w_pods.pod_log_text, "the C++ pod canary's lines are not in the pod log: the canary did not run or logged elsewhere"
   assert not [k for k, v in w_pods.items.items() if b"cpp canary" in v], "a C++ pod log line reached an uploadable location"
+
+
+# ------------------------------------------------------------------------------------------- small grey pictures (grey.h)
+@pytest.fixture(scope="session")
+def w_grey(request):
+  """The pods world with the outline learner's switch on and a stand-in learner asking for pictures (helpers/grey_learner.py)."""
+  return world_result(request, "grey")
+
+
+def test_w_grey_pictures_were_really_delivered(w_grey):
+  """Without this the other w_grey tests mean nothing."""
+  facts = w_grey.grey["facts"]
+  assert facts.get("pictures") and facts["marked"] and not facts["bad"], facts
+  assert w_grey.grey["learners"] == [], "the stand-in must be the only writer of request files"
+  assert {k.rsplit(".", 1)[0] for k in facts["pictures"]} == set(SERIALS), facts
+  assert w_grey.grey["asked"] > 0 and sum(p["delivered"] for p in w_grey.grey["pods"]) > 0, w_grey.grey["pods"]
+
+
+def test_w_grey_nothing_of_a_picture_is_uploadable(w_grey):
+  hits = scan.find_tokens(w_grey.items)
+  assert not hits, hits_text(hits, w_grey.items)
+  offered = json.dumps(w_grey.athena.get("uploader", []), default=str)
+  assert ".pic" not in offered and "sidepod_grey" not in offered, offered
+
+
+def test_w_grey_no_picture_in_the_pod_log_tree(w_grey):
+  assert w_grey.pod_root_files, "nothing was recorded at all"
+  assert not [f for f in w_grey.pod_root_files if f.endswith((".pic", ".pic.tmp", ".req"))], w_grey.pod_root_files
+  assert GREY_MARK.encode() not in w_grey.pod_log_text
+
+
+def test_w_grey_nothing_is_left_in_shared_memory(w_grey):
+  assert w_grey.grey["folder_after"] and w_grey.grey["left"] == [], w_grey.grey
+
+
+def test_w_grey_with_the_switch_off_nothing_of_the_feature_appears(w_pods):
+  """The pods of every world offer the pictures; only the switch differs."""
+  g = w_pods.grey
+  assert not g["folder"] and not g["folder_after"] and g["asked"] == 0 and g["facts"] == {}, g
+  assert g["pods"] and all(set(p.values()) == {0} for p in g["pods"]), g["pods"]
+  assert not [f for f in w_pods.pod_root_files if f.endswith(".pic")]

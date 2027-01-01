@@ -2,7 +2,8 @@
 # tools/sidepod_merge_proof.sh -- the merge proof of the comma side: ONE command, a fixed set of steps, one result file, one last line.
 #   tools/sidepod_merge_proof.sh            (from any directory; it works on the checkout the script is in)
 # Output: $PROOF_DIR/proof_<head>.txt (default PROOF_DIR = <checkout>/../sidepod_proofs); the LAST line is `PROOF PASS <head>` or `PROOF FAIL <head> <steps>`;
-# the exit status is 0 only for PASS.  A failed step is NEVER rerun.  Test knob (never used for a merge): PROOF_STEPS="a,b" runs only those steps and ends
+# a run on busy CPUs (PROOF_ALLOW_LOADED=1, see below) that did not fail ends with `PROOF LOADED <head>`, never PASS;
+# the exit status of such a run is 6, and 0 only for PASS (or PARTIAL).  A failed step is NEVER rerun.  Test knob (never used for a merge): PROOF_STEPS="a,b" runs only those steps and ends
 # with `PROOF PARTIAL <head> <steps>` (or FAIL), never PASS.
 # Every step runs inside tools/sidepod_test_ns.sh (own user+PID+mount namespace, private /tmp and /dev/shm): NO lock is taken, other agents' runs do not see
 # this one.  What a namespace does not isolate is CPU: the timing-sensitive steps (review_fixes, link files) run FIRST and ALONE, after a load check whose
@@ -10,14 +11,15 @@
 # TERM / INT stop the running step (its whole process group) and end the result file with `PROOF FAIL <head> interrupted`.
 # Disk: podlogd records nothing below its free-space floor, so the proof does not start, and no step that writes much or runs worlds starts, with less than
 # that floor + 10 GiB free (exit 4 at the start).
-# A refused start (dirty tree: exit 3; disk: exit 4) writes PROOF REFUSED into the result file, so an older PASS of the commit does not stay.
+# Load: it does not start either when its OWN CPUs stay busy (exit 5; PROOF_ALLOW_LOADED=1 overrides).
+# A refused start (dirty tree: exit 3; disk: exit 4; load: exit 5) writes PROOF REFUSED into the result file, so an older PASS of the commit does not stay.
 set -u
 SELF="$(readlink -f "$0")"
 REPO="$(cd "$(dirname "$SELF")/.." && pwd)"
 if [ -z "${MPROOF_CLEAN:-}" ]; then            # no debug variable of the caller (PODTRACK_SLOW, PODTRACK_LIB, LD_PRELOAD, PYTHONPATH ...) gets into the proof
   exec env -i HOME="$HOME" USER="${USER:-$(id -un)}" LOGNAME="${LOGNAME:-$(id -un)}" LANG=C.UTF-8 TERM=dumb \
     PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PROOF_EXTRA_PATH:+:$PROOF_EXTRA_PATH}" \
-    PROOF_DIR="${PROOF_DIR:-}" PROOF_STEPS="${PROOF_STEPS:-}" PROOF_WORKERS="${PROOF_WORKERS:-}" MPROOF_CLEAN=1 bash "$SELF" "$@"
+    PROOF_DIR="${PROOF_DIR:-}" PROOF_STEPS="${PROOF_STEPS:-}" PROOF_WORKERS="${PROOF_WORKERS:-}" PROOF_ALLOW_LOADED="${PROOF_ALLOW_LOADED:-}" MPROOF_CLEAN=1 bash "$SELF" "$@"
 fi
 cd "$REPO" || exit 2
 HEAD_SHA="$(git rev-parse --short=10 HEAD)"
@@ -47,6 +49,46 @@ PY
 DISK_START="$(diskcheck)" || {
   echo "PROOF REFUSED: $DISK_START" >&2
   refuse_file "$DISK_START" "PROOF REFUSED $HEAD_SHA disk"; exit 4; }
+# ---- quiet CPUs: the timing-sensitive steps need the CPUs THIS proof may use (the caller's pinning) to be free; load on other CPUs is no reason to
+# refuse. Wait (at most 180 s, one sample of SAMPLE_S after the other) until those CPUs together are at most BUSY_LIMIT per cent busy and none of them
+# alone more than CORE_LIMIT; still busier: the proof does not start. PROOF_ALLOW_LOADED=1 runs it anyway; the last line is then LOADED.
+loadnow() { cut -d' ' -f1 /proc/loadavg; }
+statnow() { cat /proc/stat; }
+SAMPLE_S=5; BUSY_LIMIT=25; CORE_LIMIT=50
+CPUS="$(python3 -I -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0)))))')"
+busynow() {   # two figures, per cent of the time not idle (nor waiting for the disk) over SAMPLE_S s: of CPUS together, of the busiest one; 100 100 when not read
+  local a b; a="$(statnow)"; sleep "$SAMPLE_S"; b="$(statnow)"
+  python3 -I -c '
+import sys
+cpus = {"cpu" + c for c in sys.argv[1].split(",")}
+def read(text):
+  rows = {f[0]: [int(x) for x in f[1:9]] for f in (line.split() for line in text.splitlines()) if f and f[0] in cpus}
+  assert set(rows) == cpus
+  return {c: (sum(r), r[3] + r[4]) for c, r in rows.items()}
+try:
+  a, b = read(sys.argv[2]), read(sys.argv[3])
+  each = [(b[c][0] - a[c][0], b[c][1] - a[c][1]) for c in a]
+  assert all(t > 0 for t, _ in each)
+  share = lambda t, i: 100 * (1 - i / t)
+  print(f"{share(sum(t for t, _ in each), sum(i for _, i in each)):.1f} {max(share(t, i) for t, i in each):.1f}")
+except Exception:
+  print("100.0 100.0")
+' "$CPUS" "$a" "$b"
+}
+is_quiet() { awk "BEGIN{exit !($1 <= $BUSY_LIMIT && $2 <= $CORE_LIMIT)}"; }   # together, busiest
+LOAD_START=$(loadnow); BUSY="$(busynow)"
+for i in $(seq 1 36); do is_quiet $BUSY && break; BUSY="$(busynow)"; done
+FIGURE="CPUs $CPUS busy ${BUSY% *} % over ${SAMPLE_S} s, limit $BUSY_LIMIT %; busiest of them ${BUSY#* } %, limit $CORE_LIMIT %"
+LOADED=""
+QUIET="yes ($FIGURE)"
+if ! is_quiet $BUSY; then
+  if [ "${PROOF_ALLOW_LOADED:-}" != 1 ]; then
+    MSG="the proof's own $FIGURE, after 180 s: stop what runs there, pin the proof elsewhere (taskset), or set PROOF_ALLOW_LOADED=1"
+    echo "PROOF REFUSED: $MSG" >&2
+    refuse_file "$MSG" "PROOF REFUSED $HEAD_SHA load"; exit 5
+  fi
+  QUIET="NO ($FIGURE; run because PROOF_ALLOW_LOADED=1)"; LOADED=1
+fi
 mkdir -p "$PROOF_DIR"; : > "$OUT"       # from here on the result file is this run's
 say() { echo "$*" >> "$OUT"; }
 STEP=""
@@ -82,7 +124,6 @@ T0=$(date +%s)
 # worker counts: ONE place. Default min(6, cores this process may use per nproc), so a CPU pinning is followed and a lifted limit goes back to 6.
 NC=$(nproc); W=${PROOF_WORKERS:-$(( NC < 6 ? NC : 6 ))}; [ "$W" -ge 1 ] || W=1
 W3=$(( W < 3 ? W : 3 ))
-loadnow() { cut -d' ' -f1 /proc/loadavg; }
 
 # ---- steps: each writes $WORK/<name>.{log,rc,wall,count,load}
 stepcmd() {
@@ -175,11 +216,6 @@ PY
   setcheck full
 }
 
-# ---- load check before the timing-sensitive steps: wait (at most 180 s) until the machine is quiet, record the figure either way
-LOAD_START=$(loadnow); QUIET=yes
-for i in $(seq 1 36); do awk "BEGIN{exit !($(loadnow) < 3.0)}" && break; sleep 5; done
-awk "BEGIN{exit !($(loadnow) < 3.0)}" || QUIET="NO (loaded by other jobs; timing-sensitive steps ran anyway)"
-
 runstep build 1800
 if [ "$(cat "$WORK/build.rc" 2>/dev/null || echo 0)" = 0 ]; then
   # phase 1, alone: the timing-sensitive files
@@ -229,6 +265,7 @@ say "total wall $(( $(date +%s) - T0 )) s; logs in $WORK"
 # a PASS needs EVERY step of the fixed set to have run and succeeded (a step missing from the files is a failure, whatever the cause)
 if [ -z "$PROOF_STEPS" ]; then for n in $ORDER; do [ -f "$WORK/$n.rc" ] || case " $FAILED " in *" $n "*) ;; *) FAILED="$FAILED $n";; esac; done; fi
 if [ -n "$FAILED" ]; then say "PROOF FAIL $HEAD_SHA$FAILED"; RES=1
+elif [ -n "$LOADED" ]; then say "PROOF LOADED $HEAD_SHA"; RES=6     # busy CPUs: nothing a pre-push check may take for a PASS
 elif [ -n "$PROOF_STEPS" ]; then say "PROOF PARTIAL $HEAD_SHA $PROOF_STEPS"; RES=0
 else say "PROOF PASS $HEAD_SHA"; RES=0; fi
 tail -n 27 "$OUT"

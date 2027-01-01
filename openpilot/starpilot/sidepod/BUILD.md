@@ -188,6 +188,8 @@ Speed: the Python reference tracker core takes 5-8 s per cycle on the device, so
   another CPU-heavy job of your own proof; `tools/sidepod_merge_proof.sh` runs them first and alone and records the machine load.
 - `tools/sidepod_merge_proof.sh` is the merge proof: clean environment, refuses a dirty tree, fixed steps (build; review_fixes; link files; full pod package; release tests
   and dry release build; isolation without the world; world twice; gate), one `proof_<head>.txt` whose last line is `PROOF PASS <head>` or `PROOF FAIL <head> <steps>`.
+  It does not start while the CPUs it may use are busy (together over 25 %, or one of them over 50 %). `PROOF_ALLOW_LOADED=1` runs it anyway and the last line is then
+  `PROOF LOADED <head>` (exit 6), never PASS: such a run is not a proof to push on.
   A failed step is never rerun by it.
 - Exception: the world test and the mutation gate do NOT run inside the wrapper (they bring their own PID/mount namespaces) and still run under `/tmp/sidepod_link.lock` then `/tmp/sidepod_world.lock`.
   Reason (reproduced 2026-12-16): the gate keeps its scratch folders in `~/.cache/sidepod_gate`, shared by every gate of the user, and `mutations.clear_stale_runs` deletes the folder of a gate whose

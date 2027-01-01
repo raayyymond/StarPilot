@@ -1,10 +1,11 @@
 """The merge proof script itself (tools/sidepod_merge_proof.sh), run for real in a throw-away repository whose steps are stubs: each test takes seconds.
 
-The copy of the script differs from the committed one in two places only (`proof_repo` asserts both): no wait for a quiet machine, and the world locks are
-files of the test."""
+The copy of the script differs from the committed one in four places only (`proof_repo` asserts them): no wait for quiet CPUs and no sampling time, the CPU
+counters come from a program of the test, and the world locks are files of the test."""
 import json
 import os
 import pickle
+import re
 import shutil
 import signal
 import subprocess
@@ -43,7 +44,7 @@ if xml:
   xml = Path(xml.group(1))
   files = [a for a in line.split() if a.endswith(".py")]
   (ctl / f"{xml.stem}.files").write_text("\n".join(files))
-  if "test_world.py" in line:
+  if "--basetemp=" in line:
     files = ["test_world.py"]
     base = Path(re.search(r"--basetemp=([^\s']+)", line).group(1))
     for name, count in __import__("json").loads((ctl / "records.json").read_text()).items():
@@ -66,12 +67,22 @@ def write(path: Path, text: str, mode: int = 0o644):
   path.chmod(mode)
 
 
+STATCMD = """n=$(($(cat {tmp}/ticks) + 1)); echo $n > {tmp}/ticks
+echo "cpu  0 0 0 0 0 0 0 0 0 0"
+i=0; for s in $(cat {tmp}/busy); do echo "cpu$i $((n * s)) 0 0 $((n * (100 - s))) 0 0 0 0 0 0"; i=$((i + 1)); done
+"""
+
+
 class ProofRepo:
   def __init__(self, tmp: Path):
     self.repo, self.ctl, self.proofs = tmp / "repo", tmp / "control", tmp / "proofs"
+    (tmp / "statcmd").write_text(STATCMD.format(tmp=tmp))
+    self.busy_file, self.ticks = tmp / "busy", tmp / "ticks"
+    self.ticks.write_text("0\n")
+    self.busy({})
     src = Path(BASEDIR)
     text = (src / "tools/sidepod_merge_proof.sh").read_text()
-    for old, new in (("seq 1 36", "seq 1 0"), ("/tmp/sidepod_", f"{tmp}/lock_")):
+    for old, new in (("seq 1 36", "seq 1 0"), ("/tmp/sidepod_", f"{tmp}/lock_"), ("cat /proc/stat", f"bash {tmp}/statcmd"), ("SAMPLE_S=5;", "SAMPLE_S=0;")):
       assert old in text, f"the script no longer holds {old!r}: adapt this test"
       text = text.replace(old, new)
     write(self.repo / "tools/sidepod_merge_proof.sh", text, 0o755)
@@ -92,7 +103,10 @@ class ProofRepo:
     write(self.repo / ".gitignore", "__pycache__/\n")
     subprocess.run([*GIT, "init", "-q"], cwd=self.repo, check=True)
     subprocess.run([*GIT, "add", "."], cwd=self.repo, check=True)
-    subprocess.run([*GIT, "commit", "-q", "-m", "x"], cwd=self.repo, check=True)
+    self.commit()
+
+  def commit(self):
+    subprocess.run([*GIT, "commit", "-q", "-am", "x", "--allow-empty"], cwd=self.repo, check=True)
     self.head = subprocess.run(["git", "rev-parse", "--short=10", "HEAD"], cwd=self.repo, check=True, capture_output=True, text=True).stdout.strip()
     self.out = self.proofs / f"proof_{self.head}.txt"
 
@@ -106,6 +120,11 @@ class ProofRepo:
     p = self.start(steps)
     printed, _ = p.communicate(timeout=60)
     return p.returncode, self.out.read_text() if self.out.exists() else printed
+
+  def busy(self, shares: dict, other: int = 0):
+    """Per cent busy of each CPU of the made-up /proc/stat: `shares` by CPU number, every other CPU `other`."""
+    n = max(max(os.sched_getaffinity(0)) + 1, os.cpu_count(), 4)
+    self.busy_file.write_text(" ".join(str(shares.get(c, other)) for c in range(n)) + "\n")
 
   def files(self, part: str) -> list[str]:
     return (self.ctl / f"{part}.files").read_text().split()
@@ -125,8 +144,9 @@ def test_full_runs_in_two_parts_that_together_are_the_one_list_of_test_files(pro
   assert f"[set: {len(first) + len(second)} files, {len(first) + len(second)} tests]" in out and "SET SHRUNK" not in out, out
 
 
-@pytest.mark.parametrize("records,ok", [({"pods": 3, "branch": 2, "nofilter": 1}, True), ({"pods": 3, "branch": 0, "nofilter": 1}, False),
-                                        ({"pods": 3, "nofilter": 1}, False)])
+@pytest.mark.parametrize("records,ok", [({"pods": 3, "branch": 2, "nofilter": 1, "grey": 1}, True),
+                                        ({"pods": 3, "branch": 0, "nofilter": 1, "grey": 1}, False), ({"pods": 3, "nofilter": 1, "grey": 1}, False),
+                                        ({"pods": 3, "branch": 2, "nofilter": 1}, False)])
 def test_a_world_step_fails_when_a_world_with_pods_has_no_factory_record_in_its_pod_log(proof_repo, records, ok):
   (proof_repo.ctl / "records.json").write_text(json.dumps(records))
   code, out = proof_repo.run("world1")
@@ -135,7 +155,10 @@ def test_a_world_step_fails_when_a_world_with_pods_has_no_factory_record_in_its_
     assert code == 0 and out.rstrip().endswith(f"PROOF PARTIAL {proof_repo.head} world1"), out
   else:
     assert code == 1 and out.rstrip().endswith(f"PROOF FAIL {proof_repo.head} world1"), out
-    assert ("branch: factory record x0 -> FAILED" in out) if "branch" in records else ("branch: no result" in out), out
+    if "grey" not in records:
+      assert "grey: no result" in out, out
+    else:
+      assert ("branch: factory record x0 -> FAILED" in out) if "branch" in records else ("branch: no result" in out), out
 
 
 def test_a_start_refused_for_a_dirty_tree_leaves_no_older_pass(proof_repo):
@@ -183,3 +206,62 @@ def test_term_or_int_during_a_step_kills_its_processes_and_the_result_says_inter
   assert p.returncode == status
   assert proof_repo.out.read_text().rstrip().endswith(f"PROOF FAIL {proof_repo.head} interrupted")
   assert not (proof_repo.proofs / f"work_{proof_repo.head}" / "disktmp").exists()
+
+
+def test_busy_cpus_of_its_own_stop_the_proof_before_any_step(proof_repo, monkeypatch):
+  monkeypatch.delenv("PROOF_ALLOW_LOADED", raising=False)
+  proof_repo.busy({c: 90 for c in os.sched_getaffinity(0)})
+  code, out = proof_repo.run("world1")
+  assert code == 5 and out.rstrip().endswith(f"PROOF REFUSED {proof_repo.head} load"), out
+  assert "busy 90.0 %" in out and "PROOF_ALLOW_LOADED=1" in out and "world1  " not in out, out
+  assert not list(proof_repo.proofs.glob("work_*"))
+
+
+def test_load_on_other_cpus_does_not_stop_the_proof(proof_repo, monkeypatch):
+  monkeypatch.delenv("PROOF_ALLOW_LOADED", raising=False)
+  mine = sorted(os.sched_getaffinity(0))
+  assert len(mine) >= 2, "this test needs two CPUs"
+  proof_repo.busy({mine[0]: 3}, other=100)                                 # every CPU but one fully busy, and the proof pinned to that one
+  (proof_repo.ctl / "records.json").write_text(json.dumps({"pods": 3, "branch": 2, "nofilter": 1, "grey": 1}))
+  before = os.sched_getaffinity(0)
+  os.sched_setaffinity(0, {mine[0]})                                       # the script inherits it
+  try:
+    code, out = proof_repo.run("world1")
+  finally:
+    os.sched_setaffinity(0, before)
+  assert code == 0 and f"quiet before timing steps: yes (CPUs {mine[0]} busy 3.0 % over 0 s, limit 25 %; busiest of them 3.0 %, limit 50 %)" in out, out
+
+
+def test_one_busy_cpu_of_its_own_stops_the_proof_though_the_mean_is_low(proof_repo, monkeypatch):
+  monkeypatch.delenv("PROOF_ALLOW_LOADED", raising=False)
+  script = proof_repo.repo / "tools/sidepod_merge_proof.sh"                 # four CPUs of its own, whatever this test is pinned to
+  text, n = re.subn(r'(?m)^CPUS="\$\(python3 .*\)"$', "CPUS=0,1,2,3", script.read_text())
+  assert n == 1, "the script no longer reads its CPUs that way: adapt this test"
+  script.write_text(text)
+  proof_repo.commit()
+  proof_repo.busy({0: 100, 1: 0, 2: 0, 3: 0})                               # mean of the four: 25 %, not over the limit of the mean
+  code, out = proof_repo.run("world1")
+  assert code == 5 and out.rstrip().endswith(f"PROOF REFUSED {proof_repo.head} load"), out
+  assert "busy 25.0 % over 0 s, limit 25 %; busiest of them 100.0 %, limit 50 %" in out, out
+
+
+def all_steps_pass(proof_repo):
+  """The stand-ins made good enough for a run of EVERY step: a baseline entry for each counted set and the counts of the two other programs."""
+  one = {"min_tests": 1, "files": []}
+  sets = {n: one for n in ("rf", "link", "release", "isolation", "world1", "world2")}
+  sets["full"] = {"min_tests": len(WORLD_FILES) + len(OTHER_FILES), "files": []}
+  write(proof_repo.repo / "tools/sidepod_proof_baseline.json", json.dumps({**sets, "clink": one, "gate": one}))
+  write(proof_repo.ctl / "fake.py", FAKE + 'print("LINK_CPP tests 1")\nprint("1 of 1 behave as expected")\n')
+  proof_repo.commit()
+  subprocess.run([*GIT, "update-ref", "refs/remotes/origin/dev", "HEAD"], cwd=proof_repo.repo, check=True)   # the dry build's FORK_BASE
+  (proof_repo.ctl / "records.json").write_text(json.dumps({"pods": 3, "branch": 2, "nofilter": 1, "grey": 1}))
+
+
+@pytest.mark.parametrize("share,word,status", [(0, "PASS", 0), (90, "LOADED", 6)])
+def test_a_run_of_every_step_on_busy_cpus_does_not_end_in_pass(proof_repo, monkeypatch, share, word, status):
+  monkeypatch.setenv("PROOF_ALLOW_LOADED", "1")                            # set in both: on quiet CPUs it changes nothing
+  all_steps_pass(proof_repo)
+  proof_repo.busy({c: share for c in os.sched_getaffinity(0)})
+  code, out = proof_repo.run("")
+  assert out.rstrip().splitlines()[-1] == f"PROOF {word} {proof_repo.head}" and code == status, out
+  assert ("run because PROOF_ALLOW_LOADED=1" in out) == bool(share), out

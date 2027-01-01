@@ -1,5 +1,6 @@
 """The machinery that runs the worlds side by side (worldpool.py) and the gate's verdict parser (mutations.py): no world is started here, and no pod process."""
 import os
+import re
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -18,7 +19,7 @@ def test_the_worlds_to_start_are_read_from_the_fixtures_and_from_parametrized_na
   items = [item(["request", "w_pods"]), item(["request", "world"], {"world": "w_missing"}), item(["tmp_path"]), item(["w_nofilter", "w_pods"]), item(["world"], {"world": "not_a_world"})]
   assert worldpool.wanted(items) == ["pods", "nofilter", "missing"]
   assert worldpool.wanted([item(["tmp_path"])]) == []
-  assert set(worldpool.CONFIGS) == {"pods", "nopod", "branch", "nofilter", "missing"}
+  assert set(worldpool.CONFIGS) == {"pods", "nopod", "branch", "nofilter", "missing", "grey"}
 
 
 def test_at_most_max_stacks_slots_are_handed_out_and_one_comes_back_when_a_world_ends(tmp_path, monkeypatch):
@@ -141,3 +142,36 @@ def test_a_world_without_the_pod_log_permission_is_a_gate_error_and_another_setu
     monkeypatch.setattr(mutations, "run_tests", lambda args, timeout, text=text: (1, f"E   AssertionError: world 'pods' failed: {text}\n"))
     v = mutations.run_case(case, 10)
     assert (v["result"], v["caught"]) == (result, result == "CAUGHT"), text
+
+
+def live_text(text: str) -> str:
+  """The text without the lines the preprocessor drops for a constant condition: after `#if 0` / `#if false`, up to its #else or #endif."""
+  out, dead = [], []
+  for line in text.splitlines(keepends=True):
+    m = re.match(r"\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)", line)
+    if m and m[1].startswith("if"):
+      dead.append(m[1] == "if" and re.split(r"//|/\*", m[2])[0].strip() in ("0", "false"))
+    elif m and m[1] in ("elif", "else") and dead:
+      dead[-1] = False
+    elif m and m[1] == "endif" and dead:
+      dead.pop()
+    if not any(dead):
+      out.append(line)
+  return "".join(out)
+
+
+def test_text_inside_if_0_is_not_live():
+  text = "a\n#if 0\nb\n#ifdef X\nc\n#endif\n#else\nd\n#endif\n  #if false  // off\ne\n#endif\nf\n"
+  assert [x for x in live_text(text).split() if not x.startswith(("#", "/")) and len(x) == 1 and x != "X"] == ["a", "d", "f"]
+
+
+def test_the_grey_cases_of_the_gate_still_fit_the_sources():
+  """The switchable build replaces text in product sources: each text must stand there exactly once (and not in a block the preprocessor
+  drops), in the order of the list, and every case must have its switch."""
+  texts: dict[str, str] = {}
+  for rel, old, new in (mutations.GREY_PREAMBLE, *mutations.GREY_SITES):
+    text = texts.setdefault(rel, (mutations.OP / rel).read_text())
+    assert text.count(old) == 1 and live_text(text).count(old) == 1, (rel, old)
+    texts[rel] = text.replace(old, new)
+  switched = "".join(new for _, _, new in mutations.GREY_SITES)
+  assert not [i for i, _, _ in mutations.GREY_CASES if f'"{i}"' not in switched]

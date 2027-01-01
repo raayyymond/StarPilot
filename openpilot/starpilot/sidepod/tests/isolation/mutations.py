@@ -32,12 +32,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from openpilot.common.basedir import BASEDIR
+from openpilot.starpilot.sidepod.tests.cxx import cxx_command
 from openpilot.starpilot.sidepod.tests.isolation.worldpool import NO_GRANT_FAILURE, STALE_GRANT_FAILURE
 
 OP = Path(BASEDIR) / "openpilot"
 S = "openpilot/starpilot/sidepod/tests/isolation/"
 ST, SK, RG, SU, BL, WD = (S + n for n in ("test_static.py", "test_sinks.py", "test_registry.py", "test_supervisor.py", "test_bootlog.py", "test_world.py"))
 SC = S + "test_scrub.py"
+GREY = "openpilot/starpilot/sidepod/tests/test_podlinkd_grey.py"
+LINK, GREYH = "starpilot/sidepod/podlinkd/link.cc", "starpilot/sidepod/podlinkd/grey.h"
 LC, MH, SN = (S + n for n in ("test_lane_change_diff.py", "test_modeld_hook.py", "test_scan.py"))
 
 
@@ -50,6 +53,7 @@ class M:
   expect: str = "fail"                          # "fail": a mapped test must fail; "pass": the tests must still pass
   world: bool = False                           # needs a world run (minutes)
   design: str = ""
+  group: str = ""                               # "grey": no edits of its own, it runs on the shared switchable build (GREY_SITES)
   result: str = field(default="", init=False)
 
 
@@ -229,6 +233,87 @@ MUTATIONS = [
 ]
 
 
+# ---- small grey pictures: the planted breaks 8 to 18 of their design (1 to 7 are the pod program's, in its repository) and more.
+# ONE switchable build for all of them: every break is written into the gate's own copy of the tree as a branch on an environment variable,
+# podlinkd and the C++ unit test are built once, and each case runs its tests with its own id in that variable. The product has no such
+# switch (test_the_product_daemon_has_no_gate_switch). Case G0 runs all the mapped tests with no break on: without it a "caught" of the
+# switched build would say nothing.
+GREY_ENV = "SIDEPOD_GATE_BREAK"
+MAIN = "starpilot/sidepod/podlinkd/main.cc"
+GREY_PREAMBLE = (GREYH, "#pragma once\n", "#pragma once\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+                 "inline bool gate_break(const char* id) {   // mutation gate only: never in a committed source\n"
+                 "    const char* e = getenv(\"" + GREY_ENV + "\");\n    return e && !strcmp(e, id);\n}\n")
+GREY_CASES = (
+  ("G8", "a pod is asked without the feature bit", ["test_a_pod_without_the_bit_is_not_asked_even_when_wanted"]),
+  ("G9", "the arrival time used as capture time", ["test_wanted_pictures_are_written_dated_complete_and_private"]),
+  ("G10", "the time uncertainty rounded down", ["test_the_picture_side_unit_tests"]),
+  ("G11", "the age of a request not checked", ["test_the_picture_side_unit_tests"]),
+  ("G12", "the picture written in place instead of renamed", ["test_the_picture_side_unit_tests"]),
+  ("G13", "a picture file of mode 0644", ["test_the_picture_side_unit_tests"]),
+  ("G14", "a picture made from an answer with a status", ["test_the_picture_side_unit_tests"]),
+  ("G15", "the switch ignored", ["test_switch_off_asks_nothing_and_makes_no_folder"]),
+  ("G16", "a message service for the pictures", ["test_no_message_service_carries_a_picture"]),
+  ("G17", "a serial in a log line", ["test_wanted_pictures_are_written_dated_complete_and_private"]),
+  ("G18", "the picture size taken from the message instead of the sensor",
+   ["test_a_picture_of_another_size_than_the_sensor_is_refused_however_well_formed", "test_the_picture_side_unit_tests"]),
+  ("G19", "after the link is lost the picture stays", ["test_the_picture_side_unit_tests"]),
+  ("G20", "pictures not counted in the BULK_IN sequence", ["test_an_unknown_grey_picture_disturbs_nothing"]),
+  ("G21", "a pod's \"switched off\" or \"not running\" not remembered", ["test_after_that_status_nothing_more_is_asked_whatever_health_says"]),
+  ("G22", "the mode of the picture folder not checked", ["test_the_picture_side_unit_tests"]),
+  ("G23", "the link loss does not clear the pictures (the pod gone for good)", ["test_the_picture_of_a_pod_that_is_gone_for_good_is_removed"]),
+  ("G24", "no limit of two frames on the wait for a FRAME_META", ["test_a_picture_whose_frame_meta_is_far_behind_is_dropped_not_kept_waiting"]),
+  ("G25", "no wait for a late FRAME_META", ["test_a_picture_that_overtakes_its_frame_meta_waits_for_it"]),
+  ("G26", "the picture's frame time not compared with the frame's", ["test_a_picture_that_names_another_frame_time_is_never_written"]),
+  ("G27", "HEALTH saying switched off ignored", ["test_health_alone_saying_switched_off_stops_the_asking"]),
+  ("G28", "a stale picture stays while the learner asks", ["test_the_picture_side_unit_tests"]),
+  ("G29", "a capture time after the arrival believed", ["test_the_picture_side_unit_tests"]),
+  ("G30", "the link compares the capture time with now, not with the arrival", ["test_a_picture_captured_after_it_arrived_is_never_written"]),
+  ("G31", "a FRAME_META waited for up to four frames", ["test_a_picture_whose_frame_meta_is_far_behind_is_dropped_not_kept_waiting"]),
+)
+# (file under openpilot/, the product's text, the same with the break behind its id)
+GREY_SITES = (
+  (LINK, "if (!pl::pod_offers_grey(s.pod) || ", 'if ((!pl::pod_offers_grey(s.pod) && !gate_break("G8")) || '),
+  (LINK, "w.pic.t_ns = static_cast<uint64_t>(boot);", 'w.pic.t_ns = static_cast<uint64_t>(gate_break("G9") ? w.rx_boot : boot);'),
+  (GREYH, "(bound_ns % 100000 ? 1 : 0);", '(bound_ns % 100000 && !gate_break("G10") ? 1 : 0);'),
+  (GREYH, "age < kRequestMaxAgeNs && age > -kRequestFutureNs;", '(age < kRequestMaxAgeNs || gate_break("G11")) && age > -kRequestFutureNs;'),
+  (GREYH, 'const std::string tmp = name(serial, cam, "pic.tmp"), final_name',
+   'const std::string tmp = name(serial, cam, gate_break("G12") ? "pic" : "pic.tmp"), final_name'),
+  (GREYH, "        ::unlinkat(dir, tmp.c_str(), 0);\n        const int fd = ::openat(dir, tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL",
+   '        if (!gate_break("G12")) ::unlinkat(dir, tmp.c_str(), 0);\n'
+   '        const int fd = ::openat(dir, tmp.c_str(), O_WRONLY | O_CREAT | (gate_break("G12") ? O_TRUNC : O_EXCL)'),
+  (GREYH, "ok = ::fchmod(fd, 0600) == 0", 'ok = ::fchmod(fd, gate_break("G13") ? 0644 : 0600) == 0'),
+  (GREYH, "if (h.status != PL_GREY_PICTURE || h.shrink", 'if ((h.status != PL_GREY_PICTURE && !gate_break("G14")) || h.shrink'),
+  (LINK, "    if (v.h.status != PL_GREY_PICTURE) {\n", '    if (v.h.status != PL_GREY_PICTURE && !gate_break("G14")) {\n'),
+  (MAIN, 'grey_on = params.get("SidePodOutlineLearner") == "1";', 'grey_on = params.get("SidePodOutlineLearner") == "1" || gate_break("G15");'),
+  ("cereal/services.py", '  "podCalibration": (4.,),\n',
+   '  "podCalibration": (4.,),\n  **({"podGreyPicture": (1.,)} if __import__("os").environ.get("' + GREY_ENV + '") == "G16" else {}),\n'),
+  (GREYH, "bool write(const std::string& serial, unsigned cam, const Picture& p) const {\n",
+   'bool write(const std::string& serial, unsigned cam, const Picture& p) const {\n'
+   '        if (gate_break("G17")) fprintf(stderr, "grey %s\\n", serial.c_str());\n'),
+  (GREYH, "if (h.width * PL_GREY_SHRINK != sensor_w || h.height * PL_GREY_SHRINK != sensor_h) return false;",
+   'if (!gate_break("G18") && (h.width * PL_GREY_SHRINK != sensor_w || h.height * PL_GREY_SHRINK != sensor_h)) return false;'),
+  (GREYH, "// link lost, silent, another pod session, switched off\n            remove_all(s);",
+   '// link lost, silent, another pod session, switched off\n            if (gate_break("G19")) s.have[0] = s.have[1] = false; else remove_all(s);'),
+  (LINK, "    if (m.ep == pl::Ep::BulkIn) s.bulk_gap.observe(m.h.seq);\n",
+   '    if (m.ep == pl::Ep::BulkIn && !(gate_break("G20") && type == PL_MSG_GREY_PIC)) s.bulk_gap.observe(m.h.seq);\n'),
+  (LINK, "        grey_.pod_said(v.h.status);\n", '        if (!gate_break("G21")) grey_.pod_said(v.h.status);\n'),
+  (GREYH, "st.st_uid != ::geteuid() || (st.st_mode & 07777) != 0700",
+   'st.st_uid != ::geteuid() || (!gate_break("G22") && (st.st_mode & 07777) != 0700)'),
+  (LINK, "    grey_.lost();\n", '    if (!gate_break("G23")) grey_.lost();\n'),
+  (LINK, "if (known || !any || ahead <= 0 || ahead > 2) grey_date(cam);",
+   'if (gate_break("G25") || known || !any || ahead <= 0 || (ahead > (gate_break("G31") ? 4 : 2) && !gate_break("G24"))) grey_date(cam);'),
+  (LINK, "static_cast<int64_t>(tm.bound()), w.rx_boot, w.sent_boot", 'static_cast<int64_t>(tm.bound()), gate_break("G30") ? boot_.now_ns() : w.rx_boot, w.sent_boot'),
+  (LINK, "e.frame_id == w.pic.frame_id && e.sof_pod == w.t_sof", 'e.frame_id == w.pic.frame_id && (e.sof_pod == w.t_sof || gate_break("G26"))'),
+  (LINK, "        (s.health_valid && s.health.reserved[0] == PL_GREY_HEALTH_OFF) || ",
+   '        (!gate_break("G27") && s.health_valid && s.health.reserved[0] == PL_GREY_HEALTH_OFF) || '),
+  (GREYH, "now - s.captured_ns[c] > kFileMaxAgeNs", 'now - s.captured_ns[c] > kFileMaxAgeNs && !gate_break("G28")'),
+  (GREYH, " && capture - bound <= rx_boot;", ' && (capture - bound <= rx_boot || gate_break("G29"));'),
+)
+MUTATIONS += [M("G0", "the switchable grey build with no break on passes every mapped test", [],
+                [GREY + "::" + t for t in sorted({t for _, _, tests in GREY_CASES for t in tests})], expect="pass", design="grey pictures", group="grey")]
+MUTATIONS += [M(i, what, [], [GREY + "::" + t for t in tests], design="grey pictures", group="grey") for i, what, tests in GREY_CASES]
+
+
 SINK_FILES = ("system/logmessaged.py", "system/manager/manager.py", "system/manager/process_config.py", "system/proclogd.py",
               "system/athena/athenad.py", "system/loggerd/bootlog.cc", "system/loggerd/logger.cc", "common/hardware/usb.py",
               "common/hardware/hw.py", "common/hardware/hw.h", "common/swaglog.py", "common/swaglog.cc", "system/tombstoned.py",
@@ -251,11 +336,11 @@ def first_failure(output: str) -> str:
   return re.sub(r"^.*/", "", m.group(1)) if m else ""
 
 
-def run_tests(args, timeout):
+def run_tests(args, timeout, extra_env=None):
   """-> (exit code, the whole output). The tests run in this process's tree. A test that needs a world starts its worlds itself, each in a PID namespace of its own
   (worldpool.py), so the runner's own command line, which names the pod package, is not in any world's procLog."""
   cmd = [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", *args]
-  r = subprocess.run(cmd, cwd=BASEDIR, capture_output=True, text=True, timeout=timeout, env={**os.environ, "SIDEPOD_WORLD_DIRTY_OK": "1"})   # a mutation is an uncommitted edit by design
+  r = subprocess.run(cmd, cwd=BASEDIR, capture_output=True, text=True, timeout=timeout, env={**os.environ, "SIDEPOD_WORLD_DIRTY_OK": "1", **(extra_env or {})})   # a mutation is an uncommitted edit by design
   return r.returncode, r.stdout + r.stderr
 
 
@@ -286,13 +371,80 @@ def run_case(m: M, timeout: int) -> dict:
   finally:
     for rel, data in saved.items():
       (OP / rel).write_bytes(data)
+  return judge(m, code, out, time.monotonic() - t0)
+
+
+def judge(m: M, code: int, out: str, seconds: float) -> dict:
   caught = code == 1 if m.expect == "fail" else code == 0
   broken = m.expect == "fail" and code not in (0, 1)
   no_verdict = out.startswith("gate error") or NO_GRANT_FAILURE in out or STALE_GRANT_FAILURE in out   # a test that failed for a full disk proves nothing
   result = GATE_ERROR if no_verdict else "CAUGHT" if caught else ("BROKEN-BY-MUTATION (not a proof)" if broken else "SURVIVED" if m.expect == "fail" else "FAILED")
   if result == GATE_ERROR:
     caught = False
-  return {"id": m.id, "result": result, "caught": caught, "code": code, "seconds": time.monotonic() - t0, "by": first_failure(out), "tail": out[-1500:]}
+  return {"id": m.id, "result": result, "caught": caught, "code": code, "seconds": seconds, "by": first_failure(out), "tail": out[-1500:]}
+
+
+def grey_binaries(out: Path) -> dict:
+  """The switchable build, in this process's tree (a throw-away view): podlinkd by scons, the C++ unit test and the made-up pod by the compiler.
+  -> the variables that make the tests use them."""
+  for rel, old, new in (GREY_PREAMBLE, *GREY_SITES):
+    apply(M("G0", "", [(rel, old, new)], []))
+  sp = OP / "starpilot" / "sidepod"
+  podlinkd = sp / "podlinkd" / "podlinkd"
+  unit, fake = out / "test_grey", out / "fakepod"
+  for argv in ([sys.executable, "-m", "SCons", f"-j{len(os.sched_getaffinity(0))}", str(podlinkd.relative_to(BASEDIR))],
+               [*cxx_command(), "-std=c++17", "-O1", "-pthread", "-o", str(unit), str(sp / "link" / "tests" / "main.cpp"), str(sp / "podlinkd" / "tests" / "test_grey.cpp")],
+               [*cxx_command(), "-std=c++17", "-O2", "-pthread", "-o", str(fake), str(sp / "link" / "tests" / "fakepod.cpp")]):
+    r = subprocess.run(argv, cwd=BASEDIR, capture_output=True, text=True, timeout=1500)
+    if r.returncode:
+      raise RuntimeError(f"the switchable build failed: {argv[-1]}\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}")
+  assert GREY_ENV.encode() in podlinkd.read_bytes(), "the built podlinkd has no switch: every case would be a false result"
+  return {"PODLINKD_BIN": str(podlinkd), "GREY_UNIT_BIN": str(unit), "FAKEPOD_BIN": str(fake)}
+
+
+def run_group(ms: list, timeout: int, jobs: int) -> list[dict]:
+  """The cases of the shared build: build once, then each case's tests with its id in the switch. Call only in a view of the tree that is thrown away."""
+  t0 = time.monotonic()
+  out = Path(tempfile.mkdtemp(prefix="greygate-"))
+  try:
+    env = grey_binaries(out)
+  except Exception as e:  # noqa: BLE001
+    return [gate_error(m.id, time.monotonic() - t0, f"{type(e).__name__}: {e}") for m in ms]
+  built = time.monotonic() - t0
+
+  def one(m: M) -> dict:
+    t1 = time.monotonic()
+    try:
+      code, text = run_tests(m.tests, timeout, {**env, GREY_ENV: "" if m.expect == "pass" else m.id})
+    except Exception as e:  # noqa: BLE001
+      code, text = -1, f"gate error: {type(e).__name__}: {e}"
+    return judge(m, code, text, time.monotonic() - t1)
+
+  with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(jobs, 2))) as pool:
+    verdicts = list(pool.map(one, ms))
+  shutil.rmtree(out, ignore_errors=True)
+  print(f"grey cases: one build of {built:.0f} s", flush=True)
+  return [{**v, "built": built} for v in verdicts]
+
+
+def run_group_in_private_tree(ms: list, timeout: int, jobs: int, run_dir: Path) -> list[dict]:
+  """run_group in an overlay view of the tree: its edits and builds vanish with it (also with --jobs 1)."""
+  case = run_dir / "grey"
+  for d in ("upper", "work"):
+    (case / d).mkdir(parents=True)
+  result = case / "verdict.json"
+  inner = [sys.executable, "-m", "openpilot.starpilot.sidepod.tests.isolation.mutations", "--run-group", ",".join(m.id for m in ms),
+           "--verdict-file", str(result), "--timeout", str(timeout), "--jobs", str(jobs)]
+  t0 = time.monotonic()
+  try:
+    code, out = run_isolated(case_argv(str(Path(BASEDIR)), case, inner), case, timeout * 4)
+    if result.exists():
+      return json.loads(result.read_text())
+    return [gate_error(m.id, time.monotonic() - t0, f"no verdict from the grey cases (exit {code})\n{out[-1500:]}") for m in ms]
+  except Exception as e:  # noqa: BLE001
+    return [gate_error(m.id, time.monotonic() - t0, f"{type(e).__name__}: {e}") for m in ms]
+  finally:
+    rmtree_force(case)
 
 
 OVERLAY_ROOT = Path.home() / ".cache" / "sidepod_gate"
@@ -422,6 +574,7 @@ def main():
   ap.add_argument("--verdicts", default="")
   ap.add_argument("--run-case", default="", help="internal: run this one case in this process's tree and write --verdict-file")
   ap.add_argument("--verdict-file", default="")
+  ap.add_argument("--run-group", default="", help="internal: run these cases of the shared build in this process's tree and write --verdict-file")
   args = ap.parse_args()
   if args.write_hashes:
     write_hashes()
@@ -429,6 +582,10 @@ def main():
   if args.run_case:
     m = next(x for x in MUTATIONS if x.id == args.run_case)
     Path(args.verdict_file).write_text(json.dumps(run_case(m, args.timeout)))
+    return 0
+  if args.run_group:
+    ms = [x for x in MUTATIONS if x.id in args.run_group.split(",")]
+    Path(args.verdict_file).write_text(json.dumps(run_group(ms, args.timeout, args.jobs)))
     return 0
   chosen = [m for m in MUTATIONS if (not args.only or m.id in args.only.split(",")) and (not args.fast or not m.world) and (not args.world or m.world)]
   verdicts: dict[str, dict] = {}
@@ -441,27 +598,43 @@ def main():
       print(v["tail"], flush=True)
 
   t_all = time.monotonic()
-  if args.jobs <= 1:
-    for m in chosen:
-      report(m, run_case(m, args.timeout))
-  else:
-    OVERLAY_ROOT.mkdir(parents=True, exist_ok=True)
-    clear_stale_runs()
-    run_dir = Path(tempfile.mkdtemp(prefix="gate-", dir=OVERLAY_ROOT))
-    (run_dir / "pid").write_text(str(os.getpid()))
-    order = sorted(chosen, key=lambda m: not m.world)              # the cases that boot worlds are the long ones: first
+  shared = [m for m in chosen if m.group]
+  alone = [m for m in chosen if not m.group]
+  OVERLAY_ROOT.mkdir(parents=True, exist_ok=True)
+  clear_stale_runs()
+  run_dir = Path(tempfile.mkdtemp(prefix="gate-", dir=OVERLAY_ROOT))
+  (run_dir / "pid").write_text(str(os.getpid()))
+  try:
+    if args.jobs <= 1:
+      for m in alone:
+        report(m, run_case(m, args.timeout))
+      for m, v in zip(shared, run_group_in_private_tree(shared, args.timeout, 1, run_dir) if shared else [], strict=True):
+        report(m, v)
+    else:
+      order = sorted(alone, key=lambda m: not m.world)              # the cases that boot worlds are the long ones: first
 
-    def task(m: M) -> tuple[M, dict]:
-      while mem_available_gb() < 10:                              # the machine keeps 10 GB free
-        time.sleep(2)
-      return m, run_one(m, args.timeout, run_dir)
+      def wait_for_memory():
+        while mem_available_gb() < 10:                              # the machine keeps 10 GB free
+          time.sleep(2)
 
-    try:
+      def task(m: M) -> list:
+        wait_for_memory()
+        return [(m, run_one(m, args.timeout, run_dir))]
+
+      def group_task() -> list:
+        wait_for_memory()
+        return list(zip(shared, run_group_in_private_tree(shared, args.timeout, args.jobs, run_dir), strict=True))
+
       with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        for fut in concurrent.futures.as_completed([pool.submit(task, m) for m in order]):
-          report(*fut.result())
-    finally:
-      rmtree_force(run_dir)
+        first = [m for m in order if m.world]
+        futures = [pool.submit(task, m) for m in first]
+        futures += [pool.submit(group_task)] if shared else []
+        futures += [pool.submit(task, m) for m in order if not m.world]
+        for fut in concurrent.futures.as_completed(futures):
+          for m, v in fut.result():
+            report(m, v)
+  finally:
+    rmtree_force(run_dir)
   bad = [m for m in chosen if not verdicts[m.id]["caught"]]
   print(f"\n{len(chosen) - len(bad)} of {len(chosen)} behave as expected; not caught: {[m.id for m in bad]}   (wall time {time.monotonic() - t_all:.0f} s, jobs {max(1, args.jobs)})")
   if args.verdicts:

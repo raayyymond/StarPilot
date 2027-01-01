@@ -1,7 +1,7 @@
 {
  "clink": {
   "files": 0,
-  "min_tests": 165
+  "min_tests": 173
  },
  "full": {
   "files": [
@@ -176,7 +176,7 @@
  },
  "gate": {
   "files": [],
-  "min_tests": 69
+  "min_tests": 94
  },
  "isolation": {
   "files": [
@@ -199,7 +199,7 @@
    "openpilot/starpilot/sidepod/tests/isolation/test_world_guard.py",
    "openpilot/starpilot/sidepod/tests/isolation/test_worldpool.py"
   ],
-  "min_tests": 469
+  "min_tests": 478
  },
  "link": {
   "files": [
@@ -224,7 +224,7 @@
    "openpilot/starpilot/sidepod/tests/test_podlinkd_truth.py",
    "openpilot/starpilot/sidepod/tests/test_podlinkd_usbevents.py"
   ],
-  "min_tests": 168
+  "min_tests": 222
  },
  "release": {
   "files": [
@@ -247,12 +247,12 @@
   "files": [
    "openpilot/starpilot/sidepod/tests/isolation/test_world.py"
   ],
-  "min_tests": 42
+  "min_tests": 47
  },
  "world2": {
   "files": [
    "openpilot/starpilot/sidepod/tests/isolation/test_world.py"
   ],
-  "min_tests": 42
+  "min_tests": 47
  }
 }

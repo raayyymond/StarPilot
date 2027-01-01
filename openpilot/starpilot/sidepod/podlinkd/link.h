@@ -15,6 +15,7 @@
 #include "../link/transport.hpp"
 #include "publisher.h"
 #include "recorder.h"
+#include "grey.h"
 #include "imuhold.h"
 #include "podevent.h"
 #include "types.h"
@@ -23,7 +24,7 @@ namespace podlinkd {
 
 class PodLink {
  public:
-    PodLink(int slot, const Options& opt, SettingsHub& hub, Publisher& pub, Recorder& rec);
+    PodLink(int slot, const Options& opt, SettingsHub& hub, Publisher& pub, Recorder& rec, grey::Exchange& grey);
     ~PodLink();
 
     // Exactly one of the two before start(): a Unix socket prefix (bench), or a USB serial.
@@ -65,6 +66,9 @@ class PodLink {
     void on_video(const pl::RxMsg& m);              // holds the unit briefly if its FRAME_META is still in flight
     void process_video(const pl::RxMsg& m);
     void release_pending(int cam, int64_t now);
+    void grey_request(int64_t now);                 // small grey pictures (grey.h): ask when one is wanted and the pod can
+    void on_grey_pic(const pl::RxMsg& m);           // check the answer
+    void grey_date(unsigned cam);                   // date it by its frame, hand it to the main thread
     void sample_map();
     void note_pod_clock(int64_t now);
 
@@ -106,6 +110,7 @@ class PodLink {
     SettingsHub& hub_;
     Publisher& pub_;
     Recorder& rec_;
+    grey::Exchange& grey_;
     pl::RawClock clk_;                              // the link clock (CLOCK_MONOTONIC_RAW): transport stamps, the estimator, every timer
     pl::BootClock boot_;                            // CLOCK_BOOTTIME: what is published
     pl::BootMap map_;                               // link clock -> CLOCK_BOOTTIME with its error bound (5.1); link thread only

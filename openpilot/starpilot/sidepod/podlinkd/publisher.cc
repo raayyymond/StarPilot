@@ -477,6 +477,8 @@ int64_t Publisher::link_state(Scratch& s, const PodSnapshot* snaps, int n, int64
                 lo.setMissingDetections(p.missing_det); lo.setMissingLanes(p.missing_lane); lo.setAuSeqGaps(p.au_seq_gaps);
                 lo.setBatchSeqGaps(p.batch_seq_gaps); lo.setTickDiscontinuities(p.tick_discont); lo.setCrcErrors(p.crc_errors);
                 lo.setResyncs(p.resyncs); lo.setVideoBeforeKeyframe(p.video_before_key); lo.setWriterDropped(p.writer_dropped);
+                o.setGreyState(p.grey_state); o.setGreyRequested(p.grey_requested); o.setGreyDelivered(p.grey_delivered);
+                o.setGreyRefused(p.grey_refused); o.setGreyNoTime(p.grey_no_time);
             }
         },
         [&](cereal::Event::Builder&, uint64_t) {});
