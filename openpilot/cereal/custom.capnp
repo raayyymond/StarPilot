@@ -2397,6 +2397,10 @@ struct PodCalibration @0x94fc195041b90f22 {
     outlineState @11 :OutlineState;      # the pod's learned outline of our own car in this camera
     outlineProgress @12 :UInt8;          # 0-100; 100 only when learned
     outlineId @13 :UInt32;               # checksum of the accepted outline; 0 = use none
+    # WHAT AN ID MEANS: this line was learned from pictures for this pod, seat and camera; it passes the checks for the angles and errors in the
+    # same message; the learner is alive in this boot, and a picture has loaded since it started and within the last 10 minutes of asking.
+    # USE IT ONLY to cut lane / road-edge points through LineCut, after validating with the consumer's own camera model and comparing the id.
+    # IT DOES NOT MEAN that our whole body is inside the line, NOR that a detection outside the line is not our own car.
   }
 
   enum OutlineState {

@@ -1,8 +1,8 @@
 """podoutlined: learns, per pod camera, where our own car ends in the picture, WHILE DRIVING.  It runs while the car is started and the
 switch `SidePodOutlineLearner` is on (default off), never with the car switched off.  Nothing in the tracker reads what it learns.
 
-Pictures come from `outline_source.py`, the one replaceable part: the pod's small grey pictures (product; the pod and link side of it do
-not exist yet), or, only with `SidePodOutlineRecordedSource` (default off), decoded recorded pictures at 8 a minute at most for bring-up.
+Pictures come from `outline_source.py`, the one replaceable part: the pod's small grey pictures, handed over by the link daemon (product),
+or, only with `SidePodOutlineRecordedSource` (default off), decoded recorded pictures at 8 a minute at most for bring-up.
 Speed, road and angles are taken AT THE CAPTURE TIME of a picture, interpolated between the messages.
 
 Inputs: `podCalibration` (status, side, mounting, stated errors, band, reasons), the seat file of podcalibd, the pod's calibration file

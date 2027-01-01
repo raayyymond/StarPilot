@@ -348,6 +348,12 @@ def validate(entry, role, context, params=PARAMS):
   both: such a caller calls `validate` when the geometry has to be run again and keeps the id.
 
   An accepted outline is NOT limited: it may lie up to `max_outside_deg` outside the body plane.  Only `cut_mask` limits what may be cut.
-  Never hand the columns or their polygon to a box / vehicle filter."""
+  Never hand the columns or their polygon to a box / vehicle filter.
+
+  WHAT AN ID MEANS, as published in `podCalibration`: this line was learned from pictures for this pod, seat and camera and passes the checks
+  here for the angles and errors in the same message; there, the learner is also alive in this boot and a picture has loaded since it started
+  and within the last 10 minutes of asking (this function checks neither of the two).  USE IT ONLY to cut lane / road-edge points through
+  `LineCut`, after calling this with the consumer's own camera model and comparing the id.  IT DOES NOT MEAN that our whole body is inside the
+  line, NOR that a detection outside the line is not our own car."""
   reason = check_keys(entry, role, context, params) or check_geometry(entry, role, context, params)
   return (0, reason) if reason else (_outline_id(entry, role), "")

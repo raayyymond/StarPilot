@@ -19,8 +19,8 @@ The interface:
 
 Two sources:
   `PodGreyPictures`    THE PRODUCT PATH: the pod sends a small grey picture on request.  The link daemon hands it over in a small file in
-                       memory; this side asks with a small request file.  The layout below is the WORKING DRAFT agreed with the link side
-                       (binding only once their feature is reviewed); everything that knows it is in this module.
+                       memory; this side asks with a small request file.  The layout below is shared with the link daemon; everything on
+                       this side that knows it is in this module.
   `RecordedPictures`   OFF BY DEFAULT, for development and bring-up only: decodes recorded key pictures with ffmpeg, at most one in
                        `DECODE_EVERY_NS` for the whole process.
 """

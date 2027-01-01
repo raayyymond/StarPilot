@@ -1,6 +1,11 @@
 """THE SEAM inside podcalibd: fill `outlineState`, `outlineProgress` and `outlineId` of `podCalibration` from what the learner process
 wrote (`podcal/outline_status.py`).  podcalibd owns one `OutlinePublisher` and calls `poll` once per second and `apply` per pod per step.
 
+WHAT AN ID MEANS: this line was learned from pictures for this pod, seat and camera; it passes the checks for the angles and errors in the
+same message; the learner is alive in this boot, and a picture has loaded since it started and within the last 10 minutes of asking.
+USE IT ONLY to cut lane / road-edge points through `LineCut`, after validating with the consumer's own camera model and comparing the id.
+IT DOES NOT MEAN that our whole body is inside the line, NOR that a detection outside the line is not our own car.
+
 Rules (each has its own test):
   * switch off: no file is opened and `apply` returns its input untouched;
   * `poll` reads at most once per second, bounded, writes nothing; an error empties what was read and backs off 1 s .. 60 s with a counter;
