@@ -1,7 +1,7 @@
 {
  "clink": {
   "files": 0,
-  "min_tests": 191
+  "min_tests": 198
  },
  "full": {
   "files": [
@@ -184,11 +184,11 @@
    "openpilot/starpilot/ui/tests/test_pod_identity_base_tree.py",
    "openpilot/starpilot/ui/tests/test_sidepod_settings.py"
   ],
-  "min_tests": 5904
+  "min_tests": 5906
  },
  "gate": {
   "files": [],
-  "min_tests": 95
+  "min_tests": 115
  },
  "isolation": {
   "files": [
@@ -237,7 +237,7 @@
    "openpilot/starpilot/sidepod/tests/test_podlinkd_truth.py",
    "openpilot/starpilot/sidepod/tests/test_podlinkd_usbevents.py"
   ],
-  "min_tests": 231
+  "min_tests": 241
  },
  "release": {
   "files": [
@@ -261,12 +261,12 @@
   "files": [
    "openpilot/starpilot/sidepod/tests/isolation/test_world.py"
   ],
-  "min_tests": 47
+  "min_tests": 49
  },
  "world2": {
   "files": [
    "openpilot/starpilot/sidepod/tests/isolation/test_world.py"
   ],
-  "min_tests": 47
+  "min_tests": 49
  }
 }
