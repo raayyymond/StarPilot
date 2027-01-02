@@ -142,6 +142,8 @@ struct PodLink::Session {
     struct GreyWait { bool used = false; uint64_t t_sof = 0; int64_t sent_boot = 0, rx = 0, rx_boot = 0, rx_end = 0; grey::Picture pic; } grey_wait[2];
     int64_t grey_log_next = 0;
     uint32_t grey_logged = 0;
+    int64_t outline_log_next = 0;
+    uint32_t outline_logged = 0;
     int64_t health_rx = 0, applied_ns = 0, health_rx_boot = -1;
     // recovery ladder
     int64_t ladder_ns = 0;          // the last ladder pass
@@ -158,8 +160,9 @@ struct PodLink::Session {
     uint64_t usb_err_rep[4][4] = {};   // [endpoint][errors, bad_frames, dropped, skipped_bytes]: totals already reported
 };
 
-PodLink::PodLink(int slot, const Options& opt, SettingsHub& hub, Publisher& pub, Recorder& rec, grey::Exchange& grey)
-    : slot_(slot), opt_(opt), hub_(hub), pub_(pub), rec_(rec), grey_(grey), rxbuf_(new uint8_t[PL_MAX_MSG_BULK_IN + 4096]),
+PodLink::PodLink(int slot, const Options& opt, SettingsHub& hub, Publisher& pub, Recorder& rec, grey::Exchange& grey,
+                 outline::Exchange& outline)
+    : slot_(slot), opt_(opt), hub_(hub), pub_(pub), rec_(rec), grey_(grey), outline_(outline), rxbuf_(new uint8_t[PL_MAX_MSG_BULK_IN + 4096]),
       txbuf_(new uint8_t[2048]), payload_(new uint8_t[2048]), imu_ns_(new int64_t[kMaxImuRecs]) {
     comma_session_ = random_u32();
 }
@@ -297,6 +300,7 @@ void PodLink::flush_pending_at_end() {
 void PodLink::disconnected_snapshot() {
     hub_.set_pod_active(slot_, false);
     grey_.lost();
+    outline_.lost();
     {
         std::lock_guard<std::mutex> lk(tmu_);
         snap_.connected = false;
@@ -560,6 +564,8 @@ void PodLink::new_pod_session(const pl::HelloInfo& h, int64_t now) {
     s.health_valid = false;
     s.grey_wait[0].used = s.grey_wait[1].used = false;
     grey_.session(h.serial);
+    outline_.session(h.serial);
+    s.outline_log_next = 0;
     s.settings_ver = ~0ull;
     s.caps = pl::Caps();
     if (h.has_features) s.caps.features = h.features;
@@ -1042,6 +1048,8 @@ void PodLink::on_message(const pl::RxMsg& m) {
         case PL_MSG_CONFIG_STATE: on_config_state(m); break;
         case PL_MSG_VIDEO_AU: on_video(m); break;
         case PL_MSG_GREY_PIC: on_grey_pic(m); break;
+        case PL_MSG_OUTLINE_STATUS: on_outline(m, false); break;
+        case PL_MSG_OUTLINE: on_outline(m, true); break;
         case PL_MSG_LOG: {
             pl::LogView lv;
             if (pl::parse_log(m.payload, m.h.payload_len, &lv)) LOGD("podlinkd[%d] pod log: %.*s", slot_, static_cast<int>(lv.text_len), lv.text);
@@ -1232,6 +1240,56 @@ void PodLink::grey_date(unsigned cam) {
     grey_.submit(cam, &w.pic);
 }
 
+// ---- the outline learner on the pod (outline.h) ------------------------------------------------------------------
+// Speed and context go out only to a pod that offers the bit, while the switch is on (Exchange::due_* are false when off), with the
+// time of the value moved to the pod's clock: pod time now minus the value's age. Without a clock match nothing is sent.
+void PodLink::outline_service(int64_t now) {
+    Session& s = *s_;
+    const int64_t now_boot = boot_.now_ns();
+    if (s.outline_log_next == 0) s.outline_log_next = now + 60 * kSec;
+    if (now >= s.outline_log_next) {   // one line a minute, only when something was dropped or refused: counts, never a value
+        s.outline_log_next = now + 60 * kSec;
+        const outline::Counters& k = outline_.count;
+        const uint32_t total = k.dropped() + k.bad_input + k.unwritten;
+        if (total != s.outline_logged) {
+            s.outline_logged = total;
+            LOGD("podlinkd[%d]: outline: from the pod refused %u unasked %u too many %u no time %u; input files refused %u; not written %u",
+                 slot_, k.refused.load(), k.unasked.load(), k.flood.load(), k.no_time.load(), k.bad_input.load(), k.unwritten.load());
+        }
+    }
+    if (!outline_.on() || !pl::pod_offers_outline(s.pod) || s.recovery != REC_NONE) return;
+    const pl::SyncEstimate e = s.sync.estimate(now);
+    if (!e.valid) return;
+    const int64_t pod_now = now + static_cast<int64_t>(llround(e.offset_at(now)));
+    const auto pod_time = [&](uint64_t t_boot) { return pod_now - std::max<int64_t>(0, now_boot - static_cast<int64_t>(t_boot)); };
+    outline::Context c;
+    if (outline_.due_context(now_boot, &c)) {   // the context before the speed: the pod listens to the speed under a context
+        const int64_t t = pod_time(c.t_boot);
+        c.msg.t_ns = static_cast<uint64_t>(t);
+        const size_t n = t > 0 ? pl::build_outline_context(payload_.get(), 2048, c.msg) : 0;
+        if (!n) outline_.count.bad_input++;
+        else if (send_rt(PL_MSG_OUTLINE_CONTEXT, payload_.get(), n)) { outline_.context_went(now_boot); outline_.count.sent_context++; }
+    }
+    outline::Ego g;
+    if (outline_.due_ego(now_boot, &g)) {
+        const int64_t t = pod_time(g.t_boot);
+        g.msg.t_ns = static_cast<uint64_t>(t);
+        const size_t n = t > 0 ? pl::build_ego_state(payload_.get(), 2048, g.msg) : 0;
+        if (!n) outline_.count.bad_input++;
+        else if (send_rt(PL_MSG_EGO_STATE, payload_.get(), n)) outline_.count.sent_ego++;
+    }
+}
+
+void PodLink::on_outline(const pl::RxMsg& m, bool line) {
+    Session& s = *s_;
+    const bool offered = pl::pod_offers_outline(s.pod);
+    if (line) { outline_.on_line(m.payload, m.h.payload_len, offered, boot_.now_ns()); return; }
+    outline_.on_status(m.payload, m.h.payload_len, offered, s.pod.session_id, boot_.now_ns(), [&](int64_t pod, int64_t* boot) {
+        Times tm = make_times(m.t_rx_ns, m.t_rx_boot_ns, m.t_rx_end_ns);
+        return tm.convert_all(&pod, 1, boot) && tm.bound() != UINT64_MAX;
+    });
+}
+
 // ---- timers ---------------------------------------------------------------------------------------------------
 void PodLink::set_recovery(uint8_t step, int64_t now) {
     static const char* const kStep[] = {"none", "resend", "restart", "usbReset", "waiting"};
@@ -1348,6 +1406,7 @@ void PodLink::service(int64_t now) {
         maybe_send_config(now, false);
         overtemp_service(now);
         grey_request(now);
+        outline_service(now);
         const uint8_t mask = rec_.take_keyframe_mask(slot_);
         if (mask && s.have_effective) send_keyframe_req(mask);
     }

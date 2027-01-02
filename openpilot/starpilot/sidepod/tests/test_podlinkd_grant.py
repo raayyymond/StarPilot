@@ -25,15 +25,15 @@ def _env_without_marker():
 
 
 def not_from_other_workers(names):
-  """The /dev/shm entries that another test worker's bench cannot have made: its own are msgq_plb<pid>x<n> and sidepod_grey_plb<pid>x<n>."""
-  other = re.compile(r"(msgq_|sidepod_grey_)plb(\d+)x\d+")
+  """The /dev/shm entries that another test worker's bench cannot have made: its own are msgq_plb<pid>x<n>, sidepod_grey_plb<pid>x<n> and sidepod_outline_plb<pid>x<n>."""
+  other = re.compile(r"(msgq_|sidepod_grey_|sidepod_outline_)plb(\d+)x\d+")
   return [n for n in names if not (m := other.fullmatch(n)) or int(m.group(2)) == os.getpid()]
 
 
 def test_only_other_workers_entries_are_ignored():
   me = os.getpid()
-  others = [f"msgq_plb{me + 1}x3", f"sidepod_grey_plb{me + 1}x3"]
-  mine = [f"msgq_plb{me}x1", f"sidepod_grey_plb{me}x1", f"sidepod_grey_plmk{me}", "sidepod_grey", "msgq_plmk1"]
+  others = [f"msgq_plb{me + 1}x3", f"sidepod_grey_plb{me + 1}x3", f"sidepod_outline_plb{me + 1}x3"]
+  mine = [f"msgq_plb{me}x1", f"sidepod_grey_plb{me}x1", f"sidepod_outline_plb{me}x1", f"sidepod_grey_plmk{me}", "sidepod_grey", "msgq_plmk1"]
   assert not_from_other_workers(others) == []
   assert not_from_other_workers(mine) == mine
 

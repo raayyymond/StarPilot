@@ -193,6 +193,11 @@ def grey_folder() -> Path:
   return Path("/dev/shm/sidepod_grey_" + os.environ["OPENPILOT_PREFIX"])
 
 
+def outline_folder() -> Path:
+  """The memory folder of the outline learner that runs on the pod, for this world's prefix."""
+  return Path("/dev/shm/sidepod_outline_" + os.environ["OPENPILOT_PREFIX"])
+
+
 def other_writers() -> list[str]:
   """The processes that run the real outline learner (podoutlined). The stand-in learner is the only writer of request files in a world: two would
   share a temporary name and remove each other's requests. The supervisor FORKS its Python children, so the real one shows the supervisor's command
@@ -346,6 +351,7 @@ class World:
   def __exit__(self, *exc):
     self.stop_all()
     shutil.rmtree(grey_folder(), ignore_errors=True)     # this world's own prefix folder
+    shutil.rmtree(outline_folder(), ignore_errors=True)
     os.environ.clear()
     os.environ.update(self.saved_env)
     self.prefix.__exit__(*exc)
@@ -562,6 +568,9 @@ class World:
       self.grey["pods"] = [{"state": p.greyState, "requested": p.greyRequested, "delivered": p.greyDelivered, "refused": p.greyRefused,
                             "noTime": p.greyNoTime} for p in sm["podLinkState"].pods]
     self.grey["asked"] = sum(self._fakepod_out(i).count("grey-req ") for i in range(len(SERIALS)))
+    self.grey["outline_sent"] = [self._fakepod_out(i).count("outline-ego ok=1") + self._fakepod_out(i).count("outline-context ok=1")
+                                 for i in range(len(SERIALS))]
+    self.grey["outline_folder"] = outline_folder().exists()
     facts = self.tmp / "grey_facts.json"
     if facts.exists():
       self.grey["facts"] = json.loads(facts.read_text())
@@ -570,6 +579,7 @@ class World:
     """After every process is gone: what is still in this world's picture folder."""
     where = grey_folder()
     self.grey["folder_after"] = where.exists()
+    self.grey["outline_left"] = sorted(p.name for p in outline_folder().iterdir()) if outline_folder().exists() else []
     self.grey["left"] = sorted(p.name for p in where.iterdir()) if where.exists() else []
     self.grey["starts"] = learner_starts(self.tmp)
 
@@ -601,7 +611,7 @@ class World:
       # fakepod stands for the pod HARDWARE, which is not a process of the comma: it carries the marker so the sandbox's own procLog (the host's /proc)
       # does not list it
       self.fakepods.append(self.popen(["stdbuf", "-oL", str(self.fakepod), "--socket", f"{self.tmp}/pod{i}", "--serial", serial, "--truth-file", str(self.tmp / f"truth{i}"),
-                                      "--features", "1e7f",        # offers grey pictures in every world: with the switch off nothing may be asked
+                                      "--features", "9e7f",        # offers grey pictures and the outline learner in every world: switch off, nothing of either
                                       "--factory", "valid"],     # the pod serves its factory record in HELLO: it flows through podlinkd into podLinkState
                                       out=self.tmp / f"fakepod{i}.out", stdin=subprocess.PIPE, env={"SIDEPOD_PROC": "1"}))
 

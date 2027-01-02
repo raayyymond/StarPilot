@@ -16,6 +16,7 @@
 #include "publisher.h"
 #include "recorder.h"
 #include "grey.h"
+#include "outline.h"
 #include "imuhold.h"
 #include "podevent.h"
 #include "types.h"
@@ -24,7 +25,7 @@ namespace podlinkd {
 
 class PodLink {
  public:
-    PodLink(int slot, const Options& opt, SettingsHub& hub, Publisher& pub, Recorder& rec, grey::Exchange& grey);
+    PodLink(int slot, const Options& opt, SettingsHub& hub, Publisher& pub, Recorder& rec, grey::Exchange& grey, outline::Exchange& outline);
     ~PodLink();
 
     // Exactly one of the two before start(): a Unix socket prefix (bench), or a USB serial.
@@ -67,6 +68,8 @@ class PodLink {
     void process_video(const pl::RxMsg& m);
     void release_pending(int cam, int64_t now);
     void grey_request(int64_t now);                 // small grey pictures (grey.h): ask when one is wanted and the pod can
+    void outline_service(int64_t now);              // the pod's outline learner (outline.h): speed and context out
+    void on_outline(const pl::RxMsg& m, bool line);   // its status and line in
     void on_grey_pic(const pl::RxMsg& m);           // check the answer
     void grey_date(unsigned cam);                   // date it by its frame, hand it to the main thread
     void sample_map();
@@ -111,6 +114,7 @@ class PodLink {
     Publisher& pub_;
     Recorder& rec_;
     grey::Exchange& grey_;
+    outline::Exchange& outline_;
     pl::RawClock clk_;                              // the link clock (CLOCK_MONOTONIC_RAW): transport stamps, the estimator, every timer
     pl::BootClock boot_;                            // CLOCK_BOOTTIME: what is published
     pl::BootMap map_;                               // link clock -> CLOCK_BOOTTIME with its error bound (5.1); link thread only
