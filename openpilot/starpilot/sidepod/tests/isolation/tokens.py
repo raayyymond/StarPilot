@@ -26,6 +26,7 @@ FORBIDDEN: tuple[tuple[str, bool], ...] = (
   ("SidePod", True),                              # every pod Params key name, see test_static.T-PARAM
   (VALUE_MARK, False), (LOG_MARK, False), (PAYLOAD_MARK, False),
   ("sidepod_grey", False), (GREY_MARK, False),     # small grey pictures: the memory folder's name, and the marker inside every made-up pod's picture
+  ("sidepod_outline", False),                      # the memory folder of the outline learner that runs on the pod (podlinkd/outline.h)
   (FACTORY_JIG, False), (FACTORY_MAGIC, True),    # the pod's factory record (POD_FACTORY_CAL.md 3.7): pod information like a serial; never in an uploadable item
   ("libpodtrack", False), ("podtrack_bench", False),                      # literal floor of the derived names below (review 2: `libpodtrack.so` in a kernel line)
 )

@@ -2,6 +2,9 @@
 writing request files, reads what comes back with grey_reader.py, and keeps FACTS only (counts and whether the marker was there): no picture
 and no byte of one leaves the memory folder. At the end it removes its own request files, as the learner does.
 
+It also plays the other writer the switch opens: the speed and context files of the outline learner that runs on the pod
+(podlinkd/outline.h), and notes which status / line files podlinkd wrote for it (names only).
+
 usage: grey_learner.py <facts.json> <seconds> <serial>...      (stopped early with SIGTERM)
 """
 import json
@@ -12,6 +15,7 @@ import time
 from pathlib import Path
 
 from openpilot.starpilot.sidepod.tests.isolation.helpers.grey_reader import read_picture, request_bytes
+from openpilot.starpilot.sidepod.tools import outline_feed
 
 MARK = b"FAKEPOD-GREY-PIC"
 EVERY_S = 0.9
@@ -40,11 +44,27 @@ def main():
   where = folder()
   where.mkdir(mode=0o700, exist_ok=True)
   os.chmod(where, 0o700)
-  facts = {"requests": 0, "pictures": {}, "bad": [], "marked": True}
+  outline = Path(outline_feed.folder())
+  outline.mkdir(mode=0o700, exist_ok=True)
+  os.chmod(outline, 0o700)
+  facts = {"requests": 0, "pictures": {}, "bad": [], "marked": True, "outline": []}
+  next_ego, turn = 0.0, 0
   seen: dict[str, int] = {}
   number, next_ask, t_end = 0, 0.0, time.monotonic() + seconds
   try:
     while not stop and time.monotonic() < t_end:
+      if time.monotonic() >= next_ego:
+        next_ego = time.monotonic() + 0.25
+        t = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        if turn % 8 == 0:
+          for serial in serials:
+            outline_feed.write(str(outline), f"{serial}.context", b"PCTX", outline_feed.context_body(1), t)
+        turn += 1
+        outline_feed.write(str(outline), "ego", b"PEGO", outline_feed.ego_body(turn), t)
+        names = sorted(p.name for p in outline.glob("*.outline"))
+        if not set(names) <= set(facts["outline"]):
+          facts["outline"] = sorted(set(facts["outline"]) | set(names))
+          write_whole(out, json.dumps(facts).encode())
       if time.monotonic() >= next_ask:
         next_ask = time.monotonic() + EVERY_S
         for serial in serials:
@@ -75,6 +95,8 @@ def main():
     for serial in serials:
       for camera in (0, 1):
         (where / f"{serial}.{camera}.req").unlink(missing_ok=True)
+      (outline / f"{serial}.context").unlink(missing_ok=True)
+    (outline / "ego").unlink(missing_ok=True)
     write_whole(out, json.dumps(facts).encode())
 
 

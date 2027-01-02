@@ -790,6 +790,22 @@ def test_w_grey_nothing_is_left_in_shared_memory(w_grey):
   assert w_grey.grey["folder_after"] and w_grey.grey["left"] == [], w_grey.grey
 
 
+def test_w_grey_the_pods_outline_stays_in_memory(w_grey):
+  """The same switch opens the exchange with the learner on the pod: speed and context go out, status and line come back into the
+  memory folder, and none of it is in anything uploadable (the folder's name is a forbidden token, checked above)."""
+  g = w_grey.grey
+  assert all(n > 0 for n in g["outline_sent"]), g
+  assert g["facts"]["outline"] == sorted(f"{s}.outline" for s in SERIALS), g["facts"]
+  assert g["outline_left"] == [], g["outline_left"]
+  assert not [f for f in w_grey.pod_root_files if f.endswith((".outline", ".outline.tmp", ".context"))], w_grey.pod_root_files
+  assert "sidepod_outline" not in json.dumps(w_grey.athena.get("uploader", []), default=str)
+
+
+def test_w_grey_with_the_switch_off_the_pods_outline_is_untouched(w_pods):
+  g = w_pods.grey
+  assert g["outline_sent"] == [0] * len(g["outline_sent"]) and not g["outline_folder"] and g["outline_left"] == [], g
+
+
 def test_w_grey_with_the_switch_off_nothing_of_the_feature_appears(w_pods):
   """The pods of every world offer the pictures; only the switch differs."""
   g = w_pods.grey

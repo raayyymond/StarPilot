@@ -1,0 +1,52 @@
+{
+  "msg": "OUTLINE_CONTEXT",
+  "msg_type": 289,
+  "seq": 41,
+  "t_tx_ns": 5000200041,
+  "pad": 0,
+  "payload": {
+    "struct_version": 1,
+    "flags": 1,
+    "reason": 0,
+    "side": 1,
+    "cameras": 3,
+    "pad": 0,
+    "t_ns": 5000000000,
+    "seat": 11,
+    "car_checksum": 12,
+    "redo": 13,
+    "disturbance_count": 14,
+    "mount_event_count": 15,
+    "factory_checksum": 16,
+    "basis": 17,
+    "reserved": 0,
+    "cam": [
+      {
+        "rotation": [0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, -1.0, 0.0],
+        "position_m": [1.5, -0.5, 0.75],
+        "error_deg": [0.5, 0.25, 1.0],
+        "lens": [512.0, 512.0, 960.0, 540.0, 0.125, -0.0625, 0.03125, 0.0],
+        "width": 1920,
+        "height": 1080,
+        "role": 0,
+        "mount_band": 0,
+        "verdict": 1,
+        "verdict_reason": 0,
+        "line_checksum": 305419896
+      },
+      {
+        "rotation": [0.0, 0.0, -1.0, 1.0, 0.0, 0.0, 0.0, -1.0, 0.0],
+        "position_m": [1.5, -0.5, 0.75],
+        "error_deg": [0.5, 0.25, 1.0],
+        "lens": [512.0, 512.0, 960.0, 540.0, 0.125, -0.0625, 0.03125, 0.0],
+        "width": 1920,
+        "height": 1080,
+        "role": 1,
+        "mount_band": 0,
+        "verdict": 3,
+        "verdict_reason": 37,
+        "line_checksum": 2596069104
+      }
+    ]
+  }
+}

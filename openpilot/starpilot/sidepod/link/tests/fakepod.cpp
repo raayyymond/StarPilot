@@ -42,6 +42,7 @@
 //   grey drop N              give no answer to the next N requests
 //   grey bad WHAT            spoil the next picture: cam, shrink, range, header, size (width), short, long, request or frame
 //   grey unasked [CAM]       send one picture nobody asked for (a pod that breaks the rule)
+//   outline unasked          send one outline status and one line nobody asked for (no context, with or without bit 15)
 // stdout: READY (listening), CONNECTED, DISCONNECTED, and one line per command that was understood.
 // The truth file (format version 2, see rawboot.hpp) holds "origin_ns offset_ns drift_ppm v2", one "P raw_ns boot_ns width_ns" pair every 20 ms
 // (the narrowest of 16 readings, written with its bracket width) and one "S comma_ns delta_ns" line per clock step / restart.
@@ -157,6 +158,50 @@ struct Pod {
     std::string grey_bad;                      // "grey bad WHAT": applies to the next picture
     std::atomic<uint32_t> grey_sent[2] = {{0}, {0}}, grey_given_up[2] = {{0}, {0}};
     bool offers_grey() const { return (opt.features & PL_FEAT_GREY) != 0; }
+
+    // The outline learner (PL_FEAT_OUTLINE, only when --features names bit 15): made-up status once a second and a made-up line
+    // every 10 s, only while the last context it accepted is under 5 s old. Every EGO_STATE / OUTLINE_CONTEXT received is printed.
+    std::atomic<int64_t> outline_ctx_ns{INT64_MIN};
+    std::atomic<uint32_t> outline_seat{0};
+    bool offers_outline() const { return (opt.features & PL_FEAT_OUTLINE) != 0; }
+    std::atomic<bool> outline_unasked{false};
+    void on_outline_in(const Frame& f) {
+        char ln[96];
+        if (f.h.msg_type == PL_MSG_EGO_STATE) {
+            pl_ego_state e;
+            const bool ok = parse_ego_state(f.payload, f.h.payload_len, &e);
+            snprintf(ln, sizeof ln, "outline-ego ok=%d", ok ? 1 : 0);
+        } else {
+            pl_outline_context c;
+            const bool ok = parse_outline_context(f.payload, f.h.payload_len, &c);
+            if (ok && offers_outline()) { outline_seat = c.seat; outline_ctx_ns = base.now_ns(); }
+            snprintf(ln, sizeof ln, "outline-context ok=%d", ok ? 1 : 0);
+        }
+        say(ln);
+    }
+    void outline_tick(Session& s, int64_t* last_status, int64_t* last_line) {
+        const int64_t now = base.now_ns(), ctx = outline_ctx_ns.load();
+        const bool unasked = outline_unasked.exchange(false);
+        if (unasked) *last_status = *last_line = INT64_MIN;
+        else if (!offers_outline() || ctx == INT64_MIN || now - ctx >= 5000000000ll) { *last_line = INT64_MIN; return; }
+        uint8_t b[800];
+        if (*last_status == INT64_MIN || now - *last_status >= 1000000000ll) {
+            *last_status = now;
+            pl_outline_status st = {};
+            const uint32_t sid = session_id;
+            st.cameras = PL_OUTLINE_CAM_MASK; st.session = sid ? sid : 1; st.run = 1; st.seat = outline_seat.load();
+            st.t_alive_ns = static_cast<uint64_t>(clk->now_ns());
+            rt_push(s, PL_MSG_OUTLINE_STATUS, b, build_outline_status(b, sizeof b, st));
+        }
+        if (*last_line == INT64_MIN || now - *last_line >= 10000000000ll) {   // a line names a seat
+            *last_line = now;
+            pl_outline h = {};
+            h.method_version = 1; h.side = 1; h.width = 480; h.height = 320; h.seat = outline_seat.load() ? outline_seat.load() : 1; h.run = 1;
+            const std::vector<uint16_t> cols(80, 7);
+            rt_push(s, PL_MSG_OUTLINE, b, build_outline(b, sizeof b, h, cols.data()));
+            if (unasked) say("outline-unasked-sent");
+        }
+    }
 
     // A made-up picture nobody can take for a camera's: a text marker, then a ramp, all inside the limited range 16..235.
     static std::vector<uint8_t> grey_pixels(unsigned cam, uint32_t frame_id, unsigned w, unsigned h) {
@@ -370,6 +415,7 @@ struct Pod {
                             s.have_host = true; s.host_session = hi.session_id;
                             s.cfg = config_default(); s.state = PL_STATE_STANDBY; s.have_seq = false; s.applied_seq = 0;
                             s.heat_fault = false;
+                            outline_ctx_ns = INT64_MIN;
                         }
                     }
                     if (answer) send_hello(s);
@@ -434,6 +480,7 @@ struct Pod {
                     break;
                 }
                 case PL_MSG_GREY_REQ: on_grey_req(s, f); break;
+                case PL_MSG_EGO_STATE: case PL_MSG_OUTLINE_CONTEXT: on_outline_in(f); break;
                 case PL_MSG_KEYFRAME_REQ: {
                     pl_keyframe_req k;
                     if (parse_keyframe_req(f.payload, f.h.payload_len, &k)) {
@@ -583,6 +630,7 @@ struct Pod {
             const uint8_t* b = static_cast<const uint8_t*>(p);
             late.push_back({clk->now_ns() + static_cast<int64_t>(ms) * 1000000, type, std::vector<uint8_t>(b, b + n)});   // behind earlier ones: order kept
         };
+        int64_t last_outline_status = INT64_MIN, last_outline_line = INT64_MIN;
         while (!s.stop && s.tp->connected()) {
             while (!late.empty() && late.front().due <= clk->now_ns()) { rt_push(s, late.front().type, late.front().data.data(), late.front().data.size()); late.pop_front(); }
             if (epoch.load() != my_epoch) {  // the pod process restarted: counters start again
@@ -697,6 +745,7 @@ struct Pod {
                 uint8_t hb[128];
                 rt_push(s, PL_MSG_HEALTH, hb, build_health(hb, sizeof hb, h));
             }
+            outline_tick(s, &last_outline_status, &last_outline_line);
             std::this_thread::sleep_for(std::chrono::microseconds(500));
         }
     }
@@ -739,6 +788,7 @@ struct Pod {
         if (!accepted) return false;
         say("CONNECTED");
         ss = &s;
+        outline_ctx_ns = INT64_MIN;   // a context belongs to the session it was sent in
         {
             std::lock_guard<std::mutex> lk(s.mu);
             s.fault_bits = kept_faults;
@@ -794,6 +844,11 @@ struct Pod {
             std::lock_guard<std::mutex> lk(fmu);
             fmode = mode;
             say("ok factory");
+            return;
+        }
+        if (k == "outline") {
+            outline_unasked = true;
+            say("ok outline");
             return;
         }
         if (k == "grey") {

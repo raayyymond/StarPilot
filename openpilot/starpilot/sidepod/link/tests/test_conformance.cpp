@@ -57,6 +57,15 @@ TEST(conformance_vectors_both_ways) {
         if (!eq) printf("  %s: decoded description differs from the JSON\n%s\n", base.c_str(), pljson::to_string(back).c_str());
         CHECK(eq);
         types_seen.insert(static_cast<uint16_t>(spec.get("msg_type")->as_u64()));
+        // the outline vectors are messages the parsers accept, not only layouts
+        pl::Frame fr;
+        CHECK(pl::frame_parse(reinterpret_cast<const uint8_t*>(bin.data()), bin.size(), &fr) == pl::Parse::Ok);
+        const uint8_t* pp = fr.payload;
+        const size_t pn = fr.h.payload_len;
+        if (fr.h.msg_type == PL_MSG_EGO_STATE) { pl_ego_state m; CHECK(pl::parse_ego_state(pp, pn, &m)); }
+        if (fr.h.msg_type == PL_MSG_OUTLINE_CONTEXT) { pl_outline_context m; CHECK(pl::parse_outline_context(pp, pn, &m)); }
+        if (fr.h.msg_type == PL_MSG_OUTLINE_STATUS) { pl_outline_status m; CHECK(pl::parse_outline_status(pp, pn, &m)); }
+        if (fr.h.msg_type == PL_MSG_OUTLINE) { pl::OutlineView m; CHECK(pl::parse_outline(pp, pn, &m)); }
         count++;
     }
     CHECK_EQ(count, static_cast<int>(plvec::kNumDescs));
@@ -65,7 +74,8 @@ TEST(conformance_vectors_both_ways) {
     for (uint16_t t : {PL_MSG_HELLO, PL_MSG_ACK, PL_MSG_LOG, PL_MSG_SYNC_REQ, PL_MSG_SYNC_RSP, PL_MSG_LOOPBACK_REQ, PL_MSG_LOOPBACK_RSP,
                        PL_MSG_BW_START, PL_MSG_BW_DATA, PL_MSG_BW_REPORT, PL_MSG_BLOB_BEGIN, PL_MSG_BLOB_CHUNK, PL_MSG_BLOB_END,
                        PL_MSG_BLOB_STATUS, PL_MSG_CONFIG_SET, PL_MSG_CONFIG_STATE, PL_MSG_COMMAND, PL_MSG_FRAME_META, PL_MSG_DET,
-                       PL_MSG_LANE, PL_MSG_IMU, PL_MSG_HEALTH, PL_MSG_EVENT, PL_MSG_VIDEO_AU, PL_MSG_KEYFRAME_REQ, PL_MSG_GREY_REQ, PL_MSG_GREY_PIC})
+                       PL_MSG_LANE, PL_MSG_IMU, PL_MSG_HEALTH, PL_MSG_EVENT, PL_MSG_VIDEO_AU, PL_MSG_KEYFRAME_REQ, PL_MSG_GREY_REQ, PL_MSG_GREY_PIC,
+                       PL_MSG_EGO_STATE, PL_MSG_OUTLINE_CONTEXT, PL_MSG_OUTLINE_STATUS, PL_MSG_OUTLINE})
         CHECK(types_seen.count(t) == 1);
 }
 

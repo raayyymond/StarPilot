@@ -25,3 +25,7 @@
 25_keyframe_req
 26_grey_req
 27_grey_pic
+28_ego_state
+29_outline_context
+30_outline_status
+31_outline

@@ -1,0 +1,40 @@
+{
+  "msg": "OUTLINE_STATUS",
+  "msg_type": 533,
+  "seq": 42,
+  "t_tx_ns": 5000200042,
+  "pad": 0,
+  "payload": {
+    "struct_version": 1,
+    "cameras": 3,
+    "storage": 0,
+    "session": 21,
+    "run": 22,
+    "seat": 11,
+    "t_alive_ns": 5000100000,
+    "cam": [
+      {
+        "state": 2,
+        "progress": 100,
+        "note": 1,
+        "attempts": 1,
+        "pictures": 100000,
+        "wanted_unserved_s": 3,
+        "last_pic_age_s": 2,
+        "judgement_age_s": 18,
+        "line_checksum": 305419896
+      },
+      {
+        "state": 1,
+        "progress": 40,
+        "note": 1,
+        "attempts": 1,
+        "pictures": 100000,
+        "wanted_unserved_s": 3,
+        "last_pic_age_s": 4,
+        "judgement_age_s": 4294967295,
+        "line_checksum": 0
+      }
+    ]
+  }
+}

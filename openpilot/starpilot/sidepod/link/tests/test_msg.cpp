@@ -569,3 +569,476 @@ TEST(config_payload_checks_and_helpers) {
     CHECK_EQ(effective_host_timeout_ms(c, 60), 500u);
     CHECK_EQ(effective_host_timeout_ms(c, 1100), 3300u);
 }
+
+// ---- the outline messages (PL_FEAT_OUTLINE): made-up values only --------------------------------------------
+namespace {
+pl_ego_state good_ego() {
+    pl_ego_state s = {};
+    s.struct_version = 1; s.flags = PL_EGO_FORWARD; s.speed_mm_s = 20000; s.t_ns = 1; s.road_mm = 2; s.zero_count = 3;
+    return s;
+}
+pl_outline_context good_context(uint8_t cameras = 3) {
+    pl_outline_context c = {};
+    c.struct_version = 1; c.flags = PL_CONTEXT_LEARN; c.side = 2; c.cameras = cameras; c.seat = 7;
+    for (unsigned i = 0; i < 2; i++)
+        if (cameras & (1u << i)) {
+            c.cam[i].width = 1920; c.cam[i].height = 1080; c.cam[i].role = static_cast<uint8_t>(i);
+            c.cam[i].lens[0] = c.cam[i].lens[1] = 500.0f;
+        }
+    return c;
+}
+pl_outline_status good_status(uint8_t cameras = 3) {
+    pl_outline_status s = {};
+    s.struct_version = 1; s.cameras = cameras; s.session = 5; s.run = 6;
+    for (unsigned i = 0; i < 2; i++)
+        if (cameras & (1u << i)) s.cam[i].state = 1;
+    return s;
+}
+struct Line { pl_outline h = {}; uint16_t cols[PL_OUTLINE_COLS_MAX] = {}; };
+Line good_line(uint16_t width = 1920, uint16_t height = 1280) {
+    Line l;
+    l.h.method_version = 1; l.h.side = 1; l.h.run = 6; l.h.width = width; l.h.height = height; l.h.seat = 7; l.h.metres = 100.0f;
+    for (unsigned i = 0; i < PL_OUTLINE_COLS_MAX; i++) l.cols[i] = static_cast<uint16_t>(i % 10);
+    return l;
+}
+// the checksum made right again, so that only the named check can refuse
+void reseal(uint8_t* b, size_t n) { wr32(b + 8, crc32(b + PL_OUTLINE_CHECKED_FROM, n - PL_OUTLINE_CHECKED_FROM)); }
+template <class T, class P> void exact_length_only(const T& good, size_t size, P parse) {
+    uint8_t b[300] = {};
+    memcpy(b, &good, size);
+    for (size_t n = 0; n <= size + 1; n++) { T out; CHECK_EQ(parse(b, n, &out), n == size); }
+    for (int v : {0, 2, 256}) { wr16(b, static_cast<uint16_t>(v)); T out; CHECK(!parse(b, size, &out)); }   // another version
+}
+}  // namespace
+
+TEST(outline_messages_round_trip) {
+    uint8_t b[1024];
+    const pl_ego_state e = good_ego();
+    CHECK_EQ(build_ego_state(b, sizeof b, e), 32u);
+    pl_ego_state e2;
+    CHECK(parse_ego_state(b, 32, &e2));
+    CHECK(memcmp(&e, &e2, sizeof e) == 0);
+    const pl_outline_context c = good_context();
+    CHECK_EQ(build_outline_context(b, sizeof b, c), 256u);
+    pl_outline_context c2;
+    CHECK(parse_outline_context(b, 256, &c2));
+    CHECK(memcmp(&c, &c2, sizeof c) == 0);
+    const pl_outline_status s = good_status();
+    CHECK_EQ(build_outline_status(b, sizeof b, s), 64u);
+    pl_outline_status s2;
+    CHECK(parse_outline_status(b, 64, &s2));
+    CHECK(memcmp(&s, &s2, sizeof s) == 0);
+    const Line l = good_line();
+    CHECK_EQ(build_outline(b, sizeof b, l.h, l.cols), 748u);
+    OutlineView v;
+    CHECK(parse_outline(b, 748, &v));
+    CHECK_EQ(static_cast<unsigned>(v.h.count), 320u);
+    CHECK_EQ(outline_column(v, 319), 319 % 10);
+    CHECK(wire_size(748) <= PL_RT_PACKET_MAX);
+    CHECK(wire_size(256) <= PL_MAX_MSG_RT_OUT);
+    // a builder does not write what its parser refuses, nor past its buffer
+    CHECK_EQ(build_ego_state(b, 31, e), 0u);
+    CHECK_EQ(build_outline_context(b, 255, c), 0u);
+    CHECK_EQ(build_outline_status(b, 63, s), 0u);
+    CHECK_EQ(build_outline(b, 747, l.h, l.cols), 0u);
+    pl_ego_state bad = e;
+    bad.speed_mm_s = PL_EGO_SPEED_MAX + 1;
+    CHECK_EQ(build_ego_state(b, sizeof b, bad), 0u);
+    CHECK_EQ(build_outline_context(b, sizeof b, good_context(4)), 0u);
+    CHECK_EQ(build_outline_status(b, sizeof b, good_status(0)), 0u);
+}
+
+TEST(outline_messages_take_the_exact_length_and_version_1_only) {
+    exact_length_only(good_ego(), 32, parse_ego_state);
+    exact_length_only(good_context(), 256, parse_outline_context);
+    exact_length_only(good_status(), 64, parse_outline_status);
+    uint8_t b[800] = {};
+    const Line l = good_line(64, 64);
+    const size_t n = build_outline(b, sizeof b, l.h, l.cols);
+    CHECK_EQ(n, 140u);
+    OutlineView v;
+    for (size_t k = 0; k <= n + 2; k++) {          // the checksum made right for each length: the length check alone refuses
+        uint8_t t[800];
+        memcpy(t, b, sizeof t);
+        if (k >= PL_OUTLINE_CHECKED_FROM) reseal(t, k);
+        CHECK_EQ(parse_outline(t, k, &v), k == n);
+    }
+    for (int ver : {0, 2}) { wr16(b, static_cast<uint16_t>(ver)); CHECK(!parse_outline(b, n, &v)); }
+}
+
+TEST(ego_state_ranges) {
+    uint8_t b[32];
+    pl_ego_state out;
+    auto ok = [&](const pl_ego_state& s) { memcpy(b, &s, 32); return parse_ego_state(b, 32, &out); };
+    pl_ego_state s = good_ego();
+    s.speed_mm_s = PL_EGO_SPEED_MAX; CHECK(ok(s));
+    s.speed_mm_s = PL_EGO_SPEED_MAX + 1; CHECK(!ok(s));
+    s = good_ego(); s.speed_mm_s = 0; s.flags = 0; CHECK(ok(s));   // standing: sent too
+    s.flags = 2; CHECK(!ok(s));
+    s.flags = 0x8001; CHECK(!ok(s));
+    s = good_ego(); s.reserved = 1; CHECK(!ok(s));
+}
+
+TEST(outline_context_ranges) {
+    uint8_t b[256];
+    pl_outline_context out;
+    auto ok = [&](const pl_outline_context& c) { memcpy(b, &c, 256); return parse_outline_context(b, 256, &out); };
+    pl_outline_context c;
+    c = good_context(); c.flags = 0; c.reason = PL_WHY_REDO; CHECK(ok(c));
+    c = good_context(); c.flags = 2; CHECK(!ok(c));
+    c = good_context(); c.flags = PL_CONTEXT_LEARN | 2; CHECK(!ok(c));   // nothing beside the learn bit
+    c = good_context(); c.side = 1; CHECK(ok(c));
+    c.side = 0; CHECK(!ok(c));
+    c.side = 3; CHECK(!ok(c));
+    c = good_context(); c.cameras = 0; CHECK(!ok(c));
+    c.cameras = 4; CHECK(!ok(c));
+    c.cameras = 0x81; CHECK(!ok(c));
+    c = good_context(); c.pad = 1; CHECK(!ok(c));
+    c = good_context(); c.reserved = 1; CHECK(!ok(c));
+}
+
+TEST(outline_context_camera_blocks_follow_the_mask) {
+    uint8_t b[256];
+    pl_outline_context out;
+    auto ok = [&](const pl_outline_context& c) { memcpy(b, &c, 256); return parse_outline_context(b, 256, &out); };
+    CHECK(ok(good_context(1)));                         // camera 0 alone
+    CHECK(ok(good_context(2)));                         // camera 1 alone: its block is block 1
+    pl_outline_context c = good_context(1);
+    for (unsigned cameras : {1u, 2u})                    // a block whose bit is not set is all zero: every byte of it
+        for (size_t at = 0; at < sizeof(pl_outline_context_cam); at++) {
+            c = good_context(static_cast<uint8_t>(cameras));
+            reinterpret_cast<uint8_t*>(&c)[offsetof(pl_outline_context, cam) + (2 - cameras) * sizeof(pl_outline_context_cam) + at] = 1;
+            CHECK(!ok(c));
+        }
+    c = good_context(3); c.cameras = 1; CHECK(!ok(c));  // a filled block whose bit was cleared
+    c = good_context(3); c.cameras = 2; CHECK(!ok(c));
+    c = good_context(1); c.cameras = 2; CHECK(!ok(c));  // the block in the wrong place
+}
+
+TEST(outline_context_camera_ranges) {
+    uint8_t b[256];
+    pl_outline_context c, out;
+    auto ok = [&](const pl_outline_context& x) { memcpy(b, &x, 256); return parse_outline_context(b, 256, &out); };
+    for (unsigned i = 0; i < 2; i++) {
+        auto set = [&](uint16_t w, uint16_t h, uint8_t role, uint8_t verdict) {
+            c = good_context();
+            c.cam[i].width = w; c.cam[i].height = h; c.cam[i].role = role; c.cam[i].verdict = verdict;
+            c.cam[i].line_checksum = verdict ? 9 : 0;
+            c.cam[i].verdict_reason = verdict == PL_VERDICT_REFUSED_NOW ? PL_WHY_CHECKING : verdict == PL_VERDICT_REFUSED ? PL_WHY_TURNED : 0;
+            return ok(c);
+        };
+        CHECK(set(PL_OUTLINE_WIDTH_MAX, PL_OUTLINE_HEIGHT_MAX, 1, PL_VERDICT_REFUSED));
+        CHECK(set(PL_OUTLINE_SIZE_MIN, PL_OUTLINE_SIZE_MIN, 0, 0));
+        CHECK(!set(PL_OUTLINE_SIZE_MIN - 4, 1080, 0, 0));
+        CHECK(!set(1920, PL_OUTLINE_SIZE_MIN - 4, 0, 0));
+        CHECK(!set(66, 1080, 0, 0));
+        CHECK(!set(1920, 66, 0, 0));
+        CHECK(!set(0, 1080, 0, 0));
+        CHECK(!set(PL_OUTLINE_WIDTH_MAX + 1, 1080, 0, 0));
+        CHECK(!set(1920, 0, 0, 0));
+        CHECK(!set(1920, PL_OUTLINE_HEIGHT_MAX + 1, 0, 0));
+        CHECK(!set(1920, 1080, 2, 0));
+        CHECK(!set(1920, 1080, 0, PL_VERDICT_REFUSED + 1));
+        for (unsigned f = 0; f < 9 + 3 + 3 + 8; f++)        // every float of a camera
+            for (float bad : {NAN, INFINITY, -INFINITY}) {
+                c = good_context();
+                wrf32(reinterpret_cast<uint8_t*>(&c) + offsetof(pl_outline_context, cam) + i * sizeof(pl_outline_context_cam) + 4 * f, bad);
+                CHECK(!ok(c));
+            }
+    }
+}
+
+TEST(outline_status_ranges) {
+    uint8_t b[64];
+    pl_outline_status out;
+    auto ok = [&](const pl_outline_status& s) { memcpy(b, &s, 64); return parse_outline_status(b, 64, &out); };
+    pl_outline_status s = good_status();
+    s.storage = PL_STORE_ERROR; CHECK(ok(s));
+    s.storage = PL_STORE_ERROR + 1; CHECK(!ok(s));
+    CHECK(!ok(good_status(0)));
+    s = good_status(); s.cameras = 4; CHECK(!ok(s));
+    CHECK(ok(good_status(1)));
+    CHECK(ok(good_status(2)));
+    for (unsigned cameras : {1u, 2u})                     // every byte of the unset block
+        for (size_t at = 0; at < sizeof(pl_outline_status_cam); at++) {
+            s = good_status(static_cast<uint8_t>(cameras));
+            reinterpret_cast<uint8_t*>(&s)[offsetof(pl_outline_status, cam) + (2 - cameras) * sizeof(pl_outline_status_cam) + at] = 1;
+            CHECK(!ok(s));
+        }
+    s = good_status(); s.cameras = 2; CHECK(!ok(s));
+    s = good_status(); s.session = 0; CHECK(!ok(s));      // session and run are never 0
+    s = good_status(); s.run = 0; CHECK(!ok(s));
+    s = good_status(); s.cam[0].last_pic_age_s = PL_OUTLINE_PIC_NEVER; s.cam[0].judgement_age_s = PL_OUTLINE_JUDGEMENT_NEVER; CHECK(ok(s));
+}
+
+TEST(outline_line_ranges_and_checksum) {
+    uint8_t b[800], t[800];
+    OutlineView v;
+    auto built = [&](const Line& l) { return build_outline(b, sizeof b, l.h, l.cols); };
+    Line l = good_line(PL_OUTLINE_WIDTH_MAX, PL_OUTLINE_HEIGHT_MAX);
+    CHECK_EQ(built(l), 748u);
+    l = good_line(PL_OUTLINE_WIDTH_MAX + 1, 1280); CHECK_EQ(built(l), 0u);
+    l = good_line(1920, PL_OUTLINE_HEIGHT_MAX + 4); CHECK_EQ(built(l), 0u);
+    l = good_line(1920, 0); CHECK_EQ(built(l), 0u);
+    l = good_line(64, 64); l.cols[3] = 15; CHECK_EQ(built(l), 140u);
+    l.cols[3] = 16; CHECK_EQ(built(l), 0u);                                  // columns are below width / 4
+    l = good_line(64, 64); l.h.camera = 1; CHECK(built(l) != 0);
+    l.h.camera = 2; CHECK_EQ(built(l), 0u);
+    l = good_line(64, 64); l.h.run = 0; CHECK_EQ(built(l), 0u);
+    l = good_line(64, 64); l.h.role = 2; CHECK_EQ(built(l), 0u);
+    l = good_line(64, 64); l.h.side = 0; CHECK_EQ(built(l), 0u);
+    l.h.side = 3; CHECK_EQ(built(l), 0u);
+    l = good_line(64, 64); l.h.pad = 1; CHECK_EQ(built(l), 0u);
+    l = good_line(64, 64); l.h.pad2 = 1; CHECK_EQ(built(l), 0u);
+    l = good_line(64, 64);
+    const size_t n = built(l);
+    CHECK_EQ(n, 140u);
+    for (size_t at : {offsetof(pl_outline, rotation), offsetof(pl_outline, rotation) + 32, offsetof(pl_outline, metres),
+                      offsetof(pl_outline, half90), offsetof(pl_outline, half_max), offsetof(pl_outline, support), offsetof(pl_outline, share)})
+        for (float bad : {NAN, INFINITY}) {
+            memcpy(t, b, n);
+            wrf32(t + at, bad);
+            reseal(t, n);
+            CHECK(!parse_outline(t, n, &v));
+        }
+    memcpy(t, b, n);                                                         // the count says another length than the height
+    wr16(t + offsetof(pl_outline, count), 15);
+    reseal(t, n - 2);
+    CHECK(!parse_outline(t, n - 2, &v));
+    for (size_t at = PL_OUTLINE_CHECKED_FROM; at < n; at += 13) {            // one bit anywhere after the checksum
+        memcpy(t, b, n);
+        t[at] ^= 1;
+        CHECK(!parse_outline(t, n, &v));
+    }
+    memcpy(t, b, n);                                                         // a column changed inside its range
+    wr16(t + sizeof(pl_outline), 1);
+    CHECK(!parse_outline(t, n, &v));
+    memcpy(t, b, n);
+    t[8] ^= 1;
+    CHECK(!parse_outline(t, n, &v));
+    memcpy(t, b, n);                                                         // the run number is outside the checksum
+    wr32(t + offsetof(pl_outline, run), 99);
+    CHECK(parse_outline(t, n, &v));
+}
+
+// The limits of review finding 2: each bound taken at its last good value and one step past it.
+TEST(outline_line_evidence_and_rotation_bounds) {
+    uint8_t b[800], t[800];
+    OutlineView v;
+    const Line base = good_line(64, 64);
+    const size_t n = build_outline(b, sizeof b, base.h, base.cols);
+    CHECK_EQ(n, 140u);
+    auto with_float = [&](size_t at, float x) { memcpy(t, b, n); wrf32(t + at, x); reseal(t, n); return parse_outline(t, n, &v); };
+    auto with_u32 = [&](size_t at, uint32_t x) { memcpy(t, b, n); wr32(t + at, x); reseal(t, n); return parse_outline(t, n, &v); };
+    for (size_t at : {offsetof(pl_outline, pictures), offsetof(pl_outline, stretches)}) {
+        CHECK(with_u32(at, PL_OUTLINE_EVIDENCE_COUNT_MAX));
+        CHECK(!with_u32(at, PL_OUTLINE_EVIDENCE_COUNT_MAX + 1));
+    }
+    for (size_t at : {offsetof(pl_outline, metres), offsetof(pl_outline, half90), offsetof(pl_outline, half_max)}) {
+        CHECK(with_float(at, 0.0f));
+        CHECK(with_float(at, 1e9f));
+        CHECK(!with_float(at, nextafterf(1e9f, INFINITY)));
+        CHECK(!with_float(at, -0.001f));
+    }
+    for (size_t at : {offsetof(pl_outline, support), offsetof(pl_outline, share)}) {
+        CHECK(with_float(at, 0.0f));
+        CHECK(with_float(at, 1.0f));
+        CHECK(!with_float(at, nextafterf(1.0f, 2.0f)));
+        CHECK(!with_float(at, -0.001f));
+    }
+    for (unsigned i = 0; i < 9; i++) {
+        const size_t at = offsetof(pl_outline, rotation) + 4 * i;
+        CHECK(with_float(at, 1.00009f));
+        CHECK(with_float(at, -1.00009f));
+        CHECK(!with_float(at, 1.0001f));        // the float nearest 1.0001 is above it: podcalibd would refuse the file
+        CHECK(!with_float(at, -1.0001f));
+        CHECK(!with_float(at, 2.0f));
+    }
+    Line l = good_line(PL_OUTLINE_SIZE_MIN, PL_OUTLINE_SIZE_MIN);
+    for (unsigned i = 0; i < PL_OUTLINE_COLS_MAX; i++) l.cols[i] = 0;
+    CHECK(build_outline(b, sizeof b, l.h, l.cols) != 0);
+    for (unsigned bad : {PL_OUTLINE_SIZE_MIN - 4, 66u}) {
+        l.h.width = static_cast<uint16_t>(bad); l.h.height = 64; CHECK_EQ(build_outline(b, sizeof b, l.h, l.cols), 0u);
+        l.h.width = 64; l.h.height = static_cast<uint16_t>(bad); CHECK_EQ(build_outline(b, sizeof b, l.h, l.cols), 0u);
+    }
+    l.h.width = 64; l.h.height = 64; l.h.method_version = 0; CHECK_EQ(build_outline(b, sizeof b, l.h, l.cols), 0u);
+}
+
+TEST(outline_context_and_status_bounds) {
+    uint8_t b[256];
+    pl_outline_context c, co;
+    auto ok = [&](const pl_outline_context& x) { memcpy(b, &x, 256); return parse_outline_context(b, 256, &co); };
+    for (unsigned i = 0; i < 2; i++) {
+        const size_t cam = offsetof(pl_outline_context, cam) + i * sizeof(pl_outline_context_cam);
+        auto with = [&](size_t at, float x) { c = good_context(); wrf32(reinterpret_cast<uint8_t*>(&c) + cam + at, x); return ok(c); };
+        for (unsigned k = 0; k < 9; k++) {
+            const size_t at = offsetof(pl_outline_context_cam, rotation) + 4 * k;
+            CHECK(with(at, 1.00009f));
+            CHECK(with(at, -1.00009f));
+            CHECK(!with(at, 1.0001f));
+            CHECK(!with(at, -1.0001f));
+        }
+        for (unsigned k = 0; k < 3; k++) {
+            const size_t at = offsetof(pl_outline_context_cam, error_deg) + 4 * k;
+            CHECK(with(at, 0.0f));
+            CHECK(with(at, 180.0f));
+            CHECK(!with(at, -0.001f));
+        }
+        c = good_context(); c.cam[i].mount_band = PL_OUTLINE_MOUNT_BAND_MAX; CHECK(ok(c));
+        c.cam[i].mount_band = PL_OUTLINE_MOUNT_BAND_MAX + 1; CHECK(!ok(c));
+    }
+    c = good_context(); c.seat = 0; CHECK(!ok(c));       // learning needs a seat
+    c.flags = 0; c.reason = PL_WHY_NO_SEAT; CHECK(ok(c));   // paused: no seat is a fact it may state
+
+    pl_outline_status s, so;
+    auto st = [&](const pl_outline_status& x) { memcpy(b, &x, 64); return parse_outline_status(b, 64, &so); };
+    for (unsigned i = 0; i < 2; i++) {
+        s = good_status(); s.cam[i].state = PL_OUTLINE_STATE_MAX; CHECK(st(s));
+        s.cam[i].state = PL_OUTLINE_STATE_MAX + 1; CHECK(!st(s));
+        s = good_status(); s.cam[i].progress = PL_OUTLINE_PROGRESS_MAX - 1; CHECK(st(s));
+        s.cam[i].progress = PL_OUTLINE_PROGRESS_MAX + 1; CHECK(!st(s));
+        for (unsigned note = 0; note < 256; note++) { s = good_status(); s.cam[i].note = static_cast<uint8_t>(note); s.cam[i].attempts = 255; CHECK(st(s)); }   // no limit
+    }
+}
+
+// The agreement rules (models session, design revision 5, sections 5.1 and 5.2).
+TEST(outline_status_learned_progress_and_checksum_agree) {
+    uint8_t b[64];
+    pl_outline_status s, out;
+    auto st = [&](const pl_outline_status& x) { memcpy(b, &x, 64); return parse_outline_status(b, 64, &out); };
+    for (unsigned i = 0; i < 2; i++)
+        for (unsigned state = 0; state <= PL_OUTLINE_STATE_MAX; state++)
+            for (unsigned progress : {0u, 99u, 100u})
+                for (uint32_t checksum : {0u, 1u, 0xFFFFFFFFu}) {
+                    s = good_status();
+                    s.cam[i].state = static_cast<uint8_t>(state); s.cam[i].progress = static_cast<uint8_t>(progress); s.cam[i].line_checksum = checksum;
+                    const bool learned = state == PL_OUTLINE_STATE_LEARNED;
+                    CHECK_EQ(st(s), learned == (progress == 100) && learned == (checksum != 0));
+                }
+}
+
+TEST(outline_context_verdict_line_and_reason_agree) {
+    uint8_t b[256];
+    pl_outline_context c, out;
+    auto ok = [&](const pl_outline_context& x) { memcpy(b, &x, 256); return parse_outline_context(b, 256, &out); };
+    for (unsigned i = 0; i < 2; i++)
+        for (unsigned verdict = 0; verdict <= PL_VERDICT_REFUSED; verdict++)
+            for (uint32_t checksum : {0u, 7u})
+                for (unsigned why = 0; why < 256; why++) {
+                    c = good_context();
+                    c.cam[i].verdict = static_cast<uint8_t>(verdict); c.cam[i].line_checksum = checksum; c.cam[i].verdict_reason = static_cast<uint8_t>(why);
+                    bool fits = why == 0;                                          // not judged, accepted
+                    if (verdict == 2) fits = (why >= 1 && why <= 31) || why == 255;
+                    if (verdict == 3) fits = why >= 32 && why <= 63;
+                    CHECK_EQ(ok(c), fits && (verdict == 0) == (checksum == 0));
+                }
+}
+
+TEST(outline_context_learns_exactly_without_a_reason_and_needs_a_lens) {
+    uint8_t b[256];
+    pl_outline_context c, out;
+    auto ok = [&](const pl_outline_context& x) { memcpy(b, &x, 256); return parse_outline_context(b, 256, &out); };
+    for (unsigned why = 0; why < 256; why++) {          // no limit on the number itself
+        c = good_context(); c.reason = static_cast<uint8_t>(why); CHECK_EQ(ok(c), why == 0);
+        c.flags = 0; CHECK_EQ(ok(c), why != 0);
+    }
+    for (unsigned i = 0; i < 2; i++)
+        for (unsigned k = 0; k < 2; k++) {              // fx, fy
+            const size_t at = offsetof(pl_outline_context, cam) + i * sizeof(pl_outline_context_cam) + offsetof(pl_outline_context_cam, lens) + 4 * k;
+            for (float bad : {0.0f, -0.0f, -500.0f}) { c = good_context(); wrf32(reinterpret_cast<uint8_t*>(&c) + at, bad); CHECK(!ok(c)); }
+            c = good_context(); wrf32(reinterpret_cast<uint8_t*>(&c) + at, 1e-3f); CHECK(ok(c));
+        }
+}
+
+// A payload whose CRC-32 really is 0, made by solving the four bytes of car_checksum: only the "not 0" rule can refuse it.
+TEST(outline_line_needs_a_seat_and_a_checksum_that_is_not_0) {
+    uint8_t b[800];
+    OutlineView v;
+    Line l = good_line(64, 64);
+    for (unsigned i = 0; i < PL_OUTLINE_COLS_MAX; i++) l.cols[i] = 1;
+    const size_t n = build_outline(b, sizeof b, l.h, l.cols);
+    CHECK_EQ(n, 140u);
+    l.h.seat = 0; uint8_t t[800]; CHECK_EQ(build_outline(t, sizeof t, l.h, l.cols), 0u);
+    memcpy(t, b, n); wr32(t + offsetof(pl_outline, seat), 0); reseal(t, n); CHECK(!parse_outline(t, n, &v));
+    const size_t at = offsetof(pl_outline, car_checksum);
+    auto crc_with = [&](uint32_t x) { wr32(b + at, x); return crc32(b + PL_OUTLINE_CHECKED_FROM, n - PL_OUTLINE_CHECKED_FROM); };
+    const uint32_t c0 = crc_with(0);
+    uint32_t col[32], pick[32];                          // Gaussian elimination over the 32 bits of the field
+    for (int i = 0; i < 32; i++) { col[i] = crc_with(1u << i) ^ c0; pick[i] = 1u << i; }
+    uint32_t want = c0, x = 0;
+    for (int bit = 31, row = 0; bit >= 0; bit--) {
+        int p = row;
+        while (p < 32 && !(col[p] >> bit & 1)) p++;
+        if (p == 32) continue;
+        const uint32_t cp = col[p], pp = pick[p];
+        col[p] = col[row]; pick[p] = pick[row]; col[row] = cp; pick[row] = pp;
+        for (int r = row + 1; r < 32; r++)
+            if (col[r] >> bit & 1) { col[r] ^= cp; pick[r] ^= pp; }
+        if (want >> bit & 1) { want ^= cp; x ^= pp; }
+        row++;
+    }
+    CHECK_EQ(crc_with(x), 0u);
+    reseal(b, n);
+    CHECK_EQ(rd32(b + offsetof(pl_outline, checksum)), 0u);
+    CHECK(!parse_outline(b, n, &v));
+    wr32(b + at, x + 1); reseal(b, n);
+    CHECK(parse_outline(b, n, &v));
+}
+
+// Every limit and every named number as PLAIN numbers, from the design (learner-on-pod DESIGN revision 5, 5.1 / 5.2, and the
+// plan's wire section). The other tests take the constants of podlink.h, so a changed constant passes them; it does not pass here.
+TEST(outline_limits_and_numbers_are_the_designs) {
+#define NUM(name, value) CHECK_EQ(static_cast<long long>(name), static_cast<long long>(value))
+    NUM(PL_MSG_EGO_STATE, 0x0020); NUM(PL_MSG_OUTLINE_CONTEXT, 0x0121); NUM(PL_MSG_OUTLINE_STATUS, 0x0215); NUM(PL_MSG_OUTLINE, 0x0216);
+    NUM(PL_FEAT_OUTLINE, 0x8000); NUM(PL_OUTLINE_VERSION, 1);
+    NUM(sizeof(pl_ego_state), 32); NUM(sizeof(pl_outline_context), 256); NUM(sizeof(pl_outline_status), 64); NUM(sizeof(pl_outline), 108);
+    NUM(sizeof(pl_outline) + 2 * PL_OUTLINE_COLS_MAX, 748);
+    NUM(PL_EGO_SPEED_MAX, 100000); NUM(PL_EGO_FORWARD, 1); NUM(PL_CONTEXT_LEARN, 1); NUM(PL_OUTLINE_CAM_MASK, 3);
+    NUM(PL_OUTLINE_SIZE_MIN, 64); NUM(PL_OUTLINE_SIZE_STEP, 4); NUM(PL_OUTLINE_WIDTH_MAX, 1920); NUM(PL_OUTLINE_HEIGHT_MAX, 1280);
+    NUM(PL_OUTLINE_COLS_MAX, 320);
+    CHECK(PL_OUTLINE_ROTATION_MAX == 1.0001);
+    NUM(PL_OUTLINE_EVIDENCE_COUNT_MAX, 1000000); CHECK(PL_OUTLINE_EVIDENCE_VALUE_MAX == 1000000000.0f);
+    NUM(PL_OUTLINE_PROGRESS_MAX, 100); NUM(PL_OUTLINE_STATE_MAX, 4); NUM(PL_OUTLINE_STATE_LEARNED, 2); NUM(PL_OUTLINE_MOUNT_BAND_MAX, 2);
+    NUM(PL_OUTLINE_PIC_NEVER, 65535); NUM(PL_OUTLINE_JUDGEMENT_NEVER, 4294967295LL);
+    NUM(PL_VERDICT_NONE, 0); NUM(PL_VERDICT_ACCEPTED, 1); NUM(PL_VERDICT_REFUSED_NOW, 2); NUM(PL_VERDICT_REFUSED, 3);
+    NUM(PL_STORE_OK, 0); NUM(PL_STORE_ABSENT, 1); NUM(PL_STORE_WRITE_LIMIT, 2); NUM(PL_STORE_ERROR, 3);
+    NUM(PL_NOTE_NONE, 0); NUM(PL_NOTE_SOURCE_SILENT, 1); NUM(PL_NOTE_UNCONFIRMED, 2); NUM(PL_NOTE_FRONT_FIT, 3); NUM(PL_NOTE_HORIZON, 4);
+    NUM(PL_NOTE_BAD_GEOMETRY, 5); NUM(PL_NOTE_REFUSED_GIVEN_UP, 6); NUM(PL_NOTE_RELEARNING, 7); NUM(PL_NOTE_EVIDENCE_LOCKED, 8);
+    NUM(PL_NOTE_NO_SPEED, 9); NUM(PL_NOTE_PAUSED, 10); NUM(PL_NOTE_LOAD_PAUSE, 11);
+    NUM(PL_WHY_NONE, 0); NUM(PL_WHY_NOT_CALIBRATED, 1); NUM(PL_WHY_SIDE_NOT_CONFIRMED, 2); NUM(PL_WHY_MOUNT_INVALID, 3);
+    NUM(PL_WHY_SOURCES_DISAGREE, 4); NUM(PL_WHY_HEIGHT_SUSPECT, 5); NUM(PL_WHY_ANGLE_ERROR, 6); NUM(PL_WHY_SEAT_UNREADABLE, 7);
+    NUM(PL_WHY_NO_SEAT, 8); NUM(PL_WHY_REDO, 9); NUM(PL_WHY_DISTURBED, 10); NUM(PL_WHY_CHECKING, 11); NUM(PL_WHY_CHECK_ERROR, 12);
+    NUM(PL_WHY_UNSETTLED, 13); NUM(PL_WHY_NO_LENS, 14); NUM(PL_WHY_NO_CAR, 15); NUM(PL_WHY_KEY_MISMATCH, 16);
+    NUM(PL_WHY_METHOD_VERSION, 17); NUM(PL_WHY_BAD_RECORD, 18);
+    NUM(PL_WHY_SHARE, 32); NUM(PL_WHY_BUMP, 33); NUM(PL_WHY_OUTSIDE, 34); NUM(PL_WHY_HORIZON, 35); NUM(PL_WHY_EVIDENCE, 36);
+    NUM(PL_WHY_TURNED, 37); NUM(PL_WHY_OTHER, 255);
+    NUM(PL_WHY_PASSING_LAST, 31); NUM(PL_WHY_LINE_FIRST, 32); NUM(PL_WHY_LINE_LAST, 63);
+#undef NUM
+}
+
+TEST(outline_messages_have_names) {
+    CHECK(strcmp(msg_name(PL_MSG_EGO_STATE), "EGO_STATE") == 0);
+    CHECK(strcmp(msg_name(PL_MSG_OUTLINE_CONTEXT), "OUTLINE_CONTEXT") == 0);
+    CHECK(strcmp(msg_name(PL_MSG_OUTLINE_STATUS), "OUTLINE_STATUS") == 0);
+    CHECK(strcmp(msg_name(PL_MSG_OUTLINE), "OUTLINE") == 0);
+}
+
+TEST(outline_capability_is_bit_15_of_hello) {
+    CHECK_EQ(static_cast<uint32_t>(PL_FEAT_OUTLINE), 0x8000u);
+    CHECK_EQ(static_cast<int>(PL_MSG_EGO_STATE), 0x0020);
+    CHECK_EQ(static_cast<int>(PL_MSG_OUTLINE_CONTEXT), 0x0121);
+    CHECK_EQ(static_cast<int>(PL_MSG_OUTLINE_STATUS), 0x0215);
+    CHECK_EQ(static_cast<int>(PL_MSG_OUTLINE), 0x0216);
+    HelloInfo h;
+    CHECK(!pod_offers_outline(h));                      // a HELLO without features
+    h.has_features = true;
+    h.features = 0xFFFFFFFFu & ~static_cast<uint32_t>(PL_FEAT_OUTLINE);
+    CHECK(!pod_offers_outline(h));
+    h.features = PL_FEAT_OUTLINE;
+    CHECK(pod_offers_outline(h));
+    uint8_t b[512];
+    const size_t n = build_hello(b, sizeof b, h);
+    HelloInfo back;
+    CHECK(parse_hello(b, n, &back));
+    CHECK(pod_offers_outline(back));
+}
