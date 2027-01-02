@@ -8,7 +8,10 @@ import math
 import numpy as np
 import pytest
 
+from openpilot.starpilot.sidepod import podtrackd
+from openpilot.starpilot.sidepod.tests import test_podtrackd_util as U
 from openpilot.starpilot.sidepod.tests import test_track_scene as S
+from openpilot.starpilot.sidepod.tests.test_podtrackd_lane_range import cal_msg
 from openpilot.starpilot.sidepod.track import PodTracker, TrackerConfig
 from openpilot.starpilot.sidepod.track import native as N
 from openpilot.starpilot.sidepod.track.types import LaneLine
@@ -78,3 +81,14 @@ def test_the_coupling_is_off_in_both_defaults():
   c = N.Config()
   N.lib().pt_config_default(C.byref(c))                                  # the compiled core has its own default list
   assert c.lane.c1 == 0
+
+
+@pytest.mark.parametrize("per_frame", [False, True])
+def test_the_daemon_does_not_switch_the_coupling_on(per_frame):
+  """the defaults above are off, and the daemon, built the normal way and running, has not changed that in its settings or in the core it made"""
+  d = podtrackd.PodTrackDaemon(U.prefs(), U.loader, per_frame=per_frame)
+  d.on_pod_calibration(cal_msg({"left": "inRange", "right": "inRange"}), U.T0)
+  U.feed_stream(d, U.T0, U.T0 + 500 * U.MS)
+  assert d.core is not None
+  assert d.config.lane.c1 is False and d.core.cfg.lane.c1 is False
+  assert d.core_name != "native" or d.core._cfg_c.lane.c1 == 0           # what the compiled core was created with
