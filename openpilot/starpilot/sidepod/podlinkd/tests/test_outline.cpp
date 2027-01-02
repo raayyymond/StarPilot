@@ -261,6 +261,15 @@ TEST(outline_c_every_broken_message_only_counts) {
     CHECK(only_counts(poke(good_st, c0 + offsetof(pl_outline_status_cam, progress), 101), false));
     CHECK(only_counts(poke(good_st, c0 + offsetof(pl_outline_status_cam, progress), 100), false));       // 100 without "learned"
     CHECK(only_counts(poke(good_st, c0 + offsetof(pl_outline_status_cam, line_checksum), 1), false));    // a line without "learned"
+    for (unsigned cam = 0; cam < 2; cam++) {   // each camera's block on its own
+        const size_t k = c0 + cam * sizeof(pl_outline_status_cam);
+        CHECK(only_counts(poke(good_st, k + offsetof(pl_outline_status_cam, state), PL_OUTLINE_STATE_MAX + 1), false));
+        CHECK(only_counts(poke(good_st, k + offsetof(pl_outline_status_cam, progress), 101), false));
+        auto learned = poke(good_st, k + offsetof(pl_outline_status_cam, state), PL_OUTLINE_STATE_LEARNED);
+        CHECK(only_counts(learned, false));                                                              // learned, no 100, no line
+        CHECK(only_counts(poke(learned, k + offsetof(pl_outline_status_cam, progress), 100), false));     // learned without a line
+        CHECK(only_counts(poke(learned, k + offsetof(pl_outline_status_cam, line_checksum), 1), false));  // learned below 100
+    }
     CHECK(only_counts(status_msg(kSession + 1, kT0), false));                                            // another pod session
     for (const char* field : {"session", "run"}) {
         auto b = good_st;
@@ -294,6 +303,38 @@ TEST(outline_c_every_broken_message_only_counts) {
     CHECK(only_counts(resum(poke(good_ln, offsetof(pl_outline, side), 0)), true));
     CHECK(only_counts(resum(poke(good_ln, offsetof(pl_outline, count), 15)), true));
     CHECK(only_counts(resum(poke(good_ln, offsetof(pl_outline, width), 65)), true));
+    const auto put = [&](size_t at, const void* v, size_t n) {
+        auto b = good_ln;
+        memcpy(b.data() + at, v, n);
+        return resum(b);
+    };
+    const uint32_t zero32 = 0, over = PL_OUTLINE_EVIDENCE_COUNT_MAX + 1;
+    const uint16_t zero16 = 0, big = 4096, odd_h = 66;
+    const float minus = -0.5f, above1 = 1.5f, huge = 1e30f, turned = static_cast<float>(PL_OUTLINE_ROTATION_MAX) * 2.0f;
+    CHECK(only_counts(put(offsetof(pl_outline, run), &zero32, 4), true));
+    CHECK(only_counts(put(offsetof(pl_outline, pad2), &big, 2), true));
+    CHECK(only_counts(put(offsetof(pl_outline, side), "\3", 1), true));
+    CHECK(only_counts(put(offsetof(pl_outline, method_version), &zero16, 2), true));
+    CHECK(only_counts(put(offsetof(pl_outline, seat), &zero32, 4), true));
+    CHECK(only_counts(put(offsetof(pl_outline, width), &big, 2), true));
+    CHECK(only_counts(put(offsetof(pl_outline, height), &big, 2), true));
+    CHECK(only_counts(put(offsetof(pl_outline, height), &odd_h, 2), true));
+    CHECK(only_counts(put(offsetof(pl_outline, pictures), &over, 4), true));
+    CHECK(only_counts(put(offsetof(pl_outline, stretches), &over, 4), true));
+    CHECK(only_counts(put(offsetof(pl_outline, rotation), &turned, 4), true));
+    for (size_t at : {offsetof(pl_outline, metres), offsetof(pl_outline, half90), offsetof(pl_outline, half_max)}) {
+        CHECK(only_counts(put(at, &minus, 4), true));
+        CHECK(only_counts(put(at, &huge, 4), true));
+    }
+    for (size_t at : {offsetof(pl_outline, support), offsetof(pl_outline, share)}) {
+        CHECK(only_counts(put(at, &minus, 4), true));
+        CHECK(only_counts(put(at, &above1, 4), true));
+    }
+    {   // a line with no checksum
+        auto b = good_ln;
+        memset(b.data() + offsetof(pl_outline, checksum), 0, 4);
+        CHECK(only_counts(b, true));
+    }
     {
         auto b = good_ln;   // a column outside the picture
         const uint16_t col = 64;
@@ -313,7 +354,7 @@ TEST(outline_c_every_broken_message_only_counts) {
         p.status(status_msg(kSession, UINT64_MAX));
         CHECK(p.nothing() && p.ex.count.no_time.load() == 1);
     }
-    CHECK(tried > 80);
+    CHECK(tried > 115);
 }
 
 TEST(outline_c_at_most_two_a_second) {

@@ -288,6 +288,20 @@ def test_no_serial_or_seat_in_the_link_programs_log(run):
   assert not [ln for ln in text.splitlines() if b"outline" in ln and b"PA" in ln]
 
 
+@pytest.mark.parametrize("spoil", ["learn without a reason", "no camera"])
+def test_a_context_that_is_no_valid_message_is_not_sent(run, spoil):
+  b, (pod,), _, _ = run(feeding=False)
+  where = folder(b)
+  where.mkdir(mode=0o700, exist_ok=True)
+  body = bytearray(feed.context_body(1))
+  struct.pack_into("<H" if spoil == "learn without a reason" else "<B", body, 2 if spoil == "learn without a reason" else 6, 0)
+  t0 = time.monotonic()
+  while time.monotonic() - t0 < 3.0:
+    feed.write(str(where), "PA.context", b"PCTX", bytes(body), boot_ns())
+    time.sleep(0.25)
+  assert not lines(pod, "outline-context")
+
+
 class FakeParams:
   def __init__(self, offroad):
     self.offroad = offroad
