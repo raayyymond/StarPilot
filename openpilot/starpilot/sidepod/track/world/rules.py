@@ -52,13 +52,20 @@ class ZoneRules:
   body_cap: bool = False
   body_cap_s: float = 30.0               # after this much body-only renewal time, counted only while we move, the hold answers `unknown` instead ...
   body_cap_speed: float = 1.0            # ... moving: faster than this, m/s.  Standing time is not counted and clears nothing
+  # ---- 9  a confirmed track that disagrees with its own sightings: the zone its car may be in is not free
+  mismatch_m: float | None = 2.0         # a sighting is off when its place is farther than this from the track's ... (None: rule off)
+  mismatch_rel: float = 0.25             # ... and than this share of its range
+  mismatch_s: float = 0.5                # it blocks once the sightings have been off for this long, without one that agrees
+  mismatch_last_s: float = 0.3           # ... while the last of them is no older than this
+  mismatch_gap_s: float = 0.5            # a longer pause between two sightings starts the count again
+  mismatch_margin: float = 0.5           # either place (the sighting's, the track's) this close to the zone, m
 
   @staticmethod
   def as_ported():
     """every rule off: the zone as first ported to C++ (the native parity tests run this and the default)."""
     return ZoneRules(free_share=None, free_window_s=None, release_share=None, release_window_s=None, release_dwell_s=0.0, expired_unknown=False,
                      free_all_cells=False, tentative_p=None, maybe_p=None, weak_n=0, withheld_n=0, large_p=None, large_no_release=False,
-                     free_dwell_s=0.0, free_max_age_s=None)
+                     free_dwell_s=0.0, free_max_age_s=None, mismatch_m=None)
 
   @staticmethod
   def recommended():

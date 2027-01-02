@@ -32,6 +32,7 @@
    "openpilot/starpilot/sidepod/tests/test_inspect_usb.py",
    "openpilot/starpilot/sidepod/tests/test_manager_stall.py",
    "openpilot/starpilot/sidepod/tests/test_native_api.py",
+   "openpilot/starpilot/sidepod/tests/test_lane_line_never_frees.py",
    "openpilot/starpilot/sidepod/tests/test_outline_never_frees.py",
    "openpilot/starpilot/sidepod/tests/test_owncar_filter.py",
    "openpilot/starpilot/sidepod/tests/test_ownmask.py",
@@ -104,6 +105,7 @@
    "openpilot/starpilot/sidepod/tests/test_record_live_gate.py",
    "openpilot/starpilot/sidepod/tests/test_schema.py",
    "openpilot/starpilot/sidepod/tests/test_track_bench.py",
+   "openpilot/starpilot/sidepod/tests/test_track_boxguard.py",
    "openpilot/starpilot/sidepod/tests/test_track_capacity.py",
    "openpilot/starpilot/sidepod/tests/test_track_comp.py",
    "openpilot/starpilot/sidepod/tests/test_track_comp_clamped.py",
@@ -111,6 +113,7 @@
    "openpilot/starpilot/sidepod/tests/test_track_consistency.py",
    "openpilot/starpilot/sidepod/tests/test_track_covguard.py",
    "openpilot/starpilot/sidepod/tests/test_track_fit_chaos.py",
+   "openpilot/starpilot/sidepod/tests/test_track_floor.py",
    "openpilot/starpilot/sidepod/tests/test_track_frame_comp.py",
    "openpilot/starpilot/sidepod/tests/test_track_frame_parity.py",
    "openpilot/starpilot/sidepod/tests/test_track_frame_path.py",
@@ -148,6 +151,7 @@
    "openpilot/starpilot/sidepod/tests/test_world_edge.py",
    "openpilot/starpilot/sidepod/tests/test_world_fixes.py",
    "openpilot/starpilot/sidepod/tests/test_world_gate.py",
+   "openpilot/starpilot/sidepod/tests/test_world_mismatch.py",
    "openpilot/starpilot/sidepod/tests/test_world_native_abi.py",
    "openpilot/starpilot/sidepod/tests/test_world_native_body_cap.py",
    "openpilot/starpilot/sidepod/tests/test_world_native_config.py",
@@ -179,7 +183,7 @@
    "openpilot/starpilot/ui/tests/test_pod_identity_base_tree.py",
    "openpilot/starpilot/ui/tests/test_sidepod_settings.py"
   ],
-  "min_tests": 5603
+  "min_tests": 5756
  },
  "gate": {
   "files": [],

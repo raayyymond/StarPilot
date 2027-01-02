@@ -63,6 +63,7 @@ class Track:
     self.t_body = -math.inf          # last box partly on our body that belongs to it
     self.in_view, self.occluded = True, False
     self.ov, self.twin, self.distinct = {}, {}, {}
+    self.mis_since, self.mis_seen = math.inf, -math.inf     # rule mismatch: first sighting of the run that is off; last clear sighting
 
   def vote(self, cls, score, decay):
     self.cls_w = {c: w * decay for c, w in self.cls_w.items()}
@@ -455,6 +456,34 @@ class WorldTracker:
     k.score_mean += cfg.score_gain * (b.score - k.score_mean)
     self._shape(k, b, O, psi)
     self._confirm(k)
+    self._mismatch(k, b, pic, O)
+
+  def _mismatch(self, k, b, pic, O):
+    """rule mismatch: does the place of this sighting agree with the place of the track?  A run of sightings that do not marks the sides whose
+    zone either place comes near; one that does ends the run.  Only the zone reads the mark, and only to withhold `free`."""
+    r = self.rules
+    if r.mismatch_m is None or not k.conf or b.own != CLEAR:
+      return
+    if pic.t - k.mis_seen > r.mismatch_gap_s + 1e-6:
+      k.mis_since = math.inf
+    k.mis_seen = max(k.mis_seen, pic.t)
+    seen = (O[0] + b.R * math.cos(b.az), O[1] + b.R * math.sin(b.az))
+    p = k.pos()
+    if math.hypot(seen[0] - p[0], seen[1] - p[1]) <= max(r.mismatch_m, r.mismatch_rel * b.R):
+      k.mis_since = math.inf
+      for z in self.zones.values():
+        z.mis.pop(k.id, None)
+      return
+    k.mis_since = min(k.mis_since, pic.t)
+    if pic.t - k.mis_since < r.mismatch_s - 1e-6:
+      return
+    places = [self._car(seen, pic.pose), self._car((p[0], p[1]), pic.pose)]
+    for side, z in self.zones.items():
+      x0, x1, y0, y1 = rect_zone(self.zone_cfg, SIDE_SIGN[side])
+      m = r.mismatch_margin
+      for x, y in places:         # an outline of 4.2 x 1.8 m along our car
+        if quad_in_rect([(x + 2.1, y + 0.9), (x + 2.1, y - 0.9), (x - 2.1, y - 0.9), (x - 2.1, y + 0.9)], (x0 - m, x1 + m, y0 - m, y1 + m)):
+          z.mis[k.id] = pic.t
 
   def _confirm(self, k):
     cfg = self.cfg

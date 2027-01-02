@@ -363,7 +363,8 @@ class Wiring:
     for side, a in answers.items():
       o = old.zones.get(side)
       zones[side] = SideZoneOut(side, a.state, a.probability, a.state == "occupied", a.ids, a.cause if a.state == "unknown" else None,
-                                "rect" if o is None else o.lane_mode, False if o is None else o.lane_occupied)
+                                "rect" if o is None else o.lane_mode, False if o is None else o.lane_occupied,
+                                guarded=a.state == "unknown" and a.block == "mismatch")
     return replace(old, tracks=tracks, zones=zones)
 
   @staticmethod

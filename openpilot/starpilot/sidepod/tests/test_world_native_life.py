@@ -167,6 +167,7 @@ def random_track(rng, tid, t, ids):
   return dict(
     id=tid, cls=cls, t0=t - pick(rng, [0.0, 0.2, 1.2, 1.2000001, 5.0]), t_seen=t - pick(rng, [0.0, 0.05, 0.1, 0.3, 0.3000001, 0.6, 1.2, 1.3, 6.1, 20.0]),
     t_clear=t - pick(rng, [0.0, 0.5, 3.0]), t_body=pick(rng, [-math.inf, -math.inf, t, t - 0.2, t - 2.0]), cls_w=w, stand=stand,
+    mis_since=pick(np.random.default_rng([tid, 4]), [math.inf, t - 0.6]), mis_seen=pick(np.random.default_rng([tid, 5]), [-math.inf, t - 0.1]),
     conf=bool(rng.random() < 0.6), in_view=bool(rng.random() < 0.6), occluded=bool(rng.random() < 0.2), p_stand=float(rng.uniform(0.01, 0.99)),
     az_last=float(rng.uniform(-3, 3)), xS=xs, PS=psd(rng, 3, wide), xM=xm, PM=psd(rng, 5, wide), cam=pick(rng, [-1, 0, 1, 2]),
     last_cam_t=[pick(rng, [-math.inf, -math.inf, t, t - 0.1001, t - 0.1, t - 1.0]) for _ in range(4)],
@@ -211,8 +212,10 @@ def random_state(rng):
     d["body_s"] = {i: float(u.choice([0.1, 5.0, 29.99])) for i in latch if u.random() < 0.3}
     d["capped"] = {i: 1 for i in latch if u.random() < 0.2}
     d["t_prev"], d["clear_t"] = (None if u.random() < 0.5 else t - float(u.choice([0.0, 0.1, 1.0])) for _ in range(2))
+    v = np.random.default_rng([int(t * 1e6), len(sides), 3])       # rule mismatch's marks (its own stream)
+    d["mis"] = {i: t - float(v.choice([0.0, 0.1, 1.0])) for i in latch if v.random() < 0.2}
     if y.random() < 0.6:                                           # everything seen empty, nothing against it: `free` under the strict set too
-      d.update(window=[dict(t=t - 0.01, cam=0, seen=(1 << 33) - 1)], latch={}, body={}, against=[], ok_since=t - 1.0, kind={}, empty_since={}, went={}, body_s={}, capped={},
+      d.update(window=[dict(t=t - 0.01, cam=0, seen=(1 << 33) - 1)], latch={}, body={}, against=[], ok_since=t - 1.0, kind={}, empty_since={}, went={}, body_s={}, capped={}, mis={},
                expired=None, expired_since=None, released_t=None, t0=t - 50.0, reason=0)
     sides.append(d)
   for i in sorted({i for d in sides for i in d["latch"]}):
@@ -476,7 +479,7 @@ def plain_track(tid, x, y, **kw):
   t = T_NOW
   w = [0.0] * 5
   w[kw.get("cls", 0)] = 1.0
-  d = dict(id=tid, cls=0, t0=t - 5, t_seen=t, t_clear=t, t_body=-math.inf, cls_w=w, stand=True, conf=True, in_view=True, occluded=False,
+  d = dict(id=tid, cls=0, t0=t - 5, t_seen=t, t_clear=t, t_body=-math.inf, mis_since=math.inf, mis_seen=-math.inf, cls_w=w, stand=True, conf=True, in_view=True, occluded=False,
            p_stand=0.9, az_last=0.0, xS=[x, y, 0.0], PS=(np.eye(3) * 0.04).tolist(), xM=[x, y, 0.0, 0.0, 0.0], PM=(np.eye(5) * 0.04).tolist(),
            cam=0, last_cam_t=[t, -math.inf, -math.inf, -math.inf], l=3.0, rate=0.6, n_opp=10.0, score_mean=0.6, hits=10, hist=[0.0] * 72,
            h=0.0, L=4.6, vL=0.1, W=1.85, vW=0.01, n_shape=5, ov={}, twin={}, distinct={})

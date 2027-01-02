@@ -610,7 +610,7 @@ class PodTrackDaemon:
       gone = getattr(zo, "vanished_t", None)
       if gone is not None:
         self.carried_ns[s] = max(self.carried_ns.get(s, 0), int(gone * 1e9))
-      if zo.state == "occupied" or zo.unknown_reason == "hidden":
+      if zo.state == "occupied" or zo.unknown_reason == "hidden" or getattr(zo, "guarded", False):      # guarded: its pictures showed one
         self.carried_ns[s] = max(self.carried_ns.get(s, 0), self.sighted_ns.get(s, self.valid_ns))
     self.sighted_ns = {}
     self.gen += 1
@@ -1620,15 +1620,18 @@ class PodTrackDaemon:
         if reason is None and now_ns - self.ready_since[s] < WARMUP_S * 1e9:
           reason = "warmup"
         zo = out.zones.get(s) if out is not None else None
-        if reason is None and (zo is None or zo.state == "unknown"):
+        guarded = bool(getattr(zo, "guarded", False))      # the core held back a `free`: every reason of ours comes first, its own last
+        if reason is None and (zo is None or (zo.state == "unknown" and not guarded)):
           reason = zo.unknown_reason if zo is not None and zo.unknown_reason in ("hidden", "occluded", "noEvidence") else "warmup"
-        state = "unknown" if reason is not None else zo.state
+        state = "unknown" if reason is not None else "free" if guarded else zo.state
         if reason is None and state != "unknown":      # trust of the calibration (range) and of the data after an outage
           reason = self._trust_gate(s, state, zo, out, now_ns)
           state = "unknown" if reason is not None else state
         if state == "free" and self._withheld_block(s):
           state, reason = "unknown", WITHHELD_REASON
         sighted, state, reason = self._sight_gate(s, state, reason, zo, now_ns, int(p.validTimeNs))      # after the verdict: only `free` changes
+        if guarded and state == "free":
+          state, reason = "unknown", "unconfirmed"
         zone_out[s] = (state, reason, zo)
         (p.left if s == "left" else p.right).sight = sighted
       for s in SIDES:

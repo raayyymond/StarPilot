@@ -27,7 +27,7 @@ enum { PW_UNKNOWN = 0, PW_FREE = 1, PW_OCCUPIED = 2 };               /* the numb
 enum { PW_CAUSE_NONE = 0, PW_CAUSE_VEHICLE, PW_CAUSE_HOLD, PW_CAUSE_NO_LANE, PW_CAUSE_NO_EVIDENCE, PW_CAUSE_WARMUP, PW_CAUSE_EXTERNAL };
 /* which safety rule (track/world/rules.py) kept a zone that would read free at unknown: ZoneAnswer.block of the reference */
 enum { PW_BLOCK_NONE = 0, PW_BLOCK_TENTATIVE, PW_BLOCK_MAYBE, PW_BLOCK_WEAK_BOX, PW_BLOCK_WITHHELD, PW_BLOCK_LARGE, PW_BLOCK_EXPIRED,
-       PW_BLOCK_DWELL, PW_BLOCK_STALE, PW_BLOCK_BODY_CAP };
+       PW_BLOCK_DWELL, PW_BLOCK_STALE, PW_BLOCK_BODY_CAP, PW_BLOCK_MISMATCH };
 enum { PW_EDGE_NONE = 0, PW_EDGE_SLOT, PW_EDGE_NEAR };
 
 typedef struct pw_tracker pw_tracker;

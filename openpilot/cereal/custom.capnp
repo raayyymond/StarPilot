@@ -2287,6 +2287,7 @@ struct PodTracks @0xc679046b2570d6f8 {
       occluded @9;   # the hold of a car seen in the zone expired and its place cannot be seen
       noEvidence @10;                    # everything works, the zone was not seen empty: the lane-change hook starts no automatic change
       noView @11;                        # not `free`: a camera is not shown to see, or a road user vanished in the zone a moment ago
+      unconfirmed @12;                   # not `free`: the pictures showed something there that the tracks do not; the pod itself works
     }
   }
 

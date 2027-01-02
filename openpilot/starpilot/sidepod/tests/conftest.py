@@ -18,6 +18,7 @@ UNCHECKED_CALIBRATION_FILES = frozenset({
   "test_ownmask",
   "test_podtrackd_comp",
   "test_podtrackd_daemon",
+  "test_track_boxguard",
   "test_podtrackd_ego_gravity",
   "test_podtrackd_frame",
   "test_podtrackd_frame_comp",

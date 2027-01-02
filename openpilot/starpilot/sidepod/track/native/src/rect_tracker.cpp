@@ -682,6 +682,8 @@ void RectTracker::end_frame(double dt_frame, double t_frame_start, bool has_bin,
 }
 
 // ---------------------------------------------------------------------------------------------- published covariance
+static constexpr double OUT_FLOOR_MAX_M = 100.0;   // tracker.py OUT_FLOOR_MAX_M: the most sighting noise (m) the published floor takes
+
 void RectTracker::published_cov(const Track& trk, double P4[4][4]) const { published_cov_of(trk.kf, trk.R_last, P4); }
 
 void RectTracker::published_cov_of(const KF& kf, const double R_last[2][2], double P4[4][4]) const {
@@ -703,7 +705,7 @@ void RectTracker::published_cov_of(const KF& kf, const double R_last[2][2], doub
         for (int b = 0; b < 2; b++) P2.a[a][b] = P4[a][b];
       double up[2];
       vm(u, P2, up);
-      double need = f * f * ev[i] - dot(up, u, 2);
+      double need = std::min(f * f * ev[i], OUT_FLOOR_MAX_M * OUT_FLOOR_MAX_M) - dot(up, u, 2);
       if (need > 0) {
         for (int a = 0; a < 2; a++)
           for (int b = 0; b < 2; b++) P4[a][b] += need * (u[a] * u[b]);
