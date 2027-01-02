@@ -104,6 +104,7 @@
    "openpilot/starpilot/sidepod/tests/test_preferences.py",
    "openpilot/starpilot/sidepod/tests/test_record_live_gate.py",
    "openpilot/starpilot/sidepod/tests/test_schema.py",
+   "openpilot/starpilot/sidepod/tests/test_three_states.py",
    "openpilot/starpilot/sidepod/tests/test_track_bench.py",
    "openpilot/starpilot/sidepod/tests/test_track_boxguard.py",
    "openpilot/starpilot/sidepod/tests/test_track_capacity.py",
@@ -183,7 +184,7 @@
    "openpilot/starpilot/ui/tests/test_pod_identity_base_tree.py",
    "openpilot/starpilot/ui/tests/test_sidepod_settings.py"
   ],
-  "min_tests": 5756
+  "min_tests": 5904
  },
  "gate": {
   "files": [],
