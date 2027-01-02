@@ -115,7 +115,7 @@ def test_covered_beside_a_car_and_the_pod_says_so_is_never_free_again(side, core
 def test_without_statements_free_waits_the_hold_after_the_last_sighting(side, core, per_frame):
   """development trees today.  After the hold the side reads `free` with the car still there: the documented gap, marked `assumed`."""
   seen, _ = scene(side, core, per_frame=per_frame)
-  assert states(seen, 4.6, FREE_AGAIN_S - 0.2) == {("unknown", "noView")}
+  assert states(seen, 4.6, FREE_AGAIN_S - 0.2) == {("occupied", "noView")}
   assert FREE_AGAIN_S - 0.2 <= first_free(seen) <= FREE_AGAIN_S + 0.3
   assert {x for t, _, _, x in seen if t > 1.0} == {"assumed"}
 
@@ -123,7 +123,7 @@ def test_without_statements_free_waits_the_hold_after_the_last_sighting(side, co
 @pytest.mark.parametrize("core", CORES)
 def test_a_pod_that_wrongly_reports_a_good_view_gets_three_seconds(core):
   seen, _ = scene("left", core, secs=7.0, pod="wrong")
-  assert 4.8 <= first_free(seen) <= 5.3 and states(seen, 4.6, 4.8) == {("unknown", "noView")}
+  assert 4.8 <= first_free(seen) <= 5.3 and states(seen, 4.6, 4.8) == {("occupied", "noView")}
 
 
 @pytest.mark.parametrize("core", CORES)
@@ -151,7 +151,7 @@ def test_the_same_road_user_seen_again_cancels_the_wait(monkeypatch, side, core)
   """unseen for 2.6 s (so it counts as vanished), seen again, drives away: no wait left over.  The hold is made long to show it."""
   monkeypatch.setattr(sight, "VANISH_UNSEEN_NS", 30 * S)
   seen, d = scene.__wrapped__(side, core, secs=11.0, again_s=4.6)
-  assert ("unknown", "noView") in states(seen, 4.3, 4.6) and ("occupied", "none") in states(seen, 4.7, 5.5)
+  assert ("occupied", "noView") in states(seen, 4.3, 4.6) and ("occupied", "none") in states(seen, 4.7, 5.5)
   assert first_free(seen, 4.6) < 10.0 and side not in d.vanished_ns
 
 
@@ -162,7 +162,7 @@ def test_another_road_user_does_not_cancel_the_wait(monkeypatch, side, core):
   monkeypatch.setattr(sight, "VANISH_UNSEEN_NS", 30 * S)
   seen, d = scene.__wrapped__(side, core, secs=9.0, other=True)
   assert [t for t in d.output.tracks if t.x < -8.0] and not [t for t in d.output.tracks if t.x >= -8.0], "only the second car is still tracked"
-  assert states(seen, 4.6) == {("unknown", "noView")} and side in d.vanished_ns
+  assert states(seen, 4.6) == {("occupied", "noView")} and side in d.vanished_ns
 
 
 @pytest.mark.parametrize("side", SIDES)
@@ -172,7 +172,7 @@ def test_a_track_that_drifts_out_unseen_does_not_cancel_the_wait(monkeypatch, si
   monkeypatch.setattr(sight, "VANISH_UNSEEN_NS", 30 * S)
   seen, d = scene.__wrapped__(side, core, secs=5.0, drift=DRIFT_MPS)
   assert any(t.x < -8.0 for t in d.output.tracks), "the prediction has left the zone (its front behind it), the track is still there"
-  assert states(seen, 4.6) == {("unknown", "noView")} and side in d.vanished_ns
+  assert states(seen, 4.6) == {("occupied", "noView")} and side in d.vanished_ns
 
 
 @pytest.mark.parametrize("core", CORES)
@@ -186,7 +186,7 @@ def test_no_view_resets_nothing():
   """the same run with and without the gate: the tracks and every `occupied` are the same, and there is no warm-up after a `noView`."""
   a, da = scene("left", strict=True, secs=6.0)
   b, db = scene("left", pod="wrong", secs=6.0)
-  assert [t for t, s, _, _ in a if s == "occupied"] == [t for t, s, _, _ in b if s == "occupied"]
+  assert [t for t, s, r, _ in a if (s, r) == ("occupied", "none")] == [t for t, s, r, _ in b if (s, r) == ("occupied", "none")]
   assert not any(r == "warmup" for t, _, r, _ in a if t > 1.0) and da.ready_since["left"] == db.ready_since["left"]
 
 
@@ -292,7 +292,7 @@ def test_the_gate_only_ever_turns_free_into_unknown():
     _, out_state, out_reason = d._sight_gate("left", state, reason, zo, 100 * S, 100 * S)
     if out_state == "free":
       assert state == "free" and not strict and vanished is None
-    if state == "occupied" or (state == "unknown" and reason != "noEvidence"):
+    if state == "occupied" or (state == "unknown" and reason not in ("noEvidence", "occluded")):
       assert (out_state, out_reason) == (state, reason)
     elif (out_state, out_reason) != (state, reason):
       assert (out_state, out_reason) == ("unknown", "noView")

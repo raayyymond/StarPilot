@@ -2,7 +2,7 @@
 `(left, right)` booleans that `DesireHelper.update(..., pod_blindspot=...)` ORs into its own blind-spot test.
 
 Rules: the pod can only ADD a block.  `None` (preference off) means "no input" and leaves `DesireHelper` bit-identical to the
-unmodified function.  Each side is False (no block), True (`occupied`, or `unknown` for the reason `hidden`: a car is there, no lane change starts) or NO_VIEW (the side
+unmodified function.  Each side is False (no block), True (`occupied`, whatever its reason: not clear, no lane change starts) or NO_VIEW (the side
 cannot be checked: no AUTOMATIC change; one the driver starts by steering goes ahead as without pods).  A measured side is NO_VIEW
 unless a fresh message says `free` with a current verdict AND `sight` is `alive` (the side's cameras are shown to see, sight.py), so
 lost frames, a silent or dead daemon, `unknown` and a `free` that is only `assumed` never release the automatic change
@@ -36,7 +36,6 @@ VERDICT_MAX_NS = verdict_max_ns(latency_budget_ns())     # the daemon's own limi
 # PODTRACKD_LATENCY_BUDGET_MS setting: limits.py) plus a 100 ms allowance: 400 ms at the default budget, 550 ms at D = 250 ms
 PREFERENCE_PERIOD_NS = 1_000_000_000
 OCCUPIED = "occupied"
-HIDDEN = "hidden"        # podTracks reason (track/zone.py); not imported: this module runs in modeld
 FREE = "free"
 ALIVE = "alive"          # podTracks sight (sight.py); not imported, for the same reason
 NO_VIEW = "unknown"      # DesireHelper holds back the AUTOMATIC change on it (worded "unavailable"); a change the driver steers goes ahead
@@ -91,8 +90,6 @@ def side_block(zone, boot_now_ns, rules=HookRules(), before=False):
   if not bool(zone.calibrationMeasured):
     return no_view if rules.uncalibrated_no_view and (before or pod_present(zone)) else False
   state = str(zone.state)
-  if state == "unknown" and str(getattr(zone, "reason", "")) == HIDDEN:
-    return True        # a car is predicted in the zone, not detected for at most UNSEEN_IN_S: stops a steered change too, like `occupied`
   if state == OCCUPIED and verdict_fresh(zone, boot_now_ns):
     return True
   if state == FREE and verdict_proven_fresh(zone, boot_now_ns) and sees(zone):

@@ -218,7 +218,7 @@ def test_the_real_message(sight, want):
 
 
 def test_occupied_does_not_ask_for_sight():
-  assert hook().sample(SM(zone("occupied", sight="none"), zone("unknown", "hidden", sight="none")), NOW) == (True, True)
+  assert hook().sample(SM(zone("occupied", sight="none"), zone("occupied", "hidden", sight="none")), NOW) == (True, True)
 
 
 # ---- off (the default) is "no input", whatever the pods say

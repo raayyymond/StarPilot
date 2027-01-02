@@ -40,6 +40,7 @@ S = "openpilot/starpilot/sidepod/tests/isolation/"
 ST, SK, RG, SU, BL, WD = (S + n for n in ("test_static.py", "test_sinks.py", "test_registry.py", "test_supervisor.py", "test_bootlog.py", "test_world.py"))
 SC = S + "test_scrub.py"
 GREY = "openpilot/starpilot/sidepod/tests/test_podlinkd_grey.py"
+THREE_TEST = "openpilot/starpilot/sidepod/tests/test_three_states.py"
 OUTLINE_TEST = "openpilot/starpilot/sidepod/tests/test_outline_never_frees.py"
 LINK, GREYH = "starpilot/sidepod/podlinkd/link.cc", "starpilot/sidepod/podlinkd/grey.h"
 LC, MH, SN = (S + n for n in ("test_lane_change_diff.py", "test_modeld_hook.py", "test_scan.py"))
@@ -252,6 +253,48 @@ MUTATIONS = [
   M("C0f", "the same in the compiled core's own default list",
     [("starpilot/sidepod/track/native/src/capi.cpp", "l.c1 = 0;", "l.c1 = 1;")],
     [OUTLINE_TEST + "::test_the_lane_line_heading_coupling_is_off_by_default"], design="learner on the pod, C0"),
+  M('T3a1', 'hidden is no longer not clear',
+    [('starpilot/sidepod/podtrackd.py', 'DOUBT_REASONS = ("hidden", "occluded", "noEvidence", "unconfirmed")', 'DOUBT_REASONS = ("occluded", "noEvidence", "unconfirmed")')],
+    [THREE_TEST + "::test_every_input_gives_its_one_outward_state"], design="three outward states"),
+  M('T3a2', 'occluded is no longer not clear',
+    [('starpilot/sidepod/podtrackd.py', 'DOUBT_REASONS = ("hidden", "occluded", "noEvidence", "unconfirmed")', 'DOUBT_REASONS = ("hidden", "noEvidence", "unconfirmed")')],
+    [THREE_TEST + "::test_every_input_gives_its_one_outward_state"], design="three outward states"),
+  M('T3a3', 'noEvidence is no longer not clear',
+    [('starpilot/sidepod/podtrackd.py', 'DOUBT_REASONS = ("hidden", "occluded", "noEvidence", "unconfirmed")', 'DOUBT_REASONS = ("hidden", "occluded", "unconfirmed")')],
+    [THREE_TEST + "::test_every_input_gives_its_one_outward_state"], design="three outward states"),
+  M('T3a4', 'unconfirmed is no longer not clear',
+    [('starpilot/sidepod/podtrackd.py', 'DOUBT_REASONS = ("hidden", "occluded", "noEvidence", "unconfirmed")', 'DOUBT_REASONS = ("hidden", "occluded", "noEvidence")')],
+    [THREE_TEST + "::test_every_input_gives_its_one_outward_state"], design="three outward states"),
+  M('T3b', 'a blind camera warns for ever: noView without a view reads occupied',
+    [('starpilot/sidepod/podtrackd.py', 'reason == NO_VIEW_REASON and sighted != sight.NONE', 'reason == NO_VIEW_REASON')],
+    [THREE_TEST + "::test_every_input_gives_its_one_outward_state"], design="three outward states"),
+  M('T3b2', 'the same, seen by a release without view statements',
+    [('starpilot/sidepod/podtrackd.py', 'reason == NO_VIEW_REASON and sighted != sight.NONE', 'reason == NO_VIEW_REASON')],
+    ["openpilot/starpilot/sidepod/tests/isolation/test_release_switch.py::test_a_release_never_publishes_assumed"], design="three outward states"),
+  M('T3c1', 'uncalibrated reads occupied',
+    [('starpilot/sidepod/podtrackd.py', 'DOUBT_REASONS = ("hidden", "occluded", "noEvidence", "unconfirmed")', 'DOUBT_REASONS = ("hidden", "occluded", "noEvidence", "unconfirmed", "uncalibrated")')],
+    [THREE_TEST + "::test_every_input_gives_its_one_outward_state"], design="three outward states"),
+  M('T3c2', 'stale reads occupied',
+    [('starpilot/sidepod/podtrackd.py', 'DOUBT_REASONS = ("hidden", "occluded", "noEvidence", "unconfirmed")', 'DOUBT_REASONS = ("hidden", "occluded", "noEvidence", "unconfirmed", "stale")')],
+    [THREE_TEST + "::test_every_input_gives_its_one_outward_state"], design="three outward states"),
+  M('T3c3', 'warmup reads occupied',
+    [('starpilot/sidepod/podtrackd.py', 'DOUBT_REASONS = ("hidden", "occluded", "noEvidence", "unconfirmed")', 'DOUBT_REASONS = ("hidden", "occluded", "noEvidence", "unconfirmed", "warmup")')],
+    [THREE_TEST + "::test_every_input_gives_its_one_outward_state"], design="three outward states"),
+  M('T3d', 'the wait after a vanished road user reads free',
+    [('starpilot/sidepod/podtrackd.py', '(state == "free" and withheld)', '(state == "free" and withheld and sighted == sight.NONE)')],
+    [THREE_TEST + "::test_every_input_gives_its_one_outward_state"], design="three outward states"),
+  M('T3e', 'occluded with a blind camera stays occupied',
+    [('starpilot/sidepod/podtrackd.py', 'reason in ("noEvidence", "occluded") and sighted', 'reason in ("noEvidence",) and sighted')],
+    [THREE_TEST + "::test_every_input_gives_its_one_outward_state"], design="three outward states"),
+  M('T3f', 'the rule runs before the verdict gates',
+    [('starpilot/sidepod/podtrackd.py', '        state = outward(state, reason, sighted)\n', ''), ('starpilot/sidepod/podtrackd.py', '        if reason is None and state != "unknown":      # trust', '        state = outward(state, reason, sight.ALIVE)\n        if reason is None and state != "unknown":      # trust')],
+    [THREE_TEST + "::test_every_input_gives_its_one_outward_state"], design="three outward states"),
+  M('T3g', 'the hook takes occupied with a reason as no block',
+    [('starpilot/sidepod/blindspot.py', 'if state == OCCUPIED and verdict_fresh', 'if state == OCCUPIED and str(zone.reason) == "none" and verdict_fresh')],
+    [THREE_TEST + "::test_the_hook_and_the_screen_agree_with_the_state"], design="three outward states"),
+  M('T3h', 'a tracker that does not run says noEvidence again and warns for ever',
+    [('starpilot/sidepod/track/world/wiring.py', '(), "fault", o.lane_mode', '(), "noEvidence", o.lane_mode')],
+    [THREE_TEST + "::test_a_tracker_that_gives_no_answer_is_not_functional"], design="three outward states"),
 ]
 
 

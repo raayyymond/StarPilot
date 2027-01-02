@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from openpilot.starpilot.sidepod import blindspot
+from openpilot.starpilot.sidepod import blindspot, podtrackd, sight
 from openpilot.starpilot.sidepod.tests import test_track_scene as S
 from openpilot.starpilot.sidepod.track import PodTracker
 from openpilot.starpilot.sidepod.track.zone import HIDDEN, OCCLUDED, UNSEEN_IN_S, UNSEEN_OUT_S, SideZone, ZoneConfig
@@ -178,9 +178,10 @@ def test_hidden_cannot_stick():
 
 
 def _may_start(zone_out):
-  """the real hook and DesireHelper on one side's verdict -> (a steered change may start, an automatic one may start)."""
+  """the real hook and DesireHelper on one side's verdict, as the daemon publishes it -> (a steered change may start, an automatic one may start)."""
   from openpilot.starpilot.sidepod.tests import test_podtrackd_hook as H
-  z = SimpleNamespace(state=zone_out.state, reason=zone_out.unknown_reason or 'none', calibrationMeasured=True)
+  reason = zone_out.unknown_reason or 'none'
+  z = SimpleNamespace(state=podtrackd.outward(zone_out.state, reason, sight.ASSUMED), reason=reason, calibrationMeasured=True)
   sm = H.FakeSM('free', 'free', 20_000_000)
   sm.data['podTracks'] = SimpleNamespace(left=z, right=z)
   pod = blindspot.PodBlindspot(None, read=lambda _p: True, boot_clock=lambda: None).sample(sm, H.NOW)
@@ -226,11 +227,12 @@ def test_hidden_ends_two_seconds_after_the_last_detection(core, side, rel_v):
 
 @pytest.mark.parametrize('core', list(CORES))
 def test_an_expired_hold_on_a_place_no_camera_sees_reads_occluded(core):
-  """a car seen inside, then the one camera that covers it goes silent: `occluded` (the driver may still steer), never `hidden`."""
+  """a car seen inside, then the one camera that covers it goes silent: `occluded`, never `hidden`.  Not clear while the side still has a
+  view; without one the daemon's view gate makes it `noView`, not functional, first (test_three_states.py)."""
   calibs = {name: S.make_calib(name) for name in S.CAM_NAMES}
   d = S.Drive(CORES[core], calibs, cars=[Gappy(3.0, 100.0, 0.0, 3.0, 0.0, -1.5)])
   d.events[int(round(3.0 / S.DT))] = lambda dr: dr.blocked.update(('L1',))
   zones = [o.zones['left'] for o in d.run(80)]
   assert (zones[-1].state, zones[-1].unknown_reason) == ('unknown', OCCLUDED)
   assert HIDDEN not in [z.unknown_reason for z in zones]
-  assert _may_start(zones[-1]) == (True, False)
+  assert _may_start(zones[-1]) == (False, False)

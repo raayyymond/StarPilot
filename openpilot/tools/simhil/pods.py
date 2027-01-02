@@ -152,8 +152,8 @@ def occupied(t: float) -> PodScene:
 
 
 def no_evidence(t: float) -> PodScene:
-  """Everything works, but the left zone was not yet seen empty."""
-  return PodScene(True, [link_pod(0), link_pod(1)], [cal_pod(0), cal_pod(1)], tracks(("unknown", "noEvidence", t), ("free", "none", 10.0)))
+  """Everything works, but the left zone was not yet seen empty: not clear."""
+  return PodScene(True, [link_pod(0), link_pod(1)], [cal_pod(0), cal_pod(1)], tracks(("occupied", "noEvidence", t), ("free", "none", 10.0)))
 
 
 def stale(t: float) -> PodScene:

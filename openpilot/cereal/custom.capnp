@@ -2251,7 +2251,7 @@ struct PodTracks @0xc679046b2570d6f8 {
     state @0 :State;
     probability @1 :Float32;             # of occupied; 0 when unknown
     occupyingIds @2 :List(UInt32);
-    reason @3 :UnknownReason;            # why unknown; none unless state is unknown
+    reason @3 :UnknownReason;            # why not free; may stand beside occupied.  state: unknown = not functional, occupied = not clear, free = clear
     sinceNs @4 :UInt64;                  # comma time the current state began
     calibrationMeasured @5 :Bool;        # the side's calibration has provenance "measured"; false (also for an old message) = for
                                          # inspection only: the lane-change hook must not act on this zone
@@ -2283,11 +2283,11 @@ struct PodTracks @0xc679046b2570d6f8 {
       fault @5;
       warmup @6;                         # first 0.5 s after (re)start
       ego @7;                            # no usable ego motion source (no yaw rate / speed)
-      hidden @8;                         # a car last seen outside is predicted in the zone, not detected (<= 2 s); blocks like occupied
-      occluded @9;   # the hold of a car seen in the zone expired and its place cannot be seen
-      noEvidence @10;                    # everything works, the zone was not seen empty: the lane-change hook starts no automatic change
-      noView @11;                        # not `free`: a camera is not shown to see, or a road user vanished in the zone a moment ago
-      unconfirmed @12;                   # not `free`: the pictures showed something there that the tracks do not; the pod itself works
+      hidden @8;                         # occupied: a car last seen outside is predicted in the zone, not detected (<= 2 s)
+      occluded @9;   # occupied: the hold of a car seen in the zone expired and its place cannot be seen
+      noEvidence @10;                    # occupied: everything works, the zone was not seen empty
+      noView @11;                        # unknown: a camera is not shown to see.  occupied: a road user vanished in the zone a moment ago
+      unconfirmed @12;                   # occupied: the pictures showed something there that the tracks do not
     }
   }
 

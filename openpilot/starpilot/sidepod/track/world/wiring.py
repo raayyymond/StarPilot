@@ -369,7 +369,7 @@ class Wiring:
 
   @staticmethod
   def _no_answer(side, o):
-    return SideZoneOut(side, "unknown", 0.0, False, (), "noEvidence", o.lane_mode, o.lane_occupied)
+    return SideZoneOut(side, "unknown", 0.0, False, (), "fault", o.lane_mode, o.lane_occupied)
 
   def apply(self, old, frames, specs, zone, outlines, ego, t_end):
     """old: the old core's TrackerOutput of this cycle.  -> what is to be published.  'shadow' returns `old` itself, at once."""

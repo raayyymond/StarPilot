@@ -246,9 +246,9 @@ def test_the_daemons_reasons_come_before_the_guards(which, monkeypatch):
     m = d.build(end).podTracks
     return {(str(z.state), str(z.reason)) for z in (m.left, m.right)}
 
-  assert published() == {('unknown', 'unconfirmed')}                                           # the daemon would have said `free`
+  assert published() == {('occupied', 'unconfirmed')}                                          # the daemon would have said `free`
   monkeypatch.setattr(d, '_withheld_block', lambda s: True)
-  assert published() == {('unknown', 'occluded')}                                              # its own-car block
+  assert published() == {('occupied', 'occluded')}                                             # its own-car block
   monkeypatch.setattr(d, '_trust_gate', lambda s, state, *a: 'uncalibrated' if state == 'free' else None)
   assert published() == {('unknown', 'uncalibrated')}                                          # a range short of the zone
   monkeypatch.setattr(d, 'side_reason', lambda s, now: 'stale')

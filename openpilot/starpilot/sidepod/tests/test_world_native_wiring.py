@@ -216,7 +216,7 @@ def test_new_carries_no_evidence_as_the_reason_and_loses_the_cause(monkeypatch):
   monkeypatch.setattr(wiring.WorldPipe, "cycle", cycle)
   _, _, msgs = run("new")
   z = msgs[-1].podTracks.left
-  assert str(z.state) == "unknown" and str(z.reason) == "noEvidence"
+  assert str(z.state) == "occupied" and str(z.reason) == "noEvidence"
 
 
 def test_new_with_a_failed_tracker_reads_unknown_and_restarts_both(monkeypatch):

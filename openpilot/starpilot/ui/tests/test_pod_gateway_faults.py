@@ -376,9 +376,9 @@ def test_the_unavailable_pair_is_drawn_without_calling_any_pod_code(monkeypatch,
 @pytest.mark.parametrize("profile", ["large", "compact", "starport"])
 def test_the_unavailable_pair_looks_exactly_like_an_unknown_side_of_a_working_pod(clean, profile):
   """no new drawing for a fault (owner: the icon colours are fixed): call for call the same as a calibrated pod whose zones have no verdict"""
-  unseen = tracks_message(left="unknown", right="unknown", left_reason="noEvidence", right_reason="noEvidence")
+  unseen = tracks_message(left="unknown", right="unknown", left_reason="noView", right_reason="noView")
   working = run([link_pod(), link_pod("right", 1)], [cal_pod(), cal_pod("right", 1)], unseen)
-  assert [(s.colour, s.row, s.zone) for s in working] == [("gray", 21, "unavailable")] * 2
+  assert [(s.colour, s.row, s.zone) for s in working] == [("gray", 22, "unavailable")] * 2
 
   def draw(sides):
     if profile == "starport":

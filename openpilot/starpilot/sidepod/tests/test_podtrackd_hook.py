@@ -309,16 +309,18 @@ def test_the_daemon_passes_the_zone_reasons_on(reason):
       return out
   d = U.new_daemon(core_factory=lambda config, calibs, which=None: (Hidden(config, calibs), "python"))
   t = U.feed_stream(d, U.T0, U.T0 + 3000 * U.MS)
-  assert U.zone(d.build(t), "left") == ("unknown", reason)
+  assert U.zone(d.build(t), "left") == ("occupied", reason)
 
 
-def test_only_hidden_among_the_unknown_reasons_stops_the_drivers_change():
-  for reason in ("none", "stale", "disconnected", "uncalibrated", "warmup", "fault", "occluded", "hidden"):
+def test_not_clear_stops_the_drivers_change_whatever_its_reason_and_not_functional_never_does():
+  for reason in ("none", "hidden", "occluded", "noEvidence", "noView", "unconfirmed"):
+    zone = SimpleNamespace(state="occupied", reason=reason, calibrationMeasured=True)
+    assert blindspot.side_block(zone, None) is True and attempt(True, False, (True, False))[0], reason
+  for reason in ("none", "stale", "disconnected", "uncalibrated", "warmup", "fault", "noView", "hidden", "unconfirmed"):
     zone = SimpleNamespace(state="unknown", reason=reason, calibrationMeasured=True)
-    side = blindspot.side_block(zone, None)
-    assert side == (True if reason == "hidden" else blindspot.NO_VIEW), reason
-    assert attempt(True, False, (side, False))[0] == (reason == "hidden"), reason
-  unmeasured = SimpleNamespace(state="unknown", reason="hidden", calibrationMeasured=False)
+    assert blindspot.side_block(zone, None) == blindspot.NO_VIEW, reason
+    assert not attempt(True, False, (blindspot.NO_VIEW, False))[0], reason
+  unmeasured = SimpleNamespace(state="occupied", reason="hidden", calibrationMeasured=False)
   assert blindspot.side_block(unmeasured, None) == blindspot.NO_VIEW        # not calibrated: not believed, so not a seen car
 
 

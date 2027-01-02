@@ -50,7 +50,7 @@ def test_a_tracker_message_older_than_the_hook_believes_is_not_believed(age, exp
 
 
 def test_gray_is_decided_by_the_pod_not_by_the_colour():
-  unseen = both(tracks_message(left="unknown", left_reason="noEvidence"))[0]
+  unseen = both(tracks_message(left="unknown", left_reason="noView"))[0]
   assert unseen.colour == D.GRAY and unseen.zone == "unavailable"
   nothing = run([], [])[0]
   assert nothing.colour == D.GRAY and nothing.zone == "none"

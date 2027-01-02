@@ -76,7 +76,7 @@ def test_yellow_until_the_range_covers_the_zone_then_green_in_one_transition_wha
   seq = collapse([icon(r)[0] for r in recs])
   assert seq == [D.YELLOW, D.GREEN], seq                                                          # ONE transition, no flicker, entering and leaving cars included
   assert all(icon(r)[0] == D.GREEN for r in covered if r["t"] > T0 + at(t_cover + 1.0))          # green through the car in the covered zone (occupied) and after (free)
-  states = {r["left"][0] for r in covered if r["t"] > T0 + at(t_cover + 1.0) and r["left"] != ("unknown", "unconfirmed")}   # the guard's hold: green, tile unavailable
+  states = {r["left"][0] for r in covered if r["t"] > T0 + at(t_cover + 1.0)}
   assert states == {"free", "occupied"}, states
   print(f"[{core}-{'frame' if pf else 'cycle'}] short range {short:.2f} m, zone needs {reach:.2f} m: yellow ({len(short_phase)} publications, occupied while short) -> green once, "
         f"{sum(1 for r in recs if r['t'] > T0 + at(t_cover + 1.0))} publications green through the car entering and leaving")

@@ -91,6 +91,7 @@ WORLD_MEMORY_WARNING = "podtrackd: tracker mode new: no memory of vanished road 
 SIGHT_WARNING = ("podtrackd: sight not checked (development tree): `free` is published as `assumed`; with blockLaneChange on, an assumed `free` "
                  "releases no automatic lane change")      # blindspot.side_block
 WITHHELD_REASON = "occluded"                              # the nearest schema reason ("its place cannot be seen") for `_withheld_block`
+DOUBT_REASONS = ("hidden", "occluded", "noEvidence", "unconfirmed")   # the pod works and cannot call the zone empty (`outward`)
 T_PROC_NS = int(round(comp_module.T_PROC_S * 1e9))     # processing allowance added to the receive stamp to form the reference time
 PHOTON_BUDGET_MS = 100.0                               # owner: photon to the USB packet at the comma
 PHOTON_RING = 200                                      # frames per camera behind photonToRxMs
@@ -128,6 +129,15 @@ MODE_NAMES = {"add": 1, "refine": 2, "reseat": 3, "remove": 4}
 DETECTOR_FAULT_MASK = 0x17                              # fault bits 0 cam0, 1 cam1, 2 ISP, 4 NPU / model
 CLASSES = {"car": 0, "largeVehicle": 1, "rider": 2, "pedestrian": 3, "parkedTwoWheeler": 4}
 SIDES = ("left", "right")
+
+
+def outward(state, reason, sighted):
+  """-> the published state.  `unknown` = the pod is not functional for this side, `occupied` = not clear, `free` = clear; there is no fourth
+  reading (owner).  A doubt of a working pod is not clear, and `reason` stays beside it for the log.  `noView` is such a doubt only while the
+  view is not `none`: it is then the wait after a road user vanished in the zone.  The only place that decides this."""
+  if state == "unknown" and (reason in DOUBT_REASONS or (reason == NO_VIEW_REASON and sighted != sight.NONE)):
+    return "occupied"
+  return state
 VALID_SYNC = ("locked", "holdover")
 STATE_FAULT, STATE_UPDATE, STATE_ACTIVE = "fault", "update", "active"
 STATION_COUNT = 61
@@ -400,7 +410,7 @@ class PodTrackDaemon:
     self.last_sync_refusal_ns = dict.fromkeys(SIDES)
     self.last_ok_ns = dict.fromkeys(SIDES)
     self.ready_since = dict.fromkeys(SIDES)
-    self.zone_since = dict.fromkeys(SIDES, (None, None, 0))
+    self.zone_since = dict.fromkeys(SIDES, (None, 0))
     self.proc_ms = deque(maxlen=100)
     self.sight = sight.Sight(sight.strict_mode())      # what is known about the cameras' view: `free` needs it (sight.py)
     self.vanished_ns = {}             # side -> the vanished road user in force: last sighting (the core's, or one carried from a dropped core)
@@ -1622,7 +1632,7 @@ class PodTrackDaemon:
         zo = out.zones.get(s) if out is not None else None
         guarded = bool(getattr(zo, "guarded", False))      # the core held back a `free`: every reason of ours comes first, its own last
         if reason is None and (zo is None or (zo.state == "unknown" and not guarded)):
-          reason = zo.unknown_reason if zo is not None and zo.unknown_reason in ("hidden", "occluded", "noEvidence") else "warmup"
+          reason = zo.unknown_reason if zo is not None and zo.unknown_reason in ("hidden", "occluded", "noEvidence", "fault") else "warmup"
         state = "unknown" if reason is not None else "free" if guarded else zo.state
         if reason is None and state != "unknown":      # trust of the calibration (range) and of the data after an outage
           reason = self._trust_gate(s, state, zo, out, now_ns)
@@ -1632,6 +1642,7 @@ class PodTrackDaemon:
         sighted, state, reason = self._sight_gate(s, state, reason, zo, now_ns, int(p.validTimeNs))      # after the verdict: only `free` changes
         if guarded and state == "free":
           state, reason = "unknown", "unconfirmed"
+        state = outward(state, reason, sighted)
         zone_out[s] = (state, reason, zo)
         (p.left if s == "left" else p.right).sight = sighted
       for s in SIDES:
@@ -1642,9 +1653,9 @@ class PodTrackDaemon:
         zone.probability = float(zo.p_occupied) if state != "unknown" and zo is not None else 0.0
         zone.occupyingIds = [int(i) for i in zo.occupying_ids] if state != "unknown" and zo is not None else []
         prev = self.zone_since[s]
-        if (prev[0], prev[1]) != (state, reason):
-          self.zone_since[s] = (state, reason, now_ns)
-        zone.sinceNs = int(self.zone_since[s][2])
+        if prev[0] != state:
+          self.zone_since[s] = (state, now_ns)
+        zone.sinceNs = int(self.zone_since[s][1])
         zone.verdictTimeNs = int(p.validTimeNs) if state != "unknown" else 0     # the time this verdict refers to
         cal = self._pod_of(s)[1]
         zone.calibrationMeasured = bool(cal is not None and cal.measured and self.snap.side.get(s) is None)     # unmeasured, or not : for inspection only
@@ -1769,7 +1780,7 @@ class PodTrackDaemon:
 
   def _sight_gate(self, side, state, reason, zo, now_ns, ref_ns):
     """-> (sight, state, reason).  `free` without a view (or too soon after a road user vanished in the zone) reads unknown/noView; so does a
-    `noEvidence` when a camera is not shown to see.  `occupied` and every other reason pass untouched."""
+    `noEvidence` or `occluded` when a camera is not shown to see.  `occupied` and every other reason pass untouched."""
     core = getattr(zo, "vanished_t", None)
     known = (None if core is None else int(core * 1e9), self.carried_ns.get(side))
     gone = max((t for t in known if t is not None and t > self.spent_ns.get(side, -1)), default=None)
@@ -1783,7 +1794,7 @@ class PodTrackDaemon:
       self.vanished_ns.pop(side, None)
     else:
       self.vanished_ns[side] = gone
-    if (state == "free" and withheld) or (state == "unknown" and reason == "noEvidence" and sighted == sight.NONE):
+    if (state == "free" and withheld) or (state == "unknown" and reason in ("noEvidence", "occluded") and sighted == sight.NONE):
       return sighted, "unknown", NO_VIEW_REASON
     return sighted, state, reason
 

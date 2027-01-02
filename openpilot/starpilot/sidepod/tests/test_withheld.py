@@ -98,7 +98,7 @@ def test_a_withheld_motorcycle_is_never_free(side, core, monkeypatch):
   monkeypatch.setattr(OM, "Footprint", functools.partial(OM.Footprint, margin_side=0.67))
   moto = motorcycle(side)
   seen, d = run(side, lambda t: [moto], elsewhere(side), core)
-  assert ignored(d) > 20 and after(seen) == {("unknown", "occluded")}
+  assert ignored(d) > 20 and after(seen) == {("occupied", "occluded")}
 
 
 @pytest.mark.parametrize("side", SIDES)
@@ -108,7 +108,7 @@ def test_vehicle_partly_covered_from_its_first_picture_is_not_free(side, core, p
   car, outl = partly_covered(side)
   seen, d = run(side, lambda t: [car], outl, core, per_frame=per_frame)
   assert ignored(d) > 20 and not any(s == "free" for _, s, _ in seen)
-  assert after(seen) == {("unknown", "occluded")}
+  assert after(seen) == {("occupied", "occluded")}
 
 
 @pytest.mark.parametrize("side", SIDES)
@@ -130,7 +130,7 @@ def test_the_new_trackers_free_is_stopped_too(side, monkeypatch):
   outl = OM.parse_outlines({"version": 1, "outlines": [{"side": side, "view": v, "width": 1920, "height": 1080,
                                                         "polygons": [[[float(a), float(b)] for a, b in p]]} for v, p in polygons.items()]})
   seen, _ = run(side, lambda t: [car], outl, "native", tracker="new")
-  assert len(cycles) > 20 and after(seen) == {("unknown", "occluded")}
+  assert len(cycles) > 20 and after(seen) == {("occupied", "occluded")}
   off, _ = with_block_off(monkeypatch, lambda: run(side, lambda t: [car], outl, "native", tracker="new"))
   assert after(off) == {("free", "none")}       # not vacuous: it is the block that stops the 'free'
 
@@ -150,14 +150,14 @@ def test_version_1_rule_a_withheld_box_reaching_into_the_zone(side, core):
   """no outline file: the box is centred 0.2 m outside our side, its near corners on the car side of the body plane."""
   kx, ky = scene_box(side, 0.5, LENS_Y + 0.2, 2.0, 1.2)
   seen, d = run(side, lambda t: [(kx, ky)], None, core)
-  assert ignored(d) > 20 and after(seen) == {("unknown", "occluded")}
+  assert ignored(d) > 20 and after(seen) == {("occupied", "occluded")}
 
 
 @pytest.mark.parametrize("side", SIDES)
 def test_nothing_is_held_after_the_boxes_stop(side):
   car, outl = partly_covered(side)
   seen, _ = run(side, lambda t: [car] if t < 2.0 else [], outl, secs=4.0)
-  assert after(seen, 1.5, 2.0) == {("unknown", "occluded")}
+  assert after(seen, 1.5, 2.0) == {("occupied", "occluded")}
   assert after(seen, 2.0 + OM.WITHHELD_WINDOW_S + 0.15) == {("free", "none")}
 
 
@@ -223,7 +223,7 @@ def test_three_boxes_within_half_a_second():
   assert not d._withheld_block("left")
 
 
-# ---------------------------------------------------------------- the block may only turn `free` into `unknown`
+# ---------------------------------------------------------------- the block may only turn `free` into not clear
 def with_block_off(monkeypatch, f):
   with monkeypatch.context() as m:
     m.setattr(podtrackd.PodTrackDaemon, "_withheld_block", lambda self, s: False)
@@ -280,8 +280,8 @@ def random_scene(rng):
 
 
 def test_the_block_only_turns_free_into_unknown(monkeypatch):
-  """random made-up scenes, the rule on against the rule off: every published beat is equal, except free -> unknown / occluded.  The tracker's raw-box
-  guard may already hold that `free` back (unknown / unconfirmed): the block may turn that one into occluded too; only beats from `free` are counted."""
+  """random made-up scenes, the rule on against the rule off: every published beat is equal, except free -> occupied / occluded.  The tracker's raw-box
+  guard may already hold that `free` back (occupied / unconfirmed): the block may turn that one into occluded too; only beats from `free` are counted."""
   changed = occupied_while_counting = 0
   for seed in range(16):
     rng = np.random.default_rng(seed)
@@ -294,7 +294,7 @@ def test_the_block_only_turns_free_into_unknown(monkeypatch):
     for (z, rest, counting), (z0, rest0, _) in zip(on, off, strict=True):
       assert rest == rest0, seed
       if z != z0:
-        assert (z0[0] == "free" or z0[:2] == ("unknown", "unconfirmed")) and z[:5] == ("unknown", "occluded", 0.0, (), 0) and z[5:] == z0[5:], (seed, z0, z)
+        assert z0[:2] in (("free", "none"), ("occupied", "unconfirmed")) and z == ("occupied", "occluded", *z0[2:]), (seed, z0, z)
         changed += z0[0] == "free"
       else:
         occupied_while_counting += counting and z[0] == "occupied"
@@ -328,7 +328,7 @@ def count_on(side):
 
 @pytest.mark.parametrize("side", SIDES)
 def test_the_other_side_is_not_touched(side):
-  blocked, free = ("unknown", "occluded"), ("free", "none")
+  blocked, free = ("occupied", "occluded"), ("free", "none")
   assert both_free(lambda d: None) == {free + free}
   assert both_free(count_on(side)) == {(blocked + free) if side == "left" else (free + blocked)}
   d = side_daemon(side)[0]

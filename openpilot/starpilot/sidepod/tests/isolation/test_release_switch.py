@@ -166,11 +166,13 @@ def test_a_release_never_publishes_assumed(as_release, monkeypatch, case, per_fr
         assert d.sight.add(sight.Statement(side, cam, t - 60 * U.MS))
     if t % (50 * U.MS) == 0:
       m = messaging.log_from_bytes(d.build(t).to_bytes()).podTracks
-      seen.extend((side, str(getattr(m, side).state), str(getattr(m, side).sight)) for side in ("left", "right"))
+      seen.extend((side, str(getattr(m, side).state), str(getattr(m, side).sight), str(getattr(m, side).reason)) for side in ("left", "right"))
 
   U.feed_stream(d, U.T0, U.T0 + 3_000 * U.MS, cameras=cameras, on_tick=tick)
   assert d.counters.core_errors == d.counters.worker_errors == 0 and len(seen) > 100
   assert not [x for x in seen if x[2] == "assumed" or (x[1] == "free" and x[2] != "alive")]
+  if not statements:       # without view statements a release side is not functional: never clear, and no lasting warning either
+    assert {x[1] for x in seen} == {"unknown"} and {x[0] for x in seen if x[3] == "noView"} == {"left", "right"}
   # the cases are not empty: a side that is shown to see does read `free`, every other side never does
   sees = {"left": statements, "right": statements and "outside" not in case and "cannot" not in case}
   for side in ("left", "right"):

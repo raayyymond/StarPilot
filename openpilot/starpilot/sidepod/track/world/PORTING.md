@@ -71,7 +71,7 @@ so it must copy all of the above; it also applies `free_max_age_s` against the u
 ## Outputs not yet in the message (PROPOSAL only: custom.capnp is the other session's code; it has only the reason `noEvidence` added)
 Per side: `cause @n :Text or enum` (vehicle / hold / noLane / noEvidence), `narrow @n :Bool`, and
 `nearEdge @n :{valid, dist, sigma, xFrom, xTo, ageS, lineId}` (distances from our body side, m).
-The podTracks `reason` carries `noEvidence` when the state is unknown because the zone was not seen empty; it must not be mapped to `warmup`.
+The podTracks `reason` carries `noEvidence` when the zone was not seen empty (published as occupied, podtrackd.outward); it must not be mapped to `warmup`.
 
 ## Wiring (podtrackd)
 `PODTRACKD_TRACKER` = old (default) / shadow / new; development only (a release ignores it).  See `wiring.py`.  Cycle path only.  The new tracker
